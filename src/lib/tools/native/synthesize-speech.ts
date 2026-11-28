@@ -44,16 +44,29 @@ const DEFAULT_GEMINI_VOICE = 'Kore';
 const DEFAULT_GEMINI_MODEL = process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts';
 
 /**
- * Gemini's TTS models started (2026-09) answering a bare transcript as if it
- * were a prompt and failing with 400 "Model tried to generate text, but it
- * should only be used for TTS". A leading read-aloud instruction makes them
- * speak the text verbatim again. Kept as a plain prefix so the spoken
- * output is unchanged.
+ * Gemini's TTS models briefly (2026-09) answered a bare transcript as if it
+ * were a prompt and failed with 400 "Model tried to generate text, but it
+ * should only be used for TTS". The first fix put a plain read-aloud line in
+ * front of every request, but the models then started SPEAKING that line
+ * (4 of 4 test clips on 2026-11-28, and in the TPF briefing voice notes).
+ *
+ * Now: send the transcript bare (8 of 8 clean on 2026-11-28). Only if Gemini
+ * rejects it with that error, retry once with the instruction in labelled
+ * director's-notes / transcript sections, which the model treats as direction
+ * rather than script (8 of 8 clean, never spoken).
  */
-export const GEMINI_TTS_READ_ALOUD_PREFIX = 'Read the following aloud exactly as written, adding nothing: ';
-export function geminiTtsPrompt(text: string): string {
+export const GEMINI_TTS_FALLBACK_HEADER =
+  "### DIRECTOR'S NOTES\nNeutral, natural narrator. Speak only the transcript below.\n\n### TRANSCRIPT\n";
+
+export function geminiTtsPrompt(text: string, withDirection = false): string {
   const t = String(text ?? '');
-  return t.startsWith(GEMINI_TTS_READ_ALOUD_PREFIX) ? t : GEMINI_TTS_READ_ALOUD_PREFIX + t;
+  return withDirection ? GEMINI_TTS_FALLBACK_HEADER + t : t;
+}
+
+/** True for the 400 Gemini returns when it treats a transcript as a prompt. */
+export function isGeminiTextInsteadOfSpeechError(err: unknown): boolean {
+  const msg = String((err as { message?: unknown })?.message ?? err ?? '');
+  return /should only be used for TTS|tried to generate text/i.test(msg);
 }
 
 // Gemini TTS always emits PCM 24 kHz mono 16-bit LE — this matches the
@@ -248,18 +261,27 @@ async function synthesizeWithGemini(args: {
   const { GoogleGenAI } = require('@google/genai');
   const ai = new GoogleGenAI({ apiKey });
 
-  const response = await ai.models.generateContent({
-    model: DEFAULT_GEMINI_MODEL,
-    contents: [{ parts: [{ text: geminiTtsPrompt(text) }] }],
-    config: {
-      responseModalities: ['AUDIO'],
-      speechConfig: {
-        voiceConfig: {
-          prebuiltVoiceConfig: { voiceName: voice },
+  const request = (withDirection: boolean) =>
+    ai.models.generateContent({
+      model: DEFAULT_GEMINI_MODEL,
+      contents: [{ parts: [{ text: geminiTtsPrompt(text, withDirection) }] }],
+      config: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: voice },
+          },
         },
       },
-    },
-  });
+    });
+
+  let response: any;
+  try {
+    response = await request(false);
+  } catch (err) {
+    if (!isGeminiTextInsteadOfSpeechError(err)) throw err;
+    response = await request(true);
+  }
 
   const audioData: string | undefined =
     response?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
