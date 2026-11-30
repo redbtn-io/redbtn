@@ -17,7 +17,7 @@ import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
 import { runControlRegistry, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
-import { getOrCreateMeteringClient } from '../lib/run/meteringClient';
+import { getOrCreateMeteringClient, withOrgStamp } from '../lib/run/meteringClient';
 import { resolveCapabilityProfile } from '../lib/permissions/resolve';
 import { normalizeProfile } from '../lib/permissions/enforce';
 import { constrainProfile } from '../lib/permissions/constrain';
@@ -132,6 +132,24 @@ export interface RunOptions {
    * missing caller connection never falls back to the owner's).
    */
   connectionIdentityUserId?: string;
+  /**
+   * Org connection mode (Step 3 of the org ownership program). When set
+   * server side, the run resolves connections and MCP registrations for
+   * this org only: the worker builds the connection fetcher with the org
+   * subject and passes the org principal ('org:' plus this id) as the
+   * run's connection subject, so the ConnectionManager gate and the MCP
+   * run scope key on the org. Never a caller supplied field; Step 5's
+   * dispatch sets it from the automation's execution mode.
+   */
+  connectionOrgId?: string;
+  /**
+   * The server resolved org stamp for this run's metering (Step 3,
+   * carrying the Step 0 fields). Resolved by the worker from server
+   * side records only, never copied from a job or request field. When
+   * present, the metering bundle attaches it to every usage event the
+   * run emits; when absent, events keep the exact old shape.
+   */
+  orgStamp?: import('../lib/run/meteringClient').RunOrgStamp;
   /**
    * Which identity a DELEGATED run resolves `secretRefs` against
    * (docs/RUN-AS-CALLER-DELEGATION-SPEC.md §4). Only meaningful together with
@@ -1990,7 +2008,7 @@ export async function run(
     // redToken usage metering — process-singleton, fail-safe. Emits one usage
     // event per LLM call to the `usage:events` Redis stream (the worker's
     // consumer rates + posts to the ledger). Never blocks/breaks a run.
-    meteringClient: getOrCreateMeteringClient(red.redis),
+    meteringClient: withOrgStamp(getOrCreateMeteringClient(red.redis), options.orgStamp),
     capabilityProfile: capabilityProfile ?? undefined,
   });
   // Local controller kept for legacy/fallback paths (anyone reading
