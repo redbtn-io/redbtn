@@ -192,6 +192,14 @@ export interface RunControlContext {
    */
   capabilityProfile?: any;
   /**
+   * True when `capabilityProfile` came from `RunOptions.capabilityProfileOverride`
+   * (a grant handed to the run, e.g. computed from an identity's manifest)
+   * rather than from the graph's own declaration. Graphs this run starts or
+   * steps into (`invoke_graph` child runs, subgraph steps, graphs used as
+   * tools) then stay inside that grant: see `getOverrideCeiling`.
+   */
+  capabilityProfileIsOverride?: boolean;
+  /**
    * Run-scoped workspace capability state (permissions/workspace-grants.ts):
    * grants DERIVED at run time (`exec:execute@<checkout env>` once the run
    * checks out a workspace its profile allows), the checkouts the engine
@@ -292,6 +300,7 @@ export class RunControlRegistry {
       | 'graphPublisher'
       | 'meteringClient'
       | 'capabilityProfile'
+      | 'capabilityProfileIsOverride'
     >>,
   ): RunControlContext {
     const existing = this.contexts.get(runId);
@@ -332,6 +341,7 @@ export class RunControlRegistry {
       | 'graphPublisher'
       | 'meteringClient'
       | 'capabilityProfile'
+      | 'capabilityProfileIsOverride'
     >>,
   ): void {
     const ctx = this.contexts.get(runId);

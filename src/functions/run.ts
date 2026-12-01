@@ -247,9 +247,14 @@ export interface RunOptions {
    * ENGINE-INTERNAL. A capability profile to enforce on this run instead of
    * the one its graph declares; the graph's own profile (when it declares one)
    * stays the CEILING — a grant the declared profile does not cover is
-   * dropped. Set only by in-process engine callers that derived it from a
-   * parent run's grants (`workspace_task`); the worker never maps it from job
-   * data and no API accepts it, so no external trigger can set it.
+   * dropped. Set by in-process engine callers that derived it from a parent
+   * run's grants (`workspace_task`, and `invoke_graph` for a parent that
+   * itself runs under an override). No API accepts it.
+   *
+   * The override follows the run into every graph it reaches: `invoke_graph`
+   * child runs get the parent's profile as their own override, and a subgraph
+   * step or graph tool that declares its own profile is narrowed to it rather
+   * than widening past it.
    */
   capabilityProfileOverride?: CapabilityProfile;
 }
@@ -2026,6 +2031,9 @@ export async function run(
     // consumer rates + posts to the ledger). Never blocks/breaks a run.
     meteringClient: withOrgStamp(getOrCreateMeteringClient(red.redis), options.orgStamp),
     capabilityProfile: capabilityProfile ?? undefined,
+    // Graphs this run starts or steps into stay inside an override grant
+    // (lib/run/contextLookup `getOverrideCeiling`).
+    capabilityProfileIsOverride: options.capabilityProfileOverride ? true : undefined,
   });
   // Local controller kept for legacy/fallback paths (anyone reading
   // `state._abortController` directly). Wired so the run-controller

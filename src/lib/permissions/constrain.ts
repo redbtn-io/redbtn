@@ -61,3 +61,21 @@ export function constrainProfile(override: CapabilityProfile, ceiling: Capabilit
   }
   return { name: override.name, description: override.description, capabilities: kept };
 }
+
+/**
+ * What both profiles allow: each grant of either one that the other covers,
+ * actions merged per resource and selector. A subgraph that declares `state *`
+ * run under a handed-in `state idc-1*` keeps `state idc-1*`, rather than the
+ * nothing `constrainProfile(declared, ceiling)` alone would leave. Takes the
+ * first profile's name.
+ */
+export function intersectProfiles(a: CapabilityProfile, b: CapabilityProfile): CapabilityProfile {
+  const merged = new Map<string, Capability>();
+  for (const g of [...constrainProfile(a, b).capabilities, ...constrainProfile(b, a).capabilities]) {
+    const key = `${g.resource}\u0000${g.selector}`;
+    const prev = merged.get(key);
+    if (!prev) merged.set(key, { resource: g.resource, actions: [...g.actions], selector: g.selector });
+    else for (const x of g.actions) if (!prev.actions.includes(x)) prev.actions.push(x);
+  }
+  return { name: a.name, description: a.description, capabilities: [...merged.values()] };
+}

@@ -18,6 +18,7 @@
  */
 import { runControlRegistry } from './RunControlRegistry';
 import { withDerivedGrants, RUN_SCOPE } from '../permissions/workspace-grants';
+import type { CapabilityProfile } from '../permissions/types';
 
 function resolveRunId(state: any): string | undefined {
   return state?.runId || state?.data?.runId;
@@ -108,6 +109,25 @@ export function getCapabilityProfile(state: any): any | undefined {
   }
   const ctx = runControlRegistry.get(runId);
   return withDerivedGrants(ctx?.capabilityProfile ?? state?.capabilityProfile, runId, RUN_SCOPE);
+}
+
+/**
+ * The grant a graph reached from this point must stay inside, or `null` when
+ * there is none.
+ *
+ * Only a run whose profile was handed to it (`RunOptions.capabilityProfileOverride`)
+ * has one. For such a run it is the profile in force at this point: the
+ * subgraph-scoped profile inside a subgraph step, else the run's own. Grants
+ * derived during the run (a workspace checkout's exec) are left out, so a
+ * nested graph earns its own. A run whose profile is its graph's declaration,
+ * or that has none, returns `null` and nested graphs behave as before.
+ */
+export function getOverrideCeiling(state: any): CapabilityProfile | null {
+  const ctx = runControlRegistry.get(resolveRunId(state));
+  if (!ctx?.capabilityProfileIsOverride) return null;
+  const scope = state?.data?._capabilityScope;
+  if (typeof scope === 'string' && subgraphProfiles.has(scope)) return subgraphProfiles.get(scope);
+  return ctx.capabilityProfile ?? { name: 'override', capabilities: [] };
 }
 
 /**
