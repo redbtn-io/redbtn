@@ -1,0 +1,121 @@
+/**
+ * A run handed its grant (`RunOptions.capabilityProfileOverride`) keeps it in
+ * every graph it reaches.
+ *
+ *  - `getOverrideCeiling` returns the grant only for an override run, and the
+ *    subgraph-scoped profile when one is in force.
+ *  - A trusted subgraph step that declares its own profile is narrowed to the
+ *    run's grant under an override, and keeps its own profile without one.
+ *  - `invoke_graph` child runs: see tests/tools/invoke-graph.test.ts.
+ */
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
+import {
+  getOverrideCeiling,
+  getCapabilityProfile,
+  setSubgraphProfile,
+  clearSubgraphProfile,
+} from '../../src/lib/run/contextLookup';
+import { executeGraph } from '../../src/lib/nodes/universal/executors/graphExecutor';
+
+const grant = {
+  name: 'identity-grant',
+  capabilities: [{ resource: 'state', actions: ['read'], selector: 'idc-1*' }],
+};
+const wideSubgraph = {
+  name: 'sub',
+  capabilities: [
+    { resource: 'state', actions: ['read', 'write'], selector: '*' },
+    { resource: 'exec', actions: ['execute'], selector: '*' },
+  ],
+};
+
+const runIds: string[] = [];
+function registerRun(runId: string, profile: any, isOverride: boolean) {
+  runIds.push(runId);
+  runControlRegistry.register(runId, 'test-worker', {
+    capabilityProfile: profile,
+    capabilityProfileIsOverride: isOverride ? true : undefined,
+  });
+}
+
+afterEach(() => {
+  for (const id of runIds.splice(0)) runControlRegistry.unregister(id);
+});
+
+describe('getOverrideCeiling', () => {
+  it('is null for a run whose profile is its graph declaration', () => {
+    registerRun('r-declared', grant, false);
+    expect(getOverrideCeiling({ runId: 'r-declared', data: { runId: 'r-declared' } })).toBeNull();
+  });
+
+  it('is null for an unknown run (direct callers, tests)', () => {
+    expect(getOverrideCeiling({ data: {} })).toBeNull();
+  });
+
+  it('is the run grant for an override run', () => {
+    registerRun('r-override', grant, true);
+    expect(getOverrideCeiling({ data: { runId: 'r-override' } })?.name).toBe('identity-grant');
+  });
+
+  it('is the scoped profile inside a subgraph step of an override run', () => {
+    registerRun('r-scoped', grant, true);
+    setSubgraphProfile('scope-n1', { name: 'narrowed', capabilities: [] });
+    expect(
+      getOverrideCeiling({ data: { runId: 'r-scoped', _capabilityScope: 'scope-n1' } })?.name,
+    ).toBe('narrowed');
+    clearSubgraphProfile('scope-n1');
+  });
+});
+
+describe('subgraph step under an override', () => {
+  function makeParent(runId: string, subConfig: Record<string, unknown>, seen: { profile?: any }) {
+    const fakeRegistry = {
+      getGraph: vi.fn(async () => ({
+        graph: {
+          invoke: vi.fn(async (input: any) => {
+            // Resolve the profile the subgraph's nodes are enforced against,
+            // while its scope is registered.
+            seen.profile = getCapabilityProfile(input);
+            return { data: {} };
+          }),
+        },
+      })),
+      getConfig: vi.fn(async () => subConfig),
+    };
+    return {
+      runId,
+      userId: 'user-1',
+      _graphRegistry: fakeRegistry,
+      data: { runId, userId: 'user-1', options: { runId, graphId: 'parent' } },
+    };
+  }
+
+  it('narrows a trusted subgraph profile to the run grant', async () => {
+    registerRun('r-sub-override', grant, true);
+    const seen: { profile?: any } = {};
+    const parent = makeParent(
+      'r-sub-override',
+      { graphId: 'sys-sub', name: 'Sys Sub', isSystem: true, capabilities: wideSubgraph },
+      seen,
+    );
+    await executeGraph({ graphId: 'sys-sub', outputField: 'data.out' }, parent);
+    const caps = seen.profile?.capabilities ?? [];
+    expect(caps.some((c: any) => c.resource === 'exec')).toBe(false);
+    expect(caps.some((c: any) => c.resource === 'state' && c.actions.includes('write'))).toBe(false);
+    expect(caps).toEqual([{ resource: 'state', actions: ['read'], selector: 'idc-1*' }]);
+  });
+
+  it('keeps a trusted subgraph profile as is when the run has no override', async () => {
+    registerRun('r-sub-declared', grant, false);
+    const seen: { profile?: any } = {};
+    const parent = makeParent(
+      'r-sub-declared',
+      { graphId: 'sys-sub', name: 'Sys Sub', isSystem: true, capabilities: wideSubgraph },
+      seen,
+    );
+    await executeGraph({ graphId: 'sys-sub', outputField: 'data.out' }, parent);
+    const caps = seen.profile?.capabilities ?? [];
+    expect(caps.some((c: any) => c.resource === 'exec')).toBe(true);
+  });
+});

@@ -18,7 +18,9 @@ import {
     getGraphRegistry,
     setSubgraphProfile,
     clearSubgraphProfile,
+    getOverrideCeiling,
 } from '../../../run/contextLookup';
+import { constrainProfile } from '../../../permissions/constrain';
 import { resolveCapabilityProfile } from '../../../permissions/resolve';
 import { MODEL_DRIVEN_STATE_KEY, isModelDrivenState } from '../../../tools/caller-trust';
 import { resolveRecursionLimit, isGraphRecursionError, formatRecursionLimitError } from '../../../graphs/recursionLimit';
@@ -379,7 +381,13 @@ export async function executeGraph(
     // -----------------------------------------------------------------------
     let capabilityScopeId: string | undefined;
     try {
-        const subProfile = resolveCapabilityProfile(subConfig);
+        const declaredSubProfile = resolveCapabilityProfile(subConfig);
+        // A run that was handed its grant (an override) keeps it: a trusted
+        // subgraph's own profile is narrowed to that grant, never wider.
+        const ceiling = getOverrideCeiling(state);
+        const subProfile = declaredSubProfile && ceiling
+            ? constrainProfile(declaredSubProfile, ceiling)
+            : declaredSubProfile;
         if (subProfile && subConfig) {
             const trusted =
                 subConfig.isSystem === true
