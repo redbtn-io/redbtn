@@ -1,6 +1,6 @@
 {
   "name": "@redbtn/redbtn",
-  "version": "0.0.325-alpha",
+  "version": "0.0.326-alpha",
   "description": "Graph-based automation engine for building, running, and orchestrating dynamic workflows",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -46,7 +46,7 @@
     "@langchain/langgraph-checkpoint": "^1.0.1",
     "@langchain/ollama": "^1.0.3",
     "@langchain/openai": "^1.1.3",
-    "@redbtn/redsecrets": "^0.2.1",
+    "@redbtn/redsecrets": "^0.4.0",
     "@redbtn/redtoken": "^0.0.8",
     "adm-zip": "^0.5.16",
     "bullmq": "^5.80.2",
