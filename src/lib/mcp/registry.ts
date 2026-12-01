@@ -77,6 +77,22 @@ function isObjectSchema(schema: unknown): schema is Tool['inputSchema'] {
 }
 
 /**
+ * Lower-case slug of a connection name: runs of anything but a-z/0-9 become
+ * one '-', trimmed. Apps that write `mcp:<server>.<tool>` refs use it for the
+ * server part, because a display name ("redbtn GitHub") is not a valid
+ * LLM-facing tool name.
+ */
+export function connectionSlug(name: string): string {
+  return String(name || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+/** Whether a `serverName` prefix names this connection: its name, case-insensitive, or its slug. */
+function namesConnection(connectionName: string, want: string): boolean {
+  const name = String(connectionName || '');
+  return name.toLowerCase() === want || (want !== '' && connectionSlug(name) === want);
+}
+
+/**
  * Turn a static roster into registry tools. Names are deduplicated, entries
  * without a usable name are dropped, and a definition whose `inputSchema` is
  * not an object schema falls back to the permissive one.
@@ -336,7 +352,7 @@ export class McpRegistry {
    * Find a tool among the servers visible to `scope`: the executing account's
    * own connections, then platform servers. Other accounts' connections are
    * never searched. When `serverName` names a visible connection
-   * (case-insensitive), only that connection's registration is considered;
+   * (its name case-insensitive, or its slug), only that connection's registration is considered;
    * when it names nothing visible, falls back to the first match so existing
    * graphs keep working.
    */
@@ -344,7 +360,7 @@ export class McpRegistry {
     if (serverName) {
       const want = serverName.toLowerCase();
       for (const [, registration] of this.visible(scope)) {
-        if (registration.connectionName.toLowerCase() !== want) continue;
+        if (!namesConnection(registration.connectionName, want)) continue;
         const tool = registration.tools.find(t => t.name === toolName);
         if (tool) {
           return {
@@ -411,7 +427,7 @@ export class McpRegistry {
     if (serverName) {
       const want = serverName.toLowerCase();
       for (const [key, registration] of this.visible(scope)) {
-        if (registration.connectionName.toLowerCase() !== want) continue;
+        if (!namesConnection(registration.connectionName, want)) continue;
         if (registration.tools.some(t => t.name === toolName)) {
           foundKey = key;
           break;
