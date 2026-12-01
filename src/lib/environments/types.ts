@@ -104,8 +104,15 @@ export interface EnvironmentReconnectPolicy {
 export interface IEnvironment {
   /** User-facing ID (e.g. `env_abc123`). */
   environmentId: string;
-  /** Owner. */
+  /** Owner. On an org owned record this holds the org principal string, org: plus the orgId (Step 8). */
   userId: string;
+  /**
+   * Owner kind (Step 8 of the org ownership program). 'org' when the org
+   * principal in userId owns the record; absence means 'person'.
+   */
+  ownerKind?: 'person' | 'org';
+  /** Owning org id, present only when ownerKind is 'org'. */
+  orgId?: string;
   /** Display name (e.g. "Alpha Server"). */
   name: string;
   /** Optional human-readable description. */
