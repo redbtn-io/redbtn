@@ -75,6 +75,14 @@ function getBullMQConnection(): ReturnType<typeof parseBullMQConnectionFromEnv> 
   return _bullMQConnection;
 }
 
+/**
+ * Archive job id for a stream event. Includes a timestamp because the seq
+ * counter can expire and restart while old job ids are still retained.
+ */
+export function createStreamArchiveJobId(sessionId: string, seq: number, timestamp = Date.now()): string {
+  return `${sessionId}_${timestamp}_${seq}`;
+}
+
 function getArchiveQueue(
   name: string,
   _redis: unknown,
@@ -421,7 +429,11 @@ export class StreamEventPublisher {
       const prefix = bullmqPrefix();
       const queue = getArchiveQueue('stream-archive', this.redis, prefix);
       await queue.add('archive', jobData, {
-        jobId: `${this.sessionId}_${seq}`,
+        // The seq counter expires with the events TTL (minutes) while BullMQ
+        // keeps completed jobs for an hour, so `${sessionId}_${seq}` repeats
+        // and BullMQ silently drops the new job as a duplicate. Same fix as
+        // createConversationArchiveJobId.
+        jobId: createStreamArchiveJobId(this.sessionId, seq),
         removeOnComplete: { age: 3600, count: 500 },
         removeOnFail: { age: 86400 },
       });

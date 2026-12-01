@@ -92,6 +92,14 @@ function conversationSegmentationEnabled(): boolean {
 // Passing an ioredis instance directly causes queue.add() to fail silently.
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { Queue: _BullQueue } = require('bullmq');
+/**
+ * Archive job id for a run event. Includes a timestamp because the seq
+ * counter can expire and restart while old job ids are still retained.
+ */
+export function createRunArchiveJobId(runId: string, seq: number, timestamp = Date.now()): string {
+  return `${runId}_${timestamp}_${seq}`;
+}
+
 const _archiveQueues = new Map<string, InstanceType<typeof _BullQueue>>();
 
 /**
@@ -1733,8 +1741,10 @@ export class RunPublisher {
       const prefix = bullmqPrefix();
       const queue = getArchiveQueue('run-archive', this.redis, prefix);
       await queue.add('archive', jobData, {
-        // BullMQ does not allow colons in jobIds — use underscore separator
-        jobId: `${this.runId}_${seq}`,
+        // BullMQ does not allow colons in jobIds — use underscore separator.
+        // Timestamped so a restarted seq counter can't collide with a
+        // retained completed job and be silently deduped.
+        jobId: createRunArchiveJobId(this.runId, seq),
         removeOnComplete: { age: 3600, count: 500 },
         removeOnFail: { age: 86400 },
       });
