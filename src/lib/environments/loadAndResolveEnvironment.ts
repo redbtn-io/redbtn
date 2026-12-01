@@ -28,6 +28,13 @@
  *      Throws `EnvironmentSecretMissingError` (owner) or
  *      `EnvironmentSharedSecretMissingError` (non-owner) when the secret is
  *      not present or empty.
+ *      Step 8: for an ORG owned environment reached by a run whose userId is
+ *      that org's principal, the name resolves from the org's secret store
+ *      instead (the org owned automation's bucket where the run has one,
+ *      then the org bucket, scopedOnly, fail closed with
+ *      `EnvironmentOrgSecretMissingError`). A person or seat run never
+ *      resolves an org environment: the principal comparison in hasAccess
+ *      refuses it, and the org store is never consulted for a non-principal.
  *   4. Returns `{ env, sshKey }` ready to feed into
  *      `environmentManager.acquire(env, sshKey, userId)`.
  *
@@ -104,6 +111,25 @@ export class EnvironmentSecretMissingError extends Error {
 }
 
 /**
+ * Thrown when an ORG owned environment's secretRef name does not resolve in
+ * the org's secret store during an org run (Step 8). The message names the
+ * org, the environment, and the missing secret name, never a value. The org
+ * bucket is the org's own store: no person's scope is ever consulted for an
+ * org environment, and a missing name is a hard failure, not a fallback.
+ */
+export class EnvironmentOrgSecretMissingError extends Error {
+  readonly code = 'ENV_ORG_SECRET_MISSING';
+  constructor(
+    public readonly environmentId: string,
+    public readonly secretRef: string,
+    public readonly orgId: string,
+  ) {
+    super(`Secret '${secretRef}' for environment ${environmentId} is missing or empty in the secret store of org ${orgId}`);
+    this.name = 'EnvironmentOrgSecretMissingError';
+  }
+}
+
+/**
  * Thrown when a NON-OWNER reaches a public environment but has no secret of
  * the environment's `secretRef` name in their own scope.
  *
@@ -157,6 +183,8 @@ function applyDefaults(raw: Record<string, unknown>): IEnvironment {
   return {
     environmentId: String(raw.environmentId),
     userId: String(raw.userId),
+    ownerKind: raw.ownerKind === 'org' ? 'org' : 'person',
+    orgId: typeof raw.orgId === 'string' && raw.orgId ? raw.orgId : undefined,
     name: String(raw.name ?? ''),
     description: raw.description as string | undefined,
     kind,
@@ -223,6 +251,19 @@ function hasAccess(env: IEnvironment, userId: string): boolean {
 export interface LoadEnvironmentDeps {
   findEnvironment?: (environmentId: string) => Promise<Record<string, unknown> | null>;
   secretsResolver?: (name: string, userId: string) => Promise<string | null>;
+  /**
+   * Step 8: resolves a secretRef name in an org's secret store. Production
+   * wires this to `@redbtn/redsecrets` with the org order (the org owned
+   * automation's bucket where the run has one wins over the org bucket,
+   * scopedOnly, the org principal as userId). Tests inject a fake.
+   */
+  orgSecretsResolver?: (name: string, orgId: string, automationId?: string) => Promise<string | null>;
+}
+
+/** Step 8: optional run context for the loader. No RunOptions field is added. */
+export interface LoadEnvironmentOptions {
+  /** The org owned automation's id, when the run has one (its bucket wins per name). */
+  automationId?: string;
 }
 
 /**
@@ -243,6 +284,7 @@ export async function loadAndResolveEnvironment(
   environmentId: string,
   userId: string,
   deps: LoadEnvironmentDeps = {},
+  options: LoadEnvironmentOptions = {},
 ): Promise<{ env: IEnvironment; sshKey: string }> {
   if (!environmentId || typeof environmentId !== 'string') {
     throw new Error(`loadAndResolveEnvironment: environmentId must be a non-empty string, got: ${typeof environmentId}`);
@@ -294,6 +336,23 @@ export async function loadAndResolveEnvironment(
   if (!env.secretRef) {
     throw new EnvironmentSecretMissingError(environmentId, '<missing>');
   }
+  // Step 8 org branch. An org owned environment reached by a run whose
+  // userId is that org's principal (a Step 5 org run) resolves its secretRef
+  // name from the ORG's secret store, never from a person's scope. The
+  // branch is selected from the record and the run's subject, never from a
+  // caller supplied field. A non-principal can only be here through
+  // isPublic, which org rows are refused at create and PATCH in the webapp;
+  // such a caller falls through to the caller scope path below and never
+  // touches the org store.
+  if (env.ownerKind === 'org' && env.orgId && userId === `org:${env.orgId}`) {
+    const orgSecretsResolver = deps.orgSecretsResolver ?? (await defaultOrgSecretsResolver());
+    const sshKey = await orgSecretsResolver(env.secretRef, env.orgId, options.automationId);
+    if (!sshKey) {
+      throw new EnvironmentOrgSecretMissingError(environmentId, env.secretRef, env.orgId);
+    }
+    return { env, sshKey };
+  }
+
   const secretsResolver = deps.secretsResolver ?? (await defaultSecretsResolver());
 
   // Resolve in the CALLER's scope. For the owner that IS their own scope, so
@@ -369,6 +428,61 @@ async function defaultSecretsResolver(): Promise<(name: string, userId: string) 
       'secrets',
     );
     const value = batch?.[name];
+    return typeof value === 'string' && value.length > 0 ? value : null;
+  };
+}
+
+/**
+ * Default `orgSecretsResolver` (Step 8) — uses `@redbtn/redsecrets` against
+ * the org's secret store with the Step 4 Rule 3 order: the org bucket
+ * (scope org, scopeId the org id) first, then the org owned automation's
+ * bucket (scope automation) where the run has one, the more specific bucket
+ * winning per name. Both calls pin the org principal as userId and pass
+ * scopedOnly, so no person's documents and no platform global documents can
+ * resolve here. Failing closed is the caller's job (a null return becomes
+ * EnvironmentOrgSecretMissingError).
+ */
+async function defaultOrgSecretsResolver(): Promise<(name: string, orgId: string, automationId?: string) => Promise<string | null>> {
+  const mongoose = (await import('mongoose')).default;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const { repository: secretsRepo } = await import('@redbtn/redsecrets' as any);
+  return async (name: string, orgId: string, automationId?: string) => {
+    const db = mongoose.connection?.db;
+    if (!db) {
+      throw new Error('loadAndResolveEnvironment: mongoose is not connected — secret resolution requires Mongo');
+    }
+    const orgPrincipal = `org:${orgId}`;
+    const orgBatch = await secretsRepo.resolve(
+      db,
+      {
+        names: [name],
+        appName: 'redbtn',
+        scope: 'org',
+        scopeId: orgId,
+        userId: orgPrincipal,
+        scopedOnly: true,
+      },
+      'secrets',
+    );
+    let value = orgBatch?.[name];
+    if (automationId) {
+      const automationBatch = await secretsRepo.resolve(
+        db,
+        {
+          names: [name],
+          appName: 'redbtn',
+          scope: 'automation',
+          scopeId: automationId,
+          userId: orgPrincipal,
+          scopedOnly: true,
+        },
+        'secrets',
+      );
+      const automationValue = automationBatch?.[name];
+      if (typeof automationValue === 'string' && automationValue.length > 0) {
+        value = automationValue;
+      }
+    }
     return typeof value === 'string' && value.length > 0 ? value : null;
   };
 }
