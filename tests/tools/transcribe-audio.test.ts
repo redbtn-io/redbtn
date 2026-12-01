@@ -117,6 +117,39 @@ describe('transcribe_audio — provider selection', () => {
     expect(body.provider).toBe('gemini');
   });
 
+  test('provider:gemini falls back once when Google has retired the primary model', async () => {
+    // 2026-12-01: gemini-2.5-flash-lite answered 404 "no longer available to
+    // new users" and every Gemini transcription failed.
+    process.env.GOOGLE_API_KEY = 'test-key';
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const urls: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      urls.push(typeof input === 'string' ? input : (input as URL).toString());
+      if (urls.length === 1) {
+        return new Response(
+          JSON.stringify({
+            error: { message: 'This model is no longer available to new users.', status: 'NOT_FOUND' },
+          }),
+          { status: 404, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: 'after fallback' }] } }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof globalThis.fetch;
+
+    const result = await transcribeAudioTool.handler(
+      { audioBase64: FAKE_AUDIO_B64, mimeType: 'audio/wav', provider: 'gemini' },
+      makeMockContext(),
+    );
+    expect(result.isError).toBeFalsy();
+    expect(urls).toHaveLength(2);
+    expect(urls[0]).toContain('/models/gemini-3.5-flash-lite:');
+    expect(urls[1]).toContain('/models/gemini-3.8-flash:');
+    expect(JSON.parse(result.content[0].text).text).toBe('after fallback');
+  });
+
   test('a missing credential is an ERROR the graph can branch on', async () => {
     // Not an empty transcript: "nobody spoke" and "this deployment has no key"
     // must not look the same to a graph.

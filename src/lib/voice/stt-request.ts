@@ -248,13 +248,31 @@ export function openaiSttModel(): string {
 /**
  * Gemini recognition model. Lite first — this runs on every utterance of a live
  * conversation, so cost and latency dominate. If a lite model ever refuses
- * audio input, the adapter retries once on `GEMINI_STT_FALLBACK_MODEL`.
+ * audio input, or Google has retired it, the adapter retries once on
+ * `GEMINI_STT_FALLBACK_MODEL`.
+ *
+ * 2026-12-01: `gemini-2.5-flash-lite` started answering 404 "This model … is no
+ * longer available to new users. Please update your code to use
+ * models/gemini-3.5-flash-lite", so every Gemini transcription failed. The
+ * default is the replacement Google's own error names; the fallback is the
+ * flash model the rest of the platform already runs on.
  */
 export function geminiSttModel(): string {
-  return process.env.GEMINI_STT_MODEL || 'gemini-2.5-flash-lite';
+  return process.env.GEMINI_STT_MODEL || 'gemini-3.5-flash-lite';
 }
 export function geminiSttFallbackModel(): string {
-  return process.env.GEMINI_STT_FALLBACK_MODEL || 'gemini-2.5-flash';
+  return process.env.GEMINI_STT_FALLBACK_MODEL || 'gemini-3.8-flash';
+}
+
+/**
+ * Google retiring a model id answers 404 NOT_FOUND ("… is no longer available
+ * …" / "… is not found …"). That is the same kind of problem as a lite model
+ * refusing audio — the id is wrong, not the request — so it earns the same
+ * single same-vendor retry instead of failing every utterance until a deploy.
+ */
+function looksLikeRetiredModel(status: number, message: string | undefined): boolean {
+  if (status !== 404) return false;
+  return /no longer available|not found|is not supported|deprecated|retired/i.test(message ?? '');
 }
 
 /**
@@ -670,9 +688,13 @@ async function transcribeGemini(
   // A lite model that will not take audio is a capability problem, not a
   // failure: retry once on the fuller model. Same vendor, same credential —
   // this is NOT the cross-provider fallback the module refuses to do.
-  if (!res.ok && res.status === 400 && looksLikeAudioRefusal(json.error?.message)) {
+  const refusedAudio =
+    !res.ok && res.status === 400 && looksLikeAudioRefusal(json.error?.message);
+  const retired = !res.ok && looksLikeRetiredModel(res.status, json.error?.message);
+  if ((refusedAudio || retired) && geminiSttFallbackModel() !== geminiSttModel()) {
     console.warn(
-      `[voice/stt] gemini model ${geminiSttModel()} refused audio input; ` +
+      `[voice/stt] gemini model ${geminiSttModel()} ` +
+        `${retired ? 'is retired (404)' : 'refused audio input'}; ` +
         `retrying on ${geminiSttFallbackModel()}`,
     );
     ({ res, json } = await call(geminiSttFallbackModel()));
