@@ -152,6 +152,13 @@ export interface RunOptions {
    */
   secretsOrgId?: string;
   /**
+   * Step 5: the org identity this run acts as, named by the org owned
+   * automation's runsAsIdentityId. Server set only: stamped by dispatch
+   * from the automation document, never accepted from a caller, a
+   * trigger payload, or graph input.
+   */
+  runsAsIdentityId?: string;
+  /**
    * The server resolved org stamp for this run's metering (Step 3,
    * carrying the Step 0 fields). Resolved by the worker from server
    * side records only, never copied from a job or request field. When

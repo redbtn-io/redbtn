@@ -666,6 +666,15 @@ export async function resolveSecrets(
           appName: 'redbtn',
           scope: 'automation',
           scopeId: automationDoc!.automationId,
+          // Step 5 carried ship condition (Step 4 review Note 1): pin this
+          // level to the org principal with the fallback levels off, the
+          // same shape as the org bucket call above. Without the pin, a
+          // scoped resolve with no userId returns whatever document sits
+          // in the bucket, including one written under a person's userId
+          // before a transfer, and a person credential would reach an
+          // org run with no gate anywhere in the path.
+          userId: orgPrincipal,
+          scopedOnly: true,
         }, 'secrets');
         Object.assign(resolvedSecrets, automationBatch);
       }
