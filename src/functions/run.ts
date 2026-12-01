@@ -143,6 +143,15 @@ export interface RunOptions {
    */
   connectionOrgId?: string;
   /**
+   * Org secret mode (Step 4 of the org ownership program). When set server
+   * side, the run's secrets resolve from the org's buckets only: the org
+   * owned automation's bucket, then the org bucket, then nothing, failing
+   * closed on missing names. Set by the worker's job translation from the
+   * job's secretsOrgId after the identity standing gates pass; never a
+   * caller supplied field, and never combined with a caller delegation.
+   */
+  secretsOrgId?: string;
+  /**
    * The server resolved org stamp for this run's metering (Step 3,
    * carrying the Step 0 fields). Resolved by the worker from server
    * side records only, never copied from a job or request field. When

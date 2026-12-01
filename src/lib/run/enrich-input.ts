@@ -47,6 +47,13 @@ interface AutomationDoc {
    */
   concurrency?: RawAutomationConcurrency;
   scheduleMode?: 'cron' | 'interval';
+  /**
+   * Owner kind fields (Steps 5 and 6 give automations org owners). Read by
+   * the org secret resolution below to decide whether the automation bucket
+   * sits above the org bucket. Absent means person owned, as today.
+   */
+  ownerKind?: string;
+  orgId?: string;
 }
 
 /** Minimal conversation document shape */
@@ -489,6 +496,44 @@ export class SecretsDelegationError extends Error {
   }
 }
 
+/**
+ * Thrown when an ORG run (Step 4) cannot resolve every referenced secret
+ * from its allowed buckets: the org owned automation's bucket first, then
+ * the org bucket, and nothing else. Org runs fail closed on missing names,
+ * like delegated runs, because an org run doing its work with a missing
+ * credential fails later in stranger places. Names the org and the
+ * missing names only, never a value.
+ */
+export class SecretsOrgError extends Error {
+  readonly code = 'SECRETS_ORG_MISSING';
+  readonly missingNames: string[];
+  readonly orgId: string;
+
+  constructor(missingNames: string[], orgId: string, runId: string) {
+    super(
+      `Run ${runId} is an org run for org ${orgId}, which holds no secret named: ` +
+        `${missingNames.join(', ')}. Org runs resolve secrets against the org's ` +
+        `buckets only: there is no fallback to any person's secrets or to the ` +
+        `platform bucket. Add the secret(s) to the organization to proceed.`,
+    );
+    this.name = 'SecretsOrgError';
+    this.missingNames = missingNames;
+    this.orgId = orgId;
+  }
+}
+
+/**
+ * The org secret subject of a run (Step 4): the org whose bucket the run
+ * resolves, set server side only (worker translation of the job's
+ * secretsOrgId, after the identity standing gates pass there). The gates
+ * themselves (org identity, home org match, active seat, org-secrets:use
+ * scope) live in the worker, where the identity and seat records are
+ * reachable; this shape carries only what resolution needs.
+ */
+export interface OrgSecretsContext {
+  orgId: string;
+}
+
 // Exported for unit tests that assert the caller userId is forwarded into the
 // redsecrets resolve() input (see extractSecretNamesFromConfig above for the
 // same testability-export pattern). Not part of the stable public surface.
@@ -500,6 +545,7 @@ export async function resolveSecrets(
   graphReferencedNames: string[] = [],
   secretsIdentityUserId?: string,
   secretsIdentity?: SecretsIdentity,
+  orgSecrets?: OrgSecretsContext,
 ): Promise<{ resolvedSecrets: Record<string, string>; enriched: Record<string, unknown> }> {
   const resolvedSecrets: Record<string, string> = {};
 
@@ -542,6 +588,9 @@ export async function resolveSecrets(
     const mongoose = (await import('mongoose')).default;
     const db = mongoose.connection.db;
     if (!db) {
+      if (orgSecrets) {
+        throw new SecretsOrgError(secretNames, orgSecrets.orgId, runId);
+      }
       if (delegatedSecretsUserId) {
         // Delegated run: silently continuing with unresolved secrets would
         // surface later as a confusing tool failure (or worse, a template
@@ -581,21 +630,72 @@ export async function resolveSecrets(
       );
     }
 
-    const batch = await secretsRepo.resolve(db, {
-      names: secretNames,
-      appName: 'redbtn',
-      scope,
-      scopeId,
-      userId: ownerUserId,
-    }, 'secrets');
+    if (orgSecrets) {
+      // Org run (Step 4, Rule 3). One secret subject per run: a caller
+      // delegation and an org subject on the same run are a contradiction,
+      // refused here as well as at the worker's translation.
+      if (delegatedSecretsUserId) {
+        throw new Error(
+          `Run ${runId} carries both a caller delegation and an org secret subject (org ${orgSecrets.orgId}); a run has exactly one secret subject`,
+        );
+      }
+      const orgId = orgSecrets.orgId;
+      const orgPrincipal = `org:${orgId}`;
+      // Level 2 first (the org bucket), then level 1 above it (the org
+      // owned automation's bucket), so the more specific bucket wins per
+      // name. The org call uses the package's scopedOnly switch: the
+      // global fallback levels are off and the scoped level is pinned to
+      // the org principal, so no person's global documents and no
+      // platform global documents can ever resolve here. There is no
+      // level 3.
+      const orgBatch = await secretsRepo.resolve(db, {
+        names: secretNames,
+        appName: 'redbtn',
+        scope: 'org',
+        scopeId: orgId,
+        userId: orgPrincipal,
+        scopedOnly: true,
+      }, 'secrets');
+      Object.assign(resolvedSecrets, orgBatch);
 
-    Object.assign(resolvedSecrets, batch);
+      const automationOrgOwned =
+        !!automationDoc && automationDoc.ownerKind === 'org' && automationDoc.orgId === orgId;
+      if (automationOrgOwned) {
+        const automationBatch = await secretsRepo.resolve(db, {
+          names: secretNames,
+          appName: 'redbtn',
+          scope: 'automation',
+          scopeId: automationDoc!.automationId,
+        }, 'secrets');
+        Object.assign(resolvedSecrets, automationBatch);
+      }
 
-    if (Object.keys(resolvedSecrets).length > 0) {
-      console.log(`[enrich-input] Resolved ${Object.keys(resolvedSecrets).length} secret(s) for run ${runId}`);
+      const missing = secretNames.filter((n) => !(n in resolvedSecrets));
+      if (missing.length > 0) {
+        throw new SecretsOrgError(missing, orgId, runId);
+      }
+      console.log(
+        `[enrich-input] Resolved ${Object.keys(resolvedSecrets).length} secret(s) for run ${runId} (org ${orgId})`,
+      );
+    } else {
+      const batch = await secretsRepo.resolve(db, {
+        names: secretNames,
+        appName: 'redbtn',
+        scope,
+        scopeId,
+        userId: ownerUserId,
+      }, 'secrets');
+
+      Object.assign(resolvedSecrets, batch);
+
+      if (Object.keys(resolvedSecrets).length > 0) {
+        console.log(`[enrich-input] Resolved ${Object.keys(resolvedSecrets).length} secret(s) for run ${runId}`);
+      }
     }
   } catch (err) {
     if (err instanceof SecretsDelegationError) throw err;
+    if (err instanceof SecretsOrgError) throw err;
+    if (orgSecrets) throw err;
     if (delegatedSecretsUserId) {
       // Delegated run: a resolve failure must not degrade into "run with
       // whatever resolved" — that path's only safe terminal state is an error.
@@ -709,6 +809,15 @@ export interface EnrichInputOptions {
    * docs/RUN-AS-CALLER-DELEGATION-SPEC.md §4.
    */
   secretsIdentity?: SecretsIdentity;
+  /**
+   * Org secret subject (Step 4): the org id whose bucket this run resolves,
+   * server set only, forwarded from the worker's job translation after the
+   * identity standing gates pass. When set, the run is an org run for
+   * secret resolution: automation bucket (when the automation is org
+   * owned), then the org bucket, then nothing, fail closed on missing
+   * names. Never combine with secretsIdentityUserId.
+   */
+  secretsOrgId?: string;
 }
 
 /**
@@ -730,6 +839,7 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
     conversationId,
     secretsIdentityUserId,
     secretsIdentity,
+    secretsOrgId,
   } = options;
 
   let { graphId, input } = options;
@@ -782,6 +892,7 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
       graphReferencedSecretNames,
       secretsIdentityUserId,
       secretsIdentity,
+      secretsOrgId ? { orgId: secretsOrgId } : undefined,
     );
   input = afterSecrets;
 
