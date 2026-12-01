@@ -17,6 +17,7 @@ import {
   clearSubgraphProfile,
 } from '../../src/lib/run/contextLookup';
 import { executeGraph } from '../../src/lib/nodes/universal/executors/graphExecutor';
+import { intersectProfiles } from '../../src/lib/permissions/constrain';
 
 const grant = {
   name: 'identity-grant',
@@ -117,5 +118,33 @@ describe('subgraph step under an override', () => {
     await executeGraph({ graphId: 'sys-sub', outputField: 'data.out' }, parent);
     const caps = seen.profile?.capabilities ?? [];
     expect(caps.some((c: any) => c.resource === 'exec')).toBe(true);
+  });
+});
+
+describe('intersectProfiles', () => {
+  it('keeps what both allow, whichever side is narrower', () => {
+    const out = intersectProfiles(
+      { name: 'sub', capabilities: [
+        { resource: 'state', actions: ['read', 'write'], selector: '*' },
+        { resource: 'exec', actions: ['execute'], selector: 'env_a' },
+        { resource: 'library', actions: ['read'], selector: 'kb-1' },
+      ] },
+      { name: 'grant', capabilities: [
+        { resource: 'state', actions: ['read'], selector: 'idc-1*' },
+        { resource: 'exec', actions: ['execute'], selector: '*' },
+      ] },
+    );
+    expect(out.name).toBe('sub');
+    expect(out.capabilities).toEqual([
+      { resource: 'exec', actions: ['execute'], selector: 'env_a' },
+      { resource: 'state', actions: ['read'], selector: 'idc-1*' },
+    ]);
+  });
+
+  it('is empty when nothing overlaps', () => {
+    expect(intersectProfiles(
+      { name: 'a', capabilities: [{ resource: 'state', actions: ['read'], selector: 'x*' }] },
+      { name: 'b', capabilities: [{ resource: 'state', actions: ['read'], selector: 'y*' }] },
+    ).capabilities).toEqual([]);
   });
 });
