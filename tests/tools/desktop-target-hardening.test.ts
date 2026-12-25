@@ -31,10 +31,11 @@ vi.mock('mongoose', async (orig) => {
   const m: any = await orig();
   const db = {
     collection: () => ({
+      findOne: async (q: any) => envDocs.list.find((d) => d.userId === q.userId && d.environmentId === q.environmentId),
       find: (q: any) => {
         envDocs.lastQuery = q;
         const ors: any[] = q.$or ?? [];
-        const docs = envDocs.list.filter((d) =>
+        const docs = !q.$or ? envDocs.list.filter((d) => d.kind === q.kind) : envDocs.list.filter((d) =>
           ors.some((o) =>
             Object.entries(o).some(([k, v]: [string, any]) => {
               const val = d[k];
@@ -44,7 +45,7 @@ vi.mock('mongoose', async (orig) => {
             }),
           ),
         );
-        return { toArray: async () => docs };
+        return { toArray: async () => docs, limit: () => ({ toArray: async () => docs }) };
       },
     }),
   };
@@ -134,10 +135,60 @@ describe('machine only', () => {
     expect(JSON.stringify(envDocs.lastQuery)).not.toMatch(/installId":\{"\$regex/);
   });
 
-  test('ungated tools (desktop_ping) keep the fuzzy lookup', async () => {
+  test('desktop_ping uses the same scoped lookup as computer actions', async () => {
     runControlRegistry.register(RUN, 'w', { capabilityProfile: scoped });
     envDocs.list = envDocs.list.filter((d) => d.name === 'alphaWorkstation');
     await desktopPing.handler({ machine: 'alphaW' }, ctx());
-    expect(JSON.stringify(envDocs.lastQuery)).toMatch(/\$regex/);
+    expect(JSON.stringify(envDocs.lastQuery)).not.toMatch(/installId":\{"\$regex/);
   });
+});
+
+test('binds the resolved environment once even when the alias moves before dispatch', async () => {
+  runControlRegistry.register(RUN, 'w', { capabilityProfile: { name: 'w', capabilities: [{ resource: 'computer', actions: ['control'], selector: '*' }] } });
+  const first = envDocs.list[0];
+  const bound = await desktopClick.bindTarget!({ machine: first.name, x: 1, y: 1 }, ctx());
+  expect(bound.environmentId).toEqual(first.environmentId);
+  envDocs.list = [{ ...envDocs.list[1], name: first.name }];
+  await desktopClick.handler(bound.args, ctx());
+  expect(requestDesktopMock).toHaveBeenCalledWith(expect.objectContaining({ installId: first.installId }));
+});
+
+test('refuses conflicting environmentId, alias or resolved install before the audit', async () => {
+  const [first, second] = envDocs.list;
+  loadAndResolveEnvironmentMock.mockResolvedValue({ env: first });
+  await expect(desktopClick.bindTarget!({ environmentId: first.environmentId, machine: second.name }, ctx())).rejects.toThrow(/different desktops/);
+  await expect(desktopClick.bindTarget!({ environmentId: second.environmentId }, ctx())).rejects.toThrow(/different environment/);
+  const bound = await desktopClick.bindTarget!({ environmentId: first.environmentId, machine: first.installId }, ctx());
+  expect(bound.environmentId).toBe(first.environmentId);
+  expect(requestDesktopMock).not.toHaveBeenCalled();
+});
+
+test('a raw UUID must map to exactly one active environment', async () => {
+  const [first, second] = envDocs.list;
+  const args = { machine: first.installId };
+  expect((await desktopPing.bindTarget!(args, ctx())).environmentId).toBe(first.environmentId);
+  envDocs.list = [first, { ...second, installId: first.installId }];
+  await expect(desktopPing.bindTarget!(args, ctx())).rejects.toThrow(/uniquely/);
+  envDocs.list = [];
+  await expect(desktopPing.bindTarget!(args, ctx())).rejects.toThrow(/uniquely/);
+});
+
+test('the only browser can be chosen by default, an unrelated explicit target cannot', async () => {
+  const { BROWSER_TOOLS } = await import('../../src/lib/tools/native/browser-tools');
+  const bind = BROWSER_TOOLS.browser_snapshot.bindTarget!;
+  const [first, second] = envDocs.list.map((d) => ({ ...d, kind: 'browser' }));
+  envDocs.list = [first];
+  expect((await bind({}, ctx())).environmentId).toBe(first.environmentId);
+  envDocs.list.push(second);
+  await expect(bind({}, ctx())).rejects.toThrow(/Multiple browser/);
+  loadAndResolveEnvironmentMock.mockResolvedValue({ env: first });
+  await expect(bind({ environmentId: first.environmentId, browser: second.installId }, ctx())).rejects.toThrow(/different browsers/);
+  expect((await bind({ browser: second.name }, ctx())).environmentId).toBe(second.environmentId);
+});
+
+test('desktop alerts use the exact same checked connector as the computer tools', async () => {
+  const { default: alert } = await import('../../src/lib/tools/native/alert-desktop');
+  const [first, second] = envDocs.list;
+  loadAndResolveEnvironmentMock.mockResolvedValue({ env: second });
+  await expect(alert.bindTarget!({ environmentId: first.environmentId }, ctx())).rejects.toThrow(/different environment/);
 });

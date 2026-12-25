@@ -34,7 +34,7 @@ import { resolveWebappBase, buildAuthHeaders, resolveField } from './persist-den
 
 /** Thrown when a runtime gate (kill switch / rate limit / audit) blocks an exec op. */
 export class ExecBlockedError extends Error {
-  readonly code: 'kill_switch' | 'rate_limited' | 'audit_unavailable';
+  readonly code: 'kill_switch' | 'rate_limited' | 'audit_unavailable' | 'environment_access_denied';
   readonly resource: string;
   readonly address: string;
   constructor(args: { code: ExecBlockedError['code']; resource: string; address: string; message: string }) {
@@ -112,7 +112,8 @@ export async function runExecGuard(
   context: NativeToolContext,
   name: string,
   args: Record<string, unknown>,
-): Promise<void> {
+  resolvedEnvironmentId?: string,
+): Promise<ReadonlySet<string> | undefined> {
   const rule = getDataToolRule(name);
   if (!rule || !isFailClosedResource(rule.resource)) return; // not a guarded tool
 
@@ -121,7 +122,8 @@ export async function runExecGuard(
   // being recorded (and rate-limited, and kill-switched) as exec.
   const resource = rule.resource === 'workspace' ? 'exec' : rule.resource;
   const userId = resolveField(context, 'userId') ?? '';
-  const envId = typeof args?.environmentId === 'string' ? args.environmentId.trim() : '';
+  const listing = name === 'desktop_list' || name === 'browser_list' || name === 'device_list';
+  const envId = listing ? '' : resolvedEnvironmentId ?? (typeof args?.environmentId === 'string' ? args.environmentId.trim() : '');
   const address = envId || '*';
   const r = redis();
 
@@ -185,20 +187,23 @@ export async function runExecGuard(
 
   // ── Gate 7: durable audit, FAIL-CLOSED (D12). Record the ATTEMPT; if it
   //    cannot be durably written, DENY (no silent unlogged exec). ─────────────
-  const ok = await auditAttempt(context, name, resource, rule.action, address, 'allowed');
+  let visible: ReadonlySet<string> | undefined;
+  const ok = await auditAttempt(context, name, resource, rule.actionFor?.(args) ?? rule.action, address, 'allowed',
+    undefined, listing ? (ids) => { visible = ids; } : undefined);
   if (!ok && AUDIT_EXEMPT_TOOLS.has(name)) {
     // Nothing executes on an environment here, so the local record is enough.
     console.warn(
       `[exec-guard] ${name}: audit sink unavailable; allowed (audit-exempt platform tool) ` +
         `user=${userId || 'unknown'} address=${address}`,
     );
-  } else if (!ok && process.env.EXEC_AUDIT_FAIL_OPEN !== 'true' && !shadow) {
+  } else if (!ok && (listing || (process.env.EXEC_AUDIT_FAIL_OPEN !== 'true' && !shadow))) {
     throw new ExecBlockedError({
       code: 'audit_unavailable', resource, address,
       message: `Permission denied: exec attempt could not be durably audited (audit sink unavailable). ${resource} is fail-closed on audit — no unlogged execution.`,
     });
   }
   // (shadow: an unaudited attempt is allowed through — log-only during migration.)
+  return visible;
 }
 
 /**
@@ -215,6 +220,7 @@ export async function auditAttempt(
   address: string,
   outcome: 'allowed' | 'blocked',
   blockCode?: string,
+  onVisible?: (ids: ReadonlySet<string>) => void,
 ): Promise<boolean> {
   try {
     const base = resolveWebappBase();
@@ -223,6 +229,7 @@ export async function auditAttempt(
     const body = {
       runId: resolveField(context, 'runId') ?? null,
       graphId: resolveField(context, 'graphId') ?? null,
+      callerUserId: resolveField(context, 'callerUserId') ?? null,
       conversationId: resolveField(context, 'conversationId') ?? null,
       agentId: resolveField(context, 'agentId') ?? null,
       // The ledger knows exec/computer/environment; workspace tools are exec there.
@@ -233,8 +240,24 @@ export async function auditAttempt(
     const res = await fetch(`${base}/api/v1/permissions/exec-attempts`, {
       method: 'POST', headers, body: JSON.stringify(body),
     });
+    if (outcome === 'allowed' && res.status === 403) {
+      const result = await res.json().catch(() => null) as { error?: { message?: unknown } } | null;
+      const message = result?.error?.message;
+      throw new ExecBlockedError({
+        code: 'environment_access_denied', resource, address,
+        message: typeof message === 'string' && message ? message : 'Permission denied by the environment owner.',
+      });
+    }
+    if (res.ok && onVisible) {
+      const body = await res.json() as { ok?: boolean; visibleEnvironmentIds?: unknown };
+      const ids = body.visibleEnvironmentIds;
+      if (body.ok !== true || !Array.isArray(ids) ||
+          !ids.every((id) => typeof id === 'string' && !!id.trim() && id !== '*')) return false;
+      onVisible(new Set(ids));
+    }
     return res.ok;
-  } catch {
+  } catch (err) {
+    if (err instanceof ExecBlockedError) throw err;
     return false;
   }
 }

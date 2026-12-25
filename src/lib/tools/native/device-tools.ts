@@ -11,6 +11,7 @@
  * into the run.
  */
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
+import { visibleToAgent } from './_environment-target';
 import { resolveRunUserId } from './_run-identity';
 import { requestDesktopRaw } from './desktop-request';
 import { DEVICE_TOOL_TEXT as TEXT, DeviceError, describe, install, key, run, type, type DeviceReply, type SendCommand } from './device-core';
@@ -66,6 +67,7 @@ export function pickDevice(devices: DeviceRow[], wanted: unknown): DeviceRow {
   throw new DeviceError('ambiguous_device', `Several devices are online, pass \`device\`: ${online.map(label).join(', ')}.`);
 }
 
+const TARGET = Symbol('selected device');
 function makeTool(
   description: string,
   properties: AnyObject,
@@ -86,9 +88,15 @@ function makeTool(
       },
       required,
     },
+    async bindTarget(args, context) {
+      const userId = String(resolveRunUserId(context) || context?.state?.options?.userId || '').trim();
+      if (!userId) throw new DeviceError('device_failed', 'No userId available for device access.');
+      const target = pickDevice(await listDevices(userId), args?.device);
+      return { args: { ...args, [TARGET]: target }, environmentId: target.environmentId };
+    },
     handler: (args, context) =>
       guarded(context, async (userId) => {
-        const target = pickDevice(await listDevices(userId), args?.device);
+        const target = (args as { [TARGET]?: DeviceRow })?.[TARGET] ?? pickDevice(await listDevices(userId), args?.device);
         context?.publisher?.emit?.('log', `device tool → ${label(target)}`);
         return act(
           async (mod, cmd, cmdArgs) =>
@@ -123,7 +131,7 @@ export const DEVICE_TOOLS: Record<string, NativeToolDefinition> = {
     inputSchema: { type: 'object', properties: {}, required: [] },
     handler: (_args, context) =>
       guarded(context, async (userId) => ({
-        devices: (await listDevices(userId)).map(({ environmentId, name, online }) => ({ environmentId, name, online })),
+        devices: (await listDevices(userId)).filter((d) => visibleToAgent(_args, d.environmentId)).map(({ environmentId, name, online }) => ({ environmentId, name, online })),
       })),
   },
   device_describe: makeTool(TEXT.describe, {}, [], (send) => describe(send)),

@@ -30,6 +30,7 @@ vi.mock('../../src/lib/tools/native-registry', async () => {
           server: def.server || 'system',
         })),
       get: (name: string) => mockRegistry.get(name),
+      callTool: (name: string, args: Record<string, unknown>, ctx: NativeToolContext) => mockRegistry.get(name)!.handler(args, ctx),
       has: (name: string) => mockRegistry.has(name),
     }),
   };

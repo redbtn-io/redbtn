@@ -42,6 +42,7 @@
 
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
+import { bindConnector, pinnedInstall } from './_environment-target';
 import { resolveRunUserId } from './_run-identity';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -119,6 +120,8 @@ async function resolveInstallId(context: NativeToolContext, environmentId: strin
 }
 
 const alertDesktopTool: NativeToolDefinition = {
+  bindTarget: (args, context) => bindConnector(args, context,
+    () => resolveInstallId(context, typeof args.environmentId === 'string' ? args.environmentId.trim() : '')),
   description:
     "Send an alert (OS notification + optional spoken TTS) to a targeted desktop machine (redAgent). Fire-and-forget over Redis pub/sub. Requires environmentId and fails if the desktop environment cannot be resolved.",
   server: 'system',
@@ -203,7 +206,7 @@ const alertDesktopTool: NativeToolDefinition = {
 
     let installId: string | undefined;
     try {
-      installId = await resolveInstallId(context, environmentId);
+      installId = pinnedInstall(rawArgs) ?? await resolveInstallId(context, environmentId);
     } catch (err) {
       return {
         content: [
