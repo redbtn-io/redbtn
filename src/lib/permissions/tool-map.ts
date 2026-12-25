@@ -127,6 +127,9 @@ function searchDocumentsAddress(args: Record<string, unknown>): ExtractedAddress
   return { addresses: [], unscoped: true };
 }
 
+/** A synthetic capability address. Never resolve it to a machine. */
+export const PRIVATE_DESKTOP_ADDRESS = 'private-desktop';
+
 /**
  * Address extractor for exec + computer tools — keys on `environmentId` (the
  * env/connector the op targets). Selectors are authored as environmentIds so an
@@ -137,7 +140,8 @@ function searchDocumentsAddress(args: Record<string, unknown>): ExtractedAddress
  */
 function envId(args: Record<string, unknown>): ExtractedAddress {
   const id = str(args.environmentId) || str(args.machine);
-  if (!id) return { addresses: [], unscoped: true };
+  // A personal machine alias must never match a grant for a private guest.
+  if (!id || id === PRIVATE_DESKTOP_ADDRESS) return { addresses: [], unscoped: true };
   return { addresses: [id] };
 }
 
@@ -422,6 +426,9 @@ export const DATA_TOOL_RULES: Record<string, DataToolRule> = {
 
   // ── Computer-use: screen + mouse/keyboard (desktop connectors) ────────────
   // FAIL-CLOSED. Grant `computer:control` scoped to the desktop's environmentId.
+  private_desktop: {
+    resource: 'computer', action: 'control', extract: () => ({ addresses: [PRIVATE_DESKTOP_ADDRESS] }),
+  },
   desktop_list: { resource: 'computer', action: 'read', extract: () => ({ addresses: [], unscoped: true }) },
   desktop_ping: { resource: 'computer', action: 'read', extract: envId },
   desktop_settings: {

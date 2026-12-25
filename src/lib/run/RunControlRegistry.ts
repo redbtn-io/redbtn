@@ -199,6 +199,8 @@ export interface RunControlContext {
    * tools) then stay inside that grant: see `getOverrideCeiling`.
    */
   capabilityProfileIsOverride?: boolean;
+  /** Server-supplied owner and actual graph. Never read either from a tool's arguments. */
+  privateDesktop?: { readonly userId: string; readonly graphId: string; agents: Set<string> };
   /**
    * Run-scoped workspace capability state (permissions/workspace-grants.ts):
    * grants DERIVED at run time (`exec:execute@<checkout env>` once the run
@@ -301,6 +303,7 @@ export class RunControlRegistry {
       | 'meteringClient'
       | 'capabilityProfile'
       | 'capabilityProfileIsOverride'
+      | 'privateDesktop'
     >>,
   ): RunControlContext {
     const existing = this.contexts.get(runId);
