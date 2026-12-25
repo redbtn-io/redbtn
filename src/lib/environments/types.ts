@@ -132,7 +132,7 @@ export interface IEnvironment {
    * targeted by installId over the same relay — no SSH host/user/secret, and
    * it is resolved identically to `'desktop-agent'`/`'cli'`.
    */
-  kind: 'self-hosted' | 'desktop-agent' | 'cli' | 'browser';
+  kind: 'self-hosted' | 'desktop-agent' | 'cli' | 'browser' | 'device';
   /** Hostname or IP. Required for `self-hosted`; absent for `desktop-agent`. */
   host?: string;
   /** SSH port. Default 22. Not used by `desktop-agent`. */

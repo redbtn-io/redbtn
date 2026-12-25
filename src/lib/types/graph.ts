@@ -251,7 +251,8 @@ export interface GraphConfig {
         | 'communication'
         | 'web'
         | 'task'
-        | 'browser';
+        | 'browser'
+        | 'device';
       actions: Array<'read' | 'write' | 'create' | 'delete' | 'execute' | 'control'>;
       selector: string;
     }>;

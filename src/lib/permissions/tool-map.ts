@@ -154,6 +154,11 @@ function browserTarget(args: Record<string, unknown>): ExtractedAddress {
   return { addresses: [id] };
 }
 
+function deviceTarget(args: Record<string, unknown>): ExtractedAddress {
+  const id = str(args.device);
+  return id ? { addresses: [id] } : { addresses: [], unscoped: true };
+}
+
 function parseDocumentAddress(args: Record<string, unknown>): ExtractedAddress {
   const id = str(args.libraryId);
   if (id) return { addresses: [id] };
@@ -559,6 +564,15 @@ export const DATA_TOOL_RULES: Record<string, DataToolRule> = {
   },
   // Exec (arbitrary JS evaluation in the page — the browser sense of exec)
   browser_evaluate: { resource: 'browser', action: 'execute', extract: browserTarget },
+
+  // ── Device: the user's own hardware devices (device_* tools) ──────────────
+  // FAIL-CLOSED like computer. Every device_* native must be mapped here.
+  device_list: { resource: 'device', action: 'read', extract: () => ({ addresses: [], unscoped: true }) },
+  device_describe: { resource: 'device', action: 'read', extract: deviceTarget },
+  device_run: { resource: 'device', action: 'control', extract: deviceTarget },
+  device_install: { resource: 'device', action: 'control', extract: deviceTarget },
+  device_type: { resource: 'device', action: 'control', extract: deviceTarget },
+  device_key: { resource: 'device', action: 'control', extract: deviceTarget },
 };
 
 /** Is this tool name a gated data tool? */
