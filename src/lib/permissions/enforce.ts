@@ -36,7 +36,7 @@ import {
  * Resources that are FAIL-CLOSED: denied when the run has no profile granting them
  * (the inverse of state/knowledge's fail-open default). See types.ts.
  */
-const FAIL_CLOSED_RESOURCES = new Set(['exec', 'computer', 'environment', 'workspace', 'browser']);
+const FAIL_CLOSED_RESOURCES = new Set(['exec', 'computer', 'environment', 'workspace', 'browser', 'device']);
 
 /** True for high-risk resources gated fail-closed (exec/computer/environment). */
 export function isFailClosedResource(resource: string): boolean {
@@ -226,6 +226,7 @@ export function normalizeProfile(raw: unknown): CapabilityProfile | null {
     'web',
     'task',
     'browser',
+    'device',
   ]);
   const VALID_ACTIONS = new Set(['read', 'write', 'create', 'delete', 'execute', 'control']);
   for (const c of caps) {

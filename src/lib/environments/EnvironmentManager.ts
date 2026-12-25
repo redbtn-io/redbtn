@@ -215,6 +215,10 @@ export class EnvironmentManager {
     // those methods fail loudly as unsupported instead of relaying them to an
     // extension that cannot run them; the browser_* tools dispatch through
     // BrowserSession.browser() instead.
+    // A device runs its own small commands (device_* tools) and has no shell or files.
+    if (env.kind === 'device') {
+      throw new Error(`"${env.name}" is a device: use the device_* tools, it has no shell.`);
+    }
     const isBrowser = env.kind === 'browser';
     const isPush = env.kind === 'desktop-agent' || env.kind === 'cli';
     const session: IEnvironmentSession = isBrowser

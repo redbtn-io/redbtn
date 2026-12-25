@@ -179,7 +179,9 @@ function applyDefaults(raw: Record<string, unknown>): IEnvironment {
         ? 'cli'
         : raw.kind === 'browser'
           ? 'browser'
-          : 'self-hosted';
+          : raw.kind === 'device'
+            ? 'device'
+            : 'self-hosted';
   return {
     environmentId: String(raw.environmentId),
     userId: String(raw.userId),
@@ -326,7 +328,7 @@ export async function loadAndResolveEnvironment(
   // no-SSH, Redis-relayed model, resolved identically. `browser` (the
   // redbtn Browser extension) is the same push model again — one env per
   // browser profile, no SSH host/user/secret — so it short-circuits here too.
-  if (env.kind === 'desktop-agent' || env.kind === 'cli' || env.kind === 'browser') {
+  if (env.kind === 'desktop-agent' || env.kind === 'cli' || env.kind === 'browser' || env.kind === 'device') {
     return { env, sshKey: '' };
   }
 
