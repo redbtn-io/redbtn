@@ -134,10 +134,10 @@ describe('machine only', () => {
     expect(JSON.stringify(envDocs.lastQuery)).not.toMatch(/installId":\{"\$regex/);
   });
 
-  test('ungated tools (desktop_ping) keep the fuzzy lookup', async () => {
+  test('desktop_ping uses the same scoped lookup as computer actions', async () => {
     runControlRegistry.register(RUN, 'w', { capabilityProfile: scoped });
     envDocs.list = envDocs.list.filter((d) => d.name === 'alphaWorkstation');
     await desktopPing.handler({ machine: 'alphaW' }, ctx());
-    expect(JSON.stringify(envDocs.lastQuery)).toMatch(/\$regex/);
+    expect(JSON.stringify(envDocs.lastQuery)).not.toMatch(/installId":\{"\$regex/);
   });
 });

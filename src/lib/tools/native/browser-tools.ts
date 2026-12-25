@@ -42,6 +42,7 @@
  * The extension's evidence payload is forwarded instead of being rebuilt away.
  */
 
+import { bindConnector, pinnedInstall, visibleToAgent } from './_environment-target';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { resolveRunUserId } from './_run-identity';
@@ -125,6 +126,8 @@ async function resolveTargetInstallId(
   context: NativeToolContext,
   args: AnyObject,
 ): Promise<string | undefined> {
+  const pinned = pinnedInstall(args);
+  if (pinned) return pinned;
   const envArg = typeof args?.environmentId === 'string' ? args.environmentId.trim() : '';
   const browserArgRaw =
     typeof args?.browser === 'string' && args.browser.trim()
@@ -380,6 +383,7 @@ function makeTool(
     description,
     server: 'browser',
     inputSchema: { type: 'object', properties, required },
+    bindTarget: (args, context) => bindConnector(args, context, () => resolveTargetInstallId(context, args)),
     async handler(rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
       const args = rawArgs || {};
       const withTimeout = opts.defaultTimeoutMs && args.timeoutMs === undefined
@@ -445,7 +449,7 @@ const browserListTool: NativeToolDefinition = {
         redis.disconnect();
       }
 
-      const browsers = docs.map((doc: any) => {
+      const browsers = docs.filter((doc: any) => visibleToAgent(_rawArgs, doc.environmentId)).map((doc: any) => {
         const installId = doc.installId || '';
         const present = typeof installId === 'string' && installId.length > 0 && presentInstallIds.has(installId);
         return {

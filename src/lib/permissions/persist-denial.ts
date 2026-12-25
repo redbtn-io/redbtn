@@ -89,7 +89,9 @@ export function resolveField(context: NativeToolContext, field: string): string 
   const v =
     state?.[field] ??
     state?.data?.[field] ??
-    state?.data?.options?.[field];
+    state?.data?.options?.[field] ??
+    state?.options?.[field] ??
+    (field === 'runId' ? context?.runId : undefined);
   return typeof v === 'string' && v ? v : undefined;
 }
 

@@ -21,12 +21,7 @@
  * `tests/nodes/tool-executor-caller-trust.test.ts`. This source-level fence
  * covers it, and covers any NEW executor that reaches for the handler.
  *
- * Only two call sites are allowed to name `.handler(`:
- *   - `native-registry.ts`, which is the chokepoint;
- *   - `invoke-tool.ts`, whose gap is documented in its own module header and in
- *     the PR risk list (routing meta dispatch through `callTool` would deny
- *     exec fail-closed for every unprofiled agent that uses it, so it needs its
- *     own change and its own release window).
+ * Native registry is the single entry point, including for meta dispatch.
  * `tts-synthesize.ts` composes a sibling tool in-process rather than
  * dispatching a model-named tool, so it is listed explicitly too.
  */
@@ -40,7 +35,6 @@ const SRC = path.resolve(__dirname, '../../src');
 /** Files permitted to call a tool definition's handler directly. */
 const ALLOWED = new Set([
   'lib/tools/native-registry.ts',
-  'lib/tools/native/invoke-tool.ts',
   'lib/tools/native/tts-synthesize.ts',
 ]);
 

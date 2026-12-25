@@ -73,6 +73,7 @@
  * answerable from the tool result itself.
  */
 
+import { bindConnector, pinnedInstall, visibleToAgent } from './_environment-target';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { resolveRunUserId } from './_run-identity';
@@ -556,6 +557,8 @@ async function resolveTargetInstallId(
   args: AnyObject,
   resource?: 'computer' | 'exec',
 ): Promise<string | undefined> {
+  const pinned = pinnedInstall(args);
+  if (pinned) return pinned;
   const envArg = typeof args?.environmentId === 'string' ? args.environmentId.trim() : '';
   const machineArg = typeof args?.machine === 'string' ? args.machine.trim() : '';
   if (!envArg && !machineArg) {
@@ -1297,7 +1300,7 @@ const desktopListTool: NativeToolDefinition = {
       }
 
       // 3. Map docs
-      const desktops = docs.map((doc: any) => {
+      const desktops = docs.filter((doc: any) => visibleToAgent(rawArgs, doc.environmentId)).map((doc: any) => {
         const installId = doc.installId || '';
         const present = typeof installId === 'string' && installId.length > 0 && presentInstallIds.has(installId);
         return {
@@ -2328,7 +2331,7 @@ const desktopSettingsTool: NativeToolDefinition = {
 
     let installId: string | undefined = undefined;
     try {
-      installId = await resolveTargetInstallId(context, rawArgs);
+      installId = await resolveTargetInstallId(context, rawArgs, 'computer');
       if (!installId) {
         return textResult({
           ok: false,
@@ -2392,7 +2395,7 @@ const desktopPingTool: NativeToolDefinition = {
 
     let installId: string | undefined = undefined;
     try {
-      installId = await resolveTargetInstallId(context, rawArgs);
+      installId = await resolveTargetInstallId(context, rawArgs, 'computer');
       if (!installId) {
         return textResult({
           ok: false,
@@ -2451,6 +2454,16 @@ const desktopPingTool: NativeToolDefinition = {
     }
   },
 };
+
+for (const tool of [
+  desktopScreenshotTool, desktopClickTool, desktopMoveTool, desktopTypeTool, desktopKeyTool,
+  desktopScrollTool, desktopScreenInfoTool, desktopReadTextTool, desktopFindTextTool,
+  desktopClickTextTool, desktopFindImageTool, desktopWaitForTool, desktopHoverTool,
+  desktopDragTool, desktopBatchTool, desktopListWindowsTool, desktopSettingsTool, desktopPingTool, desktopExecTool,
+]) {
+  tool.bindTarget = (args, context) => bindConnector(args, context,
+    () => resolveTargetInstallId(context, args, tool === desktopExecTool ? 'exec' : 'computer'));
+}
 
 export const desktopExec = desktopExecTool;
 export const desktopSettings = desktopSettingsTool;

@@ -203,3 +203,36 @@ describe('exec-guard — engine run context audits as a service principal', () =
     await expect(runExecGuard(engineCtx, 'run_command', { command: 'ls' })).rejects.toMatchObject({ code: 'audit_unavailable' });
   });
 });
+
+describe('per-environment agent policy', () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it.each(['alert_desktop', 'desktop_list', 'desktop_settings', 'desktop_ping'])('guards %s', (name) => {
+    expect(isGuardedExecTool(name)).toBe(true);
+  });
+
+  it.each(['EXEC_AUDIT_FAIL_OPEN', 'PERMISSIONS_SHADOW'])('honours an owner refusal even with %s', async (flag) => {
+    vi.stubEnv(flag, 'true');
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      error: { code: 'environment_access_denied', message: 'Ask the machine owner.' },
+    }, { status: 403 })));
+    await expect(runExecGuard(ctx, 'desktop_ping', okArgs)).rejects.toMatchObject({
+      code: 'environment_access_denied', message: 'Ask the machine owner.', address: okArgs.environmentId,
+    });
+  });
+
+  it('audits the pinned address and real run id, ignoring model fields a device tool does not use', async () => {
+    const post = vi.fn(async (_url: string, _opts: RequestInit) => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', post);
+    await runExecGuard({ ...ctx, runId: 'real', state: { userId: 'u1', authToken: 'tok' } },
+      'device_describe', { device: 'board', environmentId: 'other' }, 'selected');
+    expect(JSON.parse(String(post.mock.calls[0][1].body))).toMatchObject({ address: 'selected', runId: 'real' });
+  });
+
+  it.each(['desktop_list', 'browser_list', 'device_list'])('filters %s to policy-visible IDs', async (tool) => {
+    const post = vi.fn(async (_url: string, _opts: RequestInit) => Response.json({ ok: true, visibleEnvironmentIds: ['env_B'] }));
+    vi.stubGlobal('fetch', post);
+    expect(await runExecGuard(ctx, tool, okArgs)).toEqual(new Set(['env_B']));
+    expect(JSON.parse(String(post.mock.calls[0][1].body))).toMatchObject({ address: '*' });
+  });
+});
