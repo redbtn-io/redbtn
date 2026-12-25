@@ -13,6 +13,7 @@ import { getCapabilityProfile } from '../run/contextLookup';
 import { enforceToolCapability, isFailClosedResource } from '../permissions/enforce';
 import { CapabilityDeniedError } from '../permissions/types';
 import { persistDenial } from '../permissions/persist-denial';
+import { withVisibility } from './native/_environment-target';
 import { isGuardedExecTool, runExecGuard, ExecBlockedError, auditAttempt } from '../permissions/exec-guard';
 import { getDataToolRule, isDataTool } from '../permissions/tool-map';
 import { resolveWorkspaceToolAddress } from '../permissions/workspace-address';
@@ -188,6 +189,8 @@ export interface NativeToolDefinition {
   inputSchema: AnyObject;
   /** Source server name for grouping in UI */
   server?: string;
+  /** Resolve a connector once, before the audit, and pin it on a new args object. */
+  bindTarget?: (args: AnyObject, context: NativeToolContext) => Promise<{ args: AnyObject; environmentId: string }>;
   /** The actual tool implementation */
   handler: (args: AnyObject, context: NativeToolContext) => Promise<NativeMcpResult>;
   /**
@@ -454,9 +457,7 @@ export class NativeToolRegistry {
    * `enforceToolCapability` AND `runExecGuard` (exec kill switch,
    * `EXEC_RATE_MAX`, fail-closed audit) for that call. Two call sites used to,
    * and a parser-dispatched `run_command` ran completely ungated as a result.
-   * The one remaining direct-handler dispatch is `invoke_tool`
-   * (`native/invoke-tool.ts`), which is itself reached through `callTool` but
-   * forwards to the inner tool's handler; see the security note in that file.
+   * Meta dispatch (invoke_tool) passes through the same checks.
    *
    * Semantics:
    *   - Unprofiled run (no `capabilityProfile` on the run context) → unchanged
@@ -474,6 +475,14 @@ export class NativeToolRegistry {
     if (!isDataTool(name)) {
       recordUnmappedToolCall(name);
       console.warn(`[NativeRegistry] tool call unmapped in DATA_TOOL_RULES: tool=${name}`);
+    }
+
+    // These two tools inherit a preflight environment when omitted. Pin that
+    // default before capability matching and audit so both inspect the exact
+    // address used by the handler, including delegated/shared checkouts.
+    if ((name === 'run_command' || name === 'view_image') && !(typeof args?.environmentId === 'string' && args.environmentId)) {
+      const id = context?.state?.data?.environmentId || (name === 'view_image' ? context?.state?.parameters?.environmentId : undefined);
+      if (typeof id === 'string' && id) args = { ...args, environmentId: id };
     }
 
     // Capability enforcement. Wrapped defensively: a failure to RESOLVE the
@@ -538,15 +547,28 @@ export class NativeToolRegistry {
     // AFTER the capability check, only for exec/computer/environment tools.
     if (isGuardedExecTool(name)) {
       try {
-        await runExecGuard(context, name, args ?? {});
+        let address: string | undefined;
+        if (tool.bindTarget) {
+          try {
+            const bound = await tool.bindTarget(args ?? {}, context);
+            args = bound.args;
+            address = bound.environmentId;
+          } catch {
+            // A resolver may describe other machines in an ambiguity error.
+            // Only the guarded list tools may disclose their names.
+            return { content: [{ type: 'text', text: 'Error: Could not verify a unique connector. Choose one environment from the list.' }], isError: true };
+          }
+        }
+        const visible = await runExecGuard(context, name, args ?? {}, address);
+        if (visible) args = withVisibility(args ?? {}, visible);
       } catch (err) {
         if (err instanceof ExecBlockedError) {
           console.warn(
             `[NativeRegistry] exec BLOCKED: tool=${name} code=${err.code} ` +
               `resource=${err.resource} address=${err.address}`,
           );
-          // Best-effort record of the block (audit sink may be the very thing down).
-          void auditAttempt(
+          // A policy refusal has already been persisted as a blocked attempt.
+          if (err.code !== 'environment_access_denied') void auditAttempt(
             context, name, err.resource,
             getDataToolRule(name)?.action ?? 'execute', err.address, 'blocked', err.code,
           );

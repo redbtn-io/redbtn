@@ -422,6 +422,13 @@ export const DATA_TOOL_RULES: Record<string, DataToolRule> = {
 
   // ── Computer-use: screen + mouse/keyboard (desktop connectors) ────────────
   // FAIL-CLOSED. Grant `computer:control` scoped to the desktop's environmentId.
+  desktop_list: { resource: 'computer', action: 'read', extract: () => ({ addresses: [], unscoped: true }) },
+  desktop_ping: { resource: 'computer', action: 'read', extract: envId },
+  desktop_settings: {
+    resource: 'computer', action: 'control', extract: envId,
+    actionFor: (args) => args.op === 'get' ? 'read' : 'control',
+  },
+  alert_desktop: { resource: 'computer', action: 'control', extract: envId },
   desktop_screenshot: { resource: 'computer', action: 'control', extract: envId },
   desktop_screen_info: { resource: 'computer', action: 'control', extract: envId },
   desktop_click: { resource: 'computer', action: 'control', extract: envId },

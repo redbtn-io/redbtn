@@ -109,7 +109,7 @@ export interface ReaperDb {
 export type ReaperDbProvider = () => Promise<ReaperDb | null>;
 
 /** Redis surface the reaper needs. A subset of ioredis, easy to fake in tests. */
-export type ReaperRedis = Pick<Redis, 'get' | 'set' | 'del' | 'exists' | 'scan' | 'eval'>;
+export type ReaperRedis = Pick<Redis, 'get' | 'set' | 'del' | 'exists' | 'scan' | 'eval' | 'expire'>;
 
 // ---------------------------------------------------------------------------
 // Durable run-status stores swept by the reaper.
@@ -143,6 +143,12 @@ function asDate(value: unknown): Date | undefined {
 }
 
 const DEFAULT_CANDIDATE_LIMIT = 1000;
+
+/** MongoDB refused an update because the document would pass its 16 MB limit. */
+function isDocumentTooLarge(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === 17419 || code === 10334;
+}
 
 // ---------------------------------------------------------------------------
 // Env-configurable thresholds
@@ -413,6 +419,8 @@ export interface MarkRunTerminalResult {
   runId: string;
   durableModified: number;
   redisCleaned: boolean;
+  /** A durable store refused the verdict, so the run still looks unfinished there. */
+  durableFailed: boolean;
 }
 
 /**
@@ -449,23 +457,34 @@ export async function markRunTerminal(options: MarkRunTerminalOptions): Promise<
   };
 
   let terminalState: Record<string, any> = proposedState;
-  try {
-    const selected = await redis.eval(
-      CLAIM_TERMINAL_STATE_SCRIPT,
-      1,
-      stateKey,
-      JSON.stringify(proposedState),
-      String(RunConfig.STATE_TTL_SECONDS),
-    );
-    if (typeof selected === 'string') {
-      const parsed = JSON.parse(selected) as Record<string, any>;
-      if (asTerminalRunStatus(parsed.status)) terminalState = parsed;
+  if (existing && asTerminalRunStatus(existing.status)) {
+    // The run already has its verdict, so there is nothing to claim. The claim
+    // script decodes the whole state inside Redis, and no other client is served
+    // while it does: 0.9 s for a 121 MB state. Only keep the verdict from
+    // expiring until the durable stores have it.
+    terminalState = existing;
+    try {
+      await redis.expire(stateKey, RunConfig.STATE_TTL_SECONDS);
+    } catch { /* it still has the rest of its hour */ }
+  } else {
+    try {
+      const selected = await redis.eval(
+        CLAIM_TERMINAL_STATE_SCRIPT,
+        1,
+        stateKey,
+        JSON.stringify(proposedState),
+        String(RunConfig.STATE_TTL_SECONDS),
+      );
+      if (typeof selected === 'string') {
+        const parsed = JSON.parse(selected) as Record<string, any>;
+        if (asTerminalRunStatus(parsed.status)) terminalState = parsed;
+      }
+    } catch (err) {
+      // Do not fall back to a non-atomic SET or a durable terminal write. A later
+      // sweep can retry without risking a publisher's in-flight terminal verdict.
+      console.warn(`[orphan-reaper] Failed to atomically claim terminal state for ${runId}:`, err);
+      return { runId, durableModified: 0, redisCleaned: false, durableFailed: false };
     }
-  } catch (err) {
-    // Do not fall back to a non-atomic SET or a durable terminal write. A later
-    // sweep can retry without risking a publisher's in-flight terminal verdict.
-    console.warn(`[orphan-reaper] Failed to atomically claim terminal state for ${runId}:`, err);
-    return { runId, durableModified: 0, redisCleaned: false };
   }
 
   const status = asTerminalRunStatus(terminalState.status) ?? requestedStatus;
@@ -474,14 +493,28 @@ export async function markRunTerminal(options: MarkRunTerminalOptions): Promise<
 
   // 1. Durable stores — flip non-terminal → terminal.
   let durableModified = 0;
+  let durableFailed = false;
   for (const name of collections) {
+    const collection = db.collection(name);
+    const unfinished = { runId, status: { $in: NON_TERMINAL_STATUSES } };
+    const verdict = { $set: buildTerminalSet(name, status, terminalReason, terminalAt) };
     try {
-      const res = await db.collection(name).updateMany(
-        { runId, status: { $in: NON_TERMINAL_STATUSES } },
-        { $set: buildTerminalSet(name, status, terminalReason, terminalAt) },
-      );
+      let res;
+      try {
+        res = await collection.updateMany(unfinished, verdict);
+      } catch (err) {
+        if (name !== 'runEvents' || !isDocumentTooLarge(err)) throw err;
+        // A long run can fill its record until not even the verdict fits. The
+        // last stored event makes room for it.
+        res = await collection.updateMany(unfinished, {
+          ...verdict,
+          $pop: { events: 1 },
+          $inc: { droppedEvents: 1 },
+        });
+      }
       durableModified += res.modifiedCount ?? 0;
     } catch (err) {
+      durableFailed = true;
       console.warn(`[orphan-reaper] Failed to mark ${name} terminal for ${runId}:`, err);
     }
   }
@@ -519,7 +552,7 @@ export async function markRunTerminal(options: MarkRunTerminalOptions): Promise<
     console.warn(`[orphan-reaper] Failed to clean Redis run records for ${runId}:`, err);
   }
 
-  return { runId, durableModified, redisCleaned };
+  return { runId, durableModified, redisCleaned, durableFailed };
 }
 
 // ---------------------------------------------------------------------------
@@ -541,6 +574,8 @@ export interface ReapOrphanedRunsOptions {
   /** Max candidate docs per collection per sweep (backlog drains across sweeps). */
   limit?: number;
   collections?: readonly string[];
+  /** Runs to leave alone this time. Asked before a run's state is read. */
+  skip?: (runId: string) => boolean;
 }
 
 export interface ReapOrphanedRunsResult {
@@ -549,6 +584,8 @@ export interface ReapOrphanedRunsResult {
   reconciled: number;
   kept: number;
   details: Array<{ runId: string; reason: string }>;
+  /** Runs a durable store refused to mark. They will be candidates again. */
+  failed: string[];
 }
 
 function collectCandidates(docs: any[], into: Map<string, RunCandidate>): void {
@@ -632,6 +669,10 @@ export async function findOrphanedRuns(options: ReapOrphanedRunsOptions): Promis
   let kept = 0;
 
   for (const candidate of candidates.values()) {
+    if (options.skip?.(candidate.runId)) {
+      kept++;
+      continue;
+    }
     const snapshot = await readRunLiveness(redis, candidate.runId, { now, staleAfterMs });
     // Prefer the conversationId the run-state records (authoritative for the
     // lock key); fall back to the durable doc's value.
@@ -697,6 +738,7 @@ export async function reapOrphanedRuns(options: ReapOrphanedRunsOptions): Promis
   const found = await findOrphanedRuns(options);
 
   const details: Array<{ runId: string; reason: string }> = [];
+  const failed: string[] = [];
   let reaped = 0;
   let reconciled = 0;
   let keptForRecovery = 0;
@@ -717,6 +759,7 @@ export async function reapOrphanedRuns(options: ReapOrphanedRunsOptions): Promis
       status: terminal.status,
       collections,
     });
+    if (marked.durableFailed) failed.push(terminal.runId);
     if (marked.durableModified > 0) reconciled++;
   }
 
@@ -742,6 +785,7 @@ export async function reapOrphanedRuns(options: ReapOrphanedRunsOptions): Promis
       keptForRetry++;
       continue;
     }
+    if (marked.durableFailed) failed.push(orphan.runId);
     reaped++;
     details.push({ runId: orphan.runId, reason: orphan.reason });
   }
@@ -752,6 +796,7 @@ export async function reapOrphanedRuns(options: ReapOrphanedRunsOptions): Promis
     reconciled,
     kept: found.kept + keptForRecovery + keptForRetry,
     details,
+    failed,
   };
 }
 
@@ -848,6 +893,8 @@ export class OrphanReaper {
   private timer: ReturnType<typeof setInterval> | null = null;
   private sweeping = false;
   private indexesEnsured = false;
+  /** Runs a durable store refused to mark, and when to try each one again. */
+  private readonly putOff = new Map<string, { tries: number; until: number }>();
 
   constructor(deps: OrphanReaperDeps) {
     this.deps = deps;
@@ -886,6 +933,23 @@ export class OrphanReaper {
     }
   }
 
+  /**
+   * Wait twice as long after each refusal. Every try reads the run's whole
+   * state, so a run that can never be marked must not be retried every minute.
+   * The longest wait is half the state's lifetime, so the verdict in it is
+   * still there for the next try.
+   */
+  private putOffRefused(failed: string[], now: number): void {
+    const longest = (RunConfig.STATE_TTL_SECONDS * 1000) / 2;
+    for (const runId of failed) {
+      const tries = (this.putOff.get(runId)?.tries ?? 0) + 1;
+      this.putOff.set(runId, { tries, until: now + Math.min(this.intervalMs * 2 ** tries, longest) });
+    }
+    for (const [runId, { until }] of this.putOff) {
+      if (until <= now) this.putOff.delete(runId); // due this time, and not refused again
+    }
+  }
+
   /** Run a single sweep. Guards against overlapping runs. */
   async sweep(kind: 'startup' | 'periodic'): Promise<ReapOrphanedRunsResult | null> {
     if (this.sweeping) return null;
@@ -897,12 +961,15 @@ export class OrphanReaper {
         return null;
       }
       await this.ensureIndexes(db);
+      const now = this.now();
       const result = await reapOrphanedRuns({
         redis: this.deps.redis,
         db,
-        now: this.now(),
+        now,
         staleAfterMs: this.staleAfterMs,
+        skip: (runId) => (this.putOff.get(runId)?.until ?? 0) > now.getTime(),
       });
+      this.putOffRefused(result.failed, now.getTime());
       if (result.reaped > 0 || result.reconciled > 0 || kind === 'startup') {
         console.log(
           `[orphan-reaper] ${kind} sweep: reaped ${result.reaped}, reconciled ${result.reconciled}, ` +

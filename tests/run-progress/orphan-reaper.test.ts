@@ -54,6 +54,7 @@ function makeRedis(seed: Record<string, unknown> = {}): FakeRedis {
       const matched = [...store.keys()].filter((k) => re.test(k));
       return ['0', matched] as [string, string[]];
     }),
+    expire: vi.fn(async (key: string) => (store.has(key) ? 1 : 0)),
     // Minimal Lua interpreter for the reaper's two ownership scripts.
     eval: vi.fn(async (script: string, _numKeys: number, key: string, arg: string) => {
       if (script.includes('cjson.decode')) {
@@ -135,6 +136,38 @@ function makeDb(collections: Record<string, any[]>): FakeDb {
     },
   } as unknown as FakeDb;
 }
+
+/** MongoDB's answer to an update that would take a document past 16 MB. */
+const tooLarge = () =>
+  Object.assign(new Error('Resulting document after update is larger than 16777216'), { code: 17419 });
+
+/** Every update of `name` goes through `gate` first, which may refuse it. */
+function gateUpdates(db: FakeDb, name: string, gate: (update: any) => void): FakeDb {
+  const collection = db.collection.bind(db);
+  db.collection = (wanted: string) => {
+    const real = collection(wanted);
+    if (wanted !== name) return real;
+    return {
+      ...real,
+      updateMany: async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+        gate(update);
+        return real.updateMany(filter, update);
+      },
+    };
+  };
+  return db;
+}
+
+/** A run that finished, with its verdict in Redis and `running` still in the database. */
+function finishedRun(runId: string) {
+  const state = createInitialRunState({ runId, userId: 'u', graphId: 'g', graphName: 'G', input: {} });
+  state.status = 'completed';
+  state.completedAt = NOW.getTime();
+  return makeRedis({ [RunKeys.state(runId)]: state });
+}
+
+const claims = (redis: FakeRedis) =>
+  vi.mocked(redis.eval).mock.calls.filter(([script]) => String(script).includes('cjson.decode')).length;
 
 const NOW = new Date('2026-07-16T04:00:00.000Z');
 const STALE_MS = RunConfig.RUN_ORPHAN_STALE_MS; // 150_000
@@ -448,6 +481,52 @@ describe('markRunTerminal', () => {
     const cached = JSON.parse(redis.store.get(stateKey)!);
     expect(cached.status).toBe('completed');
     expect(cached.error).toBeUndefined();
+  });
+
+  it('does not make Redis decode the state again once the run has its verdict', async () => {
+    const redis = finishedRun('run-decided');
+    const db = makeDb({ runEvents: [{ runId: 'run-decided', status: 'running' }] });
+
+    await markRunTerminal({ redis, db, runId: 'run-decided', reason: 'reconcile', now: NOW });
+
+    expect(claims(redis)).toBe(0);
+    expect(db.state.runEvents.docs[0].status).toBe('completed');
+    // The verdict stays available until every durable store has it.
+    expect(redis.expire).toHaveBeenCalledWith(RunKeys.state('run-decided'), RunConfig.STATE_TTL_SECONDS);
+  });
+
+  it('gives up the last stored event when the record is too full for the verdict', async () => {
+    const redis = finishedRun('run-full');
+    const db = gateUpdates(
+      makeDb({ runEvents: [{ runId: 'run-full', status: 'running' }] }),
+      'runEvents',
+      (update) => { if (!update.$pop) throw tooLarge(); },
+    );
+
+    const res = await markRunTerminal({ redis, db, runId: 'run-full', reason: 'reconcile', now: NOW });
+
+    expect(res).toMatchObject({ durableModified: 1, durableFailed: false });
+    expect(db.state.runEvents.docs[0].status).toBe('completed');
+    expect(db.state.runEvents.updateManyCalls.at(-1)!.update).toMatchObject({
+      $pop: { events: 1 },
+      $inc: { droppedEvents: 1 },
+    });
+  });
+
+  it('keeps every stored event when the write fails for any other reason', async () => {
+    const redis = finishedRun('run-other');
+    const updates: any[] = [];
+    const db = gateUpdates(
+      makeDb({ runEvents: [{ runId: 'run-other', status: 'running' }] }),
+      'runEvents',
+      (update) => { updates.push(update); throw new Error('not primary'); },
+    );
+
+    const res = await markRunTerminal({ redis, db, runId: 'run-other', reason: 'reconcile', now: NOW });
+
+    expect(res).toMatchObject({ durableModified: 0, durableFailed: true });
+    expect(updates).toHaveLength(1);
+    expect(updates[0].$pop).toBeUndefined();
   });
 
   it('fails safe without durable writes when the atomic terminal claim fails', async () => {
@@ -851,6 +930,60 @@ describe('OrphanReaper', () => {
     const at = sweeps;
     await vi.advanceTimersByTimeAsync(3000);
     expect(sweeps).toBe(at); // no more sweeps after stop
+  });
+
+  it('waits longer each time a run cannot be marked, instead of reading its state every minute', async () => {
+    const redis = finishedRun('refused');
+    let refuse = true;
+    const db = gateUpdates(
+      makeDb({ runEvents: [{ runId: 'refused', status: 'running', startedAt: date(-3_600_000) }] }),
+      'runEvents',
+      () => { if (refuse) throw new Error('refused'); },
+    );
+    let minute = 0;
+    const reaper = new OrphanReaper({
+      redis,
+      getDb: async () => db,
+      staleAfterMs: STALE_MS,
+      intervalMs: 60_000,
+      now: () => date(minute * 60_000),
+    });
+    const triedAt: number[] = [];
+    const sweepUntil = async (end: number) => {
+      for (; minute <= end; minute++) {
+        const before = vi.mocked(redis.get).mock.calls.length;
+        await reaper.sweep('periodic');
+        if (vi.mocked(redis.get).mock.calls.length > before) triedAt.push(minute);
+      }
+    };
+
+    await sweepUntil(100);
+    expect(triedAt).toEqual([0, 2, 6, 14, 30, 60, 90]);
+
+    refuse = false;
+    await sweepUntil(130);
+    expect(triedAt.at(-1)).toBe(120);
+    expect(db.state.runEvents.docs[0].status).toBe('completed');
+  });
+
+  it('still marks other runs on time while one is being put off', async () => {
+    const redis = finishedRun('refused');
+    const db = gateUpdates(
+      makeDb({ automationruns: [{ runId: 'refused', status: 'running', startedAt: date(-3_600_000) }], runEvents: [] }),
+      'automationruns',
+      () => { throw new Error('refused'); },
+    );
+    let minute = 0;
+    const reaper = new OrphanReaper({
+      redis, getDb: async () => db, staleAfterMs: STALE_MS, intervalMs: 60_000, now: () => date(minute * 60_000),
+    });
+
+    await reaper.sweep('periodic');
+    db.state.runEvents.docs.push({ runId: 'other', status: 'running', startedAt: date(-3_600_000) });
+    minute = 1;
+    await reaper.sweep('periodic');
+
+    expect(db.state.runEvents.docs[0].status).toBe('interrupted');
   });
 
   it('markShutdownInFlight resolves the db and marks the supplied runs', async () => {
