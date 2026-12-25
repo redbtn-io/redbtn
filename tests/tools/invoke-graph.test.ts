@@ -577,3 +577,53 @@ describe('invoke_graph — wait:false', () => {
     expect(elapsed).toBeLessThan(1000);
   });
 });
+
+describe('invoke_graph — a parent run handed a grant keeps it in the child', () => {
+  const grant = {
+    name: 'identity-grant',
+    capabilities: [{ resource: 'state', actions: ['read'], selector: 'idc-1*' }],
+  };
+
+  async function invokeFrom(parentRunId: string, wait: boolean) {
+    setGraphFixture({ graphId: 'g1', userId: 'user-1', participants: [] });
+    setRunBehaviour({ result: { runId: 'child', status: 'completed' } });
+    await invokeGraphTool.handler(
+      { graphId: 'g1', input: {}, wait },
+      makeMockContext({
+        runId: parentRunId,
+        state: {
+          userId: 'user-1',
+          runId: parentRunId,
+          neuronRegistry: {},
+          memory: {},
+          _graphRegistry: {},
+          mcpClient: { callTool: async () => ({}) },
+          data: { userId: 'user-1', runId: parentRunId },
+        },
+      }),
+    );
+    return mockState.runSpy.mock.calls[0][2] as Record<string, unknown>;
+  }
+
+  test('passes the parent grant as the child override (wait:true and wait:false)', async () => {
+    const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
+    runControlRegistry.register('parent-override', 'w', { capabilityProfile: grant, capabilityProfileIsOverride: true });
+    try {
+      expect((await invokeFrom('parent-override', true)).capabilityProfileOverride).toEqual(grant);
+      mockState.runSpy.mockClear();
+      expect((await invokeFrom('parent-override', false)).capabilityProfileOverride).toEqual(grant);
+    } finally {
+      runControlRegistry.unregister('parent-override');
+    }
+  });
+
+  test('passes nothing when the parent profile is its own graph declaration', async () => {
+    const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
+    runControlRegistry.register('parent-declared', 'w', { capabilityProfile: grant });
+    try {
+      expect('capabilityProfileOverride' in (await invokeFrom('parent-declared', true))).toBe(false);
+    } finally {
+      runControlRegistry.unregister('parent-declared');
+    }
+  });
+});

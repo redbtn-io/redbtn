@@ -65,6 +65,7 @@ export type CapabilityResource =
   | 'communication'// outbound notifications (send_email; send_webhook stays UNMAPPED: the run bridge forbids it unconditionally)
   | 'web'          // outbound web queries (fetch_url, scrape_url)
   | 'task'         // agent task tracking (task_create, task_list, task_get, task_update, task_complete)
+  | 'device'       // the user's own hardware devices (device_* tools); FAIL-CLOSED like computer, it can type on whatever it is attached to; read = list/describe, control = the rest
   | 'browser';     // browser control via the extension (browser_* tools); FAIL-CLOSED like computer; senses map read=See, control=Control, execute=Exec (browser_evaluate only)
 
 /** Verbs. Every mapped tool declares exactly one. */

@@ -17,7 +17,7 @@ import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
 import { runControlRegistry, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
-import { getOrCreateMeteringClient } from '../lib/run/meteringClient';
+import { getOrCreateMeteringClient, withOrgStamp } from '../lib/run/meteringClient';
 import { resolveCapabilityProfile } from '../lib/permissions/resolve';
 import { normalizeProfile } from '../lib/permissions/enforce';
 import { constrainProfile } from '../lib/permissions/constrain';
@@ -133,6 +133,40 @@ export interface RunOptions {
    */
   connectionIdentityUserId?: string;
   /**
+   * Org connection mode (Step 3 of the org ownership program). When set
+   * server side, the run resolves connections and MCP registrations for
+   * this org only: the worker builds the connection fetcher with the org
+   * subject and passes the org principal ('org:' plus this id) as the
+   * run's connection subject, so the ConnectionManager gate and the MCP
+   * run scope key on the org. Never a caller supplied field; Step 5's
+   * dispatch sets it from the automation's execution mode.
+   */
+  connectionOrgId?: string;
+  /**
+   * Org secret mode (Step 4 of the org ownership program). When set server
+   * side, the run's secrets resolve from the org's buckets only: the org
+   * owned automation's bucket, then the org bucket, then nothing, failing
+   * closed on missing names. Set by the worker's job translation from the
+   * job's secretsOrgId after the identity standing gates pass; never a
+   * caller supplied field, and never combined with a caller delegation.
+   */
+  secretsOrgId?: string;
+  /**
+   * Step 5: the org identity this run acts as, named by the org owned
+   * automation's runsAsIdentityId. Server set only: stamped by dispatch
+   * from the automation document, never accepted from a caller, a
+   * trigger payload, or graph input.
+   */
+  runsAsIdentityId?: string;
+  /**
+   * The server resolved org stamp for this run's metering (Step 3,
+   * carrying the Step 0 fields). Resolved by the worker from server
+   * side records only, never copied from a job or request field. When
+   * present, the metering bundle attaches it to every usage event the
+   * run emits; when absent, events keep the exact old shape.
+   */
+  orgStamp?: import('../lib/run/meteringClient').RunOrgStamp;
+  /**
    * Which identity a DELEGATED run resolves `secretRefs` against
    * (docs/RUN-AS-CALLER-DELEGATION-SPEC.md §4). Only meaningful together with
    * `connectionIdentityUserId`; ignored on an undelegated run, which always
@@ -213,9 +247,14 @@ export interface RunOptions {
    * ENGINE-INTERNAL. A capability profile to enforce on this run instead of
    * the one its graph declares; the graph's own profile (when it declares one)
    * stays the CEILING — a grant the declared profile does not cover is
-   * dropped. Set only by in-process engine callers that derived it from a
-   * parent run's grants (`workspace_task`); the worker never maps it from job
-   * data and no API accepts it, so no external trigger can set it.
+   * dropped. Set by in-process engine callers that derived it from a parent
+   * run's grants (`workspace_task`, and `invoke_graph` for a parent that
+   * itself runs under an override). No API accepts it.
+   *
+   * The override follows the run into every graph it reaches: `invoke_graph`
+   * child runs get the parent's profile as their own override, and a subgraph
+   * step or graph tool that declares its own profile is narrowed to it rather
+   * than widening past it.
    */
   capabilityProfileOverride?: CapabilityProfile;
 }
@@ -1990,8 +2029,11 @@ export async function run(
     // redToken usage metering — process-singleton, fail-safe. Emits one usage
     // event per LLM call to the `usage:events` Redis stream (the worker's
     // consumer rates + posts to the ledger). Never blocks/breaks a run.
-    meteringClient: getOrCreateMeteringClient(red.redis),
+    meteringClient: withOrgStamp(getOrCreateMeteringClient(red.redis), options.orgStamp),
     capabilityProfile: capabilityProfile ?? undefined,
+    // Graphs this run starts or steps into stay inside an override grant
+    // (lib/run/contextLookup `getOverrideCeiling`).
+    capabilityProfileIsOverride: options.capabilityProfileOverride ? true : undefined,
   });
   // Local controller kept for legacy/fallback paths (anyone reading
   // `state._abortController` directly). Wired so the run-controller

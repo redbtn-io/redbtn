@@ -1,9 +1,12 @@
 name: CI
 
 on:
+  # PRs now land on main directly (release.yml publishes from main), so verify
+  # those too; otherwise engine changes reach the registry untested.
   pull_request:
     branches:
       - beta
+      - main
   push:
     branches:
       - beta

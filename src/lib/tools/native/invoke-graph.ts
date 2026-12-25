@@ -62,7 +62,7 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { isSystemResource } from '../../system-resource';
-import { getGraphRegistry, getNeuronRegistry, getMemory, getMcpClient, getRunPublisher } from '../../run/contextLookup';
+import { getGraphRegistry, getNeuronRegistry, getMemory, getMcpClient, getRunPublisher, getOverrideCeiling } from '../../run/contextLookup';
 import { MODEL_DRIVEN_STATE_KEY, isModelDrivenState } from '../caller-trust';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -413,6 +413,13 @@ const invokeGraphTool: NativeToolDefinition = {
       },
     };
 
+    // A parent running under a handed-in grant (an override) passes it on, so
+    // the child run stays inside it. The child's own declared profile is
+    // still its ceiling (run()). A parent without an override passes nothing
+    // and the child runs on its own graph's profile, as before.
+    const inheritedProfile = getOverrideCeiling(context?.state);
+    const inheritedOverride = inheritedProfile ? { capabilityProfileOverride: inheritedProfile } : {};
+
     // Generate child runId up front so we can return it immediately for
     // wait:false. `run()` accepts the runId in its options.
     const childRunId = `run_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
@@ -465,6 +472,7 @@ const invokeGraphTool: NativeToolDefinition = {
           runId: childRunId,
           stream: false,
           source: { application: 'invoke_graph' },
+          ...inheritedOverride,
         });
 
         // Detach: drain any errors so they don't appear as unhandled.
@@ -544,6 +552,7 @@ const invokeGraphTool: NativeToolDefinition = {
           runId: childRunId,
           stream: false,
           source: { application: 'invoke_graph' },
+          ...inheritedOverride,
         });
         // run() with stream:false returns RunResult directly. Keep the
         // streaming branch for forward-compatibility — if a future change

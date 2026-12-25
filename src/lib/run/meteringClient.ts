@@ -19,6 +19,61 @@
  */
 import { channelKey } from '../channel';
 
+/**
+ * The org stamp a run carries (Step 3 of the org ownership program,
+ * shape shared with @redbtn/redtoken 0.0.9's OrgStamp plus the webapp
+ * resolver's actingOrgId and identityId fields). Server set only: the
+ * worker resolves it from server side records and passes it on
+ * RunOptions; a caller supplied field is never copied into it.
+ */
+export interface RunOrgStamp {
+  orgId?: string;
+  actingOrgId?: string;
+  identityId?: string;
+  seatKind?: 'org';
+  seatId?: string;
+  seatedBy?: string | null;
+  onBehalfOf?: string;
+  billedTo?: string;
+  seatTier?: string;
+}
+
+/**
+ * Wrap a metering bundle so every record call on its surface clients
+ * carries the run's org stamp. With no stamp (or no bundle) the bundle
+ * is returned untouched, so unstamped runs emit byte identical events
+ * to today. With a stamp, the wrapper returns a shallow copy whose
+ * neuron, tool, and resource clients inject `orgStamp` into the input
+ * object of their record methods; the underlying clients and publisher
+ * are shared and unmodified.
+ */
+export function withOrgStamp(bundle: any, stamp?: RunOrgStamp | null): any {
+  if (!bundle || !stamp || (!stamp.orgId && !stamp.actingOrgId)) return bundle;
+  const wrapClient = (client: any) => {
+    if (!client || typeof client !== 'object') return client;
+    return new Proxy(client, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver);
+        if (typeof value === 'function' && typeof prop === 'string' && prop.startsWith('record')) {
+          return (...args: any[]) => {
+            if (args[0] && typeof args[0] === 'object' && !args[0].orgStamp) {
+              args[0] = { ...args[0], orgStamp: stamp };
+            }
+            return value.apply(target, args);
+          };
+        }
+        return value;
+      },
+    });
+  };
+  return {
+    ...bundle,
+    neuron: wrapClient(bundle.neuron),
+    tool: wrapClient(bundle.tool),
+    resource: wrapClient(bundle.resource),
+  };
+}
+
 let _meteringClient: any = null;
 let _meteringInitTried = false;
 

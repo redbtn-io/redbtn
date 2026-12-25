@@ -785,6 +785,17 @@ function registerBuiltinTools(registry: NativeToolRegistry): void {
   }
 
   try {
+    // The user's own hardware devices, over the same relay, kind:'device'.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { DEVICE_TOOLS } = require('./native/device-tools.js');
+    for (const [name, def] of Object.entries(DEVICE_TOOLS)) registry.register(name, def as NativeToolDefinition);
+    console.log(`[NativeRegistry] Registered built-in tools: ${Object.keys(DEVICE_TOOLS).join(', ')}`);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('[NativeRegistry] Failed to register device tools:', msg);
+  }
+
+  try {
     // Push Stream Event — ephemeral status events to a Stream session's UI
     // (no conversation-history pollution, separate from terminal run results)
     // eslint-disable-next-line @typescript-eslint/no-require-imports

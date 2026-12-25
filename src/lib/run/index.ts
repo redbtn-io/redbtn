@@ -123,7 +123,7 @@ export {
 
 export {
   enrichInput,
-  SecretsDelegationError,
+  SecretsDelegationError, SecretsOrgError,
   type EnrichInputOptions,
   type SecretsIdentity,
 } from './enrich-input';

@@ -104,8 +104,15 @@ export interface EnvironmentReconnectPolicy {
 export interface IEnvironment {
   /** User-facing ID (e.g. `env_abc123`). */
   environmentId: string;
-  /** Owner. */
+  /** Owner. On an org owned record this holds the org principal string, org: plus the orgId (Step 8). */
   userId: string;
+  /**
+   * Owner kind (Step 8 of the org ownership program). 'org' when the org
+   * principal in userId owns the record; absence means 'person'.
+   */
+  ownerKind?: 'person' | 'org';
+  /** Owning org id, present only when ownerKind is 'org'. */
+  orgId?: string;
   /** Display name (e.g. "Alpha Server"). */
   name: string;
   /** Optional human-readable description. */
@@ -125,7 +132,7 @@ export interface IEnvironment {
    * targeted by installId over the same relay — no SSH host/user/secret, and
    * it is resolved identically to `'desktop-agent'`/`'cli'`.
    */
-  kind: 'self-hosted' | 'desktop-agent' | 'cli' | 'browser';
+  kind: 'self-hosted' | 'desktop-agent' | 'cli' | 'browser' | 'device';
   /** Hostname or IP. Required for `self-hosted`; absent for `desktop-agent`. */
   host?: string;
   /** SSH port. Default 22. Not used by `desktop-agent`. */
