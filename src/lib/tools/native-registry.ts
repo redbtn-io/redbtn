@@ -13,6 +13,7 @@ import { getCapabilityProfile } from '../run/contextLookup';
 import { enforceToolCapability, isFailClosedResource } from '../permissions/enforce';
 import { CapabilityDeniedError } from '../permissions/types';
 import { persistDenial } from '../permissions/persist-denial';
+import { privateDesktopContext, type PrivateDesktopStream } from '../run/private-desktops';
 import { withVisibility } from './native/_environment-target';
 import { isGuardedExecTool, runExecGuard, ExecBlockedError, auditAttempt } from '../permissions/exec-guard';
 import { getDataToolRule, isDataTool } from '../permissions/tool-map';
@@ -28,6 +29,9 @@ export interface NativeToolContext {
   state: AnyObject;
   /** Current run ID */
   runId: string | null;
+  /** Set by the agent executor or the hub, never by a tool parameter. */
+  privateDesktopAgentId?: string;
+  privateDesktopStream?: PrivateDesktopStream;
   /** Graph node ID that invoked the tool */
   nodeId: string | null;
   /** Unique tool execution ID — use with publisher.toolProgress(toolId, ...) */
@@ -471,6 +475,14 @@ export class NativeToolRegistry {
     const tool = this.tools.get(name);
     if (!tool) throw new Error(`Native tool not found: ${name}`);
 
+    if (name === 'private_desktop') {
+      const verified = privateDesktopContext(context);
+      if (!verified) {
+        return { content: [{ type: 'text', text: 'A private desktop requires an active, authenticated agent.' }], isError: true };
+      }
+      context = verified;
+    }
+
     // Surface a log/metric when a tool call reaches the registry unmapped in DATA_TOOL_RULES
     if (!isDataTool(name)) {
       recordUnmappedToolCall(name);
@@ -519,7 +531,7 @@ export class NativeToolRegistry {
         // (already live in prod) are ALWAYS enforced — shadow only relaxes the new
         // fail-closed exec/computer resources.
         const shadow =
-          process.env.PERMISSIONS_SHADOW === 'true' && isFailClosedResource(err.resource);
+          name !== 'private_desktop' && process.env.PERMISSIONS_SHADOW === 'true' && isFailClosedResource(err.resource);
         console.warn(
           `[NativeRegistry] capability ${shadow ? 'SHADOW-' : ''}DENY: tool=${name} ` +
             `resource=${err.resource} action=${err.action} address=${err.address} profile=${err.profileName}`,
@@ -536,6 +548,9 @@ export class NativeToolRegistry {
         void auditAttempt(context, name, err.resource, err.action, err.address, 'blocked', 'shadow_capability');
       }
       else {
+        if (name === 'private_desktop') {
+          return { content: [{ type: 'text', text: 'Could not verify the private desktop grant.' }], isError: true };
+        }
         // Any non-deny error in the gate is fail-OPEN for availability — the gate
         // never breaks a call it couldn't even evaluate. (Resolution errors are
         // not a security boundary; the boundary is a real CapabilityDeniedError.)
@@ -721,6 +736,14 @@ function registerBuiltinTools(registry: NativeToolRegistry): void {
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error('[NativeRegistry] Failed to register alert_desktop:', msg);
+  }
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const guest = require('./native/private-desktop.js');
+    registry.register('private_desktop', guest.default || guest);
+  } catch (error) {
+    console.error('[NativeRegistry] Failed to register private_desktop:', error);
   }
 
   try {

@@ -108,6 +108,7 @@ import type { NativeToolContext } from '../tools/native-registry';
 import { coerceArgsToSchema } from '../tools/coerce-args';
 import { getDataToolRule } from '../permissions/tool-map';
 import { runControlRegistry } from '../run/RunControlRegistry';
+import { endPrivateDesktopAgents } from '../run/private-desktops';
 import { awaitWithCancelGrace } from '../run/tool-cancel';
 import { callerIsTrusted } from '../tools/native/_outbound-url';
 import type { ToolInvocationContext } from '../tools/tool-resolver';
@@ -930,6 +931,7 @@ export async function startRunToolBridge(
   const tools = buildBridgeToolTable(resolvedTools ?? []);
   const toolsByName = new Map<string, Tool>(tools.map((t) => [t.name, t]));
   const nonce = crypto.randomBytes(32).toString('hex');
+  const privateDesktopAgentId = crypto.randomUUID();
   // Budget and runaway guard: lib/neurons/run-limits (unlimited = Infinity).
   const maxCalls = bridgeCallBudget(maxToolIterations);
   const repeatGuard = new RepeatedCallGuard(resolveMaxRepeatedToolCalls(maxRepeatedToolCalls));
@@ -1130,6 +1132,7 @@ export async function startRunToolBridge(
     }
     // Shutdown is confirmed, so the exit sweep no longer needs this bridge.
     ACTIVE_BRIDGE_PATHS.delete(socketPath);
+    await endPrivateDesktopAgents(runControlRegistry.get(runId), privateDesktopAgentId);
   }
 
   // ── JSON-RPC plumbing ──────────────────────────────────────────────────────
@@ -1328,7 +1331,9 @@ export async function startRunToolBridge(
 
     // The pin. Unconditional: an env id the CLI supplied is discarded, and a
     // session with no environment cannot address one at all.
-    if (environmentId) {
+    // The private desktop is assigned by the hub. Do not pass any CLI or
+    // working-environment pin to it.
+    if (environmentId && name !== 'private_desktop') {
       args.environmentId = environmentId;
     } else {
       delete args.environmentId;
@@ -1419,6 +1424,7 @@ export async function startRunToolBridge(
           publisher: null,
           state: state as AnyObject,
           runId,
+          privateDesktopAgentId,
           nodeId: null,
           toolId,
           abortSignal: abortSignal ?? null,

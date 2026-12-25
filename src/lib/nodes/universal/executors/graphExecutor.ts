@@ -20,6 +20,7 @@ import {
     clearSubgraphProfile,
     getOverrideCeiling,
 } from '../../../run/contextLookup';
+import { withPrivateDesktopScope } from '../../../run/private-desktops';
 import { intersectProfiles } from '../../../permissions/constrain';
 import { resolveCapabilityProfile } from '../../../permissions/resolve';
 import { MODEL_DRIVEN_STATE_KEY, isModelDrivenState } from '../../../tools/caller-trust';
@@ -409,6 +410,8 @@ export async function executeGraph(
 
     let result: any;
     const t0 = Date.now();
+    const invoke = () => withPrivateDesktopScope(capabilityScopeId,
+        () => compiledGraph.graph.invoke(subInput, invokeConfig));
 
     try {
         if (timeout && timeout > 0) {
@@ -419,11 +422,11 @@ export async function executeGraph(
                 )
             );
             result = await Promise.race([
-                compiledGraph.graph.invoke(subInput, invokeConfig),
+                invoke(),
                 timeoutPromise,
             ]);
         } else {
-            result = await compiledGraph.graph.invoke(subInput, invokeConfig);
+            result = await invoke();
         }
     } catch (err) {
         if (isGraphRecursionError(err)) {
