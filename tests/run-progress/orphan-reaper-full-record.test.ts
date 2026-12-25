@@ -60,10 +60,12 @@ describe.skipIf(!URI)('a run record at the 16 MB limit', () => {
   });
 
   it('gets its verdict, at the cost of the last stored event', async () => {
-    // MongoDB really does refuse the plain update.
-    await expect(
-      records().updateMany({ runId: RUN }, { $set: { status: 'completed', completedAt: FINISHED } }),
-    ).rejects.toMatchObject({ code: 17419 });
+    // MongoDB really does refuse the plain update. Which of the two codes it
+    // answers with depends on its version.
+    const refusal = await records()
+      .updateMany({ runId: RUN }, { $set: { status: 'completed', completedAt: FINISHED } })
+      .then(() => null, (err) => err.code);
+    expect([17419, 10334]).toContain(refusal);
 
     const res = await markRunTerminal({
       redis,
