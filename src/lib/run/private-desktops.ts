@@ -1,5 +1,8 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHmac, randomUUID } from 'node:crypto';
 import type { NativeToolContext } from '../tools/native-registry';
 import { resolveWebappBase } from '../permissions/persist-denial';
+import { getCapabilityScopeKey } from './contextLookup';
 import { runControlRegistry, type RunControlContext } from './RunControlRegistry';
 
 export interface PrivateDesktopStream {
@@ -23,6 +26,27 @@ interface Caller {
   run?: RunControlContext;
 }
 
+// State is checkpointed and writable by graph steps. Correlate its run ID
+// with the *actual* invocation, including concurrent steps and nested runs.
+// A stale task cannot inherit a later registration with the same ID.
+const activeRun = new AsyncLocalStorage<{ run: RunControlContext; owner: RunControlContext['privateDesktop']; scope?: string }>();
+
+export function withPrivateDesktopRun<T>(run: RunControlContext, execute: () => T): T {
+  return activeRun.run({ run, owner: run.privateDesktop }, execute);
+}
+
+// Only graphExecutor can enter a trusted subgraph scope. A model-written
+// state field cannot borrow another invocation's grant or drop a restriction.
+export function withPrivateDesktopScope<T>(scope: string | undefined, execute: () => T): T {
+  const current = activeRun.getStore();
+  return current && scope ? activeRun.run({ ...current, scope }, execute) : execute();
+}
+
+function isCurrent(run: RunControlContext): boolean {
+  const active = activeRun.getStore();
+  return active?.run === run && active.owner === run.privateDesktop && runControlRegistry.get(run.runId) === run;
+}
+
 // No state, arguments or credentials provided by a graph are forwarded to
 // the privileged endpoint. Only the registry creates the dispatch object.
 const callers = new WeakMap<NativeToolContext, Caller>();
@@ -36,17 +60,19 @@ export function privateDesktopContext(context: NativeToolContext): NativeToolCon
   if (stream) {
     // dispatchNativeTool stamps the session on the context, outside the state
     // the model can influence. No ordinary graph or token-only call qualifies.
-    if (runId !== null || state.runId || state.data?.runId || context.privateDesktopAgentId ||
+    if (activeRun.getStore() || runId !== null || state.runId || state.data?.runId || context.privateDesktopAgentId ||
         !valid(state.userId) || !valid(stream.streamId) || !valid(stream.sessionId) || !valid(stream.agentId) ||
         stream.streamId !== state.streamId || stream.sessionId !== state.sessionId) return null;
     const { streamId, sessionId, agentId } = stream;
     caller = { userId: state.userId, identity: { kind: 'stream', streamId, sessionId, agentId } };
   } else {
     if (!valid(runId) || [state.runId, state.data?.runId].some(id => id != null && id !== runId)) return null;
+    const scope = activeRun.getStore()?.scope;
+    if (scope !== state.data?._capabilityScope || (scope && getCapabilityScopeKey(state) !== scope)) return null;
     const run = runControlRegistry.get(runId);
     const owner = run?.privateDesktop;
     const agentId = context.privateDesktopAgentId ?? (valid(context.nodeId) ? 'node-' + context.nodeId : null);
-    if (!run || run.controller.signal.aborted || !owner || !valid(agentId) ||
+    if (!run || !isCurrent(run) || run.controller.signal.aborted || !owner || !valid(agentId) ||
         !valid(owner.userId) || !valid(owner.graphId)) return null;
     caller = { userId: owner.userId, identity: { kind: 'run', runId, graphId: owner.graphId, agentId }, run };
   }
@@ -74,10 +100,23 @@ async function post(caller: Caller, op: DesktopOperation, request?: object, sign
   const base = resolveWebappBase();
   if (!key?.trim() || !base) throw new Error('Private desktop service is unavailable.');
   const deadline = AbortSignal.timeout(op === 'end' ? 4000 : 14000);
+  // Generic internal HTTP tools can forward service credentials but must
+  // never be able to impersonate an agent or replay an old desktop input.
+  const raw = JSON.stringify({ op, identity: caller.identity, request });
+  const timestamp = String(Date.now());
+  const nonce = randomUUID();
+  const signature = createHmac('sha256', key)
+    .update(['private-desktop-v1', caller.userId, timestamp, nonce, raw].join('\n'))
+    .digest('hex');
   const response = await fetch(new URL('/api/internal/private-desktops/agent', base), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-User-Id': caller.userId, 'X-Internal-Key': key },
-    body: JSON.stringify({ op, identity: caller.identity, request }),
+    headers: {
+      'Content-Type': 'application/json', 'X-User-Id': caller.userId, 'X-Internal-Key': key,
+      'X-Private-Desktop-Timestamp': timestamp,
+      'X-Private-Desktop-Nonce': nonce,
+      'X-Private-Desktop-Signature': signature,
+    },
+    body: raw,
     redirect: 'error',
     signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
   });
@@ -97,7 +136,7 @@ export async function callPrivateDesktop(context: NativeToolContext, op: Desktop
   const { identity, run } = caller;
   const signals = [context.abortSignal, run?.controller.signal].filter((s): s is AbortSignal => !!s);
   const signal = AbortSignal.any(signals);
-  if (signal.aborted || (run && runControlRegistry.get(run.runId) !== run)) throw new Error('Agent ended.');
+  if (signal.aborted || (run && !isCurrent(run))) throw new Error('Agent ended.');
   // Register before sending start. Cancellation or a lost response may leave a
   // spawn in flight. The idempotent end request also covers that case.
   if (op === 'start' || op === 'request') run?.privateDesktop?.agents.add(identity.agentId);

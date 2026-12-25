@@ -1,6 +1,8 @@
+import { createHmac } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runControlRegistry, type RunControlContext } from '../../src/lib/run/RunControlRegistry';
-import { endPrivateDesktopAgents } from '../../src/lib/run/private-desktops';
+import { setSubgraphProfile, clearSubgraphProfile } from '../../src/lib/run/contextLookup';
+import { endPrivateDesktopAgents, withPrivateDesktopRun, withPrivateDesktopScope } from '../../src/lib/run/private-desktops';
 import { NativeToolRegistry, type NativeToolContext } from '../../src/lib/tools/native-registry';
 import privateDesktop from '../../src/lib/tools/native/private-desktop';
 import { __setRedisForTest } from '../../src/lib/permissions/exec-guard';
@@ -18,11 +20,14 @@ const registry = new NativeToolRegistry();
 registry.register('private_desktop', privateDesktop);
 let run: RunControlContext;
 let context: NativeToolContext;
-let requests: { path: string; body: any; headers: Headers; signal?: AbortSignal | null }[];
+let requests: { path: string; raw: string; body: any; headers: Headers; signal?: AbortSignal | null }[];
 let agentReply: (body: any) => Response;
 let auditReply: () => Response;
 const posts = () => requests.filter(x => x.path === target).map(x => x.body);
-const call = (args: Record<string, unknown>, ctx = context) => registry.callTool('private_desktop', args, ctx);
+function call(args: Record<string, unknown>, ctx = context) {
+  const execute = () => registry.callTool('private_desktop', args, ctx);
+  return ctx.privateDesktopStream ? execute() : withPrivateDesktopRun(run, execute);
+}
 const stream = (sessionId = 'session'): NativeToolContext => ({
   ...context, runId: null, privateDesktopAgentId: undefined,
   state: { userId: 'owner', capabilityProfile: profile, streamId: 'stream', sessionId },
@@ -52,7 +57,7 @@ beforeEach(() => {
     const { origin, pathname: path } = new URL(url);
     if (origin !== 'https://hub.invalid') throw new Error('unexpected host');
     const body = JSON.parse(String(options.body));
-    requests.push({ path, body, headers: new Headers(options.headers), signal: options.signal });
+    requests.push({ path, raw: String(options.body), body, headers: new Headers(options.headers), signal: options.signal });
     return path === target ? agentReply(body) : path === audit ? auditReply() : Response.json({});
   }));
 });
@@ -81,6 +86,61 @@ describe('private desktop identity and lifecycle', () => {
       status: 'ready', environmentId: 'vd_1', name: 'Guest', expiresAt: guest.expiresAt,
       path: '/connections/environments/desktops?desktop=vd_1',
     });
+  });
+
+  it('signs each operation, including cleanup, with a fresh nonce and timestamp over its exact bytes', async () => {
+    await call({ action: 'start' });
+    await call({ action: 'type', text: 'Line 1\nLine 2 ✓' });
+    await endPrivateDesktopAgents(run);
+    const nonces = new Set<string>();
+    for (const { path, raw, headers } of requests) {
+      if (path !== target) {
+        expect(headers.has('X-Private-Desktop-Signature')).toBe(false);
+        continue;
+      }
+      const timestamp = headers.get('X-Private-Desktop-Timestamp')!;
+      const nonce = headers.get('X-Private-Desktop-Nonce')!;
+      expect(Math.abs(Number(timestamp) - Date.now())).toBeLessThan(60_000);
+      expect(nonce).toMatch(/^[a-f0-9-]{36}$/);
+      nonces.add(nonce);
+      const signature = createHmac('sha256', 'internal-test-key')
+        .update(`private-desktop-v1\nowner\n${timestamp}\n${nonce}\n${raw}`).digest('hex');
+      expect(headers.get('X-Private-Desktop-Signature')).toBe(signature);
+    }
+    expect(nonces.size).toBe(3);
+  });
+
+  it('does not trust a registry ID outside its active graph invocation', async () => {
+    const execute = () => registry.callTool('private_desktop', { action: 'start' }, context);
+    expect((await execute()).isError).toBe(true);
+    const other = runControlRegistry.register('other', 'worker', {
+      privateDesktop: { userId: 'other', graphId: 'other', agents: new Set() },
+      capabilityProfile: profile,
+    });
+    try {
+      expect((await withPrivateDesktopRun(other, execute)).isError).toBe(true);
+      expect((await withPrivateDesktopRun(run, () => call({ action: 'start' }, stream()))).isError).toBe(true);
+      expect(requests).toEqual([]);
+    } finally {
+      runControlRegistry.unregister('other');
+    }
+  });
+
+  it('matches the active subgraph grant, rejecting forged, dropped and expired scopes', async () => {
+    run.capabilityProfile = null;
+    setSubgraphProfile('trusted', profile);
+    const execute = () => registry.callTool('private_desktop', { action: 'start' }, context);
+    const invoke = () => withPrivateDesktopRun(run, () => withPrivateDesktopScope('trusted', execute));
+    try {
+      expect((await invoke()).isError).toBe(true);
+      context.state.data._capabilityScope = 'trusted';
+      expect((await call({ action: 'start' })).isError).toBe(true);
+      expect((await invoke()).isError).toBeFalsy();
+    } finally {
+      clearSubgraphProfile('trusted');
+    }
+    expect((await invoke()).isError).toBe(true);
+    expect(posts().length).toBe(1);
   });
 
   it('separates concurrent agents and ends only their own assignments, even on cancellation', async () => {
