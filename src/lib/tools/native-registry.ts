@@ -477,6 +477,14 @@ export class NativeToolRegistry {
       console.warn(`[NativeRegistry] tool call unmapped in DATA_TOOL_RULES: tool=${name}`);
     }
 
+    // These two tools inherit a preflight environment when omitted. Pin that
+    // default before capability matching and audit so both inspect the exact
+    // address used by the handler, including delegated/shared checkouts.
+    if ((name === 'run_command' || name === 'view_image') && !(typeof args?.environmentId === 'string' && args.environmentId)) {
+      const id = context?.state?.data?.environmentId || (name === 'view_image' ? context?.state?.parameters?.environmentId : undefined);
+      if (typeof id === 'string' && id) args = { ...args, environmentId: id };
+    }
+
     // Capability enforcement. Wrapped defensively: a failure to RESOLVE the
     // profile (lookup throws) must never crash an otherwise-valid call, but a
     // genuine DENY (CapabilityDeniedError) must be surfaced to the model.
@@ -545,8 +553,10 @@ export class NativeToolRegistry {
             const bound = await tool.bindTarget(args ?? {}, context);
             args = bound.args;
             address = bound.environmentId;
-          } catch (err) {
-            return { content: [{ type: 'text', text: `Error: ${err instanceof Error ? err.message : 'Cannot resolve target'}` }], isError: true };
+          } catch {
+            // A resolver may describe other machines in an ambiguity error.
+            // Only the guarded list tools may disclose their names.
+            return { content: [{ type: 'text', text: 'Error: Could not verify a unique connector. Choose one environment from the list.' }], isError: true };
           }
         }
         const visible = await runExecGuard(context, name, args ?? {}, address);

@@ -229,10 +229,51 @@ describe('per-environment agent policy', () => {
     expect(JSON.parse(String(post.mock.calls[0][1].body))).toMatchObject({ address: 'selected', runId: 'real' });
   });
 
+  it.each([
+    { ok: true },
+    { ok: false, visibleEnvironmentIds: [] },
+    { ok: true, visibleEnvironmentIds: null },
+    { ok: true, visibleEnvironmentIds: ['*'] },
+    { ok: true, visibleEnvironmentIds: ['ok', 42] },
+  ])('denies a legacy or malformed visibility response %j even in shadow mode', async (body) => {
+    vi.stubEnv('EXEC_AUDIT_FAIL_OPEN', 'true');
+    vi.stubEnv('PERMISSIONS_SHADOW', 'true');
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(body)));
+    await expect(runExecGuard(ctx, 'desktop_list', {})).rejects.toMatchObject({ code: 'audit_unavailable' });
+  });
+
   it.each(['desktop_list', 'browser_list', 'device_list'])('filters %s to policy-visible IDs', async (tool) => {
     const post = vi.fn(async (_url: string, _opts: RequestInit) => Response.json({ ok: true, visibleEnvironmentIds: ['env_B'] }));
     vi.stubGlobal('fetch', post);
     expect(await runExecGuard(ctx, tool, okArgs)).toEqual(new Set(['env_B']));
     expect(JSON.parse(String(post.mock.calls[0][1].body))).toMatchObject({ address: '*' });
+  });
+});
+
+describe('guarded registry dispatch', () => {
+  it.each(['run_command', 'view_image'])('pins the preflight fallback before calling %s and honours its refusal', async (name) => {
+    const { NativeToolRegistry } = await import('../../src/lib/tools/native-registry');
+    const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
+    const registry = new NativeToolRegistry();
+    const handler = vi.fn(async () => ({ content: [] }));
+    registry.register(name, { description: 'test', inputSchema: {}, handler });
+    runControlRegistry.register('r1', 'worker', {
+      capabilityProfile: { name: 'only this machine', capabilities: [{ resource: 'exec', actions: ['execute'], selector: 'env-default' }] },
+    });
+    try {
+      const post = vi.fn(async (_url: string, _opts: RequestInit) => Response.json({
+        error: { code: 'environment_access_denied', message: 'Owner refused.' },
+      }, { status: 403 }));
+      vi.stubGlobal('fetch', post);
+      const result = await registry.callTool(name, { machine: 'unrelated' }, {
+        ...ctx, state: { ...ctx.state, data: { environmentId: 'env-default' } },
+      });
+      expect(handler).not.toHaveBeenCalled();
+      expect(result.isError).toBe(true);
+      expect(post).toHaveBeenCalledOnce();
+      expect(JSON.parse(String(post.mock.calls[0][1].body))).toMatchObject({ address: 'env-default', outcome: 'allowed' });
+    } finally {
+      runControlRegistry.unregister('r1');
+    }
   });
 });

@@ -196,7 +196,7 @@ export async function runExecGuard(
       `[exec-guard] ${name}: audit sink unavailable; allowed (audit-exempt platform tool) ` +
         `user=${userId || 'unknown'} address=${address}`,
     );
-  } else if (!ok && process.env.EXEC_AUDIT_FAIL_OPEN !== 'true' && !shadow) {
+  } else if (!ok && (listing || (process.env.EXEC_AUDIT_FAIL_OPEN !== 'true' && !shadow))) {
     throw new ExecBlockedError({
       code: 'audit_unavailable', resource, address,
       message: `Permission denied: exec attempt could not be durably audited (audit sink unavailable). ${resource} is fail-closed on audit — no unlogged execution.`,
@@ -229,6 +229,7 @@ export async function auditAttempt(
     const body = {
       runId: resolveField(context, 'runId') ?? null,
       graphId: resolveField(context, 'graphId') ?? null,
+      callerUserId: resolveField(context, 'callerUserId') ?? null,
       conversationId: resolveField(context, 'conversationId') ?? null,
       agentId: resolveField(context, 'agentId') ?? null,
       // The ledger knows exec/computer/environment; workspace tools are exec there.
@@ -248,12 +249,11 @@ export async function auditAttempt(
       });
     }
     if (res.ok && onVisible) {
-      const body = await res.json() as { visibleEnvironmentIds?: unknown };
-      if (body.visibleEnvironmentIds !== undefined) {
-        const ids = body.visibleEnvironmentIds;
-        if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) return false;
-        onVisible(new Set(ids));
-      }
+      const body = await res.json() as { ok?: boolean; visibleEnvironmentIds?: unknown };
+      const ids = body.visibleEnvironmentIds;
+      if (body.ok !== true || !Array.isArray(ids) ||
+          !ids.every((id) => typeof id === 'string' && !!id.trim() && id !== '*')) return false;
+      onVisible(new Set(ids));
     }
     return res.ok;
   } catch (err) {
