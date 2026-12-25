@@ -15,6 +15,7 @@
 import type { Red } from '../index';
 import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
+import { endPrivateDesktopAgents } from '../lib/run/private-desktops';
 import { runControlRegistry, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
 import { getOrCreateMeteringClient, withOrgStamp } from '../lib/run/meteringClient';
@@ -2030,6 +2031,7 @@ export async function run(
     // event per LLM call to the `usage:events` Redis stream (the worker's
     // consumer rates + posts to the ledger). Never blocks/breaks a run.
     meteringClient: withOrgStamp(getOrCreateMeteringClient(red.redis), options.orgStamp),
+    privateDesktop: { userId: options.connectionIdentityUserId ?? userId, graphId: actualGraphId, agents: new Set() },
     capabilityProfile: capabilityProfile ?? undefined,
     // Graphs this run starts or steps into stay inside an override grant
     // (lib/run/contextLookup `getOverrideCeiling`).
@@ -2119,6 +2121,7 @@ export async function run(
     // Unregister AFTER the interrupt subscriber has stopped accepting
     // messages. If we unregistered first, an interrupt arriving in the gap
     // would find no context and ack:false even though the run was healthy.
+    await endPrivateDesktopAgents(runCtx);
     runControlRegistry.unregister(runId);
     await lock.release();
     console.log(`[run] Released lock for conversation ${lockKey}`);

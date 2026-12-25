@@ -28,7 +28,7 @@
  */
 
 import type { NativeToolContext } from '../tools/native-registry';
-import { getDataToolRule } from './tool-map';
+import { getDataToolRule, PRIVATE_DESKTOP_ADDRESS } from './tool-map';
 import { isFailClosedResource } from './enforce';
 import { resolveWebappBase, buildAuthHeaders, resolveField } from './persist-denial';
 
@@ -123,7 +123,8 @@ export async function runExecGuard(
   const resource = rule.resource === 'workspace' ? 'exec' : rule.resource;
   const userId = resolveField(context, 'userId') ?? '';
   const listing = name === 'desktop_list' || name === 'browser_list' || name === 'device_list';
-  const envId = listing ? '' : resolvedEnvironmentId ?? (typeof args?.environmentId === 'string' ? args.environmentId.trim() : '');
+  const privateDesktop = name === 'private_desktop';
+  const envId = privateDesktop ? PRIVATE_DESKTOP_ADDRESS : listing ? '' : resolvedEnvironmentId ?? (typeof args?.environmentId === 'string' ? args.environmentId.trim() : '');
   const address = envId || '*';
   const r = redis();
 
@@ -133,7 +134,8 @@ export async function runExecGuard(
   // previously-ungated exec users aren't broken during migration. The KILL
   // SWITCH is NOT relaxed — it's an explicit operator emergency stop, orthogonal
   // to the migration.
-  const shadow = process.env.PERMISSIONS_SHADOW === 'true';
+  const shadow = !privateDesktop && process.env.PERMISSIONS_SHADOW === 'true';
+  if (privateDesktop && !r) throw new Error('Private desktop guard unavailable.');
 
   // ── Gate 8a: kill switch. Fail-closed on a genuine flag; if Redis is
   //    UNREACHABLE we do NOT block here (the audit gate below is the hard
@@ -154,7 +156,7 @@ export async function runExecGuard(
         });
       }
     } catch (e) {
-      if (e instanceof ExecBlockedError) throw e;
+      if (privateDesktop || e instanceof ExecBlockedError) throw e;
       /* Redis read failed — don't wedge on kill-switch read; audit gate is the hard stop. */
     }
 
@@ -164,7 +166,8 @@ export async function runExecGuard(
       const bucket = Math.floor(Date.now() / 1000 / win);
       const checks: Array<{ key: string; max: number }> = [];
       if (userId) checks.push({ key: `exec:rate:user:${userId}:${bucket}`, max: intEnv('EXEC_RATE_MAX', 30) });
-      if (envId) checks.push({ key: `exec:rate:env:${envId}:${bucket}`, max: intEnv('EXEC_RATE_MAX_ENV', 60) });
+      const rateTarget = privateDesktop ? `private-desktop:${userId}` : envId;
+      if (envId) checks.push({ key: `exec:rate:env:${rateTarget}:${bucket}`, max: intEnv('EXEC_RATE_MAX_ENV', 60) });
       for (const c of checks) {
         const n = await r.incr(c.key);
         if (n === 1) await r.expire(c.key, win + 5);
@@ -180,7 +183,7 @@ export async function runExecGuard(
         }
       }
     } catch (e) {
-      if (e instanceof ExecBlockedError) throw e;
+      if (privateDesktop || e instanceof ExecBlockedError) throw e;
       /* Redis error on rate path — non-fatal; the audit gate still applies. */
     }
   }
@@ -196,7 +199,7 @@ export async function runExecGuard(
       `[exec-guard] ${name}: audit sink unavailable; allowed (audit-exempt platform tool) ` +
         `user=${userId || 'unknown'} address=${address}`,
     );
-  } else if (!ok && (listing || (process.env.EXEC_AUDIT_FAIL_OPEN !== 'true' && !shadow))) {
+  } else if (!ok && (privateDesktop || listing || (process.env.EXEC_AUDIT_FAIL_OPEN !== 'true' && !shadow))) {
     throw new ExecBlockedError({
       code: 'audit_unavailable', resource, address,
       message: `Permission denied: exec attempt could not be durably audited (audit sink unavailable). ${resource} is fail-closed on audit — no unlogged execution.`,
@@ -239,6 +242,7 @@ export async function auditAttempt(
     };
     const res = await fetch(`${base}/api/v1/permissions/exec-attempts`, {
       method: 'POST', headers, body: JSON.stringify(body),
+      ...(name === 'private_desktop' ? { redirect: 'error' as const, signal: AbortSignal.timeout(3500) } : {}),
     });
     if (outcome === 'allowed' && res.status === 403) {
       const result = await res.json().catch(() => null) as { error?: { message?: unknown } } | null;
@@ -247,6 +251,9 @@ export async function auditAttempt(
         code: 'environment_access_denied', resource, address,
         message: typeof message === 'string' && message ? message : 'Permission denied by the environment owner.',
       });
+    }
+    if (name === 'private_desktop' && outcome === 'allowed') {
+      return res.ok && (await res.json() as { ok?: boolean })?.ok === true;
     }
     if (res.ok && onVisible) {
       const body = await res.json() as { ok?: boolean; visibleEnvironmentIds?: unknown };

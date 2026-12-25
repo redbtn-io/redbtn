@@ -55,6 +55,8 @@ export interface ToolInvocationContext {
   state: Record<string, unknown>;
   /** Run identifier (when running inside a run) */
   runId: string | null;
+  /** Opaque agent invocation, assigned by the executor outside graph state. */
+  privateDesktopAgentId?: string;
   /** Tool execution id — generated per-call by the executor */
   toolId: string;
   /** AbortSignal from RunControlRegistry */
@@ -200,6 +202,7 @@ function resolveNative(
         publisher: null,
         state: ctx.state,
         runId: ctx.runId,
+        privateDesktopAgentId: ctx.privateDesktopAgentId,
         nodeId: null,
         toolId: ctx.toolId,
         abortSignal: ctx.abortSignal,

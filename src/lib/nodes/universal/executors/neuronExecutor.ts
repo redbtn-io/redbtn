@@ -22,6 +22,8 @@ import { AudioStreamPipeline } from '../../../tts/audio-stream';
 import { ParserExecutor, type ParserToolExecutor } from './parserExecutor';
 import { getParserRegistry } from './parserRegistry';
 import { getNativeRegistry } from '../../../tools/native-registry';
+import { randomUUID } from 'node:crypto';
+import { endPrivateDesktopAgents } from '../../../run/private-desktops';
 import { runControlRegistry } from '../../../run/RunControlRegistry';
 import { getRunPublisher, getNeuronRegistry, getMcpClient, getGraphRegistry, getMeteringClient, getCapabilityProfile, getCapabilityScopeKey } from '../../../run/contextLookup';
 import { decideWorkspace, workspaceAliases, addDerivedGrant, recordWorkspaceCheckout, revokeCheckoutGrants, repoSlug } from '../../../permissions/workspace-grants';
@@ -2185,18 +2187,24 @@ export async function runNativeToolUseLoop(args: NativeToolUseLoopArgs): Promise
   // transcript so a run started with resumeFromRunId continues it, and seed
   // this loop from the interrupted run's transcript when it is that run.
   const tracker = await StepResumeTracker.create(args.state, args.config as any, 'api', args.neuronId);
+  // Two concurrent invocations of the same graph node still need separate desktops.
+  const privateDesktopAgentId = randomUUID();
+  const runId = args.state?.runId || args.state?.data?.runId;
+  const run = runId ? runControlRegistry.get(runId) : undefined;
   try {
-    const out = await runNativeToolUseLoopCore(args, tracker);
+    const out = await runNativeToolUseLoopCore(args, tracker, privateDesktopAgentId);
     await tracker.complete();
     return out;
   } catch (err) {
     const aborted = args.abortSignal?.aborted === true || (err as { name?: string })?.name === 'AbortError';
     await tracker.onError(err, aborted);
     throw err;
+  } finally {
+    await endPrivateDesktopAgents(run, privateDesktopAgentId);
   }
 }
 
-async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: StepResumeTracker): Promise<string> {
+async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: StepResumeTracker, privateDesktopAgentId: string): Promise<string> {
   const {
     config,
     state,
@@ -2565,6 +2573,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         result = await resolved.invoke(dispatchArgs, {
           state,
           runId: ctxRunId,
+          privateDesktopAgentId,
           toolId,
           abortSignal: localAbort.signal ?? null,
           // Per-run credentials (templated from state) so MCP tool calls
