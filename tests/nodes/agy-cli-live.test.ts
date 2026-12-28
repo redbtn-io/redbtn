@@ -122,7 +122,7 @@ const OPTED_IN = process.env.AGY_CLI_LIVE === '1';
 const LIVE = (!process.env.CI || OPTED_IN) && Boolean(TOKEN) && cliVersion() !== null;
 
 /** Cheapest model that still uses tools. Flash at low effort is ~3 s a turn. */
-const MODEL = process.env.AGY_CLI_TEST_MODEL || 'gemini-3.8-flash';
+const MODEL = process.env.AGY_CLI_TEST_MODEL || 'gemini-4-hydrogen';
 
 // =============================================================================
 // The stdio shim has to exist as JavaScript

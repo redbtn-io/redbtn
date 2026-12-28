@@ -205,8 +205,11 @@ function wrapStreamWithCleanup(
 
 export const CANONICAL_NEURON_ALIASES: Readonly<Record<string, string>> = Object.freeze({
   'agy-flash-3-8': 'wgDCU4KX6txQ',
+  'agy-hydrogen': 'wgDCU4KX6txQ',
   'sonnet-5': 'isTFRza5QAZe',
+  'sonnet-5-6': 'isTFRza5QAZe',
   'opus-5': 'prwWA4-jOVtZ',
+  'opus-5-6': 'prwWA4-jOVtZ',
   'fable-5-1': 'sM3mI4dSLq8R',
   'muse-spark-1-3-contributor': 'HNNYFsTKM1kM',
   'muse-spark-1.3-contributor': 'HNNYFsTKM1kM',
