@@ -147,7 +147,6 @@ import * as os from 'os';
 import * as crypto from 'crypto';
 
 import type { NeuronStepConfig } from '../types';
-import { AGY_EFFORT_LEVELS, DEFAULT_AGY_EFFORT } from '../../../types/neuron';
 import { renderTemplate, getNestedProperty } from '../templateRenderer';
 import { resolveTools, partitionToolRefs } from '../../../tools/tool-resolver';
 import {
@@ -229,89 +228,6 @@ export const STDERR_TAIL_BYTES = 2048;
  * a neuron step should produce.
  */
 export const MAX_STDOUT_BYTES = 32 * 1024 * 1024;
-
-/**
- * `--effort` levels this CLI accepts.
- *
- * VERIFIED live: `--effort xhigh` is refused with `invalid --effort "xhigh"
- * (valid: low, medium, high)`. This is a strict SUBSET of the Claude Code
- * levels, which is why `agy-cli` cannot simply reuse `CLAUDE_CODE_EFFORT_LEVELS`
- * and why a neuron doc carrying `effort: 'xhigh'` (legal for a `claude-code`
- * neuron, and legal in the shared Mongoose enum) must be degraded here rather
- * than passed through.
- */
-export const EFFORT_LEVELS: ReadonlySet<string> = new Set(AGY_EFFORT_LEVELS);
-
-/**
- * How a model relates to `--effort`. VERIFIED for every entry below.
- *
- *   - `required`    — omitting it fails: `--model gemini-3.8-flash requires
- *                     --effort (available: low, medium, high)`.
- *   - `optional`    — the id already names a level; passing one as well is
- *                     accepted and wins.
- *   - `unsupported` — passing it fails: `--effort is not supported for model
- *                     "claude-sonnet-4-6"`.
- *
- * Getting this wrong is not a soft failure: the CLI refuses the whole run at
- * argument-parse time, before a conversation exists, so the step dies with a
- * confusing message two seconds in. That is why it is a table and not a guess.
- */
-export type AgyEffortMode = 'required' | 'optional' | 'unsupported';
-
-/**
- * The models `agy models` lists, plus the bare aliases that resolve to them.
- *
- * Read off `agy models` on 1.4.12 (the version the worker image pins),
- * 2026-12-28. The bare family names (`gemini-helium`) are NOT in that
- * listing but are accepted by `--model` and are the ergonomic way to name a
- * model whose effort the neuron sets separately, so they are first-class here.
- *
- * The listing is served by Google, not baked into the binary, so models leave
- * it without a CLI bump: every Gemini 3.x id and `gemini-4-argon` were gone by
- * 2026-12-28 and the CLI refuses them at argument-parse time. They are left out
- * here so such a neuron fails with `agy_bad_model` and this list of names.
- *
- * A closed table rather than a pattern because the CLI's own error for an
- * unknown model is a 15-line dump of the whole catalogue, and because a neuron
- * that names a model the CLI cannot run should fail at config-validation time
- * with a readable message instead.
- */
-export const AGY_MODELS: ReadonlyMap<string, AgyEffortMode> = new Map<string, AgyEffortMode>([
-  // Base tier, and the default.
-  ['gemini-helium', 'optional'],
-  ['gemini-helium-xhigh', 'optional'],
-  ['gemini-helium-high', 'optional'],
-  ['gemini-helium-medium', 'optional'],
-  ['gemini-helium-low', 'optional'],
-  // Workhorse tier.
-  ['gemini-4-neon', 'optional'],
-  ['gemini-4-neon-xhigh', 'optional'],
-  ['gemini-4-neon-high', 'optional'],
-  ['gemini-4-neon-medium', 'optional'],
-  ['gemini-4-neon-low', 'optional'],
-  // Maximum thinking.
-  ['gemini-4-carbon', 'optional'],
-  ['gemini-4-carbon-high', 'optional'],
-  ['gemini-4-carbon-medium', 'optional'],
-  ['gemini-4-carbon-low', 'optional'],
-  // Replaced by Helium; still served, so neurons already on it keep working.
-  ['gemini-4-hydrogen', 'optional'],
-  ['gemini-4-hydrogen-xhigh', 'optional'],
-  ['gemini-4-hydrogen-high', 'optional'],
-  ['gemini-4-hydrogen-medium', 'optional'],
-  ['gemini-4-hydrogen-low', 'optional'],
-  ['claude-opus-5-5', 'required'],
-  ['claude-opus-5-5-high', 'optional'],
-  ['claude-opus-5-5-medium', 'optional'],
-  ['claude-opus-5-5-low', 'optional'],
-  ['claude-sonnet-5-5', 'required'],
-  ['claude-sonnet-5-5-high', 'optional'],
-  ['claude-sonnet-5-5-medium', 'optional'],
-  ['claude-sonnet-5-5-low', 'optional'],
-]);
-
-/** Fallback when an `agy-cli` neuron doc somehow carries no model. */
-export const DEFAULT_MODEL = 'gemini-helium';
 
 /**
  * The ONE permission grant the child gets. See §2 of the module comment.
@@ -660,67 +576,47 @@ export function __agyLiveChildCount(): number {
 // Model and effort
 // =============================================================================
 
+/** Shape check only: stops a flag or whitespace reaching argv. Not a list of models. */
+const AGY_MODEL_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+
 /**
- * Validate the neuron's `model` for use as a `--model` value.
+ * The neuron's `model`, passed to the CLI as written.
  *
- * Throws `agy_bad_model` rather than substituting: quietly running a different
- * model than the one the neuron advertises is worse than failing the step, and
- * on this CLI the "different model" could be Gemini 3.1 Pro, which is the
- * expensive thing this provider exists to stop paying for.
+ * There is deliberately no list of known models. Google serves the catalogue and
+ * changes it without a CLI release, so a list here is wrong the day a model is
+ * added or retired: on 2026-12-28 it refused every model that worked and allowed
+ * two that no longer did. The CLI refuses a model it cannot run before a
+ * conversation starts, and `agy_bad_model` carries its message.
+ *
+ * A neuron with no model is a configuration error, not a cue to pick one.
  */
 export function resolveAgyModel(raw: unknown): string {
-  if (raw === undefined || raw === null || raw === '') return DEFAULT_MODEL;
-  if (typeof raw === 'string' && AGY_MODELS.has(raw)) return raw;
-  const err = new AgyCliError(
+  if (typeof raw === 'string' && AGY_MODEL_SHAPE.test(raw)) return raw;
+  throw new AgyCliError(
     'agy_bad_model',
-    `neuron model ${JSON.stringify(raw)} is not a model the agy CLI can run; ` +
-      `known models: ${[...AGY_MODELS.keys()].join(', ')}`,
+    raw === undefined || raw === null || raw === ''
+      ? 'the neuron names no model; set one on the neuron'
+      : `neuron model ${JSON.stringify(raw)} is not a model id`,
   );
-  throw err;
 }
 
 /**
- * Resolve `--effort`, preferring the node's parameters over the neuron doc.
- *
- * Returns `undefined` when no `--effort` may be passed at all.
- *
- * Three rules, in order:
- *   1. A model that does not support effort never gets one, whatever the doc
- *      says. The doc is not wrong to carry `effort` — the same neuron shape is
- *      shared with `claude-code` — it is just not applicable to this model, and
- *      passing it would fail the run at argument-parse time.
- *   2. An unknown level (`xhigh`, `max` — legal for `claude-code`, and legal in
- *      the shared Mongoose enum) is dropped with a warning rather than throwing:
- *      effort does not change WHICH model runs, so degrading is proportionate.
- *   3. When nothing names a usable level and the model requires one, the
- *      default applies. `high` rather than the CLI's own choice: these neurons
- *      exist to spend a flat-rate subscription, and a step that wants it
- *      cheaper says so.
+ * `--effort`, preferring the node's parameters over the neuron doc. Passed as
+ * written, because which levels a model takes is also the CLI's to decide.
+ * `undefined` when neither names one, which leaves the choice to the model.
  */
-export function resolveAgyEffort(
-  state: AnyObject,
-  neuronCfg: AnyObject,
-  mode: AgyEffortMode,
-): string | undefined {
-  if (mode === 'unsupported') {
-    const named = state?.parameters?.effort ?? neuronCfg?.parameters?.effort;
-    if (typeof named === 'string' && named) {
-      console.warn(
-        `[AgyCli] ignoring --effort "${named}": this model does not accept one`,
-      );
-    }
-    return undefined;
+export function resolveAgyEffort(state: AnyObject, neuronCfg: AnyObject): string | undefined {
+  for (const candidate of [state?.parameters?.effort, neuronCfg?.parameters?.effort]) {
+    if (candidate === undefined || candidate === null || candidate === '') continue;
+    if (typeof candidate === 'string' && /^[a-z]{1,16}$/.test(candidate)) return candidate;
+    console.warn(`[AgyCli] ignoring --effort ${JSON.stringify(candidate)}: not a level name`);
   }
-  const candidates = [state?.parameters?.effort, neuronCfg?.parameters?.effort];
-  for (const candidate of candidates) {
-    if (typeof candidate !== 'string' || !candidate) continue;
-    if (EFFORT_LEVELS.has(candidate)) return candidate;
-    console.warn(
-      `[AgyCli] ignoring unknown --effort level "${candidate}" ` +
-        `(agy knows: ${[...EFFORT_LEVELS].join(', ')})`,
-    );
-  }
-  return DEFAULT_AGY_EFFORT;
+  return undefined;
+}
+
+/** The CLI refusing `--model` or `--effort` at argument-parse time. */
+export function looksLikeBadModel(text: string): boolean {
+  return /invalid model selection|invalid --effort|requires --effort|--effort is not supported|unknown model/i.test(text);
 }
 
 // =============================================================================
@@ -1394,8 +1290,7 @@ export async function runAgyCliStep(
   const installationId = process.env.AGY_INSTALLATION_ID || undefined;
 
   const model = resolveAgyModel(neuronCfg?.model);
-  const effortMode = AGY_MODELS.get(model) ?? 'required';
-  const effort = resolveAgyEffort(state, neuronCfg, effortMode);
+  const effort = resolveAgyEffort(state, neuronCfg);
   const mount = resolveWorkspaceMount(state);
   const timeoutMs = resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
 
@@ -1896,6 +1791,12 @@ export async function runAgyCliStep(
             `'AGY_OAUTH_TOKEN' secret. ${stderrClean}`,
         );
       }
+      if (looksLikeBadModel(stderrClean)) {
+        throw new AgyCliError(
+          'agy_bad_model',
+          `agy refused model '${model}'${effort ? ` at effort '${effort}'` : ''}; edit the neuron. ${stderrClean}`,
+        );
+      }
       if (looksLikeRateLimit(stderrClean)) {
         throw new AgyCliError(
           'agy_rate_limited',
@@ -1942,6 +1843,12 @@ export async function runAgyCliStep(
           'agy_auth_required',
           `the Antigravity subscription needs an interactive Google login — rotate the ` +
             `'AGY_OAUTH_TOKEN' secret. ${detail}`,
+        );
+      }
+      if (looksLikeBadModel(detail)) {
+        throw new AgyCliError(
+          'agy_bad_model',
+          `agy refused model '${model}'${effort ? ` at effort '${effort}'` : ''}; edit the neuron. ${detail}`,
         );
       }
       if (looksLikeRateLimit(detail)) {
