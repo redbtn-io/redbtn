@@ -23,6 +23,7 @@
  *   GOOGLE_API_KEY — required when `provider: 'gemini'`
  */
 
+import { loadModelConfig } from '../../config/model-config';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { KOKORO_DEFAULT_VOICE } from '../../tts/synthesizer';
 
@@ -41,7 +42,6 @@ interface SynthesizeArgs {
 
 const DEFAULT_KOKORO_BASE = 'http://192.168.1.6:8880';
 const DEFAULT_GEMINI_VOICE = 'Kore';
-const DEFAULT_GEMINI_MODEL = process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts';
 
 /**
  * Gemini's TTS models briefly (2026-09) answered a bare transcript as if it
@@ -138,7 +138,7 @@ async function synthesizeWithKokoro(args: {
   format: Format;
   base: string;
   abortSignal: AbortSignal | null;
-}): Promise<{ audioBase64: string; mimeType: string; durationMs: number }> {
+}): Promise<{ audioBase64: string; mimeType: string; durationMs: number; model: string }> {
   const { text, voice, format, base, abortSignal } = args;
 
   // Map our `format` to Kokoro's `response_format`. Kokoro returns WAV when
@@ -190,7 +190,7 @@ async function synthesizeWithKokoro(args: {
     durationMs = wavDurationMs(buffer);
   }
 
-  return { audioBase64, mimeType, durationMs };
+  return { audioBase64, mimeType, durationMs, model: 'kokoro' };
 }
 
 /**
@@ -243,7 +243,7 @@ async function synthesizeWithGemini(args: {
   text: string;
   voice: string;
   format: Format;
-}): Promise<{ audioBase64: string; mimeType: string; durationMs: number }> {
+}): Promise<{ audioBase64: string; mimeType: string; durationMs: number; model: string }> {
   const { text, voice, format } = args;
 
   const apiKey = process.env.GOOGLE_API_KEY;
@@ -261,9 +261,10 @@ async function synthesizeWithGemini(args: {
   const { GoogleGenAI } = require('@google/genai');
   const ai = new GoogleGenAI({ apiKey });
 
+  const model = process.env.GEMINI_TTS_MODEL || (await loadModelConfig()).media.tts;
   const request = (withDirection: boolean) =>
     ai.models.generateContent({
-      model: DEFAULT_GEMINI_MODEL,
+      model,
       contents: [{ parts: [{ text: geminiTtsPrompt(text, withDirection) }] }],
       config: {
         responseModalities: ['AUDIO'],
@@ -308,6 +309,7 @@ async function synthesizeWithGemini(args: {
       audioBase64: wavBuffer.toString('base64'),
       mimeType: 'audio/wav',
       durationMs,
+      model,
     };
   }
 
@@ -315,6 +317,7 @@ async function synthesizeWithGemini(args: {
     audioBase64: audioData,
     mimeType: 'audio/pcm',
     durationMs,
+    model,
   };
 }
 
@@ -387,7 +390,7 @@ const synthesizeSpeechTool: NativeToolDefinition = {
     );
 
     try {
-      let result: { audioBase64: string; mimeType: string; durationMs: number };
+      let result: { audioBase64: string; mimeType: string; durationMs: number; model: string };
 
       if (provider === 'kokoro') {
         const base = process.env.TTS_URL || DEFAULT_KOKORO_BASE;
@@ -416,6 +419,7 @@ const synthesizeSpeechTool: NativeToolDefinition = {
               mimeType: result.mimeType,
               durationMs: result.durationMs,
               provider,
+              model: result.model,
               voice,
               format,
               textLength: text.length,

@@ -9,10 +9,10 @@
  * that is handed to the blind model as text instead.
  *
  * Backed by Gemini on the platform GOOGLE_API_KEY.
- * Model: VIEW_IMAGE_DESCRIBE_MODEL (default gemini-2.5-flash).
+ * Model: VIEW_IMAGE_DESCRIBE_MODEL (default: media.describeImage in the model config).
  */
+import { loadModelConfig } from '../config/model-config';
 
-export const DEFAULT_DESCRIBE_MODEL = 'gemini-2.5-flash';
 const DESCRIBE_TIMEOUT_MS = 60_000;
 
 export const DESCRIBE_PROMPT = [
@@ -38,7 +38,7 @@ export const describeImageWithGemini: DescribeImageFn = async (image, hint) => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { GoogleGenAI } = require('@google/genai');
   const ai = new GoogleGenAI({ apiKey });
-  const model = process.env.VIEW_IMAGE_DESCRIBE_MODEL || DEFAULT_DESCRIBE_MODEL;
+  const model = process.env.VIEW_IMAGE_DESCRIBE_MODEL || (await loadModelConfig()).media.describeImage;
   const call = ai.models.generateContent({
     model,
     contents: [{

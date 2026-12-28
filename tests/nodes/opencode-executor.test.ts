@@ -211,7 +211,7 @@ async function runStep(over: Record<string, unknown> = {}, neuronOver: Record<st
 
 describe('model and binary', () => {
   it('resolves model names with opencode/ prefix if absent', () => {
-    expect(resolveOpencodeModel('')).toBe('opencode/big-pickle');
+    expect(() => resolveOpencodeModel('')).toThrow(/names no model/);
     expect(resolveOpencodeModel('big-pickle')).toBe('opencode/big-pickle');
     expect(resolveOpencodeModel('opencode/big-pickle')).toBe('opencode/big-pickle');
     expect(resolveOpencodeModel('deepseek/deepseek-v4-pro')).toBe('deepseek/deepseek-v4-pro');

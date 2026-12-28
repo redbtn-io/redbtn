@@ -45,7 +45,6 @@ import {
   resolveWorkspaceMount,
   resolveEffort,
   resolveModel,
-  DEFAULT_MODEL,
   looksLikeAuthFailure,
   sanitizeSegment,
   uuidv5,
@@ -745,9 +744,9 @@ describe('helpers', () => {
     expect(resolveModel('claude-opus-5')).toBe('claude-opus-5');
     expect(resolveModel('claude-fable-5-1')).toBe('claude-fable-5-1');
     expect(resolveModel('opus')).toBe('opus');
-    // A doc with no model at all still runs.
-    expect(resolveModel(undefined)).toBe(DEFAULT_MODEL);
-    expect(resolveModel('')).toBe(DEFAULT_MODEL);
+    // A doc with no model is a config error; picking one for it hides the mistake.
+    expect(() => resolveModel(undefined)).toThrow(/names no model/);
+    expect(() => resolveModel('')).toThrow(/names no model/);
     // A flag-shaped or whitespace-bearing value is a config error, not a
     // silent substitution: running a different (dearer) model than the neuron
     // advertises is worse than failing the step.

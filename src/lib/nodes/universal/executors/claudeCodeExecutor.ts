@@ -189,9 +189,6 @@ export const EFFORT_LEVELS: ReadonlySet<string> = new Set(CLAUDE_CODE_EFFORT_LEV
  */
 const MODEL_ID_PATTERN = /^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/;
 
-/** Fallback when a `claude-code` neuron doc somehow carries no model. */
-export const DEFAULT_MODEL = 'opus';
-
 /**
  * Validate the neuron's `model` for use as a `--model` value.
  *
@@ -202,11 +199,12 @@ export const DEFAULT_MODEL = 'opus';
  * failing the step.
  */
 export function resolveModel(raw: unknown): string {
-  if (raw === undefined || raw === null || raw === '') return DEFAULT_MODEL;
   if (typeof raw !== 'string' || !MODEL_ID_PATTERN.test(raw)) {
     const err = new Error(
-      `neuron model ${JSON.stringify(raw)} is not a usable --model value; ` +
-        `expected an alias ('opus', 'fable', 'sonnet') or a full id ('claude-opus-5')`,
+      raw === undefined || raw === null || raw === ''
+        ? 'the neuron names no model; set one on the neuron'
+        : `neuron model ${JSON.stringify(raw)} is not a usable --model value; ` +
+          `expected an alias ('opus') or a full model id`,
     );
     (err as AnyObject).code = 'claude_code_bad_model';
     throw err;

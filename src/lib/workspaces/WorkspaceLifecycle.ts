@@ -47,7 +47,21 @@ export const workspaceNodeQueue = (nodeId: string) => `${WORKSPACE_QUEUE}--${nod
 /** Longer than a CLI step's realistic runtime, and renewed while the step runs. */
 export const DEFAULT_LEASE_MS = 30 * 60 * 1000;
 export const LEASE_RENEW_INTERVAL_MS = 60 * 1000;
-const SPAWN_TIMEOUT_MS = 5 * 60 * 1000;
+/**
+ * How long a run waits for its workspace, every machine tried included. redRun
+ * splits it, so a machine that stalls leaves time for another one.
+ * WORKSPACE_SPAWN_TIMEOUT_MS overrides.
+ */
+const DEFAULT_SPAWN_TIMEOUT_MS = 10 * 60 * 1000;
+export function spawnTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const n = Number(env.WORKSPACE_SPAWN_TIMEOUT_MS);
+  return Number.isFinite(n) && n >= 60_000 ? n : DEFAULT_SPAWN_TIMEOUT_MS;
+}
+/**
+ * A machine drops a spawn this long before the wait for it ends, so the same
+ * checkout is never coming up on two machines at once.
+ */
+const NODE_GIVES_UP_EARLY_MS = 10_000;
 const REGISTER_TIMEOUT_MS = 3 * 60 * 1000;
 const SNAPSHOT_TIMEOUT_MS = 15 * 60 * 1000;
 /**
@@ -721,34 +735,60 @@ export async function acquireWorkspace(
     const githubInstallationId = workspace.config?.gitRepoUrl
       ? (await resolveGithubInstallation(workspace.userId, workspace.config.gitRepoUrl)).installationId
       : null;
-    const spawn = await queue.runJob(
-      spawnQueue,
-      'spawn',
-      {
-        action: 'spawn',
-        workspaceId: workspace.workspaceId,
-        checkoutId: checkout.checkoutId,
-        installId: checkout.installId,
-        rregToken,
-        mode: checkout.mode,
-        checkoutKey: checkout.checkoutKey,
-        branch: checkout.branch,
-        apiUrl: options.apiUrl ?? process.env.WEBAPP_PUBLIC_URL ?? 'https://app.redbtn.io',
-        gitRepoUrl: workspace.config?.gitRepoUrl,
-        gitBranch: workspace.config?.gitBranch,
-        // The workspace's own user: the caller on a delegated run, and the
-        // only identity the worker resolves credentials against.
-        ownerUserId: workspace.userId,
-        githubInstallationId,
-        // Audit only (see AcquireOptions.delegatedFromUserId).
-        ...(options.delegatedFromUserId ? { delegatedFromUserId: options.delegatedFromUserId } : {}),
-        ...(preferParked ? { preferParked: true } : {}),
-        dockerImage: workspace.config?.dockerImage,
-        cpuLimit: workspace.config?.cpuLimit,
-        memLimit: workspace.config?.memLimit,
-      },
-      SPAWN_TIMEOUT_MS
-    );
+    const spawnData = {
+      action: 'spawn',
+      workspaceId: workspace.workspaceId,
+      checkoutId: checkout.checkoutId,
+      installId: checkout.installId,
+      rregToken,
+      mode: checkout.mode,
+      checkoutKey: checkout.checkoutKey,
+      branch: checkout.branch,
+      apiUrl: options.apiUrl ?? process.env.WEBAPP_PUBLIC_URL ?? 'https://app.redbtn.io',
+      gitRepoUrl: workspace.config?.gitRepoUrl,
+      gitBranch: workspace.config?.gitBranch,
+      // The workspace's own user: the caller on a delegated run, and the
+      // only identity the worker resolves credentials against.
+      ownerUserId: workspace.userId,
+      githubInstallationId,
+      // Audit only (see AcquireOptions.delegatedFromUserId).
+      ...(options.delegatedFromUserId ? { delegatedFromUserId: options.delegatedFromUserId } : {}),
+      ...(preferParked ? { preferParked: true } : {}),
+      dockerImage: workspace.config?.dockerImage,
+      cpuLimit: workspace.config?.cpuLimit,
+      memLimit: workspace.config?.memLimit,
+    };
+    const budgetMs = spawnTimeoutMs();
+    // On the shared queue redRun picks the machine and tries another when one
+    // fails. A machine's own queue has only that machine behind it.
+    const spawnOn = (queueName: string, timeoutMs: number, data: Record<string, unknown>) =>
+      queue.runJob(
+        queueName,
+        'spawn',
+        queueName === WORKSPACE_QUEUE
+          ? { ...data, spawnTimeoutMs: timeoutMs }
+          : { ...data, deadlineAt: Date.now() + timeoutMs - NODE_GIVES_UP_EARLY_MS },
+        timeoutMs
+      );
+    // A pin is a preference for a warm copy, not a requirement: a per-key
+    // checkout can always start from a fresh clone somewhere else. The trunk
+    // cannot be assumed to, and an explicit nodeId is the caller's decision.
+    const canMove = spawnQueue !== WORKSPACE_QUEUE && !options.nodeId && checkout.mode === 'branch';
+    let spawn: any;
+    if (canMove) {
+      const startedAt = Date.now();
+      try {
+        spawn = await spawnOn(spawnQueue, Math.floor(budgetMs / 2), spawnData);
+      } catch (err) {
+        console.warn(
+          `[acquireWorkspace] ${workspace.workspaceId}: ${err instanceof Error ? err.message : String(err)}; letting the fleet choose another machine`
+        );
+        const { preferParked: _parkedElsewhere, ...freshData } = spawnData as Record<string, unknown>;
+        spawn = await spawnOn(WORKSPACE_QUEUE, Math.max(60_000, budgetMs - (Date.now() - startedAt)), freshData);
+      }
+    } else {
+      spawn = await spawnOn(spawnQueue, budgetMs, spawnData);
+    }
 
     if (!spawn?.ok || !spawn?.nodeId) {
       // The spawn itself failed: the worker already destroyed whatever it had

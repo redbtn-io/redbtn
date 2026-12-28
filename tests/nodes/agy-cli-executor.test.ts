@@ -66,17 +66,14 @@ import {
   agyStateDir,
   maxConcurrent,
   AgyCliError,
-  AGY_MODELS,
+  looksLikeBadModel,
   AGY_HOME_PATHS,
-  DEFAULT_MODEL,
   MAX_PROMPT_BYTES,
   PROMPT_TRUNCATION_WARN_BYTES,
-  EFFORT_LEVELS,
   __agySlotsInUse,
   __agyLiveChildCount,
 } from '../../src/lib/nodes/universal/executors/agyCliExecutor';
 import { extractCacheUsage } from '../../src/lib/neurons/prompt-cache';
-import { AGY_EFFORT_LEVELS, DEFAULT_AGY_EFFORT } from '../../src/lib/types/neuron';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -643,88 +640,51 @@ describe('buildAgyHome', () => {
 // =============================================================================
 
 describe('resolveAgyModel', () => {
-  it('accepts every model agy lists', () => {
-    for (const model of AGY_MODELS.keys()) expect(resolveAgyModel(model)).toBe(model);
-  });
-
-  it('knows the models the neuron docs will actually name', () => {
-    for (const model of [
-      'gemini-4-hydrogen',
-      'gemini-4-hydrogen-xhigh',
-      'gemini-4-hydrogen-high',
-      'gemini-4-carbon',
-      'gemini-4-neon',
-      'gemini-helium',
-      'claude-opus-5-5',
-      'claude-sonnet-5-5',
-    ]) {
-      expect(AGY_MODELS.has(model)).toBe(true);
-    }
-  });
-
-  it('refuses the models agy has retired', () => {
-    for (const model of ['gemini-3.8-flash', 'gemini-3.8-flash-high', 'gemini-4-argon', 'gemini-3.1-pro']) {
-      expect(() => resolveAgyModel(model)).toThrow(AgyCliError);
-    }
-  });
-
-  it('refuses a model the CLI cannot run, rather than substituting', () => {
-    // Substituting could silently move the step onto Gemini 3.1 Pro, which is
-    // the expensive thing this provider exists to stop paying for.
-    expect(() => resolveAgyModel('gemini-9-ultra')).toThrow(AgyCliError);
-    try {
-      resolveAgyModel('gemini-9-ultra');
-    } catch (err) {
-      expect((err as AgyCliError).code).toBe('agy_bad_model');
+  it('passes any model id through, including ones this code has never heard of', () => {
+    for (const model of ['gemini-helium', 'gemini-4-carbon-high', 'gemini-9-ultra', 'claude-opus-7']) {
+      expect(resolveAgyModel(model)).toBe(model);
     }
   });
 
   it('refuses a flag-shaped or non-string model', () => {
-    for (const bad of ['--model', ' ', 42, {}]) {
+    for (const bad of ['--model', ' ', 'a b', 42, {}]) {
       expect(() => resolveAgyModel(bad)).toThrow(AgyCliError);
     }
   });
 
-  it('falls back to the default when the doc carries no model', () => {
-    expect(resolveAgyModel(undefined)).toBe(DEFAULT_MODEL);
-    expect(resolveAgyModel('')).toBe(DEFAULT_MODEL);
-    expect(DEFAULT_MODEL).toBe('gemini-helium');
-    expect(AGY_MODELS.has(DEFAULT_MODEL)).toBe(true);
+  it('refuses a neuron with no model rather than picking one', () => {
+    for (const empty of [undefined, null, '']) {
+      expect(() => resolveAgyModel(empty)).toThrow(/names no model/);
+    }
   });
 });
 
 describe('resolveAgyEffort', () => {
-  it('only accepts the three levels agy knows', () => {
-    expect([...EFFORT_LEVELS].sort()).toEqual([...AGY_EFFORT_LEVELS].sort());
-    for (const level of AGY_EFFORT_LEVELS) {
-      expect(resolveAgyEffort({}, { parameters: { effort: level } }, 'required')).toBe(level);
+  it('passes the level through as written', () => {
+    for (const level of ['low', 'high', 'xhigh']) {
+      expect(resolveAgyEffort({}, { parameters: { effort: level } })).toBe(level);
     }
-  });
-
-  it('degrades a claude-code level instead of failing the run', () => {
-    // `xhigh` and `max` are legal in the shared Mongoose enum, so a neuron
-    // re-pointed from claude-code to agy-cli carries one. Passing it through
-    // would kill the run at argument-parse time.
-    for (const level of ['xhigh', 'max', 'nonsense']) {
-      expect(resolveAgyEffort({}, { parameters: { effort: level } }, 'required')).toBe(
-        DEFAULT_AGY_EFFORT,
-      );
-    }
-  });
-
-  it('defaults to high when nothing names a level', () => {
-    expect(resolveAgyEffort({}, {}, 'required')).toBe('high');
-    expect(DEFAULT_AGY_EFFORT).toBe('high');
   });
 
   it('prefers the node parameter over the neuron document', () => {
-    expect(
-      resolveAgyEffort({ parameters: { effort: 'low' } }, { parameters: { effort: 'high' } }, 'optional'),
-    ).toBe('low');
+    expect(resolveAgyEffort({ parameters: { effort: 'low' } }, { parameters: { effort: 'high' } })).toBe('low');
   });
 
-  it('returns nothing at all for a model that refuses --effort', () => {
-    expect(resolveAgyEffort({ parameters: { effort: 'high' } }, {}, 'unsupported')).toBeUndefined();
+  it('names no level when neither does, and never passes a flag', () => {
+    expect(resolveAgyEffort({}, {})).toBeUndefined();
+    expect(resolveAgyEffort({}, { parameters: { effort: '--model' } })).toBeUndefined();
+  });
+});
+
+describe('looksLikeBadModel', () => {
+  it("recognises the CLI's own refusals", () => {
+    // Verbatim from agy 1.4.12 on 2026-12-28.
+    expect(
+      looksLikeBadModel(
+        'error: invalid model selection (--model "gemini-3.8-flash" --effort "high"): --effort is not supported for model "gemini-3.8-flash"',
+      ),
+    ).toBe(true);
+    expect(looksLikeBadModel('RESOURCE_EXHAUSTED: quota exceeded')).toBe(false);
   });
 });
 
