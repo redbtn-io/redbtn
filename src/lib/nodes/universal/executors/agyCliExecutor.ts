@@ -261,10 +261,15 @@ export type AgyEffortMode = 'required' | 'optional' | 'unsupported';
 /**
  * The models `agy models` lists, plus the bare aliases that resolve to them.
  *
- * Read off `agy models` on 1.1.27, 2026-09-08. The bare `gemini-3.x-flash` /
- * `gemini-3.1-pro` aliases are NOT in that listing but are accepted by
- * `--model` and are the ergonomic way to name a model whose effort the neuron
- * sets separately, so they are first-class here.
+ * Read off `agy models` on 1.4.12 (the version the worker image pins),
+ * 2026-12-28. The bare family names (`gemini-helium`) are NOT in that
+ * listing but are accepted by `--model` and are the ergonomic way to name a
+ * model whose effort the neuron sets separately, so they are first-class here.
+ *
+ * The listing is served by Google, not baked into the binary, so models leave
+ * it without a CLI bump: every Gemini 3.x id and `gemini-4-argon` were gone by
+ * 2026-12-28 and the CLI refuses them at argument-parse time. They are left out
+ * here so such a neuron fails with `agy_bad_model` and this list of names.
  *
  * A closed table rather than a pattern because the CLI's own error for an
  * unknown model is a 15-line dump of the whole catalogue, and because a neuron
@@ -272,25 +277,29 @@ export type AgyEffortMode = 'required' | 'optional' | 'unsupported';
  * with a readable message instead.
  */
 export const AGY_MODELS: ReadonlyMap<string, AgyEffortMode> = new Map<string, AgyEffortMode>([
-  ['gemini-4-argon', 'required'],
-  ['gemini-4-argon-high', 'optional'],
-  ['gemini-4-argon-medium', 'optional'],
-  ['gemini-4-argon-low', 'optional'],
-  ['gemini-3.8-flash', 'required'],
-  ['gemini-3.8-flash-high', 'optional'],
-  ['gemini-3.8-flash-medium', 'optional'],
-  ['gemini-3.8-flash-low', 'optional'],
-  ['gemini-3.7-flash', 'required'],
-  ['gemini-3.7-flash-high', 'optional'],
-  ['gemini-3.7-flash-medium', 'optional'],
-  ['gemini-3.7-flash-low', 'optional'],
-  ['gemini-3.6-flash', 'required'],
-  ['gemini-3.6-flash-high', 'optional'],
-  ['gemini-3.6-flash-medium', 'optional'],
-  ['gemini-3.6-flash-low', 'optional'],
-  ['gemini-3.1-pro', 'required'],
-  ['gemini-3.1-pro-high', 'optional'],
-  ['gemini-3.1-pro-low', 'optional'],
+  // Base tier, and the default.
+  ['gemini-helium', 'optional'],
+  ['gemini-helium-xhigh', 'optional'],
+  ['gemini-helium-high', 'optional'],
+  ['gemini-helium-medium', 'optional'],
+  ['gemini-helium-low', 'optional'],
+  // Workhorse tier.
+  ['gemini-4-neon', 'optional'],
+  ['gemini-4-neon-xhigh', 'optional'],
+  ['gemini-4-neon-high', 'optional'],
+  ['gemini-4-neon-medium', 'optional'],
+  ['gemini-4-neon-low', 'optional'],
+  // Maximum thinking.
+  ['gemini-4-carbon', 'optional'],
+  ['gemini-4-carbon-high', 'optional'],
+  ['gemini-4-carbon-medium', 'optional'],
+  ['gemini-4-carbon-low', 'optional'],
+  // Replaced by Helium; still served, so neurons already on it keep working.
+  ['gemini-4-hydrogen', 'optional'],
+  ['gemini-4-hydrogen-xhigh', 'optional'],
+  ['gemini-4-hydrogen-high', 'optional'],
+  ['gemini-4-hydrogen-medium', 'optional'],
+  ['gemini-4-hydrogen-low', 'optional'],
   ['claude-opus-5-5', 'required'],
   ['claude-opus-5-5-high', 'optional'],
   ['claude-opus-5-5-medium', 'optional'],
@@ -299,13 +308,10 @@ export const AGY_MODELS: ReadonlyMap<string, AgyEffortMode> = new Map<string, Ag
   ['claude-sonnet-5-5-high', 'optional'],
   ['claude-sonnet-5-5-medium', 'optional'],
   ['claude-sonnet-5-5-low', 'optional'],
-  ['claude-sonnet-4-6', 'unsupported'],
-  ['claude-opus-4-6-thinking', 'unsupported'],
-  ['gpt-oss-120b-medium', 'unsupported'],
 ]);
 
 /** Fallback when an `agy-cli` neuron doc somehow carries no model. */
-export const DEFAULT_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_MODEL = 'gemini-helium';
 
 /**
  * The ONE permission grant the child gets. See §2 of the module comment.

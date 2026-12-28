@@ -157,7 +157,7 @@ const INIT_EVENT = JSON.stringify({
   event: 'init',
   conversation_id: 'b01a9675-99d1-4481-a44a-8a872a2da48a',
   init: {
-    model: 'gemini-3.8-flash',
+    model: 'gemini-helium',
     cwd: '/tmp/agy',
     tools: ['call_mcp_tool', 'run_command'],
     permission_mode: 'request-review',
@@ -202,7 +202,7 @@ const NEURON_CFG = {
   name: 'Agy Flash 3.8',
   provider: 'agy-cli',
   endpoint: 'agy-cli://worker',
-  model: 'gemini-3.8-flash',
+  model: 'gemini-helium',
   apiKey: TOKEN,
   secretName: 'AGY_OAUTH_TOKEN',
   role: 'worker',
@@ -273,7 +273,7 @@ function writeFakeAgy(body: string): string {
       // `out(...); process.exit(0)` pair can truncate the envelope.
       'const emit = (o) => fs.writeSync(1, typeof o === "string" ? o : JSON.stringify(o) + "\\n");\n' +
       'const out = (o) => {\n' +
-      '  emit({event: "init", conversation_id: (o && o.conversation_id) || "", init: {model: "gemini-3.8-flash", cwd: process.cwd(), tools: ["call_mcp_tool"], permission_mode: "request-review"}});\n' +
+      '  emit({event: "init", conversation_id: (o && o.conversation_id) || "", init: {model: "gemini-helium", cwd: process.cwd(), tools: ["call_mcp_tool"], permission_mode: "request-review"}});\n' +
       '  emit({event: "step_update", step_update: {step_index: 0, state: "DONE", step_type: "user_input"}});\n' +
       '  emit({event: "result", result: o});\n' +
       '};\n' +
@@ -377,14 +377,14 @@ describe('buildAgySpawnArgs', () => {
   it('builds the exact spawn line', () => {
     expect(
       buildAgySpawnArgs({
-        model: 'gemini-3.8-flash',
+        model: 'gemini-helium',
         effort: 'high',
         printTimeoutMs: 120_000,
       }),
     ).toEqual([
       '-p=',
       '--model',
-      'gemini-3.8-flash',
+      'gemini-helium',
       '--effort',
       'high',
       '--input-format',
@@ -403,7 +403,7 @@ describe('buildAgySpawnArgs', () => {
     // an empty inline prompt — because `-p` followed by another flag makes the
     // CLI take that flag as the prompt, and a bare trailing `-p` is refused.
     const args = buildAgySpawnArgs({
-      model: 'gemini-3.8-flash',
+      model: 'gemini-helium',
       effort: 'low',
       printTimeoutMs: 1000,
     });
@@ -434,7 +434,7 @@ describe('buildAgySpawnArgs', () => {
     // whole permission design below is decoration.
     for (const effort of [undefined, 'low', 'high']) {
       const args = buildAgySpawnArgs({
-        model: 'gemini-3.8-flash',
+        model: 'gemini-helium',
         effort,
         printTimeoutMs: 1000,
         jsonSchema: '{}',
@@ -458,7 +458,7 @@ describe('buildAgySpawnArgs', () => {
 
   it('passes --json-schema and --conversation when given', () => {
     const args = buildAgySpawnArgs({
-      model: 'gemini-3.8-flash-low',
+      model: 'gemini-helium-low',
       printTimeoutMs: 90_000,
       jsonSchema: '{"type":"object"}',
       conversationId: 'abc-123',
@@ -469,13 +469,13 @@ describe('buildAgySpawnArgs', () => {
   });
 
   it('converts the print timeout to whole seconds, never below 1', () => {
-    const short = buildAgySpawnArgs({ model: 'gemini-3.8-flash', printTimeoutMs: 10 });
+    const short = buildAgySpawnArgs({ model: 'gemini-helium', printTimeoutMs: 10 });
     expect(short[short.indexOf('--print-timeout') + 1]).toBe('1s');
   });
 
   it('elides the schema from a log line', () => {
     const args = buildAgySpawnArgs({
-      model: 'gemini-3.8-flash',
+      model: 'gemini-helium',
       printTimeoutMs: 1000,
       jsonSchema: `{"a":"${'x'.repeat(4088)}"}`,
     });
@@ -649,20 +649,22 @@ describe('resolveAgyModel', () => {
 
   it('knows the models the neuron docs will actually name', () => {
     for (const model of [
-      'gemini-4-argon',
-      'gemini-4-argon-high',
-      'gemini-4-argon-medium',
-      'gemini-4-argon-low',
-      'gemini-3.8-flash',
-      'gemini-3.7-flash',
-      'gemini-3.6-flash',
+      'gemini-4-hydrogen',
+      'gemini-4-hydrogen-xhigh',
+      'gemini-4-hydrogen-high',
+      'gemini-4-carbon',
+      'gemini-4-neon',
+      'gemini-helium',
       'claude-opus-5-5',
       'claude-sonnet-5-5',
-      'claude-sonnet-4-6',
-      'claude-opus-4-6-thinking',
-      'gpt-oss-120b-medium',
     ]) {
       expect(AGY_MODELS.has(model)).toBe(true);
+    }
+  });
+
+  it('refuses the models agy has retired', () => {
+    for (const model of ['gemini-3.8-flash', 'gemini-3.8-flash-high', 'gemini-4-argon', 'gemini-3.1-pro']) {
+      expect(() => resolveAgyModel(model)).toThrow(AgyCliError);
     }
   });
 
@@ -686,7 +688,8 @@ describe('resolveAgyModel', () => {
   it('falls back to the default when the doc carries no model', () => {
     expect(resolveAgyModel(undefined)).toBe(DEFAULT_MODEL);
     expect(resolveAgyModel('')).toBe(DEFAULT_MODEL);
-    expect(AGY_MODELS.get(DEFAULT_MODEL)).toBe('required');
+    expect(DEFAULT_MODEL).toBe('gemini-helium');
+    expect(AGY_MODELS.has(DEFAULT_MODEL)).toBe(true);
   });
 });
 
@@ -967,7 +970,7 @@ describe('runAgyCliStep', () => {
 
     expect(result['data.out']).toBe('ok-e1\n');
     expect(usage).toHaveLength(1);
-    expect(usage[0].hint).toBe('agy-cli/gemini-3.8-flash');
+    expect(usage[0].hint).toBe('agy-cli/gemini-helium');
     expect((usage[0].response as Any).usage_metadata.input_tokens).toBe(5551 + 8130);
 
     const cli = (result['data._cli'] as Any)['data.out'];
@@ -1134,7 +1137,7 @@ socket.on('data', (chunk) => {
     process.env.AGY_CLI_BIN = writeFakeAgy(
       `out(${JSON.stringify({
         ...AUTH_ENVELOPE,
-        error: 'RESOURCE_EXHAUSTED: quota exceeded for gemini-3.8-flash',
+        error: 'RESOURCE_EXHAUSTED: quota exceeded for gemini-helium',
       })});`,
     );
     await expect(runStep()).rejects.toMatchObject({ code: 'agy_rate_limited' });
@@ -1494,7 +1497,7 @@ describe('live text streaming', () => {
     const deltas = ['I will ', 'call now.', '\n', 'It is ', '2031.', '\n'];
     process.env.AGY_CLI_BIN = writeFakeAgy(
       `whenPrompt(() => {\n` +
-        `  emit({event: "init", init: {model: "gemini-3.8-flash"}});\n` +
+        `  emit({event: "init", init: {model: "gemini-helium"}});\n` +
         deltas
           .map((d, i) => `  emit({event: "step_update", step_update: {step_index: ${i < 3 ? 1 : 3}, state: "ACTIVE", step_type: "agent_response", text_delta: ${JSON.stringify(d)}}});\n`)
           .join('') +
