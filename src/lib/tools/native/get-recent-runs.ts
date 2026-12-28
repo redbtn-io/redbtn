@@ -91,9 +91,9 @@ function extractOutput(events: AnyObject[] | undefined): unknown {
  *   5. otherwise → null (forbidden)
  */
 function resolveRole(resource: AnyObject, userId: string): 'owner' | 'member' | 'viewer' | null {
-  const participants = resource?.participants as Array<{ userId: string; role: string }> | undefined;
+  const participants = resource?.participants as Array<{ userId: string; role: string; deletedAt?: unknown }> | undefined;
   if (Array.isArray(participants) && participants.length > 0) {
-    const p = participants.find(x => x?.userId === userId);
+    const p = participants.find(x => x?.userId === userId && !x.deletedAt);
     if (p?.role === 'owner' || p?.role === 'member' || p?.role === 'viewer') {
       return p.role;
     }
@@ -108,6 +108,28 @@ function resolveRole(resource: AnyObject, userId: string): 'owner' | 'member' | 
     return 'viewer';
   }
   return null;
+}
+
+/**
+ * Whose runs to list. The webapp's `runOwnerFilter` is the same rule: a caller
+ * a public or system resource does not name sees only their own runs, the
+ * people it names see each other's, and on a private resource they see all.
+ */
+function runOwnerFilter(resource: AnyObject, userId: string): AnyObject {
+  const participants = Array.isArray(resource?.participants) ? resource.participants : [];
+  const people = new Set<string>(
+    [
+      resource?.userId,
+      ...participants.filter((p: AnyObject) => !p?.deletedAt).map((p: AnyObject) => p?.userId),
+    ]
+      .filter(Boolean)
+      .map(String),
+  );
+  if (!people.has(userId)) return { userId };
+  if (resource?.isPublic === true || isSystemResource(resource)) {
+    return { userId: { $in: [...people] } };
+  }
+  return {};
 }
 
 const getRecentRuns: NativeToolDefinition = {
@@ -294,7 +316,7 @@ const getRecentRuns: NativeToolDefinition = {
       //   { graphId: 1, userId: 1, startedAt: -1 }   ← graph mode
       //   { streamId: 1, userId: 1, startedAt: -1 }  ← stream mode
       // Either index is hit naturally by filtering on the lead key here.
-      const query: AnyObject = {};
+      const query: AnyObject = runOwnerFilter(resource, callerUserId);
       if (mode === 'graph') {
         query.graphId = targetId;
       } else {
