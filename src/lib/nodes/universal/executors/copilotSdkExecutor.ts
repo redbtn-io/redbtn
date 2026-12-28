@@ -128,7 +128,9 @@ export function buildCopilotSdkRuntimeEnv(params: {
 }
 
 export function resolveCopilotSdkModel(value: unknown): string {
-  if (value === undefined || value === null || value === '') return 'gpt-5';
+  if (value === undefined || value === null || value === '') {
+    throw new CopilotSdkError('copilot_sdk_bad_model', 'the neuron names no model; set one on the neuron');
+  }
   if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(value)) {
     throw new CopilotSdkError('copilot_sdk_bad_model', `Invalid Copilot SDK model identifier: ${JSON.stringify(value)}`);
   }

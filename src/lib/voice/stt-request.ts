@@ -42,6 +42,7 @@
  * platform Google key has been silenced by a spending cap before, and a 429
  * that surfaced as an empty transcript would look exactly like "nobody spoke".
  */
+import { currentModelConfig } from '../config/model-config';
 
 /**
  * Every engine the HUB itself can transcribe with — the same menu the base /
@@ -251,10 +252,10 @@ export function openaiSttModel(): string {
  * audio input, the adapter retries once on `GEMINI_STT_FALLBACK_MODEL`.
  */
 export function geminiSttModel(): string {
-  return process.env.GEMINI_STT_MODEL || 'gemini-2.5-flash-lite';
+  return process.env.GEMINI_STT_MODEL || currentModelConfig().media.stt;
 }
 export function geminiSttFallbackModel(): string {
-  return process.env.GEMINI_STT_FALLBACK_MODEL || 'gemini-2.5-flash';
+  return process.env.GEMINI_STT_FALLBACK_MODEL || currentModelConfig().media.sttFallback;
 }
 
 /**

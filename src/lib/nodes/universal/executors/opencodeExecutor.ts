@@ -141,9 +141,6 @@ export const MAX_STDOUT_BYTES = 32 * 1024 * 1024;
 /** Bytes of stderr kept for the error message on a failure. */
 export const STDERR_TAIL_BYTES = 4096;
 
-/** Default model: a free OpenCode Zen model. */
-export const DEFAULT_MODEL = 'opencode/big-pickle';
-
 /**
  * Resources for the two sentinel grants (see §3 of the module comment). They
  * must never match a real path or command: the grant exists only so the tool
@@ -309,7 +306,9 @@ export function __opencodeLiveChildCount(): number {
 
 /** Resolve the canonical `provider/model` id. */
 export function resolveOpencodeModel(model?: string): string {
-  if (!model || model.trim() === '') return DEFAULT_MODEL;
+  if (!model || model.trim() === '') {
+    throw new OpencodeCliError('opencode_bad_model', 'the neuron names no model; set one on the neuron');
+  }
   const trimmed = model.trim();
   if (
     trimmed === 'muse-spark-1.3' ||

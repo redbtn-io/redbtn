@@ -31,7 +31,7 @@ import {
 import { resolveVisionCapability } from '../../src/lib/neurons/vision-matrix';
 import { NeuronRegistry } from '../../src/lib/neurons/NeuronRegistry';
 import type { NeuronConfig } from '../../src/lib/types/neuron';
-import { AGY_EFFORT_LEVELS, CLAUDE_CODE_EFFORT_LEVELS } from '../../src/lib/types/neuron';
+import { CLAUDE_CODE_EFFORT_LEVELS } from '../../src/lib/types/neuron';
 
 function agyConfig(overrides: Partial<NeuronConfig> = {}): NeuronConfig {
   return {
@@ -70,7 +70,7 @@ describe('Neuron model — provider enum', () => {
   });
 
   it('accepts the three effort levels agy actually knows', () => {
-    for (const effort of AGY_EFFORT_LEVELS) {
+    for (const effort of ['low', 'medium', 'high']) {
       expect(agyDoc({ parameters: { effort } }).validateSync()).toBeUndefined();
     }
   });
