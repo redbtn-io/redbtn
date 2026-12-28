@@ -262,7 +262,7 @@ export type AgyEffortMode = 'required' | 'optional' | 'unsupported';
  * The models `agy models` lists, plus the bare aliases that resolve to them.
  *
  * Read off `agy models` on 1.4.12 (the version the worker image pins),
- * 2026-12-28. The bare family names (`gemini-4-hydrogen`) are NOT in that
+ * 2026-12-28. The bare family names (`gemini-helium`) are NOT in that
  * listing but are accepted by `--model` and are the ergonomic way to name a
  * model whose effort the neuron sets separately, so they are first-class here.
  *
@@ -277,25 +277,29 @@ export type AgyEffortMode = 'required' | 'optional' | 'unsupported';
  * with a readable message instead.
  */
 export const AGY_MODELS: ReadonlyMap<string, AgyEffortMode> = new Map<string, AgyEffortMode>([
-  ['gemini-4-hydrogen', 'optional'],
-  ['gemini-4-hydrogen-xhigh', 'optional'],
-  ['gemini-4-hydrogen-high', 'optional'],
-  ['gemini-4-hydrogen-medium', 'optional'],
-  ['gemini-4-hydrogen-low', 'optional'],
-  ['gemini-4-carbon', 'optional'],
-  ['gemini-4-carbon-high', 'optional'],
-  ['gemini-4-carbon-medium', 'optional'],
-  ['gemini-4-carbon-low', 'optional'],
-  ['gemini-4-neon', 'optional'],
-  ['gemini-4-neon-xhigh', 'optional'],
-  ['gemini-4-neon-high', 'optional'],
-  ['gemini-4-neon-medium', 'optional'],
-  ['gemini-4-neon-low', 'optional'],
+  // Base tier, and the default.
   ['gemini-helium', 'optional'],
   ['gemini-helium-xhigh', 'optional'],
   ['gemini-helium-high', 'optional'],
   ['gemini-helium-medium', 'optional'],
   ['gemini-helium-low', 'optional'],
+  // Workhorse tier.
+  ['gemini-4-neon', 'optional'],
+  ['gemini-4-neon-xhigh', 'optional'],
+  ['gemini-4-neon-high', 'optional'],
+  ['gemini-4-neon-medium', 'optional'],
+  ['gemini-4-neon-low', 'optional'],
+  // Maximum thinking.
+  ['gemini-4-carbon', 'optional'],
+  ['gemini-4-carbon-high', 'optional'],
+  ['gemini-4-carbon-medium', 'optional'],
+  ['gemini-4-carbon-low', 'optional'],
+  // Replaced by Helium; still served, so neurons already on it keep working.
+  ['gemini-4-hydrogen', 'optional'],
+  ['gemini-4-hydrogen-xhigh', 'optional'],
+  ['gemini-4-hydrogen-high', 'optional'],
+  ['gemini-4-hydrogen-medium', 'optional'],
+  ['gemini-4-hydrogen-low', 'optional'],
   ['claude-opus-5-5', 'required'],
   ['claude-opus-5-5-high', 'optional'],
   ['claude-opus-5-5-medium', 'optional'],
@@ -307,7 +311,7 @@ export const AGY_MODELS: ReadonlyMap<string, AgyEffortMode> = new Map<string, Ag
 ]);
 
 /** Fallback when an `agy-cli` neuron doc somehow carries no model. */
-export const DEFAULT_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_MODEL = 'gemini-helium';
 
 /**
  * The ONE permission grant the child gets. See §2 of the module comment.
