@@ -135,3 +135,33 @@ describe('get_recent_runs — user identity', () => {
     expect(body.runs[0].runId).toBe('run-owner-1');
   });
 });
+
+describe('get_recent_runs — whose runs are listed', () => {
+  const queryFor = async (resource: Record<string, unknown>, userId: string) => {
+    setFixtures({ resource, runEvents: [] });
+    const find = vi.fn(() => ({ sort: () => ({ limit: () => ({ toArray: async () => [] }) }) }));
+    mocks.runEventsCollection.mockReturnValue({ find });
+    await getRecentRunsTool.handler({ graphId: 'g' }, makeMockContext({ state: { userId } }));
+    return (find.mock.calls as unknown[][])[0]?.[0];
+  };
+
+  test('a system or public graph lists only your own runs', async () => {
+    expect(await queryFor({ graphId: 'g', userId: 'system', isSystem: true }, 'me')).toEqual({ graphId: 'g', userId: 'me' });
+    expect(await queryFor({ graphId: 'g', userId: 'a', isPublic: true }, 'me')).toEqual({ graphId: 'g', userId: 'me' });
+  });
+
+  test('people named on a public graph see each other', async () => {
+    const graph = { graphId: 'g', userId: 'a', isPublic: true, participants: [{ userId: 'b', role: 'member' }] };
+    expect(await queryFor(graph, 'b')).toEqual({ graphId: 'g', userId: { $in: ['a', 'b'] } });
+  });
+
+  test('people named on a private graph see every run', async () => {
+    const graph = { graphId: 'g', userId: 'a', participants: [{ userId: 'b', role: 'viewer' }] };
+    expect(await queryFor(graph, 'b')).toEqual({ graphId: 'g' });
+  });
+
+  test('a removed participant is refused', async () => {
+    const graph = { graphId: 'g', userId: 'a', participants: [{ userId: 'b', role: 'viewer', deletedAt: new Date() }] };
+    expect(await queryFor(graph, 'b')).toBeUndefined();
+  });
+});
