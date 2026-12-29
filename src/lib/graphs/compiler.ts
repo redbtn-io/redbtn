@@ -24,6 +24,24 @@ const { createMongoCheckpointer } = require('./MongoCheckpointer');
 // Shared checkpointer instance (stateless — safe to reuse across compilations)
 const _sharedCheckpointer = createMongoCheckpointer();
 
+function mergeGraphParameters(
+  graphParams: Record<string, unknown> | undefined | null,
+  nodeConfig: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const base = nodeConfig || {};
+  if (!graphParams || typeof graphParams !== 'object' || Array.isArray(graphParams)) {
+    return base;
+  }
+  const nodeParams =
+    base.parameters && typeof base.parameters === 'object' && !Array.isArray(base.parameters)
+      ? (base.parameters as Record<string, unknown>)
+      : {};
+  return {
+    ...base,
+    parameters: { ...graphParams, ...nodeParams },
+  };
+}
+
 /**
  * Creates a configurable node wrapper that injects config into the state.
  * This allows nodes to access custom configuration from GraphNodeConfig.
@@ -141,7 +159,7 @@ export function compileGraphFromConfig(config: GraphConfig): CompiledGraph {
     );
     const wrappedFn = createConfigurableNode(
       node.id,
-      (node.config as Record<string, unknown>) || {},
+      mergeGraphParameters(config.parameters, node.config as Record<string, unknown> | undefined),
       inParallel,
     );
     builder.addNode(node.id, wrappedFn);
@@ -419,7 +437,10 @@ function addFanOutEdge(builder: any, edge: GraphEdgeConfig, config: GraphConfig)
       for (const nodeId of chain) {
         const nodeConfig = config.nodes.find(n => n.id === nodeId);
         if (nodeConfig) {
-          const wrappedFn = createConfigurableNode(nodeId, (nodeConfig.config as Record<string, unknown>) || {});
+          const wrappedFn = createConfigurableNode(
+            nodeId,
+            mergeGraphParameters(config.parameters, nodeConfig.config as Record<string, unknown> | undefined),
+          );
           subBuilder.addNode(nodeId, wrappedFn);
         }
       }

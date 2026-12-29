@@ -698,6 +698,52 @@ describe('validateGraphConfig — step-level checks', () => {
     );
     expect(findError(r, 'STEP_CONDITION_BAD_SYNTAX')).toBeDefined();
   });
+
+  test('per-step inline condition wrapped in {{...}} validates inner expression', async () => {
+    const ok = await validateGraphConfig(
+      baseConfig({
+        nodes: [
+          {
+            id: 'n1',
+            config: {
+              nodeId: 'inline',
+              steps: [
+                {
+                  type: 'transform',
+                  condition: '{{state.data.flag}}',
+                  config: { operation: 'set', outputField: 'x' },
+                },
+              ],
+            },
+          },
+          { id: 'n2', config: { nodeId: 'respond' } },
+        ],
+      }),
+    );
+    expect(findError(ok, 'STEP_CONDITION_BAD_SYNTAX')).toBeUndefined();
+
+    const bad = await validateGraphConfig(
+      baseConfig({
+        nodes: [
+          {
+            id: 'n1',
+            config: {
+              nodeId: 'inline',
+              steps: [
+                {
+                  type: 'transform',
+                  condition: '{{eval("evil")}}',
+                  config: { operation: 'set', outputField: 'x' },
+                },
+              ],
+            },
+          },
+          { id: 'n2', config: { nodeId: 'respond' } },
+        ],
+      }),
+    );
+    expect(findError(bad, 'STEP_CONDITION_BAD_SYNTAX')).toBeDefined();
+  });
 });
 
 // ---------------------------------------------------------------------------
