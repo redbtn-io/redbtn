@@ -73,7 +73,7 @@
  * answerable from the tool result itself.
  */
 
-import { bindConnector, pinnedInstall, visibleToAgent } from './_environment-target';
+import { bindConnector, lookupError, mongooseConnection, pinnedInstall, TargetError, visibleToAgent } from './_environment-target';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { resolveRunUserId } from './_run-identity';
@@ -562,7 +562,7 @@ async function resolveTargetInstallId(
   const envArg = typeof args?.environmentId === 'string' ? args.environmentId.trim() : '';
   const machineArg = typeof args?.machine === 'string' ? args.machine.trim() : '';
   if (!envArg && !machineArg) {
-    throw new Error('environmentId is required to target a desktop instance.');
+    throw new TargetError('environmentId is required to target a desktop instance.');
   }
   const userId = resolveUserId(context);
   if (!userId) return undefined;
@@ -573,10 +573,10 @@ async function resolveTargetInstallId(
     try {
       ({ env } = await loadAndResolveEnvironment(envArg, userId));
     } catch (err) {
-      throw new Error(`Failed to resolve environment ${envArg}: ${err instanceof Error ? err.message : String(err)}`);
+      throw lookupError(`environment ${envArg}`, err);
     }
     if (machineArg && !machineNamesEnvironment(machineArg, { ...env, environmentId: env?.environmentId ?? envArg })) {
-      throw new Error(
+      throw new TargetError(
         `environmentId "${envArg}" and machine "${machineArg}" name different desktops; pass only one of them.`,
       );
     }
@@ -591,8 +591,7 @@ async function resolveTargetInstallId(
   }
 
   try {
-    const mongoose = await import('mongoose');
-    const conn = mongoose.connection;
+    const conn = await mongooseConnection();
     if (conn?.db) {
       const envCol = conn.db.collection('environments');
       const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -618,10 +617,10 @@ async function resolveTargetInstallId(
       }
       if (docs.length > 1) {
         const matches = docs.map((d: any) => `${d.name || '(unnamed)'} [${d.installId?.slice(0, 8)}]`).join(', ');
-        throw new Error(`"${q}" matches multiple desktop environments: ${matches}`);
+        throw new TargetError(`"${q}" matches multiple desktop environments: ${matches}`);
       }
       if (!fuzzy) {
-        throw new Error(`No desktop environment is named exactly "${q}" (pass its environmentId).`);
+        throw new TargetError(`No desktop environment is named exactly "${q}" (pass its environmentId).`);
       }
     }
   } catch (err: any) {
@@ -633,8 +632,8 @@ async function resolveTargetInstallId(
   try {
     const { env } = await loadAndResolveEnvironment(q, userId);
     return env.installId;
-  } catch {
-    if (!fuzzy) throw new Error(`Failed to resolve desktop "${q}".`);
+  } catch (err) {
+    if (!fuzzy) throw lookupError(`desktop "${q}"`, err);
     return q;
   }
 }

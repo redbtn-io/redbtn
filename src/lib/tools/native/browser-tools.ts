@@ -42,7 +42,7 @@
  * The extension's evidence payload is forwarded instead of being rebuilt away.
  */
 
-import { bindConnector, pinnedInstall, visibleToAgent } from './_environment-target';
+import { bindConnector, lookupError, mongooseConnection, pinnedInstall, TargetError, visibleToAgent } from './_environment-target';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { resolveRunUserId } from './_run-identity';
@@ -141,24 +141,19 @@ async function resolveTargetInstallId(
 
   if (!envArg && !browserArg) {
     if (fuzzyBrowserLookupAllowed(context)) {
-      try {
-        const mongoose = await import('mongoose');
-        const conn = mongoose.connection;
-        if (conn?.db) {
-          const docs = await conn.db.collection('environments').find({ userId, kind: 'browser' }).toArray();
-          if (docs.length === 1 && docs[0].installId) {
-            return docs[0].installId;
-          }
-          if (docs.length > 1) {
-            const matches = docs.map((d: any) => `${d.name || '(unnamed)'} [${d.environmentId || d.installId?.slice(0, 8)}]`).join(', ');
-            throw new Error(`Multiple browser environments exist (${matches}); pass environmentId or browser to select one.`);
-          }
+      const conn = await mongooseConnection();
+      if (conn?.db) {
+        const docs = await conn.db.collection('environments').find({ userId, kind: 'browser' }).toArray();
+        if (docs.length === 1 && docs[0].installId) {
+          return docs[0].installId;
         }
-      } catch (err: any) {
-        if (err?.message && err.message.includes('Multiple browser environments')) throw err;
+        if (docs.length > 1) {
+          const matches = docs.map((d: any) => `${d.name || '(unnamed)'} [${d.environmentId || d.installId?.slice(0, 8)}]`).join(', ');
+          throw new TargetError(`Multiple browser environments exist (${matches}); pass environmentId or browser to select one.`);
+        }
       }
     }
-    throw new Error('environmentId is required to target a browser instance.');
+    throw new TargetError('environmentId is required to target a browser instance.');
   }
 
   // 1. Explicit environmentId: the checked address. Resolve it or fail.
@@ -167,15 +162,15 @@ async function resolveTargetInstallId(
     try {
       ({ env } = await loadAndResolveEnvironment(envArg, userId));
     } catch (err) {
-      throw new Error(`Failed to resolve environment ${envArg}: ${err instanceof Error ? err.message : String(err)}`);
+      throw lookupError(`environment ${envArg}`, err);
     }
     if (env?.kind !== 'browser') {
-      throw new Error(
+      throw new TargetError(
         `environment "${envArg}" is a ${env?.kind || 'unknown'} environment, not a browser environment.`,
       );
     }
     if (browserArg && !browserNamesEnvironment(browserArg, { ...env, environmentId: env?.environmentId ?? envArg })) {
-      throw new Error(
+      throw new TargetError(
         `environmentId "${envArg}" and browser "${browserArg}" name different browsers; pass only one of them.`,
       );
     }
@@ -190,8 +185,7 @@ async function resolveTargetInstallId(
   }
 
   try {
-    const mongoose = await import('mongoose');
-    const conn = mongoose.connection;
+    const conn = await mongooseConnection();
     if (conn?.db) {
       const envCol = conn.db.collection('environments');
       const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -218,10 +212,10 @@ async function resolveTargetInstallId(
       }
       if (docs.length > 1) {
         const matches = docs.map((d: any) => `${d.name || '(unnamed)'} [${d.installId?.slice(0, 8)}]`).join(', ');
-        throw new Error(`"${q}" matches multiple browser environments: ${matches}`);
+        throw new TargetError(`"${q}" matches multiple browser environments: ${matches}`);
       }
       if (!fuzzy) {
-        throw new Error(`No browser environment is named exactly "${q}" (pass its environmentId).`);
+        throw new TargetError(`No browser environment is named exactly "${q}" (pass its environmentId).`);
       }
     }
   } catch (err: any) {
@@ -233,14 +227,14 @@ async function resolveTargetInstallId(
   try {
     const { env } = await loadAndResolveEnvironment(q, userId);
     if ((env as AnyObject)?.kind && (env as AnyObject).kind !== 'browser') {
-      throw new Error(
+      throw new TargetError(
         `environment "${q}" is a ${(env as AnyObject).kind} environment, not a browser environment.`,
       );
     }
     return env.installId;
   } catch (err: any) {
     if (err?.message && err.message.includes('not a browser environment')) throw err;
-    if (!fuzzy) throw new Error(`Failed to resolve browser "${q}".`);
+    if (!fuzzy) throw lookupError(`browser "${q}"`, err);
     return q;
   }
 }
