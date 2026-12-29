@@ -112,7 +112,12 @@ import {
 import { getRunPublisher } from '../../../run/contextLookup';
 import { runControlRegistry } from '../../../run/RunControlRegistry';
 import { sanitizeSegment, runDirRoot } from './claudeCodeExecutor';
-import { createCliSlotQueue, slotWaitReporter, logSlotAdmission } from './cli-slot';
+import {
+  createCliSlotQueue,
+  resolveProviderMaxConcurrent,
+  slotWaitReporter,
+  logSlotAdmission,
+} from './cli-slot';
 import { DEFAULT_CLI_STEP_TIMEOUT_MS, resolveStepTimeoutMs } from '../../../neurons/run-limits';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -232,9 +237,8 @@ function abortError(message: string): Error {
 // Worker-wide concurrency
 // =============================================================================
 
-export function maxConcurrent(): number {
-  const raw = Number.parseInt(process.env.OPENCODE_CLI_MAX_CONCURRENT || '', 10);
-  return Number.isFinite(raw) && raw > 0 ? raw : 2;
+export function maxConcurrent(): number | undefined {
+  return resolveProviderMaxConcurrent('opencode');
 }
 
 export function queueWaitMs(timeoutMs: number): number {
@@ -248,8 +252,11 @@ const slots = createCliSlotQueue({
   queueTimeoutError: (maxWaitMs, max) =>
     new OpencodeCliError(
       'opencode_queue_timeout',
-      `waited ${maxWaitMs} ms for one of ${max} opencode slot(s) on this worker and never ` +
-        `got one; raise OPENCODE_CLI_MAX_CONCURRENT or add workers`,
+      max !== undefined
+        ? `waited ${maxWaitMs} ms for one of ${max} opencode slot(s) on this worker and never ` +
+          `got one; raise OPENCODE_CLI_MAX_CONCURRENT or add workers`
+        : `waited ${maxWaitMs} ms for opencode CLI memory budget on this worker and never ` +
+          `got room; raise CLI_MEMORY_BUDGET_MB or add workers`,
     ),
 });
 
