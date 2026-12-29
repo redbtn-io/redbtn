@@ -358,6 +358,21 @@ function delegatedFromUserId(state: any): string | null {
 }
 
 /**
+ * How long a step waits when its workspace is full: `workspaceWaitMs` on the
+ * node or in state, else WORKSPACE_WAIT_MS, else 15 minutes. With the ten
+ * minutes a container may take to start, that stays inside the 30 minutes after
+ * which a run without progress is taken for dead.
+ */
+function workspaceWaitMs(state: any): number {
+  for (const raw of [state.parameters?.workspaceWaitMs, state.data?.workspaceWaitMs, process.env.WORKSPACE_WAIT_MS]) {
+    if (raw === undefined || raw === null || raw === '') continue;
+    const ms = Number(raw);
+    if (Number.isFinite(ms) && ms >= 0) return ms;
+  }
+  return 15 * 60_000;
+}
+
+/**
  * THE PRODUCER.
  *
  * If the step names a `workspaceId` and nothing has checked it out yet, check it
@@ -454,6 +469,8 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
     // belongs to the caller, so every credential this spawn uses is the
     // caller's. This just names the automation owner in the worker's log.
     ...(delegatedFrom ? { delegatedFromUserId: delegatedFrom } : {}),
+    waitForSlotMs: workspaceWaitMs(state),
+    signal: getRunSignal(state),
   });
 
   if (!state.data) state.data = {};
