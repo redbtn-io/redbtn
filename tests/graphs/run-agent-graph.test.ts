@@ -292,7 +292,7 @@ describe('run-agent.graph.json — workspace & library selection', () => {
       runId: 'run_1001_alpha',
       input: { task: 'Fix login redirect\nAlso check tests.', repo: 'Acme/web', branch: 'beta', openPullRequest: 'yes' },
       agent: () => ({
-        output: 'Fixed the redirect and ran tests. Opened https://github.com/Acme/web/pull/42.',
+        output: 'Fixed the redirect and ran tests. Opened https://github.com/Acme/web/pull/42. It builds on https://github.com/Acme/web/pull/7.',
         shippedPrs: ['https://github.com/Acme/web/pull/42'],
         savedFiles: [{ documentId: 'doc_csv', name: 'trace.csv', size: 512, libraryId: 'lib_default_1' }],
       }),
@@ -331,10 +331,13 @@ describe('run-agent.graph.json — workspace & library selection', () => {
     // Report document.
     const docCall = r1.toolCalls.find((c) => c.toolName === 'add_document')!;
     expect(docCall.parameters.libraryId).toBe('lib_default_1');
-    expect(docCall.parameters.title).toBe('Fix login redirect — 2026-12-29');
+    expect(docCall.parameters.title).toBe('Fix login redirect, 2026-12-29');
     expect(docCall.parameters.content).toContain('Fix login redirect');
     expect(docCall.parameters.content).toContain('Succeeded');
     expect(docCall.parameters.content).toContain('https://github.com/Acme/web/pull/42');
+    // Only what this run opened counts as its pull request, not one the agent mentions.
+    expect(docCall.parameters.metadata.prUrls).toEqual(['https://github.com/Acme/web/pull/42']);
+    expect(docCall.parameters.content.split('## Report')[0]).not.toContain('pull/7');
     expect(docCall.parameters.content).toContain('trace.csv');
     expect(docCall.parameters.content).toContain('doc_csv');
 
