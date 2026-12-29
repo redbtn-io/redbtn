@@ -28,6 +28,7 @@ import type { Db } from 'mongodb';
 import { WorkspaceRepository, warmTtlSeconds, hotIdleSeconds } from './WorkspaceRepository.js';
 import { createWorkspaceRegistrationToken } from './workspace-token.js';
 import { resolveGithubInstallation } from './github-installations.js';
+import { WorkspaceLockedError } from './types.js';
 import type {
   IWorkspace,
   IWorkspaceCheckout,
@@ -428,6 +429,14 @@ export interface AcquireOptions {
    * container came from; nothing resolves against it.
    */
   delegatedFromUserId?: string;
+  /**
+   * How long to wait for a slot when every one of the workspace's is taken.
+   * 0 (the default) fails at once. A slot comes free when another run ends, or
+   * when the lease of a dead one runs out.
+   */
+  waitForSlotMs?: number;
+  /** Stops the wait. */
+  signal?: AbortSignal;
 }
 
 export interface AcquiredWorkspace {
@@ -669,6 +678,39 @@ function activeParkedCheckout(workspace: IWorkspace, nowMs: number): IParkedChec
  * or an isolation-probe breach all leave the checkout RELEASED rather than a
  * half-acquired workspace nobody can use.
  */
+const SLOT_POLL_MS = 5_000;
+
+/** Take a slot, or wait for one: two cards handed over together share a workspace. */
+async function checkoutWhenFree<T>(
+  checkout: () => Promise<T>,
+  options: Pick<AcquireOptions, 'workspaceId' | 'runId' | 'waitForSlotMs' | 'signal'>,
+  { now, sleep }: { now: () => number; sleep: (ms: number) => Promise<void> }
+): Promise<T> {
+  const waitMs = options.waitForSlotMs ?? 0;
+  let startedAt: number | null = null;
+  for (;;) {
+    try {
+      return await checkout();
+    } catch (err) {
+      if (!(err instanceof WorkspaceLockedError) || waitMs <= 0) throw err;
+      if (options.signal?.aborted) throw err;
+      const at = now();
+      if (startedAt === null) {
+        startedAt = at;
+        console.log(
+          `[Workspace] Run ${options.runId} is waiting for a free slot in ${options.workspaceId} (up to ${Math.round(waitMs / 60_000)} min)`
+        );
+      }
+      if (at - startedAt >= waitMs) {
+        throw new WorkspaceLockedError(
+          `Workspace "${options.workspaceId}" was still in use after ${Math.round(waitMs / 60_000)} minutes of waiting. ${err.message}`
+        );
+      }
+      await sleep(SLOT_POLL_MS);
+    }
+  }
+}
+
 export async function acquireWorkspace(
   db: Db,
   options: AcquireOptions,
@@ -687,14 +729,19 @@ export async function acquireWorkspace(
   const repo = new WorkspaceRepository(db);
   const leaseDurationMs = options.leaseDurationMs ?? DEFAULT_LEASE_MS;
 
-  const { workspace, checkout } = await repo.checkoutWorkspace({
-    workspaceId: options.workspaceId,
-    runId: options.runId,
-    workerId: options.workerId,
-    checkoutKey: options.checkoutKey,
-    mode: options.mode,
-    leaseDurationMs,
-  });
+  const { workspace, checkout } = await checkoutWhenFree(
+    () =>
+      repo.checkoutWorkspace({
+        workspaceId: options.workspaceId,
+        runId: options.runId,
+        workerId: options.workerId,
+        checkoutKey: options.checkoutKey,
+        mode: options.mode,
+        leaseDurationMs,
+      }),
+    options,
+    { now, sleep }
+  );
 
   const rregToken = createWorkspaceRegistrationToken({
     workspaceId: workspace.workspaceId,
