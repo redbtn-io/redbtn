@@ -278,9 +278,29 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
     // Inject into state for steps to use (e.g. in neuronExecutor)
     state.systemPrefix = systemPrefix;
 
-    // Inject resolved parameters into state for template rendering
+    // Inject resolved parameters into state for template rendering.
+    // Inline nodes (steps defined on the graph node rather than loaded from the
+    // nodes registry) never entered the registry branch above; resolve their
+    // node/graph parameters + runtime overrides here so {{parameters.xxx}} works.
     if ((nodeConfig as any).resolvedParameters) {
         state.parameters = (nodeConfig as any).resolvedParameters;
+    } else if (Object.keys(graphParameters).length > 0) {
+        const resolvedInline: Record<string, any> = {};
+        for (const [k, v] of Object.entries(graphParameters)) {
+            if (
+                v &&
+                typeof v === 'object' &&
+                !Array.isArray(v) &&
+                'default' in v &&
+                typeof (v as any).type === 'string' &&
+                ['string', 'number', 'boolean', 'select', 'json'].includes((v as any).type)
+            ) {
+                resolvedInline[k] = (v as any).default;
+            } else {
+                resolvedInline[k] = v;
+            }
+        }
+        state.parameters = { ...(state.parameters || {}), ...resolvedInline };
     }
 
     if (DEBUG)
@@ -421,7 +441,7 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
             }
 
             // Pass state (which contains infrastructure) to step executor
-            const stepUpdate = await executeStep(step, currentState, nodeConfig.parameters);
+            const stepUpdate = await executeStep(step, currentState, currentState.parameters || nodeConfig.parameters);
 
             // Accumulate state updates at top level (still flat for now)
             Object.assign(stateUpdates, stepUpdate);

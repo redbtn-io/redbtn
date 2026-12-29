@@ -9,6 +9,9 @@
  *
  *   workspace_for_repo  the workspace it finds, by its CONFIGURED repo/branch
  *                       (+ its ws_ id); else the repo/branch it would create.
+ *   workspace_by_name   the workspace it finds, by its ws_ id and CONFIGURED
+ *                       repo/branch (never its free-form name); if none exists
+ *                       yet, unscoped (needs a '*' grant).
  *   workspace_ship      the identities of THIS run's checkout running in the
  *                       pinned environmentId — recorded by the producer, or
  *                       verified in Mongo (an active checkout with this runId).
@@ -75,6 +78,31 @@ async function forRepo(base: ExtractedAddress, args: AnyObject, context: NativeT
   // with — never by `args.name`, a free-form label (see WorkspaceIdentity).
   const aliases = [...(base.anyOf ?? base.addresses)];
   return { addresses: [base.addresses[0] ?? aliases[0]], anyOf: aliases };
+}
+
+async function forByName(args: AnyObject, context: NativeToolContext): Promise<ExtractedAddress> {
+  const name = str(args.name);
+  if (!name || name.length > 100) return { addresses: [], unscoped: true };
+  try {
+    const userId = resolveRunUserId(context);
+    const db = resolveWorkspaceDb(context);
+    if (userId && db) {
+      const ws = await new WorkspaceRepository(db as any).findByName(userId, name);
+      if (ws?.workspaceId) {
+        const aliases = workspaceAliases({
+          workspaceId: ws.workspaceId,
+          repo: ws.config?.gitRepoUrl,
+          branch: ws.config?.gitBranch,
+        });
+        return { addresses: [aliases[0]], anyOf: aliases };
+      }
+    }
+  } catch {
+    /* lookup failure: fail closed as unscoped */
+  }
+  // A new repo-less workspace has no id and no repo yet; never treat the
+  // caller-chosen name as an identity that could match a restricted grant.
+  return { addresses: [], unscoped: true };
 }
 
 async function forShip(args: AnyObject, context: NativeToolContext): Promise<ExtractedAddress> {
@@ -202,6 +230,8 @@ export async function resolveWorkspaceToolAddress(
   switch (toolName) {
     case 'workspace_for_repo':
       return forRepo(base, safeArgs, context);
+    case 'workspace_by_name':
+      return forByName(safeArgs, context);
     case 'workspace_ship':
       return forShip(safeArgs, context);
     case 'workspace_merge':

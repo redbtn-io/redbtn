@@ -26,7 +26,8 @@ import { randomUUID } from 'node:crypto';
 import { endPrivateDesktopAgents } from '../../../run/private-desktops';
 import { runControlRegistry } from '../../../run/RunControlRegistry';
 import { getRunPublisher, getNeuronRegistry, getMcpClient, getGraphRegistry, getMeteringClient, getCapabilityProfile, getCapabilityScopeKey } from '../../../run/contextLookup';
-import { decideWorkspace, workspaceAliases, addDerivedGrant, recordWorkspaceCheckout, revokeCheckoutGrants, repoSlug } from '../../../permissions/workspace-grants';
+import { decideWorkspace, workspaceAliases, addDerivedGrant, recordWorkspaceCheckout, revokeCheckoutGrants, repoSlug, listShippedPullRequests } from '../../../permissions/workspace-grants';
+import { listSavedLibraryFiles } from '../../../tools/native/library-upload';
 import { CapabilityDeniedError } from '../../../permissions/types';
 import { HumanMessage } from '@langchain/core/messages';
 import {
@@ -357,6 +358,21 @@ function delegatedFromUserId(state: any): string | null {
 }
 
 /**
+ * How long a step waits when its workspace is full: `workspaceWaitMs` on the
+ * node or in state, else WORKSPACE_WAIT_MS, else 15 minutes. With the ten
+ * minutes a container may take to start, that stays inside the 30 minutes after
+ * which a run without progress is taken for dead.
+ */
+function workspaceWaitMs(state: any): number {
+  for (const raw of [state.parameters?.workspaceWaitMs, state.data?.workspaceWaitMs, process.env.WORKSPACE_WAIT_MS]) {
+    if (raw === undefined || raw === null || raw === '') continue;
+    const ms = Number(raw);
+    if (Number.isFinite(ms) && ms >= 0) return ms;
+  }
+  return 15 * 60_000;
+}
+
+/**
  * THE PRODUCER.
  *
  * If the step names a `workspaceId` and nothing has checked it out yet, check it
@@ -453,6 +469,8 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
     // belongs to the caller, so every credential this spawn uses is the
     // caller's. This just names the automation owner in the worker's log.
     ...(delegatedFrom ? { delegatedFromUserId: delegatedFrom } : {}),
+    waitForSlotMs: workspaceWaitMs(state),
+    signal: getRunSignal(state),
   });
 
   if (!state.data) state.data = {};
@@ -546,6 +564,24 @@ function setWorkspaceWorkingDir(state: any, defaultCwd = '/workspace'): void {
   if (state.parameters && !state.parameters.workingDir) state.parameters.workingDir = defaultCwd;
 }
 
+function attachRunArtifacts(state: any, partial: Partial<any>): Partial<any> {
+  const runId = state?.runId || state?.data?.runId;
+  if (!runId || !partial || typeof partial !== 'object') return partial;
+  const shippedPrs = listShippedPullRequests(runId);
+  const savedFiles = listSavedLibraryFiles(runId);
+  if (shippedPrs.length === 0 && savedFiles.length === 0) return partial;
+  const out: Record<string, any> = { ...partial };
+  if (shippedPrs.length > 0) {
+    out['data._shippedPrs'] = shippedPrs;
+    if (state?.data && typeof state.data === 'object') state.data._shippedPrs = shippedPrs;
+  }
+  if (savedFiles.length > 0) {
+    out['data._savedFiles'] = savedFiles;
+    if (state?.data && typeof state.data === 'object') state.data._savedFiles = savedFiles;
+  }
+  return out;
+}
+
 /**
  * Execute a neuron step (with error handling wrapper)
  *
@@ -615,13 +651,19 @@ export async function executeNeuron(rawConfig: NeuronStepConfig, state: any): Pr
           ),
         };
       }
-      return recordStepError(state, config.outputField, recovered, { stepType: 'neuron', neuronId }, partial);
+      return attachRunArtifacts(
+        state,
+        recordStepError(state, config.outputField, recovered, { stepType: 'neuron', neuronId }, partial),
+      );
     }
-    return clearStepError(state, config.outputField, partial);
+    return attachRunArtifacts(state, clearStepError(state, config.outputField, partial));
   }
 
   // Otherwise execute directly
-  return clearStepError(state, config.outputField, await executeNeuronWithFallback(config, state));
+  return attachRunArtifacts(
+    state,
+    clearStepError(state, config.outputField, await executeNeuronWithFallback(config, state)),
+  );
 }
 
 /**
@@ -944,6 +986,19 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
         providerResponse, modelHint, stepIdOverride,
       });
 
+    // Resolve templated timing limits (`{{parameters.timeoutMs}}`, etc.) before
+    // handing the config to the CLI executors.
+    const resolvedTimeoutMs = resolveConfigValue((config as any).timeoutMs, state);
+    const resolvedInactivity = resolveConfigValue((config as any).inactivityTimeout, state);
+    const cliConfig: NeuronStepConfig =
+      resolvedTimeoutMs !== (config as any).timeoutMs || resolvedInactivity !== (config as any).inactivityTimeout
+        ? ({
+            ...config,
+            ...(resolvedTimeoutMs !== (config as any).timeoutMs ? { timeoutMs: resolvedTimeoutMs } : {}),
+            ...(resolvedInactivity !== (config as any).inactivityTimeout ? { inactivityTimeout: resolvedInactivity } : {}),
+          } as NeuronStepConfig)
+        : config;
+
     // ── `claude-code`: a CLI child, not a chat model ─────────────────────────
     // This branch MUST sit before getModel(). A `claude-code` neuron has no
     // LangChain model to build (`NeuronRegistry.createModel` throws for it on
@@ -956,7 +1011,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     const early = await neuronRegistry.getConfig(neuronId, userId).catch(() => null);
     if (early?.provider === 'claude-code') {
       return await runClaudeCodeStep({
-        config, state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
+        config: cliConfig, state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
       });
     }
 
@@ -967,7 +1022,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     // `config.tools` before the CLI could be offered them over the run bridge.
     if (early?.provider === 'agy-cli') {
       return await runAgyCliStep({
-        config, state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
+        config: cliConfig, state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
       });
     }
 
@@ -976,7 +1031,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     // fall through to an API model implementation.
     if (early?.provider === 'copilot-sdk') {
       return await runCopilotSdkStep({
-        config, state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
+        config: cliConfig, state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
       });
     }
 
@@ -990,7 +1045,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
         !process.env.ZEN_API_KEY)
     ) {
       return await runOpencodeStep({
-        config, state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
+        config: cliConfig, state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
       });
     }
 

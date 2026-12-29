@@ -149,6 +149,8 @@ export interface GraphConfig {
   toolDescription?: string;
   /** Default input values (for scheduled/automated workflows) */
   defaultInput?: Record<string, any>;
+  /** Graph-level parameter defaults layered under every node's parameters (available as {{parameters.xxx}}) */
+  parameters?: Record<string, any>;
   /** Output configuration for the graph */
   outputConfig?: {
     streaming?: boolean;

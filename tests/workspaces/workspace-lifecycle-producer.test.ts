@@ -113,6 +113,62 @@ describe('acquireWorkspace (producer)', () => {
     expect(JSON.stringify(jobs[0].data)).not.toMatch(/AWS_|MINIO|RESTIC/);
   });
 
+  describe('when every slot is taken', () => {
+    const environments = { findByInstallId: async () => ({ environmentId: 'env_gatewayAssigned' }) };
+    const full = async () => {
+      const ws = await repo.createWorkspace({ userId: 'user-1', name: `full-${Math.random().toString(36).slice(2)}`, maxConcurrentCheckouts: 1 } as any);
+      const held = await repo.checkoutWorkspace({ workspaceId: ws.workspaceId, runId: 'other', workerId: 'w', checkoutKey: 'card-a', mode: 'branch' });
+      return { ws, held };
+    };
+    const second = (workspaceId: string) => ({ workspaceId, runId: 'R2', workerId: 'w', checkoutKey: 'card-b', mode: 'branch' as const });
+
+    it.skipIf(!available)('waits for the other run to finish, then takes its slot', async () => {
+      const { ws, held } = await full();
+      const { queue, jobs } = fakeQueue({ spawn: SPAWN_OK });
+      let polls = 0;
+      const sleep = async () => {
+        polls += 1;
+        expect(jobs).toHaveLength(0); // nothing starts while it waits
+        if (polls === 3) await repo.releaseWorkspace({ workspaceId: ws.workspaceId, checkoutId: held.checkout.checkoutId, runId: 'other' });
+      };
+      const session = await acquireWorkspace(db!, { ...second(ws.workspaceId), waitForSlotMs: 60_000 }, { queue, environments, sleep });
+      expect(polls).toBe(3);
+      expect(session.acquired.checkout.checkoutKey).toBe('card-b');
+      expect((await repo.getWorkspace(ws.workspaceId))!.activeCheckouts.map((c) => c.runId)).toEqual(['R2']);
+    });
+
+    it.skipIf(!available)('gives up after the time it was given, and says so', async () => {
+      const { ws } = await full();
+      const { queue, jobs } = fakeQueue({ spawn: SPAWN_OK });
+      let clock = 0;
+      const sleep = async (ms: number) => { clock += ms; };
+      await expect(
+        acquireWorkspace(db!, { ...second(ws.workspaceId), waitForSlotMs: 120_000 }, { queue, environments, sleep, now: () => clock })
+      ).rejects.toThrow(/still in use after 2 minutes of waiting/);
+      expect(jobs).toHaveLength(0);
+    });
+
+    it.skipIf(!available)('stops waiting when the run is cancelled', async () => {
+      const { ws } = await full();
+      const { queue } = fakeQueue({ spawn: SPAWN_OK });
+      const stop = new AbortController();
+      let polls = 0;
+      const sleep = async () => { polls += 1; stop.abort(); };
+      await expect(
+        acquireWorkspace(db!, { ...second(ws.workspaceId), waitForSlotMs: 60_000, signal: stop.signal }, { queue, environments, sleep })
+      ).rejects.toThrow(/slot busy/);
+      expect(polls).toBe(1);
+    });
+
+    it.skipIf(!available)('fails at once when it was not asked to wait', async () => {
+      const { ws } = await full();
+      const { queue } = fakeQueue({ spawn: SPAWN_OK });
+      const sleep = vi.fn(async () => {});
+      await expect(acquireWorkspace(db!, second(ws.workspaceId), { queue, environments, sleep })).rejects.toThrow(/slot busy/);
+      expect(sleep).not.toHaveBeenCalled();
+    });
+  });
+
   it.skipIf(!available)('adopts the environmentId the GATEWAY assigned, not the one minted at checkout', async () => {
     const ws = await mk();
     const { queue } = fakeQueue({ spawn: SPAWN_OK });

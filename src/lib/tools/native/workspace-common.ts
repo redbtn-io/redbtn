@@ -1,6 +1,6 @@
 /**
  * Shared plumbing for the managed-workspace tools (`workspace_for_repo`,
- * `workspace_ship`, `workspace_merge`).
+ * `workspace_by_name`, `workspace_ship`, `workspace_merge`).
  */
 import type { NativeToolContext, NativeMcpResult } from '../native-registry';
 import { bullLifecycleQueue, type LifecycleQueue } from '../../workspaces/WorkspaceLifecycle';

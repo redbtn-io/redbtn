@@ -80,6 +80,7 @@ const graphSchema = new Schema({
   userId: { type: String, required: true, index: true, default: 'system' },
   inputSchema: { type: Schema.Types.Mixed, default: null },
   defaultInput: { type: Schema.Types.Mixed, default: null },
+  parameters: { type: Schema.Types.Mixed, default: null },
   outputConfig: {
     streaming: { type: Boolean, default: true },
     persistResult: { type: Boolean, default: true },
