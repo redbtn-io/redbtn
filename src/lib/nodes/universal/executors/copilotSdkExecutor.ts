@@ -36,6 +36,12 @@ import { runControlRegistry } from '../../../run/RunControlRegistry';
 import { resolveTools, partitionToolRefs } from '../../../tools/tool-resolver';
 import { runDirRoot, sanitizeSegment, resolveWorkspaceMount } from './claudeCodeExecutor';
 import { acquireCopilotLease, type CopilotLeaseHandle } from './copilotSdkLease';
+import {
+  createCliSlotQueue,
+  resolveProviderMaxConcurrent,
+  slotWaitReporter,
+  logSlotAdmission,
+} from './cli-slot';
 import { DEFAULT_CLI_STEP_TIMEOUT_MS, resolveStepTimeoutMs } from '../../../neurons/run-limits';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -60,6 +66,41 @@ export class CopilotSdkError extends Error {
     this.name = 'CopilotSdkError';
     this.code = code;
   }
+}
+
+export function maxConcurrent(): number | undefined {
+  return resolveProviderMaxConcurrent('copilot-sdk');
+}
+
+const slots = createCliSlotQueue({
+  provider: 'copilot-sdk',
+  maxConcurrent,
+  queueTimeoutError: (maxWaitMs, max) =>
+    new CopilotSdkError(
+      'copilot_sdk_queue_timeout',
+      max !== undefined
+        ? `waited ${maxWaitMs} ms for one of ${max} copilot-sdk slot(s) on this worker and never ` +
+          'got one; raise COPILOT_SDK_MAX_CONCURRENT or add workers'
+        : `waited ${maxWaitMs} ms for copilot-sdk CLI memory budget on this worker and never ` +
+          'got room; raise CLI_MEMORY_BUDGET_MB or add workers',
+    ),
+});
+
+export function acquireSlot(
+  abortSignal: AbortSignal | undefined,
+  maxWaitMs: number,
+  onWaiting?: (reason: string) => void,
+): Promise<void> {
+  return slots.acquire(abortSignal, maxWaitMs, onWaiting);
+}
+
+export function releaseSlot(): void {
+  slots.release();
+}
+
+/** Test-only: current local memory slot occupancy for copilot-sdk. */
+export function __copilotSdkSlotsInUse(): number {
+  return slots.inUse();
 }
 
 export interface CopilotSdkUsage {
@@ -517,6 +558,7 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
   let client: CopilotClient | null = null;
   let session: CopilotSession | null = null;
   let lease: CopilotLeaseHandle | null = null;
+  let slotHeld = false;
   let unregisterCancel: (() => void) | null = null;
   let onAbort: (() => void) | null = null;
   let wallTimer: NodeJS.Timeout | null = null;
@@ -617,10 +659,26 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
     const servable: RunBridgeToolRef[] = resolved.filter((tool) => !isForbiddenForBridge(tool.name));
     const rawWait = Number.parseInt(process.env.COPILOT_SDK_QUEUE_WAIT_MS || '', 10);
     const maxWaitMs = Number.isFinite(rawWait) && rawWait > 0 ? Math.min(timeoutMs, rawWait) : timeoutMs;
+    const localQueueStart = Date.now();
+    await slots.acquire(
+      abortSignal,
+      maxWaitMs,
+      slotWaitReporter({
+        publisher,
+        currentNodeId: () => runControlRegistry.get(runId)?.currentNodeId,
+        stepId,
+        runId,
+        logPrefix: 'CopilotSdk',
+      }),
+    );
+    slotHeld = true;
+    const localQueuedMs = Date.now() - localQueueStart;
+    logSlotAdmission('CopilotSdk', stepId, localQueuedMs);
+    const leaseMaxWaitMs = Math.max(1, maxWaitMs - localQueuedMs);
     try {
       lease = await (options.dependencies?.acquireLease ?? acquireCopilotLease)({
         signal: abortSignal,
-        maxWaitMs,
+        maxWaitMs: leaseMaxWaitMs,
         onWaiting: (reason) => {
           if (publisher?.nodeProgress) {
             void Promise.resolve(publisher.nodeProgress(
@@ -952,6 +1010,10 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
       if (lease) {
         try { await withDeadline(lease.release(), 3000, () => undefined); }
         catch (error) { console.error('[CopilotSdk] distributed lease release failed:', redactSecret(String(error), token)); }
+      }
+      if (slotHeld) {
+        slotHeld = false;
+        slots.release();
       }
     } else {
       // Keep renewal active until process termination. The fail-stop performs

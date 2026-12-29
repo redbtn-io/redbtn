@@ -303,6 +303,36 @@ export type {
 // Workspaces subsystem (containerized execution substrates + CAS checkouts)
 export * from './lib/workspaces/index.js';
 
+// Shared worker CLI memory budget and occupancy inspection
+export {
+  CLI_PROVIDERS,
+  CLAUDE_CODE_WEIGHT_MB,
+  AGY_CLI_WEIGHT_MB,
+  CODEX_CLI_WEIGHT_MB,
+  OPENCODE_WEIGHT_MB,
+  COPILOT_SDK_WEIGHT_MB,
+  DEFAULT_CLI_WEIGHTS_MB,
+  DEFAULT_WORKER_MEMORY_RESERVE_MB,
+  CLI_WEIGHT_ENV_VARS,
+  CLI_MAX_CONCURRENT_ENV_VARS,
+  isCliProvider,
+  parseCgroupMemoryLimitBytes,
+  readContainerMemoryLimit,
+  resolveCliWeightMb,
+  resolveProviderMaxConcurrent,
+  resolveCliMemoryBudget,
+  getCliBudgetSnapshot,
+  canFitCliProvider,
+  onCliBudgetChange,
+} from './lib/nodes/universal/executors/cli-slot';
+export type {
+  CliProvider,
+  CliBudgetLimitSource,
+  ContainerMemoryLimit,
+  CliMemoryBudgetInfo,
+  CliBudgetSnapshot,
+} from './lib/nodes/universal/executors/cli-slot';
+
 // --- Type Definitions ---
 
 /**

@@ -913,7 +913,7 @@ describe('helpers', () => {
     process.env.AGY_CLI_MAX_CONCURRENT = '5';
     expect(maxConcurrent()).toBe(5);
     delete process.env.AGY_CLI_MAX_CONCURRENT;
-    expect(maxConcurrent()).toBe(2);
+    expect(maxConcurrent()).toBeUndefined();
     process.env.AGY_STATE_DIR = '/somewhere/else';
     expect(agyStateDir()).toBe('/somewhere/else');
   });
