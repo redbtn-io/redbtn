@@ -425,6 +425,7 @@ export class NeuronRegistry {
       role: doc.role,
       tier: doc.tier,
       userId: doc.userId,
+      isSystem: isSystemNeuron(doc),
       isPublic: doc.isPublic ?? false,
       audioOptimized: (doc as any).audioOptimized ?? false,
       // Both are optional subdocuments. `toObject` strips the Mongoose
@@ -567,6 +568,13 @@ export class NeuronRegistry {
         // credential/billing path, so execution must go through the SDK executor.
         throw new NeuronProviderError(
           'copilot-sdk neurons run via copilotSdkExecutor, not createModel',
+        );
+      case 'codex-cli':
+        // Subscription-backed Codex CLI child driven by codexCliExecutor,
+        // entered before getModel(). Throwing rather than falling through to
+        // openai guarantees a subscription neuron never runs on the metered API.
+        throw new NeuronProviderError(
+          'codex-cli neurons run via codexCliExecutor, not createModel',
         );
       case 'opencode':
         // Not a chat model. `opencode` neurons drive the OpenCode CLI

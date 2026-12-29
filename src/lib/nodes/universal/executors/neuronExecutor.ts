@@ -49,6 +49,7 @@ import { coerceArgsToSchema } from '../../../tools/coerce-args';
 import { runClaudeCodeStep } from './claudeCodeExecutor';
 import { runAgyCliStep } from './agyCliExecutor';
 import { runCopilotSdkStep } from './copilotSdkExecutor';
+import { runCodexCliStep } from './codexCliExecutor';
 import { runOpencodeStep } from './opencodeExecutor';
 import { resolveToolsFrom, summariseToolsFrom } from './toolsFrom';
 import { missingSecretMessage, looksLikeProviderAuthError } from '../../../neurons/missing-secret';
@@ -1032,6 +1033,24 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     if (early?.provider === 'copilot-sdk') {
       return await runCopilotSdkStep({
         config: cliConfig, state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
+      });
+    }
+
+    // codex-cli: an OpenAI Codex CLI child on a ChatGPT subscription, not a chat model.
+    // Must sit before getModel() so it never falls through to the metered OpenAI API.
+    if (early?.provider === 'codex-cli') {
+      return await runCodexCliStep({
+        config: cliConfig,
+        state,
+        neuronCfg: early,
+        neuronId,
+        userId,
+        callRunId,
+        abortSignal,
+        emitUsage,
+        onSecretRefreshed: () => {
+          void neuronRegistry.clearCache?.(userId);
+        },
       });
     }
 
