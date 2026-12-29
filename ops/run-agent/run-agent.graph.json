@@ -334,7 +334,7 @@
                 "libraryId": "{{state.data.resolvedLibraryId}}",
                 "title": "{{state.data.outcome.title}}",
                 "content": "{{state.data.outcome.body}}",
-                "sourceType": "agent-report",
+                "sourceType": "text",
                 "metadata": "{{state.data.outcome.metadata}}",
                 "wait": false
               },

@@ -336,6 +336,8 @@ describe('run-agent.graph.json — workspace & library selection', () => {
     expect(docCall.parameters.content).toContain('Succeeded');
     expect(docCall.parameters.content).toContain('https://github.com/Acme/web/pull/42');
     // Only what this run opened counts as its pull request, not one the agent mentions.
+    // The library refuses any other kind (libraries/[libraryId]/documents route in the hub).
+    expect(['file', 'url', 'text', 'api', 'conversation']).toContain(docCall.parameters.sourceType);
     expect(docCall.parameters.metadata.prUrls).toEqual(['https://github.com/Acme/web/pull/42']);
     expect(docCall.parameters.content.split('## Report')[0]).not.toContain('pull/7');
     expect(docCall.parameters.content).toContain('trace.csv');
