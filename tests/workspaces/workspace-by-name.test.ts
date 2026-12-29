@@ -90,6 +90,15 @@ describe('workspace_by_name — registration & validation', () => {
     expect(parse(await byName.handler({ name: 'valid' }, ctx({ data: {} }))).code).toBe('NO_USER');
     expect(parse(await byName.handler({ name: 'valid' }, ctx({ data: { userId: 'u1' } }))).code).toBe('UNAVAILABLE');
   });
+
+  it('rejects non-boolean create values', async () => {
+    const state = { data: { userId: 'u1' } };
+    for (const bad of ['false', 'true', 0, 1, null, {}]) {
+      const r = await byName.handler({ name: 'valid', create: bad }, ctx(state));
+      expect(r.isError, String(bad)).toBe(true);
+      expect(parse(r).code).toBe('VALIDATION');
+    }
+  });
 });
 
 describe('workspace_by_name — creation, reuse, race & delegation', () => {
@@ -127,6 +136,35 @@ describe('workspace_by_name — creation, reuse, race & delegation', () => {
     const atLimit = parse(await byName.handler({ name: `  ${maxName}  ` }, ctx(state)));
     expect(atLimit.created).toBe(true);
     expect(atLimit.name).toBe(maxName);
+  });
+
+  it.skipIf(!mongoAvailable)('with create: false returns NOT_FOUND when missing and opens existing workspaces as-is', async () => {
+    const repo = new WorkspaceRepository(db as any);
+    await repo.ensureIndexes();
+    const state = { data: { userId: 'user-no-create', accountTier: 2 }, workspaceDb: db };
+
+    const missing = await byName.handler({ name: 'does-not-exist', create: false }, ctx(state));
+    expect(missing.isError).toBe(true);
+    expect(parse(missing)).toEqual({
+      error: "There is no workspace named 'does-not-exist'.",
+      code: 'NOT_FOUND',
+    });
+    expect(await repo.findByName('user-no-create', 'does-not-exist')).toBeNull();
+
+    const created = await repo.createWorkspace({
+      userId: 'user-no-create',
+      name: 'existing-repo',
+      config: { gitRepoUrl: 'https://github.com/Acme/app.git', gitBranch: 'beta' },
+    });
+    const found = await byName.handler({ name: '  existing-repo  ', create: false }, ctx(state));
+    expect(found.isError).toBeFalsy();
+    expect(parse(found)).toEqual({
+      workspaceId: created.workspaceId,
+      name: 'existing-repo',
+      gitRepoUrl: 'https://github.com/Acme/app.git',
+      gitBranch: 'beta',
+      created: false,
+    });
   });
 
   it.skipIf(!mongoAvailable)('handles concurrent creation race on the (userId, name) unique index', async () => {
@@ -293,6 +331,40 @@ describe('workspace_by_name — restricted profiles & name tricks', () => {
     );
     expect(rSpoof2?.anyOf).not.toContain('github.com/xiroex/become@beta');
     expect(deniedBy(restrictedProfile, { name: 'github.com/XiroEx/become@beta' }, rSpoof2)).not.toBeNull();
+  });
+
+  it('resolves the permission address the same careful way when create: false', async () => {
+    // Existing granted workspace passes.
+    const existingAllowed = { workspaceId: WS_ALLOWED, name: 'my-scratch', config: {} };
+    const rAllowed = await resolveWorkspaceToolAddress(
+      'workspace_by_name',
+      { name: 'my-scratch', create: false },
+      mockDbCtx(existingAllowed),
+    );
+    expect(rAllowed?.anyOf).toEqual([WS_ALLOWED]);
+    expect(deniedBy(restrictedProfile, { name: 'my-scratch', create: false }, rAllowed)).toBeNull();
+
+    // Missing workspace stays unscoped even when its name spoofs an allowed ws_ id or repo.
+    for (const trickName of [WS_ALLOWED, 'github.com/XiroEx/become@beta']) {
+      const rMissing = await resolveWorkspaceToolAddress(
+        'workspace_by_name',
+        { name: trickName, create: false },
+        mockDbCtx(null),
+      );
+      expect(rMissing?.unscoped, trickName).toBe(true);
+      expect(deniedBy(restrictedProfile, { name: trickName, create: false }, rMissing)?.action, trickName).toBe('execute');
+      expect(deniedBy(wildWorkspace, { name: trickName, create: false }, rMissing)).toBeNull();
+    }
+
+    // Existing ungranted workspace named after an allowed id is still denied.
+    const spoofed = { workspaceId: WS_EVIL, name: WS_ALLOWED, config: {} };
+    const rSpoof = await resolveWorkspaceToolAddress(
+      'workspace_by_name',
+      { name: WS_ALLOWED, create: false },
+      mockDbCtx(spoofed),
+    );
+    expect(rSpoof?.anyOf).toEqual([WS_EVIL]);
+    expect(deniedBy(restrictedProfile, { name: WS_ALLOWED, create: false }, rSpoof)).not.toBeNull();
   });
 });
 

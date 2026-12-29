@@ -168,6 +168,41 @@ export class WorkspaceRepository {
     return (await this.collection.findOne({ userId, name } as Filter<IWorkspace>)) as IWorkspace | null;
   }
 
+  /**
+   * Record a repository and base branch on an existing workspace that has no
+   * repository recorded and has never been used (no snapshot, no active
+   * checkout). Runs as one atomic conditional update; returns null if the
+   * workspace already has a repository, has been used, or no longer exists.
+   */
+  async bindRepositoryIfUnused(
+    workspaceId: string,
+    gitRepoUrl: string,
+    gitBranch: string
+  ): Promise<IWorkspace | null> {
+    const now = new Date();
+    const filter: Record<string, any> = {
+      workspaceId,
+      $and: [
+        { $or: [{ 'config.gitRepoUrl': null }, { 'config.gitRepoUrl': /^\s*$/ }] },
+        { $or: [{ currentSnapshotId: null }, { currentSnapshotId: /^\s*$/ }] },
+        { 'activeCheckouts.0': { $exists: false } },
+      ],
+    };
+    const doc = await this.collection.findOneAndUpdate(
+      filter as Filter<IWorkspace>,
+      {
+        $set: {
+          'config.gitRepoUrl': gitRepoUrl,
+          'config.gitBranch': gitBranch,
+          updatedAt: now,
+        },
+        $inc: { version: 1 },
+      },
+      { returnDocument: 'after' }
+    );
+    return (doc as IWorkspace | null) ?? null;
+  }
+
   async getWorkspace(workspaceId: string): Promise<IWorkspace | null> {
     return await this.collection.findOne({ workspaceId } as Filter<IWorkspace>);
   }
