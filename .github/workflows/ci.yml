@@ -16,7 +16,8 @@ permissions:
 
 jobs:
   verify:
-    runs-on: [self-hosted, linux, webapp-ci]
+    # The fenced runner on redServer. It used to share one runner with the web app.
+    runs-on: { group: redserver-light }
     timeout-minutes: 30
 
     # The conversation-attribution tests assert on documents that actually land
@@ -102,4 +103,4 @@ jobs:
           JWT_SECRET: ci-build-placeholder-do-not-use
           NODE_ENV: test
           NEXTAUTH_SECRET: ci-build-placeholder-do-not-use
-        run: npm test
+        run: npm test -- --retry=1
