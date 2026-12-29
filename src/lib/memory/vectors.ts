@@ -347,7 +347,9 @@ export class VectorStoreManager {
       }
     }
 
-    // Fallback: split by fixed size with overlap
+    // Fallback: split by fixed size with overlap. It covers the whole text, so
+    // the paragraph chunks that did not fit must go or the text is stored twice.
+    chunks.length = 0;
     let startIndex = 0;
     const safeOverlap = Math.min(Math.max(0, chunkOverlap), Math.max(0, chunkSize - 1));
     const step = Math.max(1, chunkSize - safeOverlap);
