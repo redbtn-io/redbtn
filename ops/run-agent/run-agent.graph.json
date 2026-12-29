@@ -33,7 +33,7 @@
       "label": "Where should it work?",
       "type": "workspace",
       "required": false,
-      "helpText": "Leave empty to start fresh with nothing kept, pick a repository or existing workspace, or create a new workspace."
+      "helpText": "Start fresh keeps nothing afterwards. A repository or workspace is kept for next time."
     },
     {
       "key": "neuronId",
