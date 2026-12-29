@@ -62,6 +62,10 @@ import {
   buildChildCodexAuthJson,
   decodeJwtExpMs,
   prepareCodexAuth,
+  AUTH_LOCK_TTL_MS,
+  AUTH_LOCK_WAIT_MS,
+  OAUTH_REFRESH_TIMEOUT_MS,
+  SECRET_WRITE_RETRY_MS,
   type CodexAuthStore,
   type CodexLockRedisClient,
   type CodexSecretLocation,
@@ -1339,6 +1343,80 @@ describe('runCodexCliStep (fake codex binary)', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(prepared.auth.tokens.access_token).toBe(parseCodexAuthJson(freshInStore).tokens.access_token);
     expect(JSON.parse(prepared.childAuthJson).tokens.refresh_token).toBe('');
+  });
+
+  describe('once OpenAI has rotated the refresh token', () => {
+    const freeLock = async () => ({ set: async () => 'OK', eval: async () => 1 });
+    const expiringAuth = () => makeAuthJson({ expSeconds: Math.floor(Date.now() / 1000) + 60, refreshToken: 'rt_OLD' });
+    const rotated = () =>
+      new Response(
+        JSON.stringify({
+          access_token: makeFakeJwt(Math.floor(Date.now() / 1000) + 10 * 24 * 3600),
+          refresh_token: 'rt_ROTATED_BY_OPENAI',
+        }),
+        { status: 200 },
+      );
+
+    it('stores the new one even when the step is cancelled during the request', async () => {
+      const raw = expiringAuth();
+      const { store, getCurrent } = makeInMemoryAuthStore(raw);
+      const abort = new AbortController();
+      const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+        abort.abort();
+        await new Promise((r) => setTimeout(r, 20));
+        if (init?.signal?.aborted) throw new Error('request was aborted');
+        return rotated();
+      });
+
+      await prepareCodexAuth({
+        initialRawAuth: raw, secretName: 'CODEX_AUTH_JSON', ownerUserId: 'user_test', stepBudgetMs: 60_000,
+        abortSignal: abort.signal, store, redisFactory: freeLock, fetchFn: fetchMock as unknown as typeof fetch,
+      });
+
+      expect(JSON.parse(getCurrent()).tokens.refresh_token).toBe('rt_ROTATED_BY_OPENAI');
+    });
+
+    it('tries again when the secret store fails for a moment, without a second refresh', async () => {
+      const raw = expiringAuth();
+      const { store, getCurrent } = makeInMemoryAuthStore(raw);
+      let failures = 2;
+      const flaky: CodexAuthStore = {
+        read: store.read,
+        write: async (value, loc) => {
+          if (failures-- > 0) throw new Error('store is busy');
+          await store.write(value, loc);
+        },
+      };
+      const fetchMock = vi.fn(async () => rotated());
+
+      await prepareCodexAuth({
+        initialRawAuth: raw, secretName: 'CODEX_AUTH_JSON', ownerUserId: 'user_test', stepBudgetMs: 60_000,
+        store: flaky, redisFactory: freeLock, fetchFn: fetchMock as unknown as typeof fetch, writeRetryMs: [1, 1, 1],
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(getCurrent()).tokens.refresh_token).toBe('rt_ROTATED_BY_OPENAI');
+    });
+
+    it('does not start a refresh for a step that is already cancelled', async () => {
+      const raw = expiringAuth();
+      const { store } = makeInMemoryAuthStore(raw);
+      const abort = new AbortController();
+      const fetchMock = vi.fn(async () => rotated());
+      const lockThenCancel = async () => ({ set: async () => { abort.abort(); return 'OK'; }, eval: async () => 1 });
+
+      await expect(prepareCodexAuth({
+        initialRawAuth: raw, secretName: 'CODEX_AUTH_JSON', ownerUserId: 'user_test', stepBudgetMs: 60_000,
+        abortSignal: abort.signal, store, redisFactory: lockThenCancel, fetchFn: fetchMock as unknown as typeof fetch,
+      })).rejects.toMatchObject({ name: 'AbortError' });
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('holds the lock longer than the slowest refresh can take', () => {
+      const writes = SECRET_WRITE_RETRY_MS.reduce((a, b) => a + b, 0);
+      expect(AUTH_LOCK_TTL_MS).toBeGreaterThan(OAUTH_REFRESH_TIMEOUT_MS + writes + 30_000);
+      expect(AUTH_LOCK_WAIT_MS).toBeGreaterThan(AUTH_LOCK_TTL_MS);
+    });
   });
 
   it('fails closed before refreshing when REDIS_URL is missing', async () => {

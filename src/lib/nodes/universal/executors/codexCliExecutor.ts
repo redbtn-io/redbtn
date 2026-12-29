@@ -1342,6 +1342,11 @@ export async function runCodexCliStep(
       );
     }
 
+    // A cancel or abort that arrived while we prepared had no child to kill yet.
+    if (ctl.killReason || abortSignal?.aborted || runControlRegistry.wasCancelled(runId)) {
+      throw abortError(`codex-cli step '${stepId}' stopped before it started`);
+    }
+
     const args = buildCodexSpawnArgs({
       model,
       cwd,

@@ -76,11 +76,18 @@ export const MAX_PROACTIVE_HORIZON_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const CODEX_PROACTIVE_REFRESH_AGE_MS = 6 * 24 * 60 * 60 * 1000; // 6 days
 export const CODEX_LAST_REFRESH_CEILING_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
-/** Redis distributed lock TTL covering one OAuth refresh + RedSecrets write. */
-export const AUTH_LOCK_TTL_MS = 45_000;
+/**
+ * Redis distributed lock TTL. Must cover the slowest honest holder: the 30 s
+ * OAuth timeout plus every write attempt below. A lock that expires earlier
+ * would let a second worker spend the same refresh token.
+ */
+export const AUTH_LOCK_TTL_MS = 120_000;
 
-/** Default maximum wait time for another worker's refresh lock. */
-export const AUTH_LOCK_WAIT_MS = 60_000;
+/** Default maximum wait for another worker's lock: longer than its TTL, so a crashed holder is waited out. */
+export const AUTH_LOCK_WAIT_MS = 150_000;
+
+/** Pauses between attempts to store a rotated credential. */
+export const SECRET_WRITE_RETRY_MS: readonly number[] = [500, 2_000, 5_000];
 
 /** Poll interval while waiting for the refresh lock. */
 export const AUTH_LOCK_POLL_MS = 250;
@@ -176,6 +183,7 @@ export interface PrepareCodexAuthOptions {
   lockTtlMs?: number;
   lockWaitMs?: number;
   lockPollMs?: number;
+  writeRetryMs?: readonly number[];
 }
 
 export interface PreparedCodexAuth {
@@ -866,10 +874,16 @@ export async function prepareCodexAuth(
         );
       }
 
+      if (options.abortSignal?.aborted) {
+        throw abortError('Codex auth refresh aborted before it started');
+      }
+
+      // From here to the write, a cancelled step must not stop us. OpenAI retires
+      // the old refresh token when it answers, so dropping the answer would end
+      // the sign-in for every worker. Only the request's own timeout applies.
       const refreshedResp = await refreshCodexOAuthToken({
         refreshToken: latest.tokens.refresh_token,
         fetchFn: options.fetchFn,
-        abortSignal: options.abortSignal,
       });
 
       const refreshNow = now();
@@ -878,9 +892,20 @@ export async function prepareCodexAuth(
 
       // Persist the rotated credential to RedSecrets BEFORE releasing the lock
       // and BEFORE any child uses the new access token.
-      try {
-        await store.write(JSON.stringify(updatedAuth, null, 2), loaded.location);
-      } catch (err) {
+      const retries = options.writeRetryMs ?? SECRET_WRITE_RETRY_MS;
+      let writeError: unknown;
+      for (let attempt = 0; attempt <= retries.length; attempt += 1) {
+        try {
+          await store.write(JSON.stringify(updatedAuth, null, 2), loaded.location);
+          writeError = undefined;
+          break;
+        } catch (err) {
+          writeError = err ?? new Error('unknown write error');
+          if (attempt < retries.length) await sleep(retries[attempt]);
+        }
+      }
+      if (writeError !== undefined) {
+        const err = writeError;
         if (err instanceof CodexAuthError) throw err;
         throw new CodexAuthError(
           'codex_secret_write_failed',
