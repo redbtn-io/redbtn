@@ -187,6 +187,20 @@ describe('safeExpression: DoS is bounded by the timeout', () => {
         expect(() => evaluateExpression('while(true){}', {})).toThrow();
         expect(Date.now() - t0).toBeLessThan(1000);
     });
+    it('an expression that waited for the machine gets a second, longer chance', () => {
+        // Atomics.wait blocks the thread without using the CPU, like a machine that is swapping.
+        const waitMs = (ms: number) => `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${ms})`;
+        expect(evaluateExpression(waitMs(500), {})).toBe('timed-out');
+        expect(evaluateExpression(`(${waitMs(500)}, scope.n + 1)`, { scope: { n: 1 } })).toBe(2);
+        expect(() => evaluateExpression(waitMs(60_000), {})).toThrow(/timed out/);
+    });
+
+    it('an endless loop gets no second chance', () => {
+        const start = Date.now();
+        expect(() => evaluateExpression('(()=>{while(true){}})()', {})).toThrow(/timed out/);
+        expect(Date.now() - start).toBeLessThan(1_500);
+    });
+
     it('(()=>{while(true){}})() times out within ~1s', () => {
         const t0 = Date.now();
         expect(() => evaluateExpression('(()=>{while(true){}})()', {}, { timeoutMs: 250 })).toThrow();
