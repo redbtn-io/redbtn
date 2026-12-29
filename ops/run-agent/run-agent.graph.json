@@ -450,10 +450,6 @@
         "true": "error_handler"
       },
       "fallback": "__end__"
-    },
-    {
-      "from": "error_handler",
-      "to": "__end__"
     }
   ]
 }
