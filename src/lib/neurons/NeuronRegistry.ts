@@ -11,6 +11,7 @@
  * - Tier-based access validation
  * - Multiple provider support (Ollama, OpenAI, Anthropic, Google, custom)
  */
+import { loadAccountLevel, LOWEST_ACCOUNT_LEVEL } from '../accounts/account-doc';
 import { loadModelConfig } from '../config/model-config';
 import { ChatOllama } from '@langchain/ollama';
 import { ChatOpenAI } from '@langchain/openai';
@@ -424,6 +425,7 @@ export class NeuronRegistry {
       role: doc.role,
       tier: doc.tier,
       userId: doc.userId,
+      isSystem: isSystemNeuron(doc),
       isPublic: doc.isPublic ?? false,
       audioOptimized: (doc as any).audioOptimized ?? false,
       // Both are optional subdocuments. `toObject` strips the Mongoose
@@ -567,6 +569,13 @@ export class NeuronRegistry {
         throw new NeuronProviderError(
           'copilot-sdk neurons run via copilotSdkExecutor, not createModel',
         );
+      case 'codex-cli':
+        // Subscription-backed Codex CLI child driven by codexCliExecutor,
+        // entered before getModel(). Throwing rather than falling through to
+        // openai guarantees a subscription neuron never runs on the metered API.
+        throw new NeuronProviderError(
+          'codex-cli neurons run via codexCliExecutor, not createModel',
+        );
       case 'opencode':
         // Not a chat model. `opencode` neurons drive the OpenCode CLI
         // process through a dedicated executor (opencodeExecutor), which is
@@ -617,21 +626,10 @@ export class NeuronRegistry {
 
   private async getUserTier(userId: string): Promise<number> {
     try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const mongoose = require('mongoose');
-      let User: any;
-      if (mongoose.models['User']) {
-        User = mongoose.models['User'];
-      } else {
-        const userSchema = new mongoose.Schema({}, { collection: 'users', strict: false });
-        User = mongoose.model('User', userSchema);
-      }
-      const user = await User.findById(userId).lean();
-      if (user && typeof user.accountLevel === 'number') return user.accountLevel;
-      return 4;
+      return await loadAccountLevel(userId);
     } catch (error) {
-      log.error('Error loading user tier:', error);
-      return 4;
+      console.error('[NeuronRegistry] Error loading user tier:', error);
+      return LOWEST_ACCOUNT_LEVEL;
     }
   }
 

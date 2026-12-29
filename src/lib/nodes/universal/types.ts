@@ -89,6 +89,9 @@ export interface NeuronStepConfig {
      *   - `opencode`: spawn_failed, rate_limited, queue_timeout, timeout,
      *     failed, error_result. NOT auth_failed / no_host_login /
      *     free_tier_refused / tool_denied (config or security defects).
+     *   - `codex-cli`: spawn_failed, rate_limited, queue_timeout,
+     *     refresh_lock_timeout, timeout, failed, error_result. NOT
+     *     auth_required / secret_write_failed / tool_denied / config defects.
      *   - API providers: 429, 5xx, network errors, timeouts.
      *   - NEVER: run interrupt/abort, provider 4xx, bad schemas, content
      *     refusals, or either CLI provider's config/security codes.
@@ -276,7 +279,7 @@ export interface NeuronStepConfig {
      * (never an error); malformed entries inside the array are skipped the
      * same way. The merged list goes through the same resolver, capability
      * grants and (for CLI neurons: claude-code, agy-cli, copilot-sdk,
-     * opencode) the same per-run MCP bridge as literal `tools` — the bridge
+     * codex-cli, opencode) the same per-run MCP bridge as literal `tools`: the bridge
      * offers exactly the resolved merged list.
      *
      * An empty / whitespace-only string is treated as absent.

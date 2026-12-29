@@ -11,7 +11,7 @@
  *     tool results), written after every iteration and on abort, with a
  *     synthetic "interrupted before completion" result for any call that never
  *     returned.
- *   - CLI neurons (claude-code, agy-cli): the session/conversation id (known
+ *   - CLI neurons (claude-code, agy-cli, codex-cli): the session/conversation/thread id (known
  *     before or captured the moment the CLI emits it) and, on abort, the CLI's
  *     own transcript files, so the session can be resumed on any worker.
  * A completed step deletes its record.
@@ -59,7 +59,7 @@ export interface StepResumeRecord {
   updatedAt: number;
   /** API: the loop transcript. */
   messages?: StoredMessage[];
-  /** CLI: 'claude-code' | 'agy-cli' | … */
+  /** CLI: 'claude-code' | 'agy-cli' | 'codex-cli' | ... */
   cli?: string;
   /** CLI: session (claude) or conversation (agy) id. */
   sessionId?: string;

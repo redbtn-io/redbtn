@@ -134,6 +134,11 @@ const MATRIX: Record<NeuronProvider, MatrixEntry[]> = {
   'copilot-sdk': [
     { patterns: ['*'], strategy: 'none' },
   ],
+  // Codex CLI (ChatGPT subscription) runs its own loop; tools arrive over the
+  // per-run MCP bridge rather than bindTools().
+  'codex-cli': [
+    { patterns: ['*'], strategy: 'none' },
+  ],
   // OpenCode CLI runner owns its own loop.
   opencode: [
     { patterns: ['*'], strategy: 'none' },
@@ -165,6 +170,7 @@ const PROVIDER_DEFAULTS: Record<NeuronProvider, ToolStrategy> = {
   'claude-code': 'none',
   'agy-cli': 'none',
   'copilot-sdk': 'none',
+  'codex-cli': 'none',
   opencode: 'none',
   'opencode-zen': 'native',
   zen: 'native',
@@ -203,6 +209,7 @@ export function resolveToolStrategy(
     provider === 'claude-code' ||
     provider === 'agy-cli' ||
     provider === 'copilot-sdk' ||
+    provider === 'codex-cli' ||
     provider === 'opencode';
 
   if (capabilities?.tools === false) {
@@ -321,6 +328,7 @@ const HOSTED_MATRIX: Record<NeuronProvider, HostedMatrixEntry[]> = {
   'claude-code': [],
   'agy-cli': [],
   'copilot-sdk': [],
+  'codex-cli': [],
   opencode: [],
   'opencode-zen': [],
   zen: [],

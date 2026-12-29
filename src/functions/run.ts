@@ -12,6 +12,7 @@
  *
  * @module functions/run
  */
+import { loadAccountDoc } from '../lib/accounts/account-doc';
 import type { Red } from '../index';
 import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
@@ -336,16 +337,7 @@ async function loadUserSettings(userId: string) {
     defaultGraphId: DEFAULT_GRAPH_ID,
   };
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const mongoose = require('mongoose');
-    let User: any;
-    if (mongoose.models['User']) {
-      User = mongoose.models['User'];
-    } else {
-      const userSchema = new mongoose.Schema({}, { collection: 'users', strict: false });
-      User = mongoose.model('User', userSchema);
-    }
-    const user = await User.findById(userId).lean();
+    const user = await loadAccountDoc(userId);
     if (user) {
       return {
         accountTier: user.accountLevel ?? defaults.accountTier,
@@ -362,7 +354,13 @@ async function loadUserSettings(userId: string) {
   }
 }
 
-async function loadGraph(red: Red, graphId: string, userId: string): Promise<{
+/**
+ * Load the graph of a run. A chat whose graph is gone or not allowed is answered
+ * by the default assistant. An automation is not (`fallback: false`): on
+ * 2026-12-29 one was refused its graph, ran the assistant instead, and counted
+ * as completed with a made-up answer.
+ */
+export async function loadGraph(red: Pick<Red, 'graphRegistry'>, graphId: string, userId: string, { fallback = true } = {}): Promise<{
   compiledGraph: any;
   graphId: string;
   graphName: string;
@@ -380,7 +378,7 @@ async function loadGraph(red: Red, graphId: string, userId: string): Promise<{
       error.name === 'GraphNotFoundError' ||
       error.message?.includes('requires tier') ||
       error.message?.includes('not found');
-    if (isRecoverable && graphId !== DEFAULT_GRAPH_ID) {
+    if (isRecoverable && fallback && graphId !== DEFAULT_GRAPH_ID) {
       console.warn(`[run] Graph ${graphId} not accessible, falling back to ${DEFAULT_GRAPH_ID}`);
       return loadGraph(red, DEFAULT_GRAPH_ID, userId);
     }
@@ -1834,7 +1832,7 @@ export async function run(
   try {
     userSettings = await loadUserSettings(userId);
     const graphId = options.graphId || userSettings.defaultGraphId;
-    const loaded = await loadGraph(red, graphId, userId);
+    const loaded = await loadGraph(red, graphId, userId, { fallback: !options.automationRunId });
     compiledGraph = loaded.compiledGraph;
     actualGraphId = loaded.graphId;
     graphName = loaded.graphName;

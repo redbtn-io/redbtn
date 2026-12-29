@@ -20,6 +20,7 @@ const cliCalls = vi.hoisted(() => ({
   claude: [] as unknown[],
   agy: [] as unknown[],
   copilot: [] as unknown[],
+  codex: [] as unknown[],
   opencode: [] as unknown[],
   claudeFail: null as Error | null,
 }));
@@ -44,6 +45,13 @@ vi.mock('../../src/lib/nodes/universal/executors/copilotSdkExecutor', async (imp
   runCopilotSdkStep: vi.fn(async (args: { config: { tools?: unknown; outputField: string } }) => {
     cliCalls.copilot.push(args.config.tools);
     return { [args.config.outputField]: 'copilot ok' };
+  }),
+}));
+vi.mock('../../src/lib/nodes/universal/executors/codexCliExecutor', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  runCodexCliStep: vi.fn(async (args: { config: { tools?: unknown; outputField: string } }) => {
+    cliCalls.codex.push(args.config.tools);
+    return { [args.config.outputField]: 'codex ok' };
   }),
 }));
 vi.mock('../../src/lib/nodes/universal/executors/opencodeExecutor', async (importOriginal) => ({
@@ -79,6 +87,7 @@ beforeEach(() => {
   cliCalls.claude.length = 0;
   cliCalls.agy.length = 0;
   cliCalls.copilot.length = 0;
+  cliCalls.codex.length = 0;
   cliCalls.opencode.length = 0;
   cliCalls.claudeFail = null;
 });
@@ -217,6 +226,7 @@ describe('executeNeuron + toolsFrom — CLI neurons get exactly the merged list'
     ['claude-code', 'claude'],
     ['agy-cli', 'agy'],
     ['copilot-sdk', 'copilot'],
+    ['codex-cli', 'codex'],
     ['opencode', 'opencode'],
   ] as const)('%s', async (provider, key) => {
     const h = harness({ cli: provider }, { opTools: runtime });

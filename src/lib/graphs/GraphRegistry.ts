@@ -12,6 +12,7 @@
  * - System default graphs + user custom graphs
  * - JIT compilation from MongoDB configs
  */
+import { loadAccountLevel, LOWEST_ACCOUNT_LEVEL } from '../accounts/account-doc';
 import { LRUCache } from 'lru-cache';
 import type { Db } from 'mongodb';
 import { getDatabase } from '../memory/database';
@@ -155,21 +156,10 @@ export class GraphRegistry {
 
   private async getUserTier(userId: string): Promise<number> {
     try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const mongoose = require('mongoose');
-      let User: any;
-      if (mongoose.models['User']) {
-        User = mongoose.models['User'];
-      } else {
-        const userSchema = new mongoose.Schema({}, { collection: 'users', strict: false });
-        User = mongoose.model('User', userSchema);
-      }
-      const user = await User.findById(userId).lean();
-      if (user && typeof user.accountLevel === 'number') return user.accountLevel;
-      return 4;
+      return await loadAccountLevel(userId);
     } catch (error) {
       console.error('[GraphRegistry] Error loading user tier:', error);
-      return 4;
+      return LOWEST_ACCOUNT_LEVEL;
     }
   }
 

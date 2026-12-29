@@ -20,6 +20,8 @@
  *     Flash without paying the Gemini API per token.
  *   - `'copilot-sdk'` — a GitHub Copilot SDK runtime on a Copilot subscription
  *     (`copilotSdkExecutor`), scoped to the per-run MCP bridge.
+ *   - `'codex-cli'`   - an OpenAI Codex CLI (`codex exec`) child on a ChatGPT
+ *     subscription (`codexCliExecutor`), scoped to the per-run MCP bridge.
  *   - `'opencode'`    — an OpenCode CLI child on the worker (`opencodeExecutor`),
  *     running local agent turns via `opencode run`.
  *   - `'opencode-zen'` / `'zen'` — OpenCode Zen hosted model provider, an
@@ -37,6 +39,7 @@ export type NeuronProvider =
   | 'claude-code'
   | 'agy-cli'
   | 'copilot-sdk'
+  | 'codex-cli'
   | 'opencode'
   | 'opencode-zen'
   | 'zen';
@@ -94,6 +97,25 @@ export const CLAUDE_CODE_EFFORT_LEVELS = [
 export type ClaudeCodeEffort = (typeof CLAUDE_CODE_EFFORT_LEVELS)[number];
 
 /**
+ * Union of reasoning effort levels accepted across CLI neuron providers
+ * (Claude Code, Antigravity, Codex). Individual executors validate or pass
+ * through levels for their own CLI.
+ */
+export const NEURON_EFFORT_LEVELS = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'persistent',
+] as const;
+
+export type NeuronEffort = (typeof NEURON_EFFORT_LEVELS)[number];
+
+/**
  * Effort used when a `claude-code` neuron doc names none.
  *
  * `xhigh` rather than the CLI's own default because these neurons exist to
@@ -112,12 +134,12 @@ export const DEFAULT_CLAUDE_CODE_EFFORT: ClaudeCodeEffort = 'xhigh';
  */
 export interface NeuronParameters {
   /**
-   * CLI providers only — maps to the CLI's `--effort <level>`.
+   * CLI providers only - maps to the CLI's effort / reasoning effort setting.
    *
    * Passed to the CLI as written. Which levels a model takes is the provider's
    * call, and it refuses one it does not support before the run starts.
    */
-  effort?: ClaudeCodeEffort;
+  effort?: NeuronEffort;
 }
 
 /**
@@ -145,6 +167,8 @@ export interface NeuronConfig {
   role: NeuronRole;
   tier: number;
   userId?: string;
+  /** True when the neuron is system-owned (its secret resolves under the caller's userId). */
+  isSystem?: boolean;
   /** When true, any user may load this neuron (non-system sharing). */
   isPublic?: boolean;
   /** When true, the worker generates TTS audio server-side during streaming */
@@ -156,7 +180,7 @@ export interface NeuronConfig {
   capabilities?: NeuronCapabilities;
   /**
    * Provider-specific knobs from the neuron document. Today only
-   * `parameters.effort`, read by the `claude-code` and `agy-cli` executors.
+   * `parameters.effort`, read by the `claude-code`, `agy-cli`, and `codex-cli` executors.
    */
   parameters?: NeuronParameters;
 }

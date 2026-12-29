@@ -6,7 +6,7 @@
 import * as mongoose from 'mongoose';
 import { Model } from 'mongoose';
 import {
-  CLAUDE_CODE_EFFORT_LEVELS,
+  NEURON_EFFORT_LEVELS,
   type NeuronCapabilities,
   type NeuronDocument,
   type NeuronParameters,
@@ -89,6 +89,7 @@ const neuronSchema = new mongoose.Schema<NeuronDocument>({
       'claude-code',
       'agy-cli',
       'copilot-sdk',
+      'codex-cli',
       'opencode',
       'opencode-zen',
       'zen',
@@ -152,11 +153,10 @@ const neuronSchema = new mongoose.Schema<NeuronDocument>({
       {
         effort: {
           type: String,
-          // Keep in sync with `--effort` in `claude --help` (the wider of the
-          // two lists); each executor re-validates on read, so a doc written
-          // before a level was retired — or one naming a level the agy CLI
-          // does not know — degrades instead of failing the run.
-          enum: CLAUDE_CODE_EFFORT_LEVELS as unknown as string[],
+          // Union of effort levels accepted across CLI providers (Claude Code,
+          // Antigravity, Codex). Each executor validates or passes through its
+          // own levels on read.
+          enum: NEURON_EFFORT_LEVELS as unknown as string[],
         },
       },
       { _id: false },

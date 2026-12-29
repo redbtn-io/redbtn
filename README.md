@@ -106,6 +106,9 @@ AGY_CLI_QUEUE_WAIT_MS=               # default: the step's own timeout
 AGY_STATE_DIR=/var/lib/redbtn/agy    # 0700; caches the refreshed OAuth token
 AGY_OAUTH_TOKEN=                     # fallback when no neuron names a secret
 AGY_INSTALLATION_ID=                 # optional; the CLI generates one if unset
+CODEX_CLI_BIN=codex                  # default: `codex` on PATH
+CODEX_CLI_MAX_CONCURRENT=2           # Codex CLI children per worker
+CODEX_CLI_QUEUE_WAIT_MS=             # default: the step's own timeout
 REDBTN_RUN_DIR_ROOT=/tmp/redbtn-run  # per-step private dirs (0700)
 ```
 
@@ -139,7 +142,7 @@ const neuron = await engine.neuronRegistry.getNeuronForUser(userId, role);
 
 Tier-based access (levels 0–4) controls which models and graphs a user can access.
 
-#### Subscription-backed coding-agent neurons (`claude-code`, `agy-cli`, `copilot-sdk`)
+#### Subscription-backed coding-agent neurons (`claude-code`, `agy-cli`, `copilot-sdk`, `codex-cli`)
 
 These providers are not HTTP model endpoints. They run a subscription-backed
 coding agent within the neuron step instead of using a metered API key, so a
@@ -150,6 +153,7 @@ graph can spend a seat rather than a token budget:
 | `claude-code` | `claude` | `claudeCodeExecutor.ts` | `opus`, `fable`, `sonnet`, `claude-opus-5`, … |
 | `agy-cli` | `agy` (Antigravity) | `agyCliExecutor.ts` | `gemini-3.8-flash` (and `-3.7-`/`-3.6-`), optionally suffixed `-low`/`-medium`/`-high`; `gemini-3.1-pro`; `claude-sonnet-4-6`; `claude-opus-4-6-thinking`; `gpt-oss-120b-medium` |
 | `copilot-sdk` | `@github/copilot-sdk` | `copilotSdkExecutor.ts` | Models available to the user's Copilot subscription, e.g. `gpt-5` |
+| `codex-cli` | `codex` (OpenAI Codex) | `codexCliExecutor.ts` | Any model id supported by the ChatGPT Codex subscription (see `docs/codex-cli-neuron.md`) |
 
 These providers are dispatched before `NeuronRegistry.getModel()` — `createModel`
 throws for them on purpose — and receive run-scoped tools through the per-run
@@ -269,7 +273,7 @@ roster chosen at RUN time:
   (`get_run_logs`), never an error; malformed entries are skipped the same way.
   Strings are taken literally (no template rendering).
 - It works for API neurons and for CLI neurons (`claude-code`, `agy-cli`,
-  `copilot-sdk`, `opencode`): the per-run MCP bridge offers exactly the merged,
+  `copilot-sdk`, `codex-cli`, `opencode`): the per-run MCP bridge offers exactly the merged,
   resolved list. Capability enforcement is unchanged: runtime refs go through
   the same resolver and grants as literal ones.
 - `validateGraphConfig` rejects a non-string or non-path `toolsFrom`
