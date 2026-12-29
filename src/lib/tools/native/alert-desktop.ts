@@ -42,7 +42,7 @@
 
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
-import { bindConnector, pinnedInstall } from './_environment-target';
+import { bindConnector, lookupError, pinnedInstall } from './_environment-target';
 import { resolveRunUserId } from './_run-identity';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -115,7 +115,7 @@ async function resolveInstallId(context: NativeToolContext, environmentId: strin
     const { env } = await loadAndResolveEnvironment(environmentId, userId);
     return env.installId;
   } catch (err) {
-    throw new Error(`Failed to resolve environment ${environmentId}: ${err instanceof Error ? err.message : String(err)}`);
+    throw lookupError(`environment ${environmentId}`, err);
   }
 }
 
