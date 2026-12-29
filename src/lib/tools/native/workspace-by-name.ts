@@ -19,24 +19,19 @@ import {
   resolveWorkspaceDb,
   resolveRunUserId,
   resolveRunAccountTier,
+  isDuplicateKeyError,
 } from './workspace-common';
 
 type AnyObject = Record<string, any>;
 
 const MAX_WORKSPACE_NAME_CHARS = 100;
 
-function isDuplicateKeyError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { code?: unknown; codeName?: unknown; message?: unknown };
-  if (e.code === 11000 || e.codeName === 'DuplicateKey') return true;
-  return typeof e.message === 'string' && /\bE11000\b/.test(e.message);
-}
-
 const tool: NativeToolDefinition = {
   description:
     'Find or create a managed workspace by name (with no repository). ' +
     'Returns {workspaceId, name, gitRepoUrl, gitBranch, created}. If a workspace with that name ' +
-    'already exists for the user, it is returned as-is whether or not it has a repository.',
+    'already exists for the user, it is returned as-is whether or not it has a repository. ' +
+    'Pass create: false to require an existing workspace and return NOT_FOUND when missing.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -45,6 +40,10 @@ const tool: NativeToolDefinition = {
         description: 'Workspace name (trimmed, 1 to 100 characters)',
         minLength: 1,
         maxLength: MAX_WORKSPACE_NAME_CHARS,
+      },
+      create: {
+        type: 'boolean',
+        description: 'Create the workspace if missing (default true). With false, a missing workspace is an error (NOT_FOUND).',
       },
     },
     required: ['name'],
@@ -57,6 +56,10 @@ const tool: NativeToolDefinition = {
     if (name.length < 1 || name.length > MAX_WORKSPACE_NAME_CHARS) {
       return toolError(`name must be between 1 and ${MAX_WORKSPACE_NAME_CHARS} characters`);
     }
+    if (args?.create !== undefined && typeof args.create !== 'boolean') {
+      return toolError('create must be a boolean');
+    }
+    const shouldCreate = args?.create ?? true;
 
     const userId = resolveRunUserId(context);
     if (!userId) return toolError('the run has no userId to own the workspace', 'NO_USER');
@@ -68,6 +71,9 @@ const tool: NativeToolDefinition = {
       let ws = await repository.findByName(userId, name);
       let created = false;
       if (!ws) {
+        if (!shouldCreate) {
+          return toolError(`There is no workspace named '${name}'.`, 'NOT_FOUND');
+        }
         try {
           ws = await repository.createWorkspace({
             userId,

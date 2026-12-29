@@ -388,4 +388,60 @@ describe('workspace hot tier (parked runners)', () => {
 
     expect((await repo.getWorkspace(ws.workspaceId))!.parkedCheckout).toMatchObject({ containerName: 'ws_abc_chk_old' });
   });
+
+  it.skipIf(!available)('never parks, adopts a park, or commits a trunk snapshot on a branch checkout', async () => {
+    // Admin tier sets a 15-minute hot window by default. A branch checkout
+    // (such as Fresh runs) removes its volume on release and must never park,
+    // adopt a parked runner, or commit to currentSnapshotId.
+    const ws = await mk({ hotIdleSeconds: 900 }, 0);
+    await repo.setWorkspaceNode(ws.workspaceId, NODE, new Date(Date.now() + 3600_000));
+    await repo.setParkedCheckout(ws.workspaceId, {
+      checkoutId: 'chk_trunk_old',
+      installId: 'ws_abc_chk_trunk_old',
+      environmentId: 'env_trunk_parked',
+      containerName: 'ws_abc_chk_trunk_old',
+      nodeId: NODE,
+      parkedUntil: new Date(Date.now() + 240_000),
+    });
+
+    const { queue, jobs } = fakeQueue({
+      spawn: spawnOk({ adopted: false }),
+      snapshot: {
+        ok: true,
+        // Even if a worker returned a snapshotId or parked flag, a branch
+        // release must ignore both and never commit to trunk.
+        snapshotId: 'snap_should_not_commit',
+        snapshotSizeBytes: 123,
+        fileCount: 4,
+        volumeRemoved: true,
+        parked: true,
+      },
+    });
+    const { gateway, lookups } = fakeGateway('env_branch_fresh');
+
+    const session = await acquireWorkspace(
+      db!,
+      { workspaceId: ws.workspaceId, runId: 'R-branch-1', workerId: 'w1', mode: 'branch', checkoutKey: 'run-fresh-1' },
+      { queue, environments: gateway },
+    );
+
+    expect(jobs[0].data.preferParked).toBeUndefined();
+    expect(lookups).toEqual([session.acquired.checkout.installId]);
+    expect(session.environmentId).toBe('env_branch_fresh');
+
+    await session.release();
+
+    const snap = jobs.find((j) => j.jobName === 'snapshot')!;
+    expect(snap.data.mode).toBe('branch');
+    expect(snap.data.skipSnapshot).toBe(true);
+    expect(snap.data.removeVolume).toBe(true);
+    expect(snap.data.park).toBeUndefined();
+    expect(snap.data.snapshotRetention).toBeUndefined();
+
+    const doc = await repo.getWorkspace(ws.workspaceId);
+    expect(doc!.currentSnapshotId).toBeNull();
+    expect(doc!.stats.lastSnapshotAt).toBeNull();
+    expect(doc!.parkedCheckout).toBeUndefined();
+    expect(doc!.activeCheckouts).toEqual([]);
+  });
 });
