@@ -3,8 +3,8 @@
   "name": "Run an agent",
   "description": "Run an agent on a task inside a managed redRun workspace (with an optional GitHub repository or persistent workspace) and save the written report and any saved files to the owner's library. Never runs on a fleet machine.",
   "graphType": "workflow",
-  "tier": 4,
-  "isPublic": true,
+  "tier": 0,
+  "isPublic": false,
   "isSystem": true,
   "tags": [
     "platform",
