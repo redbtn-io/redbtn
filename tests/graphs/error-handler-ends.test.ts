@@ -31,8 +31,11 @@ function graph(leavingEdges: unknown[]): any {
   };
 }
 
-const run = (config: any) =>
-  createRequire(import.meta.url)(COMPILER).compileGraphFromConfig(config).graph.invoke({ data: { runId: 'r1', userId: 'u1' } }, { recursionLimit: 12 });
+const run = (config: any) => {
+  const { graph: compiled } = createRequire(import.meta.url)(COMPILER).compileGraphFromConfig(config);
+  compiled.checkpointer = undefined; // it writes to MongoDB, which this test does not need
+  return compiled.invoke({ data: { runId: 'r1', userId: 'u1' } }, { recursionLimit: 12 });
+};
 
 describe.skipIf(!existsSync(COMPILER) && !process.env.CI)('the error handler of a graph', () => {
   it('runs once and then follows its plain edge to the end', async () => {
