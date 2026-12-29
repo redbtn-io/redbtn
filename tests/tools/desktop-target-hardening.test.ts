@@ -50,7 +50,8 @@ vi.mock('mongoose', async (orig) => {
     }),
   };
   const mongoose = { ...m.default, connection: { db, readyState: 1 } };
-  return { ...m, default: mongoose, connection: mongoose.connection };
+  // Like the real module: `connection` is reachable only through the default export.
+  return { ...m, default: mongoose };
 });
 
 import { desktopClick, desktopExec, desktopPing } from '../../src/lib/tools/native/desktop-computer';

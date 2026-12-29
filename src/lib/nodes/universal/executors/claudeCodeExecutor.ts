@@ -80,6 +80,7 @@ import { getRunPublisher } from '../../../run/contextLookup';
 import { runControlRegistry } from '../../../run/RunControlRegistry';
 import {
   createCliSlotQueue,
+  resolveProviderMaxConcurrent,
   slotWaitReporter,
   logSlotAdmission,
   SLOT_WAIT_PROGRESS_INTERVAL_MS,
@@ -304,14 +305,16 @@ const slots = createCliSlotQueue({
   queueTimeoutError: (maxWaitMs, max) =>
     new ClaudeCodeError(
       'claude_code_queue_timeout',
-      `waited ${maxWaitMs} ms for one of ${max} claude-code slot(s) on this ` +
-        `worker and never got one; raise CLAUDE_CODE_MAX_CONCURRENT or add workers`,
+      max !== undefined
+        ? `waited ${maxWaitMs} ms for one of ${max} claude-code slot(s) on this ` +
+          `worker and never got one; raise CLAUDE_CODE_MAX_CONCURRENT or add workers`
+        : `waited ${maxWaitMs} ms for claude-code CLI memory budget on this ` +
+          `worker and never got room; raise CLI_MEMORY_BUDGET_MB or add workers`,
     ),
 });
 
-function maxConcurrent(): number {
-  const raw = Number.parseInt(process.env.CLAUDE_CODE_MAX_CONCURRENT || '', 10);
-  return Number.isFinite(raw) && raw > 0 ? raw : 1;
+function maxConcurrent(): number | undefined {
+  return resolveProviderMaxConcurrent('claude-code');
 }
 
 /**

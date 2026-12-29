@@ -14,7 +14,7 @@ import { enforceToolCapability, isFailClosedResource } from '../permissions/enfo
 import { CapabilityDeniedError } from '../permissions/types';
 import { persistDenial } from '../permissions/persist-denial';
 import { privateDesktopContext, type PrivateDesktopStream } from '../run/private-desktops';
-import { withVisibility } from './native/_environment-target';
+import { isTargetError, withVisibility } from './native/_environment-target';
 import { isGuardedExecTool, runExecGuard, ExecBlockedError, auditAttempt } from '../permissions/exec-guard';
 import { getDataToolRule, isDataTool } from '../permissions/tool-map';
 import { resolveWorkspaceToolAddress } from '../permissions/workspace-address';
@@ -577,10 +577,15 @@ export class NativeToolRegistry {
             const bound = await tool.bindTarget(args ?? {}, context);
             args = bound.args;
             address = bound.environmentId;
-          } catch {
+          } catch (err) {
             // A resolver may describe other machines in an ambiguity error.
-            // Only the guarded list tools may disclose their names.
-            return { content: [{ type: 'text', text: 'Error: Could not verify a unique connector. Choose one environment from the list.' }], isError: true };
+            // Only the guarded list tools may disclose their names, so the
+            // message goes to the server log and the model gets a fixed text.
+            console.warn(`[NativeRegistry] connector binding failed: tool=${name} error=${err instanceof Error ? err.message : String(err)}`);
+            const text = isTargetError(err)
+              ? 'Error: Could not verify a unique connector. Choose one environment from the list.'
+              : 'Error: The connector check could not be completed because of a server-side problem, so the action was not run. This does not mean the chosen environment is wrong. Try again, and report the problem if it continues.';
+            return { content: [{ type: 'text', text }], isError: true };
           }
         }
         const visible = await runExecGuard(context, name, args ?? {}, address);

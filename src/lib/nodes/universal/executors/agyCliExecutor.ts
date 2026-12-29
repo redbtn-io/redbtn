@@ -164,7 +164,12 @@ import { runControlRegistry } from '../../../run/RunControlRegistry';
 // (runId, stepId)" in the tree; neither function reads or writes anything the
 // `claude-code` executor owns, so sharing them cannot destabilise it.
 import { sanitizeSegment, runDirRoot } from './claudeCodeExecutor';
-import { createCliSlotQueue, slotWaitReporter, logSlotAdmission } from './cli-slot';
+import {
+  createCliSlotQueue,
+  resolveProviderMaxConcurrent,
+  slotWaitReporter,
+  logSlotAdmission,
+} from './cli-slot';
 import { DEFAULT_CLI_STEP_TIMEOUT_MS, resolveStepTimeoutMs } from '../../../neurons/run-limits';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -479,14 +484,16 @@ const slots = createCliSlotQueue({
   queueTimeoutError: (maxWaitMs, max) =>
     new AgyCliError(
       'agy_queue_timeout',
-      `waited ${maxWaitMs} ms for one of ${max} agy-cli slot(s) on this ` +
-        `worker and never got one; raise AGY_CLI_MAX_CONCURRENT or add workers`,
+      max !== undefined
+        ? `waited ${maxWaitMs} ms for one of ${max} agy-cli slot(s) on this ` +
+          `worker and never got one; raise AGY_CLI_MAX_CONCURRENT or add workers`
+        : `waited ${maxWaitMs} ms for agy-cli CLI memory budget on this ` +
+          `worker and never got room; raise CLI_MEMORY_BUDGET_MB or add workers`,
     ),
 });
 
-export function maxConcurrent(): number {
-  const raw = Number.parseInt(process.env.AGY_CLI_MAX_CONCURRENT || '', 10);
-  return Number.isFinite(raw) && raw > 0 ? raw : 2;
+export function maxConcurrent(): number | undefined {
+  return resolveProviderMaxConcurrent('agy-cli');
 }
 
 /** How long a step may wait for a slot. Defaults to its whole budget. */
