@@ -26,7 +26,7 @@
       "type": "textarea",
       "required": true,
       "placeholder": "Describe what the agent should do...",
-      "helpText": "Instructions for the agent. Saved along with the report."
+      "helpText": "What the agent should do, in your own words. Saved with the report."
     },
     {
       "key": "repo",
@@ -34,7 +34,7 @@
       "type": "text",
       "required": false,
       "placeholder": "owner/name",
-      "helpText": "Optional GitHub repository (owner/name) to check out in the workspace."
+      "helpText": "The GitHub repository to work in, as owner/name. Leave empty for work that needs no repository."
     },
     {
       "key": "branch",
@@ -42,7 +42,7 @@
       "type": "text",
       "required": false,
       "placeholder": "main",
-      "helpText": "Optional base branch when using a repository (defaults to main)."
+      "helpText": "The branch to start from. Only used with a repository. Defaults to main."
     },
     {
       "key": "workspace",
@@ -50,18 +50,18 @@
       "type": "text",
       "required": false,
       "placeholder": "my-workspace",
-      "helpText": "Optional workspace name (used when no repository is given; otherwise named after the automation)."
+      "helpText": "Runs that use the same workspace keep its files. Leave empty to use one named after this automation, or after the repository."
     },
     {
       "key": "neuronId",
       "label": "Model",
       "type": "neuron",
       "required": false,
-      "helpText": "Optional neuron override. Uses the graph default when omitted."
+      "helpText": "Leave on Default unless you want a specific model."
     },
     {
       "key": "openPullRequest",
-      "label": "Open Pull Request",
+      "label": "Open a pull request",
       "type": "select",
       "required": false,
       "options": [
@@ -69,14 +69,14 @@
         "no"
       ],
       "default": "yes",
-      "helpText": "Allow the agent to push a branch and open a pull request (only used with a repository)."
+      "helpText": "Let the agent open a pull request when it's done. Only used with a repository. It never merges."
     },
     {
       "key": "libraryId",
       "label": "Library",
       "type": "library",
       "required": false,
-      "helpText": "Optional library for the report and saved files. Defaults to 'Agent reports'."
+      "helpText": "Where the report and files are saved. Defaults to your Agent reports library, created on the first run."
     }
   ],
   "capabilities": {
