@@ -42,7 +42,7 @@ describe.skipIf(!existsSync(COMPILER) && !process.env.CI)('the error handler of 
     const out = await run(graph([{ from: 'error_handler', to: '__end__' }]));
     expect(out.data.handled).toBe(1);
     expect(out.data.after).toBeUndefined();
-    expect(String(out.data.nodeError?.message ?? out.data.nodeError ?? '')).toMatch(/boom/);
+    expect(out.data.error).toMatch(/boom/); // what marks the run as failed
   });
 
   it('runs once and then follows its conditional edge', async () => {
