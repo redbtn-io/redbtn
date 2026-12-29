@@ -8,7 +8,8 @@ it, merge into it — without `exec:*`.
 Code: `src/lib/permissions/workspace-grants.ts` (identities, decisions, derived grants),
 `workspace-address.ts` (dispatch-time addressing), `tool-map.ts` (rules),
 `nodes/universal/executors/neuronExecutor.ts` (`acquireWorkspaceForStep`: gate + derive),
-`tools/native/workspace-{get,task}.ts`, `get-workspace-task.ts`, `ops/workspace-task/`.
+`tools/native/workspace-{get,for-repo,by-name,ship,merge,task}.ts`, `get-workspace-task.ts`,
+`save-file-to-library.ts`, `ops/workspace-task/`, `ops/run-agent/`.
 
 ## 1. Resource and actions
 
@@ -19,7 +20,7 @@ grant every one you need:
 | action | tools / operations |
 |---|---|
 | `read` | `workspace_get`, `get_workspace_task` |
-| `execute` | `workspace_for_repo`, `workspace_task`, and **checking the workspace out** (the neuron-step producer, `state.data.workspaceId`) — which DERIVES exec on that checkout, §4 |
+| `execute` | `workspace_for_repo`, `workspace_by_name`, `workspace_task`, and **checking the workspace out** (the neuron-step producer, `state.data.workspaceId`) — which DERIVES exec on that checkout, §4 |
 | `write` | `workspace_ship` (push the checkout's branch, open a PR into the workspace's base; another base needs `write` on `<o>/<r>@<thatBase>`, §3b) |
 | `control` | `workspace_merge` (merge a PR into its base branch) |
 
@@ -36,9 +37,10 @@ and base branch. Repo forms are case-insensitive; `ws_` ids are exact.
 | repo | `github.com/XiroEx/become`, `XiroEx/become` |
 | repo at base branch | `XiroEx/become@beta` |
 
-A workspace's free-form `name` is NOT an identity: `workspace_for_repo {name}` lets the
-caller choose it, so otherwise a run could create a workspace for any repository and
-name it after one it holds a grant on.
+A workspace's free-form `name` is NOT an identity: `workspace_for_repo {name}` and
+`workspace_by_name {name}` let the caller choose it, so otherwise a run could create a
+workspace for any repository (or a repo-less workspace) and name it after one it holds a
+grant on.
 
 Selector syntax is the usual one: exact, `p*` (prefix), `p/*` (prefix jail), `*`, `none`.
 
@@ -48,9 +50,11 @@ Selector syntax is the usual one: exact, `p*` (prefix), `p/*` (prefix jail), `*`
 |---|---|
 | `workspace_get {workspaceId}` | the workspace (+ its repo identities when it exists) |
 | `workspace_for_repo {repo, branch?, name?}` | the workspace it finds (judged by its id and its REAL repo/branch, whatever `name` says); if none exists yet, the repo/branch it would be created with: `github.com/<o>/<r>@<branch>`, `github.com/<o>/<r>`, `<o>/<r>`, `<o>/<r>@<branch>` |
+| `workspace_by_name {name}` | the workspace it finds (judged by its `ws_` id and its REAL configured repo/branch, never by `name`); if none exists yet, unscoped (needs `workspace:execute@*` or `exec:execute@*`) |
 | checkout (producer) | the workspace doc (id + configured repo forms) |
 | `workspace_task {workspaceId, …}` | the workspace; `ship:true` also needs `write` on it |
 | `workspace_ship` | the workspace whose checkout THIS RUN holds in the bridge-pinned `environmentId` — recorded by the producer, or verified in Mongo (`activeCheckouts.$elemMatch {environmentId, runId}`). If `state.data.ws.workspaceId` names a different workspace, or no such checkout exists, the call is unscoped (needs `workspace:write@*`) |
+| `save_file_to_library {path, libraryId, title?}` | dual check: `exec:execute` on the platform-pinned `environmentId` (never model-chosen; satisfied inside a checkout by §4's derived grant) **and** `knowledge:write` on `libraryId`. Only regular files inside the workspace directory (after remote `..` and symlink resolution) up to 25 MB by default |
 | `workspace_merge {prUrl}` | `github.com/<o>/<r>` + `<o>/<r>` of the PR; if THIS run shipped the PR, also `<o>/<r>@<PR base>`, and — only when the PR targets the workspace's own base — the workspace's identities. So `workspace:control@ws_x` merges what the run shipped into ws_x's base; any other PR needs a repo-level selector |
 | `get_workspace_task {runId}` | the task run's workspace |
 
@@ -72,7 +76,7 @@ When a run whose effective profile allows `workspace:execute` on a workspace che
 adds `{resource:"exec", actions:["execute"], selector:"<checkout environmentId>"}` to the
 profile scope in force (the run's, or a trusted subgraph's) and **drops it when the step
 releases the checkout**. File and command tools (`run_command`, `read_file`, `write_file`,
-`edit_file`, `glob`, `grep_files`, `list_dir`, `ssh_run_async`/`ssh_tail`/`ssh_kill`/
+`edit_file`, `glob`, `grep_files`, `list_dir`, `save_file_to_library`, `ssh_run_async`/`ssh_tail`/`ssh_kill`/
 `ssh_jobs`) then work inside the checkout and nowhere else; every other environment stays
 denied (exec is fail-closed). Grants are never derived from an `environmentId` that run
 state merely claims. Derived state is per worker process and per run.
@@ -117,8 +121,8 @@ started, or since its last heartbeat: a killed worker): start the task again. On
 - Unprofiled runs: workspace tools denied (as before, fail-closed); the producer still
   checks out (exec stays fail-closed for them, as before).
 - Workspace tools stay under the exec runtime guard (kill switch, rate limit, durable
-  audit; `workspace_for_repo`/`workspace_merge` audit-exempt as before) and are recorded in
-  the hub's exec-attempt ledger as `exec`.
+  audit; `workspace_for_repo`/`workspace_by_name`/`workspace_merge` audit-exempt as before) and are recorded in
+  the hub's exec-attempt ledger as `exec`. `save_file_to_library` reads files on the pinned environment and stays under the full fail-closed exec runtime guard.
 
 ## 7. Declaring it on a graph (redOps "Workspace" attachment)
 
