@@ -9,18 +9,15 @@
  *   3. System-neuron tier gating reads the real account level: tier 0
  *      (admin) / tier 1 can access a tier-2 system neuron, tier 4 (free) is
  *      denied. (Lower number = higher entitlement.)
- *   4. `getUserTier` reads `accountLevel` from the Mongoose `User` model and
- *      defaults to 4 when the user is missing / has no level / lookup fails.
+ *   4. `getUserTier` reads `accountLevel` from the account and defaults to 4
+ *      when the user is missing / has no level / lookup fails.
  *   5. `getUserNeurons` queries the `{ isPublic: true }` branch and maps
  *      `isPublic` onto the returned configs.
  *
- * No database connection is used: the `Neuron` model is mocked and the `User`
- * lookup is stubbed via the real mongoose singleton (`getUserTier` reads
- * `mongoose.models['User']`, mirroring `GraphRegistry`).
+ * No database connection is used: the `Neuron` model and the account lookup are mocked.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import mongoose from 'mongoose';
 
 import {
   NeuronRegistry,
@@ -89,28 +86,25 @@ function neuronConfig(overrides: Partial<NeuronConfig> = {}): NeuronConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Stub the Mongoose `User` model `getUserTier` reads via `require('mongoose')`.
+// The account lookup (tests/accounts/account-doc.test.ts covers where it looks).
 // ---------------------------------------------------------------------------
-const originalUserModel = (mongoose.models as Record<string, unknown>)['User'];
+const account = vi.hoisted(() => ({ doc: null as unknown, rejects: false }));
+
+vi.mock('../../src/lib/accounts/account-doc', () => ({
+  LOWEST_ACCOUNT_LEVEL: 4,
+  loadAccountLevel: async () => {
+    if (account.rejects) throw new Error('mongo down');
+    const level = (account.doc as { accountLevel?: unknown } | null)?.accountLevel;
+    return typeof level === 'number' ? level : 4;
+  },
+}));
 
 function mockAccountLevel(resolved: unknown, rejects = false) {
-  (mongoose.models as Record<string, unknown>)['User'] = {
-    findById: (_id: string) => ({
-      lean: async () => {
-        if (rejects) throw new Error('mongo down');
-        return resolved;
-      },
-    }),
-  };
+  account.doc = resolved;
+  account.rejects = rejects;
 }
 
-afterEach(() => {
-  if (originalUserModel === undefined) {
-    delete (mongoose.models as Record<string, unknown>)['User'];
-  } else {
-    (mongoose.models as Record<string, unknown>)['User'] = originalUserModel;
-  }
-});
+afterEach(() => mockAccountLevel(null));
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -218,7 +212,7 @@ describe('system neuron tier access', () => {
 // 4. getUserTier reads accountLevel, defaults to 4
 // ===========================================================================
 describe('getUserTier', () => {
-  it('returns the accountLevel from the User model', async () => {
+  it('returns the level of the account', async () => {
     mockAccountLevel({ _id: 'u1', accountLevel: 1 });
     await expect(internals(makeRegistry()).getUserTier('u1')).resolves.toBe(1);
   });

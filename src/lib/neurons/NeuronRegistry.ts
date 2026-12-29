@@ -11,6 +11,7 @@
  * - Tier-based access validation
  * - Multiple provider support (Ollama, OpenAI, Anthropic, Google, custom)
  */
+import { loadAccountLevel, LOWEST_ACCOUNT_LEVEL } from '../accounts/account-doc';
 import { loadModelConfig } from '../config/model-config';
 import { ChatOllama } from '@langchain/ollama';
 import { ChatOpenAI } from '@langchain/openai';
@@ -617,21 +618,10 @@ export class NeuronRegistry {
 
   private async getUserTier(userId: string): Promise<number> {
     try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const mongoose = require('mongoose');
-      let User: any;
-      if (mongoose.models['User']) {
-        User = mongoose.models['User'];
-      } else {
-        const userSchema = new mongoose.Schema({}, { collection: 'users', strict: false });
-        User = mongoose.model('User', userSchema);
-      }
-      const user = await User.findById(userId).lean();
-      if (user && typeof user.accountLevel === 'number') return user.accountLevel;
-      return 4;
+      return await loadAccountLevel(userId);
     } catch (error) {
-      log.error('Error loading user tier:', error);
-      return 4;
+      console.error('[NeuronRegistry] Error loading user tier:', error);
+      return LOWEST_ACCOUNT_LEVEL;
     }
   }
 
