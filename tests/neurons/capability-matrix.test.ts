@@ -108,6 +108,7 @@ describe('resolveToolStrategy', () => {
       expect(resolveToolStrategy('claude-code', 'claude-3-7-sonnet', 'auto', { tools: true })).toBe('none');
       expect(resolveToolStrategy('agy-cli', 'gemini-3.8-flash', 'auto', { tools: true })).toBe('none');
       expect(resolveToolStrategy('copilot-sdk', 'gpt-5', 'auto', { tools: true })).toBe('none');
+      expect(resolveToolStrategy('codex-cli', 'gpt-6-sol', 'auto', { tools: true })).toBe('none');
       expect(resolveToolStrategy('opencode', 'any-model', 'auto', { tools: true })).toBe('none');
     });
   });

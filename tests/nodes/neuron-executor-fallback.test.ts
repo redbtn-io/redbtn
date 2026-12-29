@@ -28,6 +28,7 @@ import {
   CLAUDE_CODE_FALLBACK_CODES,
   AGY_FALLBACK_CODES,
   COPILOT_SDK_FALLBACK_CODES,
+  CODEX_CLI_FALLBACK_CODES,
 } from '../../src/lib/nodes/universal/executors/neuronFallback';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -282,6 +283,48 @@ describe('classifyFallbackTrigger — copilot-sdk codes', () => {
     'copilot_sdk_failed',
   ])('does not route around %s', (code) => {
     expect(classifyFallbackTrigger(codedError(code))).toBeNull();
+  });
+});
+
+describe('classifyFallbackTrigger - codex-cli codes', () => {
+  const triggering = [
+    'codex_spawn_failed',
+    'codex_rate_limited',
+    'codex_queue_timeout',
+    'codex_refresh_lock_timeout',
+    'codex_timeout',
+    'codex_failed',
+    'codex_error_result',
+  ];
+
+  const notTriggering = [
+    'codex_no_token',
+    'codex_invalid_auth',
+    'codex_auth_required',
+    'codex_secret_write_failed',
+    'codex_bad_model',
+    'codex_prompt_too_large',
+    'codex_bad_structured_output',
+    'codex_tool_denied',
+    'codex_bridge_invalid',
+  ];
+
+  it('exports the documented operational trigger set', () => {
+    expect([...CODEX_CLI_FALLBACK_CODES].sort()).toEqual([...triggering].sort());
+  });
+
+  it.each(triggering)('falls back on %s', (code) => {
+    expect(classifyFallbackTrigger(codedError(code))).toBe(code);
+  });
+
+  it.each(notTriggering)('does not route around %s', (code) => {
+    expect(classifyFallbackTrigger(codedError(code))).toBeNull();
+  });
+
+  it('does not let generic text heuristics rescue excluded codex codes', () => {
+    expect(classifyFallbackTrigger(codedError('codex_auth_required', 'HTTP 429 rate limit? sign in required'))).toBeNull();
+    expect(classifyFallbackTrigger(codedError('codex_tool_denied', 'timeout while denied'))).toBeNull();
+    expect(classifyFallbackTrigger(codedError('codex_secret_write_failed', 'connection reset'))).toBeNull();
   });
 });
 

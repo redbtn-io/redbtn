@@ -167,6 +167,30 @@ export const OPENCODE_FALLBACK_CODES: ReadonlySet<string> = new Set([
   'opencode_error_result',
 ]);
 
+/**
+ * `codex-cli` executor error codes that justify trying a different neuron.
+ *
+ * Deliberately absent:
+ *   - `codex_auth_required`: the ChatGPT subscription needs a human to run
+ *     `codex login --device-auth` and update the secret.
+ *   - `codex_secret_write_failed`: the rotated refresh token could not be
+ *     written back to RedSecrets (or Redis was missing for the refresh lock).
+ *   - `codex_tool_denied`: a security guard tripped (forbidden built-in or
+ *     non-bridge tool attempt). Never route around a security guard.
+ *   - `codex_no_token`, `codex_invalid_auth`, `codex_bad_model`,
+ *     `codex_prompt_too_large`, `codex_bad_structured_output`,
+ *     `codex_bridge_invalid`: neuron or step configuration defects.
+ */
+export const CODEX_CLI_FALLBACK_CODES: ReadonlySet<string> = new Set([
+  'codex_spawn_failed',
+  'codex_rate_limited',
+  'codex_queue_timeout',
+  'codex_refresh_lock_timeout',
+  'codex_timeout',
+  'codex_failed',
+  'codex_error_result',
+]);
+
 /** Node / undici / provider-SDK connection error codes. */
 const NETWORK_ERROR_CODES: ReadonlySet<string> = new Set([
   'ECONNRESET',
@@ -280,6 +304,9 @@ export function classifyFallbackTrigger(err: unknown): FallbackTriggerCode | nul
     }
     if (typeof code === 'string' && code.startsWith('opencode_')) {
       return OPENCODE_FALLBACK_CODES.has(code) ? code : null;
+    }
+    if (typeof code === 'string' && code.startsWith('codex_')) {
+      return CODEX_CLI_FALLBACK_CODES.has(code) ? code : null;
     }
   }
 

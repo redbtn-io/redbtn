@@ -116,6 +116,10 @@ const MATRIX: Record<NeuronProvider, MatrixEntry[]> = {
   'copilot-sdk': [
     { patterns: ['*'], hasVision: false },
   ],
+  // Codex CLI child receives text prompts on stdin; view_image is disabled.
+  'codex-cli': [
+    { patterns: ['*'], hasVision: false },
+  ],
   // OpenCode CLI runner — text-only in V1.
   opencode: [
     { patterns: ['*'], hasVision: false },
@@ -144,6 +148,7 @@ const PROVIDER_DEFAULTS: Record<NeuronProvider, boolean> = {
   'claude-code': false,
   'agy-cli': false,
   'copilot-sdk': false,
+  'codex-cli': false,
   opencode: false,
   'opencode-zen': false,
   zen: false,

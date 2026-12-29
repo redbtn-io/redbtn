@@ -9,7 +9,7 @@
  *   - output: { neuronId, createdAt }
  *
  * NeuronConfig: { name, provider (ollama|openai|anthropic|google|custom|
- * claude-code, agy-cli, copilot-sdk),
+ * claude-code, agy-cli, copilot-sdk, codex-cli),
  * model, endpoint?, apiKey?, temperature?, maxTokens?, topP?,
  * audioOptimized?, role?, description?, tags? }.
  *
@@ -55,7 +55,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 
 const createNeuronTool: NativeToolDefinition = {
   description:
-    'Create a new neuron (LLM endpoint config). Wraps an LLM provider (Ollama/OpenAI/Anthropic/Google/custom, OpenCode Zen: opencode-zen/zen, or a subscription-backed coding agent: claude-code for Claude, agy-cli for Antigravity/Gemini, copilot-sdk for GitHub Copilot, opencode for OpenCode) with model selection and inference parameters. Used by graph nodes via neuron step type.',
+    'Create a new neuron (LLM endpoint config). Wraps an LLM provider (Ollama/OpenAI/Anthropic/Google/custom, OpenCode Zen: opencode-zen/zen, or a subscription-backed coding agent: claude-code for Claude, agy-cli for Antigravity/Gemini, copilot-sdk for GitHub Copilot, codex-cli for OpenAI Codex on ChatGPT subscription, opencode for OpenCode) with model selection and inference parameters. Used by graph nodes via neuron step type.',
   server: 'platform',
   inputSchema: {
     type: 'object',
@@ -68,7 +68,7 @@ const createNeuronTool: NativeToolDefinition = {
       config: {
         type: 'object',
         description:
-          'NeuronConfig: { name (required), provider (required: ollama|openai|anthropic|google|custom|claude-code|agy-cli|copilot-sdk|opencode|opencode-zen|zen), model (required; for agy-cli use a supported Gemini/Claude/GPT-OSS model; for copilot-sdk use a model id available to the Copilot subscription; for opencode use a provider/model id such as opencode/muse-spark-1.3-contributor-free (free, keyless) or openrouter/<model> (secretName = the provider key, e.g. OPENROUTER_KEY); for opencode-zen use zen model name), endpoint? (use claude-code://worker, agy-cli://worker, copilot-sdk://worker, or opencode://worker for CLI providers; https://opencode.ai/zen/v1 for opencode-zen), secretName? (required for the subscription providers claude-code, agy-cli and copilot-sdk; use COPILOT_GITHUB_TOKEN for copilot-sdk; resolves via RedSecrets. On a local hub, a secret whose value is the sentinel "keychain" makes agy-cli and opencode reuse the local CLI login of that machine), temperature? (default 0.7), maxTokens? (default 4096), topP?, audioOptimized?, parameters? ({ effort } — claude-code low|medium|high|xhigh|max, agy-cli low|medium|high), role? (chat|worker|specialist), description?, tags? }. copilot-sdk structuredOutput is not supported in V1.',
+          'NeuronConfig: { name (required), provider (required: ollama|openai|anthropic|google|custom|claude-code|agy-cli|copilot-sdk|codex-cli|opencode|opencode-zen|zen), model (required; for agy-cli use a supported Gemini/Claude/GPT-OSS model; for copilot-sdk use a model id available to the Copilot subscription; for codex-cli use any model id supported by the ChatGPT Codex subscription; for opencode use a provider/model id such as opencode/muse-spark-1.3-contributor-free (free, keyless) or openrouter/<model> (secretName = the provider key, e.g. OPENROUTER_KEY); for opencode-zen use zen model name), endpoint? (use claude-code://worker, agy-cli://worker, copilot-sdk://worker, codex-cli://worker, or opencode://worker for CLI providers; https://opencode.ai/zen/v1 for opencode-zen), secretName? (required for the subscription providers claude-code, agy-cli, copilot-sdk and codex-cli; use COPILOT_GITHUB_TOKEN for copilot-sdk; for codex-cli store the auth.json produced by codex login --device-auth; resolves via RedSecrets. On a local hub, a secret whose value is the sentinel "keychain" makes agy-cli and opencode reuse the local CLI login of that machine), temperature? (default 0.7), maxTokens? (default 4096), topP?, audioOptimized?, parameters? ({ effort } - claude-code low|medium|high|xhigh|max, agy-cli low|medium|high, codex-cli model reasoning effort), role? (chat|worker|specialist), description?, tags? }. copilot-sdk structuredOutput is not supported in V1.',
       },
     },
     required: ['config'],
