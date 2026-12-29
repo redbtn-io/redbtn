@@ -1149,7 +1149,7 @@ async function executeNonStreaming(
     // completed one — report it as such instead of a silent empty success.
     const nodeError = unconsumedNodeError(result.data, cleanedContent);
     if (nodeError) {
-      throw new Error(`Node failure reached graph end with no output: ${nodeError}`);
+      throw new Error(nodeError);
     }
     // Pass the FULL final graph state as the second arg so the run_complete
     // event's `output` carries every state-root field (not just the
@@ -1453,7 +1453,7 @@ async function executeStreaming(
     // completed one — report it as such instead of a silent empty success.
     const nodeError = unconsumedNodeError(finalData, finalContent);
     if (nodeError) {
-      throw new Error(`Node failure reached graph end with no output: ${nodeError}`);
+      throw new Error(nodeError);
     }
     // Pass the full captured graph state (when available) so the run_complete
     // event's `output` carries every state-root field — not just the legacy
