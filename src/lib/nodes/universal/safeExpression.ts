@@ -60,6 +60,29 @@ export interface EvaluateOptions {
 
 const DEFAULT_TIMEOUT_MS = 250;
 
+const STARVED = Symbol('starved');
+
+/** The second chance of an expression that was kept waiting, see `starved`. */
+const STARVED_TIMEOUT_MS = 2_000;
+
+/** CPU milliseconds this thread has used, or the process where Node cannot tell. */
+function cpuMs(): number {
+    const read = (process as unknown as { threadCpuUsage?: () => NodeJS.CpuUsage }).threadCpuUsage;
+    const { user, system } = read ? read.call(process) : process.cpuUsage();
+    return (user + system) / 1000;
+}
+
+/**
+ * Did a script time out because the machine kept it waiting? The limit counts
+ * real time. On a machine whose disk is swapping, a one line expression can get
+ * no CPU for a quarter of a second, and on 2026-12-29 that ended an agent run 13
+ * seconds after its start. An endless loop burns the CPU it is given, so it is
+ * not starved and gets no second chance.
+ */
+function starved(err: unknown, budgetMs: number, usedCpuMs: number): boolean {
+    return (err as { code?: unknown } | null)?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' && usedCpuMs < budgetMs / 2;
+}
+
 /**
  * Budget for rebuilding the scope inside the sandbox: 250ms plus 100ms per MB
  * of serialised scope. This step only runs the sandbox's own JSON.parse on data
@@ -176,70 +199,85 @@ export function evaluateExpression(
     }
     if (typeof scopeJson !== 'string') scopeJson = '{}';
 
-    // Null-prototype sandbox: `globalThis.constructor` is undefined, and nothing
-    // the fresh context does not install is reachable.
-    const sandbox: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-    sandbox.__scope_json__ = scopeJson;
-    const context = vm.createContext(sandbox, {
-        codeGeneration: { strings: false, wasm: false },
-        microtaskMode: 'afterEvaluate',
-    });
-    const scriptOptions = {
-        // No module loader is wired, so `import()` has nothing to load.
-        // Make it reject (fail closed) rather than throw the uncaught
-        // ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING that would crash the worker.
-        importModuleDynamically: () => {
-            throw new SafeExpressionError('Dynamic import is not allowed in expressions');
-        },
+    // Everything below happens in a fresh sandbox, so a second attempt starts clean.
+    const attempt = (loadMs: number, runMs: number, retry: boolean): unknown => {
+        // Null-prototype sandbox: `globalThis.constructor` is undefined, and nothing
+        // the fresh context does not install is reachable.
+        const sandbox: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+        sandbox.__scope_json__ = scopeJson;
+        const context = vm.createContext(sandbox, {
+            codeGeneration: { strings: false, wasm: false },
+            microtaskMode: 'afterEvaluate',
+        });
+        const scriptOptions = {
+            // No module loader is wired, so `import()` has nothing to load.
+            // Make it reject (fail closed) rather than throw the uncaught
+            // ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING that would crash the worker.
+            importModuleDynamically: () => {
+                throw new SafeExpressionError('Dynamic import is not allowed in expressions');
+            },
+        };
+
+        let phase = loadMs;
+        let before = cpuMs();
+
+        // Phase 1: rebuild the scope with the sandbox's own JSON.parse (so every
+        // object has sandbox-realm prototypes) under a size-scaled budget. This
+        // runs engine-produced JSON only, never author code.
+        try {
+            vm.runInContext(
+                '"use strict";globalThis.__s=JSON.parse(globalThis.__scope_json__);globalThis.__scope_json__=undefined;',
+                context,
+                { timeout: loadMs, ...scriptOptions } as unknown as vm.RunningScriptOptions,
+            );
+        } catch (err) {
+            if (retry && starved(err, phase, cpuMs() - before)) return STARVED;
+            throw new SafeExpressionError(
+                `Expression scope could not be loaded: ${err instanceof Error ? err.message : String(err)}`,
+            );
+        }
+
+        const bindings = bound
+            .map((key) => `const ${key}=__s[${JSON.stringify(key)}];`)
+            .join('');
+        // Scope variables the expression never names are not copied; bind them as
+        // undefined so a `typeof x` style check still sees the name.
+        const unbound = keys
+            .filter((key) => !bound.includes(key))
+            .map((key) => `const ${key}=undefined;`)
+            .join('');
+        // "use strict" + an IIFE so `this` is `undefined` inside; the parenthesised
+        // expression keeps the author grammar (an expression yielding a typed value).
+        // `__s` is captured into a local and removed from the global first.
+        const code =
+            '"use strict";(function(__s){' +
+            bindings +
+            unbound +
+            'return (' +
+            expression +
+            ');})((function(){const s=globalThis.__s;globalThis.__s=undefined;return s;})())';
+
+        // Phase 2: the author expression, under the normal (DoS) budget.
+        phase = runMs;
+        before = cpuMs();
+        try {
+            return vm.runInContext(code, context, {
+                timeout: runMs,
+                ...scriptOptions,
+            } as unknown as vm.RunningScriptOptions);
+        } catch (err) {
+            if (err instanceof SafeExpressionError) throw err;
+            if (retry && starved(err, phase, cpuMs() - before)) return STARVED;
+            throw new SafeExpressionError(
+                `Expression evaluation failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+        }
     };
-
-    // Phase 1: rebuild the scope with the sandbox's own JSON.parse (so every
-    // object has sandbox-realm prototypes) under a size-scaled budget. This
-    // runs engine-produced JSON only, never author code.
-    try {
-        vm.runInContext(
-            '"use strict";globalThis.__s=JSON.parse(globalThis.__scope_json__);globalThis.__scope_json__=undefined;',
-            context,
-            { timeout: scopeLoadBudgetMs(scopeJson.length), ...scriptOptions } as unknown as vm.RunningScriptOptions,
-        );
-    } catch (err) {
-        throw new SafeExpressionError(
-            `Expression scope could not be loaded: ${err instanceof Error ? err.message : String(err)}`,
-        );
-    }
-
-    const bindings = bound
-        .map((key) => `const ${key}=__s[${JSON.stringify(key)}];`)
-        .join('');
-    // Scope variables the expression never names are not copied; bind them as
-    // undefined so a `typeof x` style check still sees the name.
-    const unbound = keys
-        .filter((key) => !bound.includes(key))
-        .map((key) => `const ${key}=undefined;`)
-        .join('');
-    // "use strict" + an IIFE so `this` is `undefined` inside; the parenthesised
-    // expression keeps the author grammar (an expression yielding a typed value).
-    // `__s` is captured into a local and removed from the global first.
-    const code =
-        '"use strict";(function(__s){' +
-        bindings +
-        unbound +
-        'return (' +
-        expression +
-        ');})((function(){const s=globalThis.__s;globalThis.__s=undefined;return s;})())';
-
-    // Phase 2: the author expression, under the normal (DoS) budget.
-    let result: unknown;
-    try {
-        result = vm.runInContext(code, context, {
-            timeout: opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-            ...scriptOptions,
-        } as unknown as vm.RunningScriptOptions);
-    } catch (err) {
-        if (err instanceof SafeExpressionError) throw err;
-        throw new SafeExpressionError(
-            `Expression evaluation failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
+    const loadMs = scopeLoadBudgetMs(scopeJson.length);
+    const runMs = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    let result = attempt(loadMs, runMs, true);
+    if (result === STARVED) {
+        result = attempt(Math.max(loadMs, STARVED_TIMEOUT_MS), Math.max(runMs, STARVED_TIMEOUT_MS), false);
     }
 
     // A thenable can only come from an async escape attempt (e.g. `import('fs')`),
