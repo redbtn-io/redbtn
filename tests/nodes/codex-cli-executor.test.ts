@@ -736,7 +736,8 @@ describe('codexCliAuth', () => {
         fetchFn: fetchMock as unknown as typeof fetch,
       }),
     ).rejects.toMatchObject({ code: 'codex_auth_required' });
-    expect(writes).toHaveLength(0);
+    // Only the access check wrote, and it wrote back what was there.
+    expect(writes).toEqual([expiringRaw]);
     expect(redis.locks.size).toBe(0);
   });
 });
@@ -1179,10 +1180,11 @@ describe('runCodexCliStep (fake codex binary)', () => {
     expect(r1['data.out']).toBe('OK');
     expect(r2['data.out']).toBe('OK');
 
-    // Exactly ONE OAuth refresh call and ONE RedSecrets write occurred.
+    // One write of the old value to prove access, ONE OAuth refresh, one write of the new value.
     expect(refreshCalls).toBe(1);
-    expect(rawStore.writes).toHaveLength(1);
-    expect(timeline).toEqual(['oauth.refresh#1', 'store.write']);
+    expect(rawStore.writes).toHaveLength(2);
+    expect(rawStore.writes[0]).toBe(expiringAuthJson);
+    expect(timeline).toEqual(['store.write', 'oauth.refresh#1', 'store.write']);
     expect(onRefreshed).toHaveBeenCalledTimes(1);
 
     // Persisted store now holds the rotated refresh_token and new access_token.
@@ -1380,10 +1382,13 @@ describe('runCodexCliStep (fake codex binary)', () => {
       const raw = expiringAuth();
       const { store, getCurrent } = makeInMemoryAuthStore(raw);
       let failures = 2;
+      let checked = false;
       const flaky: CodexAuthStore = {
         read: store.read,
         write: async (value, loc) => {
-          if (failures-- > 0) throw new Error('store is busy');
+          // The first write only proves access; the trouble starts after it.
+          if (checked && failures-- > 0) throw new Error('store is busy');
+          checked = true;
           await store.write(value, loc);
         },
       };
@@ -1396,6 +1401,20 @@ describe('runCodexCliStep (fake codex binary)', () => {
 
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(JSON.parse(getCurrent()).tokens.refresh_token).toBe('rt_ROTATED_BY_OPENAI');
+    });
+
+    it('does not spend the refresh token when this worker may not write the secret', async () => {
+      const raw = expiringAuth();
+      const { store, getCurrent } = makeInMemoryAuthStore(raw);
+      const readOnly: CodexAuthStore = { read: store.read, write: async () => { throw new Error('forbidden'); } };
+      const fetchMock = vi.fn(async () => rotated());
+
+      await expect(prepareCodexAuth({
+        initialRawAuth: raw, secretName: 'CODEX_AUTH_JSON', ownerUserId: 'user_test', stepBudgetMs: 60_000,
+        store: readOnly, redisFactory: freeLock, fetchFn: fetchMock as unknown as typeof fetch, writeRetryMs: [],
+      })).rejects.toMatchObject({ code: 'codex_secret_write_failed' });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(getCurrent()).toBe(raw);
     });
 
     it('does not start a refresh for a step that is already cancelled', async () => {

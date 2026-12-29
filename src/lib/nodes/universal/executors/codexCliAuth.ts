@@ -878,6 +878,21 @@ export async function prepareCodexAuth(
         throw abortError('Codex auth refresh aborted before it started');
       }
 
+      // Prove that we may write before spending the refresh token: store the
+      // current value again. Without this, a worker that can only read secrets
+      // would retire the old token and then fail to save the new one.
+      try {
+        await store.write(loaded.raw, loaded.location);
+      } catch (err) {
+        if (err instanceof CodexAuthError) throw err;
+        throw new CodexAuthError(
+          'codex_secret_write_failed',
+          `This worker may not write the secret '${options.secretName}', so the Codex sign-in was not refreshed ` +
+            `and is still intact: ${err instanceof Error ? err.message : String(err)}. ` +
+            'Give the worker write access to this one secret.',
+        );
+      }
+
       // From here to the write, a cancelled step must not stop us. OpenAI retires
       // the old refresh token when it answers, so dropping the answer would end
       // the sign-in for every worker. Only the request's own timeout applies.

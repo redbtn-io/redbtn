@@ -33,7 +33,8 @@ rm -rf "$WORK_HOME"
 - Before spawning a child, the executor checks whether `tokens.access_token` outlives the step (with margin) and whether `last_refresh` is safely inside Codex's 8-day refresh window.
 - When a refresh is needed, one worker acquires the Redis lock, re-reads the secret fresh from RedSecrets, calls OpenAI's OAuth token endpoint once, writes the rotated `auth.json` back to RedSecrets, and only then releases the lock.
 - The child's private `$CODEX_HOME/auth.json` is written with `refresh_token: ""` so a child process can never rotate or leak the shared refresh token.
-- Workers must have write permission to RedSecrets for that secret entry (`repository.set`).
+- Workers need write permission in RedSecrets for that one secret. In service mode the worker's grant is read-only by default, so add a grant with `actions: ["write"]`, `appName: "redbtn"` and this `secretName`. A worker checks this before it refreshes: without it the step fails with `codex_secret_write_failed` and the sign-in stays intact.
+- Beta and production keep separate secret stores. Give each its own sign-in; never store the same `auth.json` in both.
 
 ## 2. Create the neuron
 
