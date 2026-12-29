@@ -262,6 +262,7 @@ Routes under `/api/v1/libraries`. Engine module `redbtn/src/lib/memory/`.
 | `update_document` | new | `libraryId`, `documentId`, `content?`, `metadata?` | `{ ok: true, reprocessed: boolean }` |
 | `reprocess_document` | new | `libraryId`, `documentId` | `{ ok: true, chunks: number }` |
 | `upload_to_library` | new | `libraryId`, `fileBase64`, `filename`, `mimeType` | `{ documentId, chunks: number }` |
+| `save_file_to_library` | new | `path`, `libraryId`, `title?` (`environmentId` pinned by platform) | `{ documentId, name, size, mimeType, libraryId }` |
 
 **Migration:** `codetracker-write-library` node currently uses `library_write`. After landing this pack:
 1. Delete `library_write` registration from `native-registry.ts`.

@@ -41,6 +41,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { safeFetch, SsrfBlockedError } from '../../net/ssrf-guard';
 import { callerIsTrusted, ssrfBlockedResult, PUBLIC_HOSTS_ONLY_NOTE } from './_outbound-url';
+import { guessMimeTypeFromFilename } from './_mime';
 
 type AnyObject = Record<string, unknown>;
 
@@ -50,32 +51,7 @@ type AnyObject = Record<string, unknown>;
 
 function guessMimeType(filename: string, hint?: string): string {
   if (hint) return hint;
-  const ext = path.extname(filename).toLowerCase();
-  const map: Record<string, string> = {
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.png': 'image/png',
-    '.gif': 'image/gif',
-    '.webp': 'image/webp',
-    '.svg': 'image/svg+xml',
-    '.mp4': 'video/mp4',
-    '.mov': 'video/quicktime',
-    '.webm': 'video/webm',
-    '.mp3': 'audio/mpeg',
-    '.ogg': 'audio/ogg',
-    '.wav': 'audio/wav',
-    '.pdf': 'application/pdf',
-    '.doc': 'application/msword',
-    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    '.xls': 'application/vnd.ms-excel',
-    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    '.txt': 'text/plain',
-    '.md': 'text/markdown',
-    '.json': 'application/json',
-    '.csv': 'text/csv',
-    '.zip': 'application/zip',
-  };
-  return map[ext] || 'application/octet-stream';
+  return guessMimeTypeFromFilename(filename);
 }
 
 function guessKind(mimeType: string): 'image' | 'video' | 'audio' | 'document' | 'file' {

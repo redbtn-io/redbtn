@@ -769,8 +769,16 @@ export async function validateGraphConfig(
       });
 
       // -------- Per-step inline condition syntax check ------------------
+      // Step conditions are evaluated by stepExecutor via resolveValue, so they
+      // are normally wrapped in `{{...}}`; unwrap an outer mustache before
+      // checking the safe expression allowlist.
       if (typeof step.condition === 'string' && step.condition.trim()) {
-        if (!isSafeConditionExpression(step.condition)) {
+        const rawCond = step.condition.trim();
+        const innerCond =
+          rawCond.startsWith('{{') && rawCond.endsWith('}}')
+            ? rawCond.slice(2, -2).trim()
+            : rawCond;
+        if (!innerCond || !isSafeConditionExpression(innerCond)) {
           err({
             code: 'STEP_CONDITION_BAD_SYNTAX',
             nodeId: node.id,

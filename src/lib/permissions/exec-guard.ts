@@ -68,7 +68,11 @@ export function isGuardedExecTool(name: string): boolean {
  * in the worker's log when it is not. `workspace_ship` is deliberately NOT
  * here: it pushes code to a repository, so it keeps the hard audit.
  */
-export const AUDIT_EXEMPT_TOOLS: ReadonlySet<string> = new Set(['workspace_for_repo', 'workspace_merge']);
+export const AUDIT_EXEMPT_TOOLS: ReadonlySet<string> = new Set([
+  'workspace_for_repo',
+  'workspace_by_name',
+  'workspace_merge',
+]);
 
 // ── Redis (lazy singleton, mirrors desktop-request.ts) ─────────────────────
 interface RedisLike {
