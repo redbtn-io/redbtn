@@ -22,7 +22,8 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
-import { resolveIngestionOutcome, WAIT_SCHEMA_PROPERTIES } from './library-wait';
+import { WAIT_SCHEMA_PROPERTIES } from './library-wait';
+import { uploadBufferToLibrary } from './library-upload';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -34,29 +35,6 @@ interface UploadToLibraryArgs {
   mimeType: string;
   wait?: boolean;
   waitTimeoutMs?: number;
-}
-
-function getBaseUrl(): string {
-  return process.env.WEBAPP_URL || 'http://localhost:3000';
-}
-
-function buildHeaders(context: NativeToolContext): Record<string, string> {
-  // Multipart fetch — do NOT set Content-Type, fetch generates the boundary.
-  const headers: Record<string, string> = {};
-
-  const authToken =
-    (context?.state?.authToken as string | undefined) ||
-    (context?.state?.data?.authToken as string | undefined);
-  const userId =
-    (context?.state?.userId as string | undefined) ||
-    (context?.state?.data?.userId as string | undefined);
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-
-  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-  if (userId) headers['X-User-Id'] = userId;
-  if (internalKey) headers['X-Internal-Key'] = internalKey;
-
-  return headers;
 }
 
 const uploadToLibraryTool: NativeToolDefinition = {
@@ -132,66 +110,38 @@ const uploadToLibraryTool: NativeToolDefinition = {
       };
     }
 
-    const baseUrl = getBaseUrl();
-    const url = `${baseUrl}/api/v1/libraries/${encodeURIComponent(libraryId)}/upload`;
-
-    try {
-      const formData = new FormData();
-      const blob = new Blob([new Uint8Array(buffer)], { type: mimeType });
-      formData.append('file', blob, filename);
-
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: buildHeaders(context),
-        body: formData,
-      });
-
-      if (!response.ok) {
-        let errBody = '';
-        try {
-          errBody = await response.text();
-        } catch {
-          /* ignore */
-        }
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({
-                error:
-                  `Library upload API ${response.status} ${response.statusText}` +
-                  (errBody ? `: ${errBody.slice(0, 200)}` : ''),
-                status: response.status,
-              }),
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      const data = (await response.json()) as AnyObject;
-      const doc = (data?.document as AnyObject) ?? {};
-
-      const { payload, isError } = await resolveIngestionOutcome(
-        doc,
-        { wait: args.wait, waitTimeoutMs: args.waitTimeoutMs },
-        baseUrl,
+    const uploaded = await uploadBufferToLibrary(
+      {
         libraryId,
-        buildHeaders(context)
-      );
-      return {
-        content: [{ type: 'text', text: JSON.stringify(payload) }],
-        ...(isError ? { isError: true } : {}),
-      };
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
+        buffer,
+        filename,
+        mimeType,
+        wait: args.wait,
+        waitTimeoutMs: args.waitTimeoutMs,
+      },
+      context,
+    );
+
+    if (!uploaded.ok) {
       return {
         content: [
-          { type: 'text', text: JSON.stringify({ error: message }) },
+          {
+            type: 'text',
+            text: JSON.stringify(
+              uploaded.status !== undefined
+                ? { error: uploaded.error, status: uploaded.status }
+                : { error: uploaded.error },
+            ),
+          },
         ],
         isError: true,
       };
     }
+
+    return {
+      content: [{ type: 'text', text: JSON.stringify(uploaded.payload) }],
+      ...(uploaded.isError ? { isError: true } : {}),
+    };
   },
 };
 

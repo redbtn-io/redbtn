@@ -58,7 +58,7 @@ export interface ExtractedAddress {
   unscoped?: boolean;
 }
 
-export interface DataToolRule {
+export interface DataToolCheck {
   resource: CapabilityResource;
   action: CapabilityAction;
   /**
@@ -68,13 +68,6 @@ export interface DataToolRule {
    */
   extract: (args: Record<string, unknown>) => ExtractedAddress;
   /**
-   * Optional async resolution, run by the dispatch chokepoint INSTEAD of
-   * `extract` when present: for tools whose target can only be known from the
-   * run (its checkouts, the PRs it shipped) or a Mongo lookup. Implemented in
-   * permissions/workspace-address.ts and wired by native-registry.ts.
-   */
-  asyncResolve?: 'workspace';
-  /**
    * Optional dynamic action: when present, the enforcement layer calls this
    * with the call's args to resolve the verb for THIS call instead of the
    * static `action` (which remains the audit/default verb). Exists for tools
@@ -82,6 +75,22 @@ export interface DataToolRule {
    * (read) for op 'list' but Control for open/close/activate.
    */
   actionFor?: (args: Record<string, unknown>) => CapabilityAction;
+}
+
+export interface DataToolRule extends DataToolCheck {
+  /**
+   * Optional async resolution, run by the dispatch chokepoint INSTEAD of
+   * `extract` when present: for tools whose target can only be known from the
+   * run (its checkouts, the PRs it shipped) or a Mongo lookup. Implemented in
+   * permissions/workspace-address.ts and wired by native-registry.ts.
+   */
+  asyncResolve?: 'workspace';
+  /**
+   * Additional capability checks that must ALSO pass for this tool call
+   * (e.g. `save_file_to_library` needs `exec:execute` on the pinned environment
+   * AND `knowledge:write` on `libraryId`).
+   */
+  extraChecks?: DataToolCheck[];
 }
 
 function str(v: unknown): string {
@@ -386,10 +395,20 @@ export const DATA_TOOL_RULES: Record<string, DataToolRule> = {
   //   - control  workspace_merge (merge into the base branch)
   workspace_get: { resource: 'workspace', action: 'read', extract: workspaceIdArg, asyncResolve: 'workspace' },
   workspace_for_repo: { resource: 'workspace', action: 'execute', extract: workspaceFromRepoArgs, asyncResolve: 'workspace' },
+  workspace_by_name: { resource: 'workspace', action: 'execute', extract: () => ({ addresses: [], unscoped: true }), asyncResolve: 'workspace' },
   workspace_task: { resource: 'workspace', action: 'execute', extract: workspaceIdArg, asyncResolve: 'workspace' },
   get_workspace_task: { resource: 'workspace', action: 'read', extract: () => ({ addresses: [], unscoped: true }), asyncResolve: 'workspace' },
   workspace_ship: { resource: 'workspace', action: 'write', extract: () => ({ addresses: [], unscoped: true }), asyncResolve: 'workspace' },
   workspace_merge: { resource: 'workspace', action: 'control', extract: workspaceFromPullRequest, asyncResolve: 'workspace' },
+  // Reads a regular file from the platform-pinned environment and uploads it to
+  // a library: needs BOTH exec:execute on the pinned environment (which also
+  // keeps it under the exec runtime guard) AND knowledge:write on libraryId.
+  save_file_to_library: {
+    resource: 'exec',
+    action: 'execute',
+    extract: envId,
+    extraChecks: [{ resource: 'knowledge', action: 'write', extract: libraryId }],
+  },
   ssh_shell: { resource: 'exec', action: 'execute', extract: envId }, // inline (no environmentId) ⇒ unscoped ⇒ needs '*'
   read_file: { resource: 'exec', action: 'execute', extract: envId },
   ssh_copy: { resource: 'exec', action: 'execute', extract: envId },

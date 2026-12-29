@@ -83,34 +83,17 @@ function hasWildcardGrant(
  *
  * @throws CapabilityDeniedError when a profiled run is not permitted.
  */
-export function enforceToolCapability(
+function enforceSingleCheck(
   profile: CapabilityProfile | null | undefined,
-  toolName: string,
+  resource: CapabilityResource,
+  action: CapabilityAction,
   args: Record<string, unknown>,
-  /**
-   * The call's address when the dispatcher already resolved it (rules with an
-   * async `resolve`, e.g. the workspace tools, which need the run's checkouts
-   * or a Mongo lookup to know which workspace a call targets). Omitted: the
-   * rule's synchronous `extract` runs.
-   */
-  extracted?: ExtractedAddress,
+  resolveTarget: () => ExtractedAddress,
 ): void {
-  // 1. Not a mapped tool → out of scope for this layer (allow).
-  const rule = getDataToolRule(toolName);
-  if (!rule) return;
-
-  const resource = rule.resource;
-  // Dynamic-action rules (e.g. browser_tabs: See for op 'list', Control for
-  // open/close/activate) resolve the verb from the call's own args; every
-  // decision/error below uses this resolved action, never the static default.
-  const action = rule.actionFor ? rule.actionFor(args ?? {}) : rule.action;
-
-  // 2. No profile.
-  //    - DATA resources (state/knowledge): today's behavior — unrestricted (fail-OPEN, back-compat).
-  //    - HIGH-RISK resources (exec/computer/environment): FAIL-CLOSED — denied. Running shell /
-  //      controlling a machine must never be inherited by an unprofiled run. This also closes the
-  //      prior hole where a corrupted profile normalized to null (⇒ was unrestricted) — exec is now
-  //      denied on the null path regardless.
+  // No profile.
+  //   - DATA resources (state/knowledge): unrestricted (fail-OPEN, back-compat).
+  //   - HIGH-RISK resources (exec/computer/environment/workspace/browser/device):
+  //     FAIL-CLOSED — denied.
   if (!profile) {
     if (FAIL_CLOSED_RESOURCES.has(resource)) {
       throw new CapabilityDeniedError({
@@ -127,7 +110,7 @@ export function enforceToolCapability(
     return;
   }
 
-  const target = extracted ?? rule.extract(args ?? {});
+  const target = resolveTarget();
 
   // Workspace tools: one workspace, several identities (ws_ id and its
   // configured owner/repo forms) — allowed when ANY identity matches a grant, and
@@ -149,10 +132,7 @@ export function enforceToolCapability(
 
   const { addresses, unscoped } = target;
 
-  // 3. Unscoped/broad call (e.g. list-all, search-all with no filter, or a
-  //    required-address tool called without its address). Fail-closed: require
-  //    a true wildcard grant. A prefix grant must NOT silently authorize a
-  //    broad op that could reach outside the prefix.
+  // Unscoped/broad call: fail-closed, requires an explicit '*' grant.
   if (unscoped || addresses.length === 0) {
     if (hasWildcardGrant(profile, resource, action)) return;
     throw new CapabilityDeniedError({
@@ -169,7 +149,7 @@ export function enforceToolCapability(
     });
   }
 
-  // 4. Scoped call — every targeted address must have a matching grant.
+  // Scoped call — every targeted address must have a matching grant.
   for (const address of addresses) {
     const decision = decide(profile, resource, action, address);
     if (!decision.allowed) {
@@ -180,6 +160,34 @@ export function enforceToolCapability(
         profileName: profile.name,
         message: decision.reason ?? 'Permission denied.',
       });
+    }
+  }
+}
+
+export function enforceToolCapability(
+  profile: CapabilityProfile | null | undefined,
+  toolName: string,
+  args: Record<string, unknown>,
+  /**
+   * The call's address when the dispatcher already resolved it (rules with an
+   * async `resolve`, e.g. the workspace tools, which need the run's checkouts
+   * or a Mongo lookup to know which workspace a call targets). Omitted: the
+   * rule's synchronous `extract` runs.
+   */
+  extracted?: ExtractedAddress,
+): void {
+  // 1. Not a mapped tool → out of scope for this layer (allow).
+  const rule = getDataToolRule(toolName);
+  if (!rule) return;
+
+  const safeArgs = args ?? {};
+  const action = rule.actionFor ? rule.actionFor(safeArgs) : rule.action;
+  enforceSingleCheck(profile, rule.resource, action, safeArgs, () => extracted ?? rule.extract(safeArgs));
+
+  if (rule.extraChecks) {
+    for (const extra of rule.extraChecks) {
+      const extraAction = extra.actionFor ? extra.actionFor(safeArgs) : extra.action;
+      enforceSingleCheck(profile, extra.resource, extraAction, safeArgs, () => extra.extract(safeArgs));
     }
   }
 }

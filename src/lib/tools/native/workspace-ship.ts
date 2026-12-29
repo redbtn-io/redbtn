@@ -140,6 +140,7 @@ const tool: NativeToolDefinition = {
             branch: workspace.config?.gitBranch,
           }),
           repo: repoSlug(gitRepoUrl),
+          prUrl: result.prUrl,
           base,
           workspaceBranch: configuredBase,
         });

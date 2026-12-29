@@ -12,7 +12,7 @@
  *
  *   resource `workspace`, actions (redOps modes View < Work < Ship < Merge):
  *     - read     workspace_get, get_workspace_task
- *     - execute  workspace_for_repo, workspace_task, and checking the workspace
+ *     - execute  workspace_for_repo, workspace_by_name, workspace_task, and checking the workspace
  *                out (the neuron-step producer) — which DERIVES exec on the
  *                checkout's environment until the checkout is released
  *     - write    workspace_ship (push the checkout's branch, open a PR)
@@ -251,6 +251,8 @@ export interface ShippedPullRequestRef {
   workspaceId: string;
   aliases: string[];
   repo: string | null;
+  /** Original pull request URL as returned by workspace_ship. */
+  prUrl?: string;
   /** The base branch the PR targets. */
   base: string | null;
   /** The shipping workspace's own base branch. */
@@ -340,7 +342,7 @@ export function recordShippedPullRequest(
 ): void {
   const key = normalizePullRequestUrl(prUrl);
   if (!key) return;
-  runState(runId, true)?.shipped.set(key, ref);
+  runState(runId, true)?.shipped.set(key, { ...ref, prUrl: ref.prUrl ?? (typeof prUrl === 'string' ? prUrl.trim() : key) });
 }
 
 /** The ship record for `prUrl` in this run, if any. */
@@ -351,6 +353,18 @@ export function findShippedPullRequest(
   const key = normalizePullRequestUrl(prUrl);
   if (!key) return null;
   return runState(runId, false)?.shipped.get(key) ?? null;
+}
+
+/** Pull request URLs shipped during this run (in ship order). */
+export function listShippedPullRequests(runId: string | null | undefined): string[] {
+  const shipped = runState(runId, false)?.shipped;
+  if (!shipped) return [];
+  const out: string[] = [];
+  for (const [key, ref] of shipped.entries()) {
+    const url = ref.prUrl || key;
+    if (url && !out.includes(url)) out.push(url);
+  }
+  return out;
 }
 
 /**

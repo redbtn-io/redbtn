@@ -18,6 +18,7 @@ import { withVisibility } from './native/_environment-target';
 import { isGuardedExecTool, runExecGuard, ExecBlockedError, auditAttempt } from '../permissions/exec-guard';
 import { getDataToolRule, isDataTool } from '../permissions/tool-map';
 import { resolveWorkspaceToolAddress } from '../permissions/workspace-address';
+import { resolvePinnedEnvironmentId } from './native/library-upload';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -495,6 +496,14 @@ export class NativeToolRegistry {
     if ((name === 'run_command' || name === 'view_image') && !(typeof args?.environmentId === 'string' && args.environmentId)) {
       const id = context?.state?.data?.environmentId || (name === 'view_image' ? context?.state?.parameters?.environmentId : undefined);
       if (typeof id === 'string' && id) args = { ...args, environmentId: id };
+    }
+    // save_file_to_library's environment is strictly platform-pinned from run
+    // state; discard any caller-supplied environmentId before gating and audit.
+    if (name === 'save_file_to_library') {
+      const pinnedEnv = resolvePinnedEnvironmentId(context?.state);
+      args = { ...(args ?? {}) };
+      if (pinnedEnv) args.environmentId = pinnedEnv;
+      else delete args.environmentId;
     }
 
     // Capability enforcement. Wrapped defensively: a failure to RESOLVE the
@@ -1350,6 +1359,17 @@ function registerBuiltinTools(registry: NativeToolRegistry): void {
     console.error('[NativeRegistry] Failed to register upload_to_library:', msg);
   }
 
+  try {
+    // Save File To Library — read a workspace file from the pinned environment and upload it
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const saveFileToLibrary = require('./native/save-file-to-library.js');
+    registry.register('save_file_to_library', saveFileToLibrary.default || saveFileToLibrary);
+    console.log('[NativeRegistry] Registered built-in tool: save_file_to_library');
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('[NativeRegistry] Failed to register save_file_to_library:', msg);
+  }
+
   // ─── Pattern pack (TOOL-HANDOFF.md §4.6) ──────────────────────────────────
   // Pure utility tools. No API calls, no side effects — they only manipulate
   // strings, regexes, JSON, or token counts.
@@ -1676,7 +1696,7 @@ function registerBuiltinTools(registry: NativeToolRegistry): void {
   }
 
   // ─── Managed workspaces (spawned per run; see lib/workspaces) ─────────────
-  for (const toolName of ['workspace_for_repo', 'workspace_ship', 'workspace_merge', 'workspace_get', 'workspace_task', 'get_workspace_task']) {
+  for (const toolName of ['workspace_for_repo', 'workspace_by_name', 'workspace_ship', 'workspace_merge', 'workspace_get', 'workspace_task', 'get_workspace_task']) {
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const mod = require(`./native/${toolName.replace(/_/g, '-')}.js`);
