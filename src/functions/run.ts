@@ -12,6 +12,7 @@
  *
  * @module functions/run
  */
+import { loadAccountDoc } from '../lib/accounts/account-doc';
 import type { Red } from '../index';
 import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
@@ -336,16 +337,7 @@ async function loadUserSettings(userId: string) {
     defaultGraphId: DEFAULT_GRAPH_ID,
   };
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const mongoose = require('mongoose');
-    let User: any;
-    if (mongoose.models['User']) {
-      User = mongoose.models['User'];
-    } else {
-      const userSchema = new mongoose.Schema({}, { collection: 'users', strict: false });
-      User = mongoose.model('User', userSchema);
-    }
-    const user = await User.findById(userId).lean();
+    const user = await loadAccountDoc(userId);
     if (user) {
       return {
         accountTier: user.accountLevel ?? defaults.accountTier,
