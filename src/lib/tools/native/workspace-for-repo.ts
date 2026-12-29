@@ -16,9 +16,76 @@
  */
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { WorkspaceRepository } from '../../workspaces/WorkspaceRepository';
-import { toolOk, toolError, resolveWorkspaceDb, resolveRunUserId, resolveRunAccountTier, normalizeGithubRepo, BRANCH_RE } from './workspace-common';
+import type { IWorkspace } from '../../workspaces/types';
+import {
+  toolOk,
+  toolError,
+  resolveWorkspaceDb,
+  resolveRunUserId,
+  resolveRunAccountTier,
+  normalizeGithubRepo,
+  isDuplicateKeyError,
+  BRANCH_RE,
+} from './workspace-common';
 
 type AnyObject = Record<string, any>;
+type NormalizedRepo = { owner: string; repo: string; url: string };
+
+function sameRepo(a: NormalizedRepo, b: NormalizedRepo): boolean {
+  return (
+    a.owner.toLowerCase() === b.owner.toLowerCase() &&
+    a.repo.toLowerCase() === b.repo.toLowerCase()
+  );
+}
+
+function mismatchError(
+  name: string,
+  existingSummary: string,
+  requestedRepo: NormalizedRepo,
+  requestedBranch: string,
+): NativeMcpResult {
+  const asked = `${requestedRepo.owner}/${requestedRepo.repo} (${requestedBranch})`;
+  return toolError(
+    `The workspace '${name}' ${existingSummary}, not ${asked}. Choose one of them.`,
+    'MISMATCH',
+  );
+}
+
+function checkExistingWorkspace(
+  ws: IWorkspace,
+  name: string,
+  repo: NormalizedRepo,
+  branch: string,
+): { status: 'match' } | { status: 'bind' } | { status: 'mismatch'; result: NativeMcpResult } {
+  const rawExistingUrl =
+    typeof ws.config?.gitRepoUrl === 'string' ? ws.config.gitRepoUrl.trim() : '';
+  if (rawExistingUrl) {
+    const existingBranch =
+      (typeof ws.config?.gitBranch === 'string' && ws.config.gitBranch.trim()) || 'main';
+    const existingRepo = normalizeGithubRepo(rawExistingUrl);
+    if (existingRepo && sameRepo(existingRepo, repo) && existingBranch === branch) {
+      return { status: 'match' };
+    }
+    const existingLabel = existingRepo
+      ? `${existingRepo.owner}/${existingRepo.repo}`
+      : rawExistingUrl;
+    return {
+      status: 'mismatch',
+      result: mismatchError(name, `belongs to ${existingLabel} (${existingBranch})`, repo, branch),
+    };
+  }
+
+  const hasSnapshot =
+    typeof ws.currentSnapshotId === 'string' && ws.currentSnapshotId.trim().length > 0;
+  const hasActiveCheckout = Array.isArray(ws.activeCheckouts) && ws.activeCheckouts.length > 0;
+  if (!hasSnapshot && !hasActiveCheckout) {
+    return { status: 'bind' };
+  }
+  return {
+    status: 'mismatch',
+    result: mismatchError(name, 'has no repository and has already been used', repo, branch),
+  };
+}
 
 const tool: NativeToolDefinition = {
   description:
@@ -51,20 +118,52 @@ const tool: NativeToolDefinition = {
       let ws = await repository.findByName(userId, name);
       let created = false;
       if (!ws) {
-        ws = await repository.createWorkspace({
-          userId,
-          name,
-          description: `Managed workspace for ${repo.owner}/${repo.repo} (${branch})`,
-          config: { gitRepoUrl: repo.url, gitBranch: branch },
-          // The OWNER's tier, even when `userId` above is a delegated caller:
-          // storage is metered, and metering stays on the owner.
-          accountTier: resolveRunAccountTier(context),
-        });
-        created = true;
+        try {
+          ws = await repository.createWorkspace({
+            userId,
+            name,
+            description: `Managed workspace for ${repo.owner}/${repo.repo} (${branch})`,
+            config: { gitRepoUrl: repo.url, gitBranch: branch },
+            // The OWNER's tier, even when `userId` above is a delegated caller:
+            // storage is metered, and metering stays on the owner.
+            accountTier: resolveRunAccountTier(context),
+          });
+          created = true;
+        } catch (createErr: unknown) {
+          if (!isDuplicateKeyError(createErr)) throw createErr;
+          ws = await repository.findByName(userId, name);
+          if (!ws) throw createErr;
+          created = false;
+        }
+      }
+      if (!created) {
+        const check = checkExistingWorkspace(ws, name, repo, branch);
+        if (check.status === 'mismatch') return check.result;
+        if (check.status === 'bind') {
+          const bound = await repository.bindRepositoryIfUnused(ws.workspaceId, repo.url, branch);
+          if (bound) {
+            ws = bound;
+          } else {
+            // Another caller won the race on this workspace. Re-read and judge
+            // against its current state.
+            const latest = await repository.findByName(userId, name);
+            if (!latest) {
+              return toolError(`workspace '${name}' could not be updated`, 'FAILED');
+            }
+            const recheck = checkExistingWorkspace(latest, name, repo, branch);
+            if (recheck.status === 'match') {
+              ws = latest;
+            } else if (recheck.status === 'mismatch') {
+              return recheck.result;
+            } else {
+              return mismatchError(name, 'has no repository and has already been used', repo, branch);
+            }
+          }
+        }
       }
       return toolOk({
         workspaceId: ws.workspaceId,
-        name,
+        name: ws.name || name,
         gitRepoUrl: ws.config?.gitRepoUrl || repo.url,
         gitBranch: ws.config?.gitBranch || branch,
         created,

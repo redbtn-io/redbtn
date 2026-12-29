@@ -26,6 +26,14 @@ export function toolError(message: string, code = 'VALIDATION'): NativeMcpResult
   return { content: [{ type: 'text', text: JSON.stringify({ error: message, code }) }], isError: true };
 }
 
+/** True when a MongoDB write failed on a unique index collision (E11000). */
+export function isDuplicateKeyError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; codeName?: unknown; message?: unknown };
+  if (e.code === 11000 || e.codeName === 'DuplicateKey') return true;
+  return typeof e.message === 'string' && /\bE11000\b/.test(e.message);
+}
+
 /** The run's Mongo handle: an injected one (tests) or the live mongoose connection. */
 export function resolveWorkspaceDb(context: NativeToolContext): AnyObject | null {
   if (context?.state?.workspaceDb) return context.state.workspaceDb;

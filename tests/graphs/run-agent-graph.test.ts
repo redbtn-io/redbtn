@@ -223,19 +223,33 @@ describe('run-agent.graph.json — schema, parameters & validation', () => {
     expect(GRAPH.name).toBe('Run an agent');
     expect(GRAPH.isSystem).toBe(true);
 
-    const fields = Object.fromEntries((GRAPH.inputSchema as Any[]).map((f) => [f.key, f]));
+    const schema = GRAPH.inputSchema as Any[];
+    expect(schema.map((f) => f.key)).toEqual([
+      'task',
+      'where',
+      'neuronId',
+      'openPullRequest',
+      'libraryId',
+    ]);
+    const fields = Object.fromEntries(schema.map((f) => [f.key, f]));
     expect(fields.task).toMatchObject({ type: 'textarea', required: true });
-    expect(fields.repo).toMatchObject({ type: 'text', required: false });
-    expect(fields.branch).toMatchObject({ type: 'text', required: false });
-    expect(fields.workspace).toMatchObject({ type: 'text', required: false });
+    expect(fields.where).toMatchObject({
+      type: 'workspace',
+      label: 'Where should it work?',
+      required: false,
+    });
+    expect(fields.repo).toBeUndefined();
+    expect(fields.branch).toBeUndefined();
+    expect(fields.workspace).toBeUndefined();
     expect(fields.neuronId).toMatchObject({ type: 'neuron', required: false });
     expect(fields.openPullRequest).toMatchObject({
       type: 'select',
       options: ['yes', 'no'],
       default: 'yes',
       required: false,
+      advanced: true,
     });
-    expect(fields.libraryId).toMatchObject({ type: 'library', required: false });
+    expect(fields.libraryId).toMatchObject({ type: 'library', required: false, advanced: true });
 
     // Reuses workspace-task's default neuron as a parameter value, never in step code.
     const wsTaskNeuronStep = WORKSPACE_TASK_GRAPH.nodes[0].config.steps.find((s: Any) => s.type === 'neuron');
@@ -380,30 +394,252 @@ describe('run-agent.graph.json — workspace & library selection', () => {
     expect(r.toolCalls[3].parameters.libraryId).toBe('lib_created_1');
   });
 
-  it('with neither repo nor workspace: names workspace after the automation so repeated runs keep files', async () => {
-    const rByName = await simulateRunAgent({
+  it('with empty where (or no where and no legacy keys): starts fresh in Fresh runs with branch mode and unique key per run', async () => {
+    const r1 = await simulateRunAgent({
+      runId: 'run_2001_fresh_a',
       input: {
         task: 'Check site uptime',
         _automation: { automationId: 'auto_99', name: 'Hourly Uptime Check' },
       },
     });
-    expect(rByName.toolCalls[0]).toEqual({
-      toolName: 'workspace_by_name',
-      parameters: { name: 'Hourly Uptime Check' },
-    });
-    expect(rByName.neuronCalls[0].workspaceMode).toBe('exclusive');
-
-    const rById = await simulateRunAgent({
+    const r2 = await simulateRunAgent({
+      runId: 'run_2002_fresh_b',
       input: {
         task: 'Check site uptime',
-        _automation: { automationId: 'auto_99' },
+        where: '   ',
+        _automation: { automationId: 'auto_99', name: 'Hourly Uptime Check' },
       },
     });
-    expect(rById.toolCalls[0]).toEqual({
-      toolName: 'workspace_by_name',
-      parameters: { name: 'automation-auto_99' },
+
+    for (const r of [r1, r2]) {
+      expect(r.terminalStatus).toBe('completed');
+      expect(r.toolCalls[0]).toEqual({
+        toolName: 'workspace_by_name',
+        parameters: { name: 'Fresh runs' },
+      });
+      expect(r.neuronCalls[0].workspaceMode).toBe('branch');
+      expect(r.neuronCalls[0].tools).not.toContain('workspace_ship');
+      expect(r.neuronCalls[0].systemPrompt).toContain('Fresh runs');
+      expect(r.neuronCalls[0].systemPrompt).toMatch(/not kept/i);
+      expect(r.neuronCalls[0].systemPrompt).toMatch(/no repository/i);
+    }
+    expect(r1.neuronCalls[0].checkoutKey).not.toBe(r2.neuronCalls[0].checkoutKey);
+    expect(r1.neuronCalls[0].checkoutKey).toMatch(/^run-/);
+  });
+
+  it('where = new:<name>: creates or reuses repo-less workspace in exclusive mode and keeps files', async () => {
+    const r = await simulateRunAgent({
+      input: { task: 'Keep research notes', where: 'new:research-notes', openPullRequest: 'yes' },
     });
-    expect(rById.neuronCalls[0].workspaceMode).toBe('exclusive');
+    expect(r.terminalStatus).toBe('completed');
+    expect(r.toolCalls[0]).toEqual({
+      toolName: 'workspace_by_name',
+      parameters: { name: 'research-notes' },
+    });
+    expect(r.neuronCalls[0].workspaceMode).toBe('exclusive');
+    expect(r.neuronCalls[0].checkoutKey).toBe('trunk');
+    expect(r.neuronCalls[0].tools).not.toContain('workspace_ship');
+    expect(r.neuronCalls[0].systemPrompt).toContain('research-notes');
+    expect(r.neuronCalls[0].systemPrompt).toMatch(/saved for the next run/i);
+  });
+
+  it('where = repo:<owner>/<name>@<branch> and repo:<owner>/<name> (default main): uses workspace_for_repo in branch mode', async () => {
+    const withBranch = await simulateRunAgent({
+      runId: 'run_3001_repo_a',
+      input: { task: 'Fix bug', where: 'repo:redbtn-io/redbtn@release/v2', openPullRequest: 'yes' },
+    });
+    expect(withBranch.terminalStatus).toBe('completed');
+    expect(withBranch.toolCalls[0]).toEqual({
+      toolName: 'workspace_for_repo',
+      parameters: { repo: 'redbtn-io/redbtn', branch: 'release/v2', name: '' },
+    });
+    expect(withBranch.neuronCalls[0].workspaceMode).toBe('branch');
+    expect(withBranch.neuronCalls[0].checkoutKey).toMatch(/^run-/);
+    expect(withBranch.neuronCalls[0].tools).toContain('workspace_ship');
+    expect(withBranch.neuronCalls[0].systemPrompt).toContain('https://github.com/redbtn-io/redbtn.git');
+    expect(withBranch.neuronCalls[0].systemPrompt).toContain('release/v2');
+
+    const defaultMain = await simulateRunAgent({
+      runId: 'run_3002_repo_b',
+      input: { task: 'Audit code', where: 'repo:redbtn-io/rednote', openPullRequest: 'no' },
+    });
+    expect(defaultMain.terminalStatus).toBe('completed');
+    expect(defaultMain.toolCalls[0]).toEqual({
+      toolName: 'workspace_for_repo',
+      parameters: { repo: 'redbtn-io/rednote', branch: 'main', name: '' },
+    });
+    expect(defaultMain.neuronCalls[0].workspaceMode).toBe('branch');
+    expect(defaultMain.neuronCalls[0].checkoutKey).not.toBe(withBranch.neuronCalls[0].checkoutKey);
+    expect(defaultMain.neuronCalls[0].tools).not.toContain('workspace_ship');
+    expect(defaultMain.neuronCalls[0].systemPrompt).toContain('base branch main');
+    expect(defaultMain.neuronCalls[0].systemPrompt).toMatch(/does not open a pull request/i);
+  });
+
+  it('where = workspace:<name>: never creates, keeps files when repo-less, and runs as a repo run when it has a repository', async () => {
+    // Existing workspace without a repository.
+    const noRepo = await simulateRunAgent({
+      input: { task: 'Append metrics', where: 'workspace:team-notes' },
+      workspaceByName: (p) => ({
+        workspaceId: 'ws_notes_1',
+        name: p.name,
+        gitRepoUrl: null,
+        gitBranch: 'main',
+        created: false,
+      }),
+    });
+    expect(noRepo.terminalStatus).toBe('completed');
+    expect(noRepo.toolCalls[0]).toEqual({
+      toolName: 'workspace_by_name',
+      parameters: { name: 'team-notes', create: false },
+    });
+    expect(noRepo.neuronCalls[0].workspaceMode).toBe('exclusive');
+    expect(noRepo.neuronCalls[0].checkoutKey).toBe('trunk');
+    expect(noRepo.neuronCalls[0].tools).not.toContain('workspace_ship');
+    expect(noRepo.neuronCalls[0].systemPrompt).toMatch(/saved for the next run/i);
+
+    // Existing workspace WITH a repository: branch mode, unique key, PR allowed,
+    // and agent prompt reflects the opened workspace's real repo and base branch.
+    const withRepoA = await simulateRunAgent({
+      runId: 'run_4001_ws_repo_a',
+      input: { task: 'Ship fix', where: 'workspace:my-tv-copy', openPullRequest: 'yes' },
+      workspaceByName: () => ({
+        workspaceId: 'ws_tv_1',
+        name: 'my-tv-copy',
+        gitRepoUrl: 'https://github.com/redbtn-io/redtv.git',
+        gitBranch: 'beta',
+        created: false,
+      }),
+    });
+    const withRepoB = await simulateRunAgent({
+      runId: 'run_4002_ws_repo_b',
+      input: { task: 'Ship fix', where: 'workspace:my-tv-copy', openPullRequest: 'no' },
+      workspaceByName: () => ({
+        workspaceId: 'ws_tv_1',
+        name: 'my-tv-copy',
+        gitRepoUrl: 'https://github.com/redbtn-io/redtv.git',
+        gitBranch: 'beta',
+        created: false,
+      }),
+    });
+    expect(withRepoA.terminalStatus).toBe('completed');
+    expect(withRepoA.toolCalls[0]).toEqual({
+      toolName: 'workspace_by_name',
+      parameters: { name: 'my-tv-copy', create: false },
+    });
+    expect(withRepoA.neuronCalls[0].workspaceMode).toBe('branch');
+    expect(withRepoA.neuronCalls[0].checkoutKey).not.toBe(withRepoB.neuronCalls[0].checkoutKey);
+    expect(withRepoA.neuronCalls[0].tools).toContain('workspace_ship');
+    expect(withRepoA.neuronCalls[0].systemPrompt).toContain('https://github.com/redbtn-io/redtv.git');
+    expect(withRepoA.neuronCalls[0].systemPrompt).toContain('beta');
+    expect(withRepoA.neuronCalls[0].systemPrompt).toContain('workspace_ship');
+    expect(withRepoB.neuronCalls[0].tools).not.toContain('workspace_ship');
+    expect(withRepoB.neuronCalls[0].systemPrompt).toMatch(/does not open a pull request/i);
+
+    const docCall = withRepoA.toolCalls.find((c) => c.toolName === 'add_document')!;
+    expect(docCall.parameters.metadata.repo).toBe('https://github.com/redbtn-io/redtv.git');
+
+    // Missing workspace returns NOT_FOUND and fails without running the agent.
+    const missing = await simulateRunAgent({
+      input: { task: 'Inspect workspace', where: 'workspace:missing-ws' },
+      workspaceByName: () => {
+        throw new Error("There is no workspace named 'missing-ws'.");
+      },
+    });
+    expect(missing.terminalStatus).toBe('failed');
+    expect(missing.nextNode).toBe('error_handler');
+    expect(missing.neuronCalls).toHaveLength(0);
+    expect(missing.state.data.error).toContain("There is no workspace named 'missing-ws'.");
+  });
+
+  it('tells the agent what was really opened, never contradicting the opened workspace', async () => {
+    // Even with new:<name>, if that name already belongs to a repo workspace,
+    // the agent is told the real repo, branch, mode, and PR rules.
+    const r = await simulateRunAgent({
+      input: { task: 'Check status', where: 'new:existing-repo-ws', openPullRequest: 'yes' },
+      workspaceByName: () => ({
+        workspaceId: 'ws_real_repo',
+        name: 'existing-repo-ws',
+        gitRepoUrl: 'https://github.com/redbtn-io/redbtn.git',
+        gitBranch: 'beta',
+        created: false,
+      }),
+    });
+    expect(r.terminalStatus).toBe('completed');
+    expect(r.neuronCalls[0].workspaceMode).toBe('branch');
+    expect(r.neuronCalls[0].tools).toContain('workspace_ship');
+    expect(r.neuronCalls[0].systemPrompt).toContain('https://github.com/redbtn-io/redbtn.git');
+    expect(r.neuronCalls[0].systemPrompt).toContain('base branch beta');
+
+    // If an explicit empty where is supplied alongside stale legacy keys,
+    // where wins and starts fresh.
+    const explicitFresh = await simulateRunAgent({
+      input: { task: 'Fresh task', where: '', repo: 'stale/repo', workspace: 'stale-ws' },
+    });
+    expect(explicitFresh.toolCalls[0]).toEqual({
+      toolName: 'workspace_by_name',
+      parameters: { name: 'Fresh runs' },
+    });
+    expect(explicitFresh.neuronCalls[0].workspaceMode).toBe('branch');
+  });
+
+  it('rejects invalid where values as input errors without opening any workspace', async () => {
+    const badValues: Any[] = [
+      'redbtn-io/redbtn',
+      'my-workspace',
+      'unknown:thing',
+      'new:',
+      'new:   ',
+      `new:${'a'.repeat(101)}`,
+      'workspace:',
+      'workspace:   ',
+      `workspace:${'a'.repeat(101)}`,
+      'repo:',
+      'repo:justname',
+      'repo:a/b/c',
+      'repo:https://github.com/a/b',
+      'repo:../etc',
+      'repo:acme/web@',
+      'repo:acme/web@bad branch',
+      'repo:acme/web@a..b',
+      123,
+      { repo: 'acme/web' },
+    ];
+    for (const bad of badValues) {
+      const r = await simulateRunAgent({ input: { task: 'Do something', where: bad } });
+      expect(r.terminalStatus, String(bad)).toBe('failed');
+      expect(r.nextNode, String(bad)).toBe('error_handler');
+      expect(r.toolCalls, String(bad)).toHaveLength(0);
+      expect(r.neuronCalls, String(bad)).toHaveLength(0);
+      expect(r.state.data.error, String(bad)).toMatch(/Invalid 'where' value/i);
+    }
+  });
+
+  it('keeps legacy saved inputs with repo + workspace working and refuses a mismatch cleanly', async () => {
+    const ok = await simulateRunAgent({
+      input: { task: 'Run tests', repo: 'redbtn-io/redtv', branch: 'beta', workspace: 'x' },
+    });
+    expect(ok.terminalStatus).toBe('completed');
+    expect(ok.toolCalls[0]).toEqual({
+      toolName: 'workspace_for_repo',
+      parameters: { repo: 'redbtn-io/redtv', branch: 'beta', name: 'x' },
+    });
+
+    const mismatch = await simulateRunAgent({
+      input: { task: 'Run tests', repo: 'redbtn-io/rednote', branch: 'main', workspace: 'x' },
+      workspaceForRepo: () => {
+        throw new Error(
+          "The workspace 'x' belongs to redbtn-io/redtv (beta), not redbtn-io/rednote (main). Choose one of them.",
+        );
+      },
+    });
+    expect(mismatch.terminalStatus).toBe('failed');
+    expect(mismatch.nextNode).toBe('error_handler');
+    expect(mismatch.neuronCalls).toHaveLength(0);
+    expect(mismatch.state.data.error).toContain(
+      "The workspace 'x' belongs to redbtn-io/redtv (beta), not redbtn-io/rednote (main). Choose one of them.",
+    );
+    const docCall = mismatch.toolCalls.find((c) => c.toolName === 'add_document')!;
+    expect(docCall.parameters.metadata.repo).toBeNull();
   });
 
   it('honours explicit libraryId and neuronId without listing or creating libraries', async () => {

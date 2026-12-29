@@ -29,28 +29,11 @@
       "helpText": "What the agent should do, in your own words. Saved with the report."
     },
     {
-      "key": "repo",
-      "label": "Repository",
-      "type": "text",
+      "key": "where",
+      "label": "Where should it work?",
+      "type": "workspace",
       "required": false,
-      "placeholder": "owner/name",
-      "helpText": "The GitHub repository to work in, as owner/name. Leave empty for work that needs no repository."
-    },
-    {
-      "key": "branch",
-      "label": "Branch",
-      "type": "text",
-      "required": false,
-      "placeholder": "main",
-      "helpText": "The branch to start from. Only used with a repository. Defaults to main."
-    },
-    {
-      "key": "workspace",
-      "label": "Workspace",
-      "type": "text",
-      "required": false,
-      "placeholder": "my-workspace",
-      "helpText": "Runs that use the same workspace keep its files. Leave empty to use one named after this automation, or after the repository."
+      "helpText": "Leave empty to start fresh with nothing kept, pick a repository or existing workspace, or create a new workspace."
     },
     {
       "key": "neuronId",
@@ -64,6 +47,7 @@
       "label": "Open a pull request",
       "type": "select",
       "required": false,
+      "advanced": true,
       "options": [
         "yes",
         "no"
@@ -76,6 +60,7 @@
       "label": "Library",
       "type": "library",
       "required": false,
+      "advanced": true,
       "helpText": "Where the report and files are saved. Defaults to your Agent reports library, created on the first run."
     }
   ],
@@ -115,7 +100,7 @@
             "config": {
               "operation": "set",
               "outputField": "data.cfg",
-              "value": "{{(function(){ var d=(state&&state.data)||{}; var i=(d.input&&typeof d.input==='object')?d.input:{}; var p=(parameters&&typeof parameters==='object')?parameters:{}; var str=function(v){return typeof v==='string'?v.trim():'';}; var task=str(i.task); var repo=str(i.repo); var branch=str(i.branch)||'main'; var workspace=str(i.workspace); var neuronId=str(i.neuronId)||str(p.defaultNeuronId); var libraryId=str(i.libraryId); var defaultLibraryName=str(p.defaultLibraryName)||'Agent reports'; var hasRepo=Boolean(repo); var rawPr=i.openPullRequest; var wantsPr=hasRepo&&!(rawPr==='no'||rawPr===false||rawPr==='false'); var auto=(i._automation&&typeof i._automation==='object')?i._automation:{}; var trigMeta=(i._trigger&&i._trigger.metadata&&typeof i._trigger.metadata==='object')?i._trigger.metadata:{}; var autoName=str(auto.name)||str(auto.automationName)||str(i.automationName)||str(trigMeta.automationName); var autoId=str(auto.automationId)||str(i.automationId)||str(trigMeta.automationId); var fallbackWsName=autoName||(autoId?('automation-'+autoId):'run-agent'); var workspaceName=(workspace||fallbackWsName).slice(0,100); var runId=str(state&&state.runId)||str(d.runId); var keyTail=runId.replace(/[^A-Za-z0-9_-]/g,'').slice(-24)||'agent'; var checkoutKey=hasRepo?('run-'+keyTail):'trunk'; var workspaceMode=hasRepo?'branch':'exclusive'; var today=(str(d.currentDateISO)||new Date().toISOString()).slice(0,10); var inputError=''; if(!task)inputError='task is required'; else if(!neuronId)inputError='No neuron configured (set input.neuronId or parameters.defaultNeuronId)'; var useRepo=!inputError&&hasRepo; var useByName=!inputError&&!hasRepo; var needsLibraryList=!inputError&&!libraryId; return {task:task,repo:repo,branch:branch,workspace:workspace,neuronId:neuronId,libraryId:libraryId,defaultLibraryName:defaultLibraryName,hasRepo:hasRepo,wantsPr:wantsPr,workspaceName:workspaceName,checkoutKey:checkoutKey,workspaceMode:workspaceMode,runId:runId,today:today,inputError:inputError,useRepo:useRepo,useByName:useByName,needsLibraryList:needsLibraryList}; })()}}"
+              "value": "{{(function(){ var d=(state&&state.data)||{}; var i=(d.input&&typeof d.input==='object')?d.input:{}; var p=(parameters&&typeof parameters==='object')?parameters:{}; var str=function(v){return typeof v==='string'?v.trim():'';}; var task=str(i.task); var neuronId=str(i.neuronId)||str(p.defaultNeuronId); var libraryId=str(i.libraryId); var defaultLibraryName=str(p.defaultLibraryName)||'Agent reports'; var rawPr=i.openPullRequest; var allowPr=!(rawPr==='no'||rawPr===false||rawPr==='false'); var runId=str(state&&state.runId)||str(d.runId); var keyTail=runId.replace(/[^A-Za-z0-9_-]/g,'').slice(-24)||'agent'; var today=(str(d.currentDateISO)||new Date().toISOString()).slice(0,10); var hasWhereProp=(i.where!==undefined&&i.where!==null); var whereIsStr=(typeof i.where==='string'); var where=whereIsStr?i.where.trim():''; var legacyRepo=str(i.repo); var legacyBranch=str(i.branch); var legacyWorkspace=str(i.workspace); var repo=''; var branch='main'; var workspace=''; var workspaceName=''; var useRepo=false; var useByName=false; var useExisting=false; var ephemeral=false; var inputError=''; if(!task){ inputError='task is required'; } else if(!neuronId){ inputError='No neuron configured (set input.neuronId or parameters.defaultNeuronId)'; } else if(hasWhereProp&&!whereIsStr){ inputError=\"Invalid 'where' value: expected empty, new:<name>, repo:<owner>/<name>[@<branch>], or workspace:<name>.\"; } else if(where){ if(where.slice(0,4)==='new:'){ var newName=where.slice(4).trim(); if(!newName){ inputError=\"Invalid 'where' value: 'new:' requires a workspace name (for example, new:my-workspace).\"; } else if(newName.length>100){ inputError=\"Invalid 'where' value: workspace name must be 100 characters or fewer.\"; } else { workspaceName=newName; useByName=true; } } else if(where.slice(0,10)==='workspace:'){ var existingName=where.slice(10).trim(); if(!existingName){ inputError=\"Invalid 'where' value: 'workspace:' requires a workspace name (for example, workspace:my-workspace).\"; } else if(existingName.length>100){ inputError=\"Invalid 'where' value: workspace name must be 100 characters or fewer.\"; } else { workspaceName=existingName; useExisting=true; } } else if(where.slice(0,5)==='repo:'){ var spec=where.slice(5).trim(); if(!spec){ inputError=\"Invalid 'where' value: 'repo:' requires owner/name or owner/name@branch.\"; } else { var atIdx=spec.indexOf('@'); var repoPart=(atIdx===-1?spec:spec.slice(0,atIdx)).trim(); var branchPart=atIdx===-1?'main':spec.slice(atIdx+1).trim(); var rm=/^([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+?)(?:\\.git)?$/.exec(repoPart); var validRepo=Boolean(rm&&rm[1]!=='.'&&rm[1]!=='..'&&rm[2]!=='.'&&rm[2]!=='..'); var validBranch=Boolean(branchPart&&/^[A-Za-z0-9][A-Za-z0-9._\\/-]{0,120}$/.test(branchPart)&&branchPart.indexOf('..')===-1); if(!validRepo){ inputError=\"Invalid 'where' value: expected repo:<owner>/<name> or repo:<owner>/<name>@<branch>.\"; } else if(atIdx!==-1&&!branchPart){ inputError=\"Invalid 'where' value: branch after '@' cannot be empty.\"; } else if(!validBranch){ inputError=\"Invalid 'where' value: '\"+branchPart+\"' is not a valid git branch name.\"; } else { repo=rm[1]+'/'+rm[2]; branch=branchPart; useRepo=true; } } } else { inputError=\"Invalid 'where' value '\"+where+\"': expected empty, new:<name>, repo:<owner>/<name>[@<branch>], or workspace:<name>.\"; } } else if(!hasWhereProp&&legacyRepo){ repo=legacyRepo; branch=legacyBranch||'main'; workspace=legacyWorkspace; useRepo=true; } else if(!hasWhereProp&&legacyWorkspace){ workspaceName=legacyWorkspace.slice(0,100); useByName=true; } else if(!hasWhereProp&&legacyBranch){ var auto=(i._automation&&typeof i._automation==='object')?i._automation:{}; var trigMeta=(i._trigger&&i._trigger.metadata&&typeof i._trigger.metadata==='object')?i._trigger.metadata:{}; var autoName=str(auto.name)||str(auto.automationName)||str(i.automationName)||str(trigMeta.automationName); var autoId=str(auto.automationId)||str(i.automationId)||str(trigMeta.automationId); workspaceName=(autoName||(autoId?('automation-'+autoId):'run-agent')).slice(0,100); useByName=true; } else { workspaceName='Fresh runs'; ephemeral=true; useByName=true; } var needsLibraryList=!inputError&&!libraryId; return {task:task,where:where,repo:repo,branch:branch,workspace:workspace,workspaceName:workspaceName,neuronId:neuronId,libraryId:libraryId,defaultLibraryName:defaultLibraryName,allowPr:allowPr,keyTail:keyTail,ephemeral:ephemeral,runId:runId,today:today,inputError:inputError,useRepo:useRepo,useByName:useByName,useExisting:useExisting,needsLibraryList:needsLibraryList}; })()}}"
             }
           },
           {
@@ -149,11 +134,26 @@
             }
           },
           {
+            "type": "tool",
+            "condition": "{{state.data.cfg.useExisting}}",
+            "config": {
+              "toolName": "workspace_by_name",
+              "parameters": {
+                "name": "{{state.data.cfg.workspaceName}}",
+                "create": false
+              },
+              "outputField": "data.workspaceResult",
+              "errorHandling": {
+                "onError": "continue"
+              }
+            }
+          },
+          {
             "type": "transform",
             "config": {
               "operation": "set",
               "outputField": "data.workspacePrep",
-              "value": "{{(function(){ var d=(state&&state.data)||{}; var cfg=d.cfg||{}; if(cfg.inputError)return {ok:false,error:cfg.inputError,workspaceId:'',workspaceName:'',gitRepoUrl:null,gitBranch:null}; var errs=(d._stepErrors&&typeof d._stepErrors==='object')?d._stepErrors:{}; var stepErr=errs['data.workspaceResult']; var res=(d.workspaceResult&&typeof d.workspaceResult==='object')?d.workspaceResult:{}; if(stepErr||res._stepError||res.error||!res.workspaceId){ var msg=(stepErr&&stepErr.message)||res.error||'workspace could not be opened'; return {ok:false,error:'Could not open workspace: '+msg,workspaceId:'',workspaceName:'',gitRepoUrl:null,gitBranch:null}; } return {ok:true,error:'',workspaceId:String(res.workspaceId),workspaceName:String(res.name||cfg.workspaceName||''),gitRepoUrl:res.gitRepoUrl||null,gitBranch:res.gitBranch||null}; })()}}"
+              "value": "{{(function(){ var d=(state&&state.data)||{}; var cfg=d.cfg||{}; if(cfg.inputError)return {ok:false,error:cfg.inputError,workspaceId:'',workspaceName:'',gitRepoUrl:null,gitBranch:null,hasRepo:false,baseBranch:null,workspaceMode:'branch',checkoutKey:'',filesKept:false,wantsPr:false}; var errs=(d._stepErrors&&typeof d._stepErrors==='object')?d._stepErrors:{}; var stepErr=errs['data.workspaceResult']; var res=(d.workspaceResult&&typeof d.workspaceResult==='object')?d.workspaceResult:{}; if(stepErr||res._stepError||res.error||!res.workspaceId){ var msg=(stepErr&&stepErr.message)||res.error||'workspace could not be opened'; return {ok:false,error:'Could not open workspace: '+msg,workspaceId:'',workspaceName:'',gitRepoUrl:null,gitBranch:null,hasRepo:false,baseBranch:null,workspaceMode:'branch',checkoutKey:'',filesKept:false,wantsPr:false}; } var gitRepoUrl=(typeof res.gitRepoUrl==='string'&&res.gitRepoUrl.trim())?res.gitRepoUrl.trim():null; var rawBranch=(typeof res.gitBranch==='string'&&res.gitBranch.trim())?res.gitBranch.trim():null; var hasRepo=Boolean(gitRepoUrl); var baseBranch=hasRepo?(rawBranch||'main'):null; var workspaceMode=(hasRepo||cfg.ephemeral)?'branch':'exclusive'; var checkoutKey=workspaceMode==='branch'?('run-'+(cfg.keyTail||'agent')):'trunk'; var filesKept=workspaceMode==='exclusive'; var wantsPr=hasRepo&&cfg.allowPr===true; return {ok:true,error:'',workspaceId:String(res.workspaceId),workspaceName:String(res.name||cfg.workspaceName||''),gitRepoUrl:gitRepoUrl,gitBranch:baseBranch,hasRepo:hasRepo,baseBranch:baseBranch,workspaceMode:workspaceMode,checkoutKey:checkoutKey,filesKept:filesKept,wantsPr:wantsPr}; })()}}"
             }
           },
           {
@@ -233,7 +233,7 @@
             "config": {
               "operation": "set",
               "outputField": "data.workspaceMode",
-              "value": "{{state.data.cfg.workspaceMode}}"
+              "value": "{{state.data.workspacePrep.workspaceMode}}"
             }
           },
           {
@@ -242,7 +242,7 @@
             "config": {
               "operation": "set",
               "outputField": "data.checkoutKey",
-              "value": "{{state.data.cfg.checkoutKey}}"
+              "value": "{{state.data.workspacePrep.checkoutKey}}"
             }
           },
           {
@@ -251,7 +251,7 @@
             "config": {
               "operation": "set",
               "outputField": "data.agentTools",
-              "value": "{{(function(){ var t=['run_command','read_file','edit_file','write_file','list_dir','glob','grep_files','ssh_run_async','ssh_tail','ssh_kill','ssh_jobs','save_file_to_library']; var cfg=(state&&state.data&&state.data.cfg)||{}; if(cfg.wantsPr===true)t.push('workspace_ship'); return t; })()}}"
+              "value": "{{(function(){ var t=['run_command','read_file','edit_file','write_file','list_dir','glob','grep_files','ssh_run_async','ssh_tail','ssh_kill','ssh_jobs','save_file_to_library']; var ws=(state&&state.data&&state.data.workspacePrep)||{}; if(ws.wantsPr===true)t.push('workspace_ship'); return t; })()}}"
             }
           },
           {
@@ -260,7 +260,7 @@
             "config": {
               "operation": "set",
               "outputField": "data.agentContext",
-              "value": "{{(function(){ var d=(state&&state.data)||{}; var cfg=d.cfg||{}; var ws=d.workspacePrep||{}; var envLine=cfg.hasRepo?('Repository: '+(ws.gitRepoUrl||cfg.repo)+' (base branch '+(ws.gitBranch||cfg.branch||'main')+'), checked out at /workspace on an isolated run branch.'):('Workspace: '+(ws.workspaceName||cfg.workspaceName)+' (no repository), mounted at /workspace. Files you leave in /workspace are saved for the next run.'); var shipRules=cfg.wantsPr?('## Pull request\\n`workspace_ship({branch, title, body, base})` pushes your COMMITTED work (HEAD) to `branch` and opens a pull request into `'+(ws.gitBranch||cfg.branch||'main')+'`; it returns `prUrl`. Commit first. Call it once when your work is done and verified. You never merge.'):(cfg.hasRepo?'## Pull request\\nThis run does not open a pull request. Do not try to push or open a pull request.':'## Pull request\\nThis workspace has no repository configured. Do not try to push or open a pull request.'); return {envLine:envLine,shipRules:shipRules}; })()}}"
+              "value": "{{(function(){ var d=(state&&state.data)||{}; var ws=d.workspacePrep||{}; var envLine; if(ws.hasRepo){ envLine='Repository: '+ws.gitRepoUrl+' (base branch '+(ws.baseBranch||'main')+'), checked out at /workspace on an isolated run branch. Local changes in /workspace are not kept after this run.'; } else if(ws.filesKept){ envLine='Workspace: '+ws.workspaceName+' (no repository), mounted at /workspace. Files you leave in /workspace are saved for the next run.'; } else { envLine='Workspace: '+ws.workspaceName+' (no repository), mounted at /workspace. This is a fresh run: files you leave in /workspace are not kept after this run.'; } var shipRules; if(ws.wantsPr){ shipRules='## Pull request\\n`workspace_ship({branch, title, body, base})` pushes your COMMITTED work (HEAD) to `branch` and opens a pull request into `'+(ws.baseBranch||'main')+'`; it returns `prUrl`. Commit first. Call it once when your work is done and verified. You never merge.'; } else if(ws.hasRepo){ shipRules='## Pull request\\nThis run does not open a pull request. Do not try to push or open a pull request.'; } else { shipRules='## Pull request\\nThis workspace has no repository configured. Do not try to push or open a pull request.'; } return {envLine:envLine,shipRules:shipRules}; })()}}"
             }
           },
           {
@@ -322,7 +322,7 @@
             "config": {
               "operation": "set",
               "outputField": "data.outcome",
-              "value": "{{(function(){ var d=(state&&state.data)||{}; var cfg=d.cfg||{}; var ws=d.workspacePrep||{}; var errs=(d._stepErrors&&typeof d._stepErrors==='object')?d._stepErrors:{}; var agentErr=errs['data.agentOutput']; var raw=d.agentOutput; var agentText=''; if(typeof raw==='string')agentText=raw.trim(); else if(raw&&typeof raw==='object'&&typeof raw.content==='string')agentText=raw.content.trim(); var failed=false; var reason=''; if(cfg.inputError){ failed=true; reason=cfg.inputError; } else if(!ws.ok){ failed=true; reason=ws.error||'Workspace could not be opened'; } else if(d.libraryError){ failed=true; reason=d.libraryError; } else if(agentErr){ failed=true; reason=String(agentErr.message||'Agent step failed'); } else if(!agentText){ failed=true; reason='Agent finished with no output'; } var prUrls=[]; var addPr=function(u){ if(typeof u==='string'&&u&&prUrls.indexOf(u)===-1)prUrls.push(u); }; var shipped=Array.isArray(d._shippedPrs)?d._shippedPrs:[]; for(var p=0;p<shipped.length;p++)addPr(shipped[p]); var savedFiles=Array.isArray(d._savedFiles)?d._savedFiles:[]; var lines=String(cfg.task||'').split(/\\r?\\n/); var firstLine=''; for(var li=0;li<lines.length;li++){ var clean=lines[li].trim().replace(/^#+\\s*/,''); if(clean){ firstLine=clean; break; } } var titleBase=firstLine||'Agent report'; if(titleBase.length>60){ titleBase=titleBase.slice(0,60).replace(/\\s+\\S*$/,'').replace(/[\\s,;:.]+$/,'')+'...'; } else { titleBase=titleBase.replace(/[\\s,;:.]+$/,''); } var today=cfg.today||new Date().toISOString().slice(0,10); var title=titleBase+', '+today; var sections=['# '+title,'','## Task',cfg.task||'(none)','','## Outcome',failed?('Failed: '+reason):'Succeeded']; if(prUrls.length>0){ sections.push('','## Pull Request'); for(var pi=0;pi<prUrls.length;pi++)sections.push('- ['+prUrls[pi]+']('+prUrls[pi]+')'); } if(savedFiles.length>0){ sections.push('','## Saved Files'); for(var fi=0;fi<savedFiles.length;fi++){ var f=savedFiles[fi]||{}; var fname=String(f.name||'file'); var docId=f.documentId?String(f.documentId):''; var libId=String(f.libraryId||d.resolvedLibraryId||''); var sizeText=(typeof f.size==='number')?(f.size+' bytes'):''; var link=(libId&&docId)?('['+fname+'](/data/knowledge/'+encodeURIComponent(libId)+'/documents/'+encodeURIComponent(docId)+')'):fname; var metaParts=[]; if(sizeText)metaParts.push(sizeText); if(docId)metaParts.push('document `'+docId+'`'); sections.push('- '+link+(metaParts.length?(' ('+metaParts.join(', ')+')'):'')); } } sections.push('','## Report',agentText.replace(/^#{1,3}\\s*(final\\s+)?report\\s*:?\\s*\\n+/i,'')||(failed?('Run failed before the agent produced a report: '+reason):'(no report)')); var body=sections.join('\\n'); var metadata={runId:cfg.runId||null,outcome:failed?'failed':'succeeded',workspaceId:ws.workspaceId||null,repo:ws.gitRepoUrl||cfg.repo||null,prUrls:prUrls,savedFiles:savedFiles}; var shouldSaveReport=!cfg.inputError&&Boolean(d.resolvedLibraryId); return {failed:failed,reason:reason,title:title,body:body,prUrls:prUrls,savedFiles:savedFiles,metadata:metadata,shouldSaveReport:shouldSaveReport}; })()}}"
+              "value": "{{(function(){ var d=(state&&state.data)||{}; var cfg=d.cfg||{}; var ws=d.workspacePrep||{}; var errs=(d._stepErrors&&typeof d._stepErrors==='object')?d._stepErrors:{}; var agentErr=errs['data.agentOutput']; var raw=d.agentOutput; var agentText=''; if(typeof raw==='string')agentText=raw.trim(); else if(raw&&typeof raw==='object'&&typeof raw.content==='string')agentText=raw.content.trim(); var failed=false; var reason=''; if(cfg.inputError){ failed=true; reason=cfg.inputError; } else if(!ws.ok){ failed=true; reason=ws.error||'Workspace could not be opened'; } else if(d.libraryError){ failed=true; reason=d.libraryError; } else if(agentErr){ failed=true; reason=String(agentErr.message||'Agent step failed'); } else if(!agentText){ failed=true; reason='Agent finished with no output'; } var prUrls=[]; var addPr=function(u){ if(typeof u==='string'&&u&&prUrls.indexOf(u)===-1)prUrls.push(u); }; var shipped=Array.isArray(d._shippedPrs)?d._shippedPrs:[]; for(var p=0;p<shipped.length;p++)addPr(shipped[p]); var savedFiles=Array.isArray(d._savedFiles)?d._savedFiles:[]; var lines=String(cfg.task||'').split(/\\r?\\n/); var firstLine=''; for(var li=0;li<lines.length;li++){ var clean=lines[li].trim().replace(/^#+\\s*/,''); if(clean){ firstLine=clean; break; } } var titleBase=firstLine||'Agent report'; if(titleBase.length>60){ titleBase=titleBase.slice(0,60).replace(/\\s+\\S*$/,'').replace(/[\\s,;:.]+$/,'')+'...'; } else { titleBase=titleBase.replace(/[\\s,;:.]+$/,''); } var today=cfg.today||new Date().toISOString().slice(0,10); var title=titleBase+', '+today; var sections=['# '+title,'','## Task',cfg.task||'(none)','','## Outcome',failed?('Failed: '+reason):'Succeeded']; if(prUrls.length>0){ sections.push('','## Pull Request'); for(var pi=0;pi<prUrls.length;pi++)sections.push('- ['+prUrls[pi]+']('+prUrls[pi]+')'); } if(savedFiles.length>0){ sections.push('','## Saved Files'); for(var fi=0;fi<savedFiles.length;fi++){ var f=savedFiles[fi]||{}; var fname=String(f.name||'file'); var docId=f.documentId?String(f.documentId):''; var libId=String(f.libraryId||d.resolvedLibraryId||''); var sizeText=(typeof f.size==='number')?(f.size+' bytes'):''; var link=(libId&&docId)?('['+fname+'](/data/knowledge/'+encodeURIComponent(libId)+'/documents/'+encodeURIComponent(docId)+')'):fname; var metaParts=[]; if(sizeText)metaParts.push(sizeText); if(docId)metaParts.push('document `'+docId+'`'); sections.push('- '+link+(metaParts.length?(' ('+metaParts.join(', ')+')'):'')); } } sections.push('','## Report',agentText.replace(/^#{1,3}\\s*(final\\s+)?report\\s*:?\\s*\\n+/i,'')||(failed?('Run failed before the agent produced a report: '+reason):'(no report)')); var body=sections.join('\\n'); var metadata={runId:cfg.runId||null,outcome:failed?'failed':'succeeded',workspaceId:ws.workspaceId||null,repo:ws.gitRepoUrl||null,prUrls:prUrls,savedFiles:savedFiles}; var shouldSaveReport=!cfg.inputError&&Boolean(d.resolvedLibraryId); return {failed:failed,reason:reason,title:title,body:body,prUrls:prUrls,savedFiles:savedFiles,metadata:metadata,shouldSaveReport:shouldSaveReport}; })()}}"
             }
           },
           {

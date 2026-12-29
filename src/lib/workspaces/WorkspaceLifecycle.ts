@@ -308,6 +308,7 @@ export function buildReleaseJobData(input: ReleaseJobInput): Record<string, unkn
   // teardown release (`skipSnapshot`) adds no snapshot, so pruning on its way
   // past would delete history this release did nothing to earn.
   const retention = input.skipSnapshot ? null : usableRetention(input.snapshotRetention);
+  const removeVolume = input.mode === 'branch';
   return {
     action: 'snapshot',
     workspaceId: input.workspaceId,
@@ -317,8 +318,9 @@ export function buildReleaseJobData(input: ReleaseJobInput): Record<string, unkn
     skipSnapshot: input.skipSnapshot,
     // A branch checkout's volume is that checkout's own working copy and dies
     // with it; trunk (exclusive) keeps it warm on the node for the next one.
-    removeVolume: input.mode === 'branch',
-    ...(input.park && input.park.idleSeconds > 0 ? { park: input.park } : {}),
+    removeVolume,
+    // Branch checkouts remove their volume on release and must never be parked.
+    ...(!removeVolume && input.park && input.park.idleSeconds > 0 ? { park: input.park } : {}),
     ...(input.delegatedFromUserId ? { delegatedFromUserId: input.delegatedFromUserId } : {}),
     ...(retention ? { snapshotRetention: retention } : {}),
   };
@@ -503,10 +505,14 @@ export class WorkspaceSession {
     this.stopRenewing();
 
     const { workspace, checkout, nodeId } = this.acquired;
+    const skipSnapshot = options.skipSnapshot ?? checkout.mode === 'branch';
+    // Branch checkouts never update trunk snapshots and never park a runner:
+    // their per-run volume is removed on release so later runs start clean.
+    const allowTrunkSnapshot = !skipSnapshot && checkout.mode !== 'branch';
     // Above zero the node keeps the runner alive instead of destroying it, and
     // the next checkout adopts it. The environment id travels with the request
     // so an operator finding the marker knows what is registered in there.
-    const idleSeconds = hotIdleSeconds(workspace.config);
+    const idleSeconds = checkout.mode === 'branch' ? 0 : hotIdleSeconds(workspace.config);
     let snapshotMeta:
       | { snapshotId: string; snapshotSizeBytes: number; fileCount: number; computeSeconds: number }
       | undefined;
@@ -537,7 +543,7 @@ export class WorkspaceSession {
           checkoutId: checkout.checkoutId,
           mode: checkout.mode,
           checkoutKey: checkout.checkoutKey,
-          skipSnapshot: options.skipSnapshot ?? false,
+          skipSnapshot,
           ...(workspace.config?.snapshotRetention
             ? { snapshotRetention: workspace.config.snapshotRetention }
             : {}),
@@ -549,10 +555,10 @@ export class WorkspaceSession {
         SNAPSHOT_TIMEOUT_MS
       );
       volumeRemoved = result?.volumeRemoved === true;
-      parked = result?.parked === true;
+      parked = checkout.mode !== 'branch' && result?.parked === true;
       parkedUntil = typeof result?.parkedUntil === 'number' ? new Date(result.parkedUntil) : null;
-      retention = usableRetentionOutcome(result?.retention);
-      if (result?.snapshotId) {
+      retention = allowTrunkSnapshot ? usableRetentionOutcome(result?.retention) : null;
+      if (allowTrunkSnapshot && result?.snapshotId) {
         snapshotMeta = {
           snapshotId: result.snapshotId,
           snapshotSizeBytes: result.snapshotSizeBytes ?? 0,
@@ -598,7 +604,7 @@ export class WorkspaceSession {
         .catch((err: Error) => {
           console.warn('[WorkspaceSession] could not record the parked runner:', err.message);
         });
-    } else if (!volumeRemoved) {
+    } else if (!volumeRemoved && checkout.mode !== 'branch') {
       await this.repo.clearParkedCheckout(workspace.workspaceId).catch(() => {});
     }
 
@@ -607,7 +613,7 @@ export class WorkspaceSession {
       checkoutId: checkout.checkoutId,
       runId: checkout.runId,
       expectedVersion: workspace.version,
-      commitTrunkSnapshot: !!snapshotMeta,
+      commitTrunkSnapshot: allowTrunkSnapshot && !!snapshotMeta,
       snapshotMeta,
       outcome,
       volumeRemoved,
@@ -762,11 +768,9 @@ export async function acquireWorkspace(
 
   try {
     const spawnQueue = await resolveSpawnQueue(queue, workspace, options.nodeId, now());
-    // A parked runner only counts when the spawn is actually going to the node
-    // holding it — the pin normally sends it there, but an explicit nodeId, an
-    // aged pin or a dead worker can all send it elsewhere, and a container on
-    // another node is no use to this checkout.
-    const parked = activeParkedCheckout(workspace, now());
+    // A parked runner only counts for exclusive trunk checkouts on the node
+    // holding it. Branch checkouts start clean and never adopt a parked runner.
+    const parked = checkout.mode === 'exclusive' ? activeParkedCheckout(workspace, now()) : null;
     preferParked = !!parked && spawnQueue === workspaceNodeQueue(parked.nodeId);
     // Which App installation may clone this repository FOR THIS OWNER. A
     // branch-mode checkout starts from a fresh clone, so this is the job that
@@ -875,7 +879,7 @@ export async function acquireWorkspace(
     // acquire aimed its spawn at a park that was not there. `parked` above is
     // read from the in-memory document, so the adoption shortcut underneath is
     // unaffected by this write.
-    if (workspace.parkedCheckout) {
+    if (checkout.mode === 'exclusive' && workspace.parkedCheckout) {
       if (preferParked && !adopted) {
         console.warn(
           `[acquireWorkspace] ${workspace.workspaceId}: parked runner on ${parked?.nodeId} was not adopted; clearing the record`
