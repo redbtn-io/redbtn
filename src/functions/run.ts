@@ -386,6 +386,15 @@ export async function loadGraph(red: Pick<Red, 'graphRegistry'>, graphId: string
   }
 }
 
+/**
+ * A finished text as a few pieces. Every published piece is a round trip: sent
+ * letter by letter, the 8,000 letter report of an agent held its run open for
+ * two and a half minutes. Splits between code points, never inside an emoji.
+ */
+function inPieces(text: string): string[] {
+  return text.match(/[\s\S]{1,200}/gu) ?? [];
+}
+
 function extractThinkingFromContent(content: string): { thinking: string; cleanedContent: string } {
   const thinkingRegex = /<think>([\s\S]*?)<\/think>/gi;
   let thinking = '';
@@ -1424,11 +1433,11 @@ async function executeStreaming(
           const { thinking, cleanedContent } = extractThinkingFromContent(responseContent);
           if (thinking) {
             thinkingBuffer = thinking;
-            for (const char of thinking) await publisher.thinkingChunk(char);
+            for (const piece of inPieces(thinking)) await publisher.thinkingChunk(piece);
             await publisher.thinkingComplete();
           }
           fullContent = cleanedContent;
-          for (const char of cleanedContent) await publisher.chunk(char);
+          for (const piece of inPieces(cleanedContent)) await publisher.chunk(piece);
         }
       }
     }

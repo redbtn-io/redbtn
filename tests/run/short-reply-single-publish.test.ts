@@ -97,6 +97,16 @@ describe('executeStreaming publishes a streamed reply once', () => {
     expect(result.content).toBe('ok');
   });
 
+  it('a long finished response is sent in a few pieces, not letter by letter', async () => {
+    const text = `${'Report line 🙂\n'.repeat(600)}end`;
+    const { fp, result } = await runWith([], text);
+    expect(fp.chunks.join('')).toBe(text);
+    expect(result.content).toBe(text);
+    expect(fp.chunks.length).toBeLessThan(60);
+    // No piece ends in the first half of an emoji.
+    expect(fp.chunks.every((c) => !/[\uD800-\uDBFF]$/.test(c))).toBe(true);
+  });
+
   it('a short reply after a streamed think block is not duplicated', async () => {
     const { fp, result } = await runWith(['<think>hmm</think>', 'yes'], '<think>hmm</think>yes');
     expect(fp.chunks.join('')).toBe('yes');
