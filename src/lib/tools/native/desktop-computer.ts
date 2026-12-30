@@ -84,25 +84,6 @@ import { getCapabilityProfile } from '../../run/contextLookup';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
 
-/**
- * The identity these tools target — same precedence as `alert_desktop`: the
- * DELEGATED caller first (`state.callerUserId`, set by `buildInitialState` iff
- * the run executes as `executionIdentity:'caller'`), then the run owner, then
- * the legacy `state.options.userId` these tools have always accepted as a last
- * resort.
- *
- * A desktop is reached through an Environment, and environments are
- * caller-resolved under docs/RUN-AS-CALLER-DELEGATION-SPEC.md — resolving only
- * the owner sent a delegated run's desktop calls at the OWNER's machine, or
- * more often failed the environment access check outright. Undelegated runs
- * carry no `callerUserId`, so they are unchanged.
- */
-function resolveUserId(context: NativeToolContext): string | null {
-  const userId =
-    resolveRunUserId(context) ||
-    (context?.state?.options?.userId as string | undefined);
-  return userId && String(userId).trim() ? String(userId).trim() : null;
-}
 
 /** Per-tool override of the round-trip timeout (ms). */
 function resolveTimeoutMs(args: AnyObject): number | undefined {
@@ -505,7 +486,7 @@ function rawResult(reply: AnyObject | null | undefined): NativeMcpResult {
 /** Resolve installId from environmentId if specified. */
 async function resolveInstallId(context: NativeToolContext, environmentId?: string): Promise<string | undefined> {
   if (!environmentId) return undefined;
-  const userId = resolveUserId(context);
+  const userId = resolveRunUserId(context);
   if (!userId) return undefined;
 
   try {
@@ -564,7 +545,7 @@ async function resolveTargetInstallId(
   if (!envArg && !machineArg) {
     throw new TargetError('environmentId is required to target a desktop instance.');
   }
-  const userId = resolveUserId(context);
+  const userId = resolveRunUserId(context);
   if (!userId) return undefined;
 
   // 1. Explicit environmentId: the checked address. Resolve it or fail.
@@ -648,7 +629,7 @@ async function runAction(
   args: AnyObject,
   marginMs = 0,
 ): Promise<ComputerResultMessage | null> {
-  const userId = resolveUserId(context);
+  const userId = resolveRunUserId(context);
   if (!userId) return null;
 
   if (!args.environmentId && !args.machine) {
@@ -1256,7 +1237,7 @@ const desktopListTool: NativeToolDefinition = {
   },
 
   async handler(rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
-    const userId = resolveUserId(context);
+    const userId = resolveRunUserId(context);
     if (!userId) return noUserResult();
 
     try {
@@ -2248,7 +2229,7 @@ const desktopExecTool: NativeToolDefinition = {
   },
 
   async handler(rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
-    const userId = resolveUserId(context);
+    const userId = resolveRunUserId(context);
     if (!userId) return noUserResult();
     const command = typeof rawArgs?.command === 'string' ? rawArgs.command : '';
     if (!command.trim())
@@ -2323,7 +2304,7 @@ const desktopSettingsTool: NativeToolDefinition = {
   },
 
   async handler(rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
-    const userId = resolveUserId(context);
+    const userId = resolveRunUserId(context);
     if (!userId) return noUserResult();
     const op: 'get' | 'set' = rawArgs?.op === 'set' ? 'set' : 'get';
 
@@ -2388,7 +2369,7 @@ const desktopPingTool: NativeToolDefinition = {
   },
 
   async handler(rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
-    const userId = resolveUserId(context);
+    const userId = resolveRunUserId(context);
     if (!userId) return noUserResult();
 
     if (!rawArgs.environmentId && !rawArgs.machine) {

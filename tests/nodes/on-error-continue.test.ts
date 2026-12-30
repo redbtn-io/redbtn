@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('u');
+
 /**
  * `errorHandling.onError: 'continue'`.
  *

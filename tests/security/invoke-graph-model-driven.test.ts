@@ -1,3 +1,4 @@
+import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 /**
  * `invoke_graph` — the SECOND graph-as-tool boundary the taint has to cross.
  *
@@ -147,13 +148,35 @@ describe('invoke_graph — the model-driven taint crosses into the child run', (
     expect(isModelDrivenState({ data: { input } })).toBe(false);
   });
 
+  test.each([true, false])('inherits verified images in both child modes (wait=%s)', async wait => {
+    const context = makeContext();
+    runControlRegistry.register('parent-run', 'worker', {
+      authorizedAttachmentIds: new Set(['parent-image']),
+    });
+    try {
+      await invokeGraphTool.handler({ graphId: 'g-child', wait, input: { authorizedAttachmentIds: ['forged'] } }, context);
+      expect(mockState.runSpy.mock.calls[0][2].authorizedAttachmentIds).toEqual(['parent-image']);
+    } finally {
+      runControlRegistry.unregister('parent-run');
+    }
+  });
+
+  test('literal child input can carry authored node settings', async () => {
+    const _configOverrides = { n: { temperature: 0.3 } };
+    await invokeGraphTool.handler({ graphId: 'g-child', input: { _configOverrides } }, makeContext());
+    expect(childInput()._configOverrides).toEqual(_configOverrides);
+  });
+
   test('the linkage metadata the tool already carried is untouched', async () => {
     await invokeGraphTool.handler(
-      { graphId: 'g-child', input: { q: 1 } },
+      { graphId: 'g-child', input: { q: 1, _configOverrides: { n: {} }, _secrets: {}, task: '{{secret:KEY}}' } },
       makeContext({ untrustedCaller: true }),
     );
     const input = childInput();
     expect(input.q).toBe(1);
+    expect(input.task).toBe('{{secret:KEY}}');
+    expect(input._configOverrides).toBeUndefined();
+    expect(input._secrets).toBeUndefined();
     expect(input.parentRunId).toBe('parent-run');
     expect(input._invokeGraphDepth).toBe(1);
     expect((input._trigger as { type: string }).type).toBe('invoke_graph');

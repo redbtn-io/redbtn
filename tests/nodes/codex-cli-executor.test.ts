@@ -1,3 +1,4 @@
+import { withRunPublisher } from '../../src/lib/run/identity';
 /**
  * `codex-cli` neuron executor contract tests.
  *
@@ -1507,14 +1508,14 @@ describe('runCodexCliStep (fake codex binary)', () => {
 
     const { store } = makeInMemoryAuthStore(FRESH_AUTH_JSON);
     const ac = new AbortController();
-    const runA = runCodexCliStep({
+    const runA = withRunPublisher({ user: 'user_test', id: 'run_int_A' }, () => runCodexCliStep({
       config: { neuronId: 'codex-gpt-6-sol', outputField: 'data.out', userPrompt: 'step one', tools: [] } as Any,
       state: {
         runId: 'run_int_A',
         userId: 'user_test',
         _currentGraphNodeId: 'worker',
         _currentStepIndex: 0,
-        runPublisher: { getRedisClient: () => stepRedis },
+        runPublisher: { user: 'user_test', getRedisClient: () => stepRedis },
         data: { runId: 'run_int_A' },
       },
       neuronCfg: baseNeuronCfg(),
@@ -1524,19 +1525,19 @@ describe('runCodexCliStep (fake codex binary)', () => {
       abortSignal: ac.signal,
       emitUsage: () => {},
       dependencies: { authStore: store },
-    });
+    }));
     setTimeout(() => ac.abort(), 180);
     await expect(runA).rejects.toMatchObject({ name: 'AbortError' });
 
-    const runB = await runCodexCliStep({
+    const runB = await withRunPublisher({ user: 'user_test', id: 'run_int_B', previousRunId: 'run_int_A' }, () => runCodexCliStep({
       config: { neuronId: 'codex-gpt-6-sol', outputField: 'data.out', userPrompt: 'new user msg', tools: [] } as Any,
       state: {
         runId: 'run_int_B',
         userId: 'user_test',
         _currentGraphNodeId: 'worker',
         _currentStepIndex: 0,
-        runPublisher: { getRedisClient: () => stepRedis },
-        data: { runId: 'run_int_B', previousRun: { runId: 'run_int_A' } },
+        runPublisher: { user: 'user_test', getRedisClient: () => stepRedis },
+        data: { runId: 'run_int_B' },
       },
       neuronCfg: baseNeuronCfg(),
       neuronId: 'codex-gpt-6-sol',
@@ -1545,7 +1546,7 @@ describe('runCodexCliStep (fake codex binary)', () => {
       abortSignal: undefined,
       emitUsage: () => {},
       dependencies: { authStore: store },
-    });
+    }));
 
     expect(runB['data.out']).toBe('RESUMED_OK');
     const seenB = JSON.parse(fs.readFileSync(resumeDump, 'utf8'));

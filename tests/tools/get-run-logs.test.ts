@@ -10,7 +10,7 @@ import getRunLogsTool from '../../src/lib/tools/native/get-run-logs';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: { userId: 'user-1' },
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -241,7 +241,7 @@ describe('get_run_logs — happy path', () => {
 
     await getRunLogsTool.handler(
       { runId: 'r' },
-      makeMockContext({ state: { authToken: 'tok-l', userId: 'user-l' } }),
+      makeMockContext({ publisher: { authToken: 'tok-l', user: 'user-l' } }),
     );
     expect(capturedHeaders['Authorization']).toBe('Bearer tok-l');
     expect(capturedHeaders['X-User-Id']).toBe('user-l');

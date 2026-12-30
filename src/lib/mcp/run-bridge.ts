@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { requireRunIdentity, withDispatcher } from '../run/identity';
 /**
  * Per-run MCP tool bridge (Unix domain socket, nonce-gated).
  *
@@ -24,10 +26,9 @@
  *   1. `tools/list` serves `node.tools ∩ native registry − FORBIDDEN`. Nothing
  *      else is served and, more importantly, nothing else is *callable*: the
  *      allowlist is rebuilt at construction and `tools/call` checks it again.
- *   2. The `environmentId` property is REMOVED from every served schema and
- *      overwritten from the session on every call, so a CLI that guesses an
- *      environment id cannot retarget a tool at another machine (every env tool
- *      accepts an override, and `hasAccess` is owner-or-`isPublic`).
+ *   2. Calls are pinned to the session. Only an explicit run-agent loan
+ *      exposes named targets for its supported tools. The native registry
+ *      enforces that exact set independently of the served schema.
  *   3. `cwd` / `workingDir` default to the session's workingDir. The bridge no
  *      longer injects a `run_command` timeout: PR #379 gave the tool its own
  *      operator-tunable default (`RUN_COMMAND_DEFAULT_TIMEOUT_MS`), and a
@@ -90,7 +91,6 @@
  * @module lib/mcp/run-bridge
  */
 
-import { AsyncLocalStorage } from 'node:async_hooks';
 import * as net from 'net';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -110,6 +110,7 @@ import type { NativeToolContext } from '../tools/native-registry';
 import { coerceArgsToSchema } from '../tools/coerce-args';
 import { getDataToolRule } from '../permissions/tool-map';
 import { runControlRegistry } from '../run/RunControlRegistry';
+import { environmentLoans } from '../permissions/environment-loans';
 import { endPrivateDesktopAgents } from '../run/private-desktops';
 import { awaitWithCancelGrace } from '../run/tool-cancel';
 import { callerIsTrusted } from '../tools/native/_outbound-url';
@@ -440,7 +441,7 @@ export interface StartRunToolBridgeOptions {
   /**
    * Environment every call is pinned to.
    *
-   * Non-empty: `args.environmentId` is OVERWRITTEN with this on every call, so
+   * Except for tools with explicit loan targets, args.environmentId is overwritten, so
    * a CLI that guesses another environment id cannot retarget a tool.
    *
    * Empty: the key is UNSET on every call. That is not the same as "no env tool
@@ -935,6 +936,19 @@ export async function startRunToolBridge(
     typeof instructions === 'string' && instructions.trim() ? instructions.slice(0, 4096) : '';
 
   const tools = buildBridgeToolTable(resolvedTools ?? []);
+  const loans = environmentLoans();
+  if (loans) {
+    for (const tool of tools) {
+      tool.inputSchema = loans.schema(tool.name, tool.inputSchema, environmentId) as Tool['inputSchema'];
+    }
+  }
+  // Socket callbacks run in the peer's async context. Bind dispatch to the
+  // original invocation, never look up a replacement grant by run ID.
+  const nativeCall = (name: string, args: AnyObject, context: NativeToolContext) => {
+    if (loans && environmentLoans() !== loans) throw new Error('Environment access ended.');
+    return getNativeRegistry().callTool(name, args, context);
+  };
+  const callNative = loans ? AsyncLocalStorage.bind(nativeCall) : nativeCall;
   const toolsByName = new Map<string, Tool>(tools.map((t) => [t.name, t]));
   const listedTools = (resolvedTools ?? []).filter(t =>
     (!t.source || t.source === 'native') && toolsByName.has(t.name)).map(t => t.name);
@@ -1345,19 +1359,17 @@ export async function startRunToolBridge(
       console.warn(`[RunBridge] arg coercion failed for '${name}' (using raw args):`, err);
     }
 
-    // The pin. Unconditional: an env id the CLI supplied is discarded, and a
-    // session with no environment cannot address one at all.
-    // The private desktop is assigned by the hub. Do not pass any CLI or
-    // working-environment pin to it.
-    if (environmentId && name !== 'private_desktop') {
-      args.environmentId = environmentId;
-    } else {
-      delete args.environmentId;
+    // Only the engine's verified loan table can opt a tool out of the
+    // checkout pin. The registry checks the explicit ID again at dispatch.
+    const named = loans?.tools.includes(name);
+    if (!named) {
+      if (environmentId && name !== 'private_desktop') args.environmentId = environmentId;
+      else delete args.environmentId;
     }
 
     const schemaProps = (served.inputSchema as AnyObject)?.properties as AnyObject | undefined;
     const effectiveWorkingDir = workingDir || '/workspace';
-    if (effectiveWorkingDir) {
+    if (effectiveWorkingDir && (!named || args.environmentId === environmentId)) {
       if (schemaProps?.cwd && (args.cwd === undefined || args.cwd === '')) args.cwd = effectiveWorkingDir;
       if (schemaProps?.workingDir && (args.workingDir === undefined || args.workingDir === '')) {
         args.workingDir = effectiveWorkingDir;
@@ -1420,8 +1432,7 @@ export async function startRunToolBridge(
             toolName,
             args,
             {
-              conversationId: (state as any).options?.conversationId
-                ?? (state as any).data?.options?.conversationId,
+              conversationId: requireRunIdentity({ runId }).conversationId,
               credentials,
             },
             abortSignal ?? undefined,
@@ -1461,7 +1472,7 @@ export async function startRunToolBridge(
         // bounded post-ABORT grace (see above): un-aborted calls still run as
         // long as they need.
         result = await awaitWithCancelGrace(
-          getNativeRegistry().callTool(name, args, context),
+          callNative(name, args, context),
           abortSignal ?? undefined,
           { toolName: name },
         );
@@ -1524,8 +1535,6 @@ export async function startRunToolBridge(
     }
   }
 
-  // The CLI connects from outside the run; its calls belong to the run that started this bridge.
-  const requestOfRun = AsyncLocalStorage.bind(handleRequest);
   async function handleRequest(socket: net.Socket, req: JsonRpcRequest): Promise<void> {
     const { id, method, params } = req;
     const isNotification = id === undefined || id === null;
@@ -1600,6 +1609,9 @@ export async function startRunToolBridge(
 
   // ── Connections ────────────────────────────────────────────────────────────
 
+  // A socket callback can run on an async resource created outside this
+  // invocation. Bind the run and subgraph scope when the bridge starts.
+  const dispatchRequest = withDispatcher({ runId }, () => AsyncLocalStorage.bind(handleRequest));
   server.on('connection', (socket) => {
     // Belt for `maxConnections` above: the ceiling is enforced twice, once by
     // Node against its own connection count and once against the set we hold.
@@ -1725,7 +1737,7 @@ export async function startRunToolBridge(
       // would both stall those and make the inflight cap unreachable. The
       // cap is what bounds concurrency, and it is checked and incremented
       // with no `await` between the two, so a burst cannot race past it.
-      void requestOfRun(socket, req).catch((err) => {
+      void dispatchRequest(socket, req).catch((err) => {
         console.warn('[RunBridge] request handler threw:', err);
       });
       return !socket.destroyed;

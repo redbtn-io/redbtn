@@ -1,3 +1,4 @@
+import { resolveRunUserIdOrEmpty } from '../../run/identity';
 /**
  * ssh_tail — Native System Tool (Env Phase D — process pack)
  *
@@ -97,13 +98,6 @@ function validationError(message: string, code = 'VALIDATION'): NativeMcpResult 
     ],
     isError: true,
   };
-}
-
-function resolveUserId(context: NativeToolContext): string {
-  const state = (context?.state ?? {}) as AnyObject;
-  // Delegated caller identity first (run-as-caller): SSH session ownership
-  // must follow the identity whose environment/credentials opened it.
-  return String(state.callerUserId || state?.data?.callerUserId || state.userId || state?.data?.userId || '');
 }
 
 /**
@@ -235,10 +229,10 @@ const sshTail: NativeToolDefinition = {
       return validationError('follow must be a boolean when provided');
     }
 
-    const userId = resolveUserId(context);
+    const userId = resolveRunUserIdOrEmpty(context);
     if (!userId) {
       return validationError(
-        'ssh_tail requires a userId in graph state — got empty.',
+        'ssh_tail requires a userId in the run context — got empty.',
         'MISSING_USER',
       );
     }
@@ -253,7 +247,7 @@ const sshTail: NativeToolDefinition = {
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const redis: any = await getRedisClient();
-      const raw = await redis.hget(jobsHashKey(environmentId), jobId);
+      const raw = await redis.hget(jobsHashKey(environmentId, userId), jobId);
       if (raw) {
         meta = JSON.parse(raw) as AsyncJobMetadata;
       }
@@ -376,7 +370,7 @@ const sshTail: NativeToolDefinition = {
           exitCode: exitCode ?? null,
           exitedAt: new Date().toISOString(),
         };
-        await redis.hset(jobsHashKey(environmentId), jobId, JSON.stringify(updated));
+        await redis.hset(jobsHashKey(environmentId, userId), jobId, JSON.stringify(updated));
       } catch (redisErr: unknown) {
         const msg = redisErr instanceof Error ? redisErr.message : String(redisErr);
         console.warn(`[ssh_tail] Redis status reconciliation failed for env=${environmentId} job=${jobId}: ${msg}`);

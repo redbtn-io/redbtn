@@ -13,7 +13,7 @@
  * serve SFTP. Those methods throw `BrowserUnsupportedError` so a generic env
  * tool pointed at a browser env fails loudly and immediately instead of
  * relaying a request the extension cannot honour. Real browser work goes
- * through `browser()` below, which the `browser_*` native tools dispatch.
+ * through `browser()` below or the guarded browser native tools.
  *
  * Lifecycle mirrors DesktopAgentSession: `open()` just marks the session open
  * (presence is the readiness check, done per-call in `browser()`), `close()`
@@ -24,6 +24,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { withInteractiveTurn } from '../run/environment-turns';
 import { requestDesktopRaw } from '../tools/native/desktop-request';
 import { probeDesktopPresence, type LivenessResult } from './desktop-presence';
 import { DesktopAgentError, ENV_OFFLINE, offlineMessage } from './DesktopAgentSession';
@@ -74,7 +75,7 @@ export class BrowserSession extends EventEmitter implements IEnvironmentSession 
 
   constructor(
     private readonly env: IEnvironment,
-    private readonly userId: string,
+    readonly userId: string,
     private readonly installId: string,
     private readonly timeoutMs?: number,
   ) {
@@ -155,15 +156,14 @@ export class BrowserSession extends EventEmitter implements IEnvironmentSession 
           offlineMessage(this.environmentId, before.offlineForSeconds),
         );
       }
-      const reply = await requestDesktopRaw({
+      return withInteractiveTurn(this.environmentId, () => requestDesktopRaw({
         userId: this.userId,
         installId: this.installId,
         kind: 'browser',
         payload: { request },
         timeoutMs: opts.timeoutMs ?? this.timeoutMs,
         abortSignal: opts.abortSignal,
-      });
-      return reply as Record<string, unknown>;
+      }), opts.abortSignal);
     });
   }
 

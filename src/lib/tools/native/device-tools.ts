@@ -11,6 +11,8 @@
  * into the run.
  */
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
+import { loanConnector, verifyLoanConnector } from '../../environments/loan-connector';
+import { HID_COMMANDS } from '../../permissions/environment-loans';
 import { visibleToAgent } from './_environment-target';
 import { resolveRunUserId } from './_run-identity';
 import { requestDesktopRaw } from './desktop-request';
@@ -34,7 +36,8 @@ async function listDevices(userId: string): Promise<DeviceRow[]> {
   const mongoose = await import('mongoose');
   const db = (mongoose.connection ?? (mongoose as AnyObject).default?.connection)?.db;
   if (!db) throw new DeviceError('device_failed', 'Database connection not available.');
-  const docs = await db.collection('environments').find({ userId, kind: 'device' }).sort({ updatedAt: -1 }).toArray();
+  const active = loanConnector.getStore() ? { mergedInto: { $exists: false }, archivedAt: { $exists: false } } : {};
+  const docs = await db.collection('environments').find({ userId, kind: 'device', ...active }).sort({ updatedAt: -1 }).toArray();
   if (!docs.length) return [];
   const { default: Redis } = await import('ioredis');
   const redis = new Redis(process.env.REDIS_URL || 'redis://localhost:6379', { maxRetriesPerRequest: 3 });
@@ -89,24 +92,33 @@ function makeTool(
       required,
     },
     async bindTarget(args, context) {
-      const userId = String(resolveRunUserId(context) || context?.state?.options?.userId || '').trim();
+      const userId = String(resolveRunUserId(context) || '').trim();
       if (!userId) throw new DeviceError('device_failed', 'No userId available for device access.');
       const target = pickDevice(await listDevices(userId), args?.device);
+      verifyLoanConnector({ ...target, kind: 'device', userId }, userId);
       return { args: { ...args, [TARGET]: target }, environmentId: target.environmentId };
     },
     handler: (args, context) =>
       guarded(context, async (userId) => {
         const target = (args as { [TARGET]?: DeviceRow })?.[TARGET] ?? pickDevice(await listDevices(userId), args?.device);
         context?.publisher?.emit?.('log', `device tool → ${label(target)}`);
+        const loan = loanConnector.getStore();
         return act(
-          async (mod, cmd, cmdArgs) =>
-            (await requestDesktopRaw({
+          async (mod, cmd, cmdArgs) => {
+            if (loan) {
+              // Gate the wire command as well as device_run. In particular,
+              // never let a helper issue a sys.* call on a lent board.
+              if (!HID_COMMANDS.includes(mod + '.' + cmd)) throw new DeviceError('denied', 'Device management is unavailable.');
+              loan.signal.throwIfAborted();
+            }
+            return (await requestDesktopRaw({
               userId,
               installId: target.installId,
               kind: 'device',
               payload: { request: { mod, cmd, ...(cmdArgs ? { args: cmdArgs } : {}) } },
               timeoutMs: 25_000,
-            })) as DeviceReply,
+            })) as DeviceReply;
+          },
           args || {},
         );
       }),
@@ -115,7 +127,7 @@ function makeTool(
 
 async function guarded(context: NativeToolContext, act: (userId: string) => Promise<unknown>): Promise<NativeMcpResult> {
   try {
-    const userId = String(resolveRunUserId(context) || context?.state?.options?.userId || '').trim();
+    const userId = String(resolveRunUserId(context) || '').trim();
     if (!userId) throw new DeviceError('device_failed', 'No userId available in run context; cannot target any device.');
     return textResult({ ok: true, ...((await act(userId)) as AnyObject) });
   } catch (err) {
@@ -134,7 +146,14 @@ export const DEVICE_TOOLS: Record<string, NativeToolDefinition> = {
         devices: (await listDevices(userId)).filter((d) => visibleToAgent(_args, d.environmentId)).map(({ environmentId, name, online }) => ({ environmentId, name, online })),
       })),
   },
-  device_describe: makeTool(TEXT.describe, {}, [], (send) => describe(send)),
+  device_describe: makeTool(TEXT.describe, {}, [], async (send) => {
+    const loan = loanConnector.getStore();
+    if (!loan) return describe(send);
+    // Even a status probe can acknowledge a pending boot. No board traffic.
+    const { name, environmentId } = loan.target;
+    return { name, environmentId, passive: true, permitted: HID_COMMANDS,
+      note: 'These commands need the HID function. The running firmware was not queried.' };
+  }),
   device_run: makeTool(
     TEXT.run,
     {

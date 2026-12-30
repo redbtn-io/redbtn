@@ -16,6 +16,7 @@ describe('StreamEventPublisher - transcription events', () => {
   it('publishes inputTranscription without audio and with optional suppression', async () => {
     const redis = makeFakeRedis();
     const publisher = new StreamEventPublisher({
+      userId: 'owner',
       redis,
       sessionId: 'sess-123',
       streamId: 'stream-abc',
@@ -41,6 +42,7 @@ describe('StreamEventPublisher - transcription events', () => {
   it('publishes outputTranscription without audio and with optional suppression', async () => {
     const redis = makeFakeRedis();
     const publisher = new StreamEventPublisher({
+      userId: 'owner',
       redis,
       sessionId: 'sess-123',
       streamId: 'stream-abc',
@@ -66,6 +68,7 @@ describe('StreamEventPublisher - transcription events', () => {
   it('redacts sensitive API keys and tokens from published transcripts', async () => {
     const redis = makeFakeRedis();
     const publisher = new StreamEventPublisher({
+      userId: 'owner',
       redis,
       sessionId: 'sess-sensitive',
     });
@@ -79,6 +82,7 @@ describe('StreamEventPublisher - transcription events', () => {
   it('caps oversized transcript text and trims the replay list on Redis', async () => {
     const redis = makeFakeRedis();
     const publisher = new StreamEventPublisher({
+      userId: 'owner',
       redis,
       sessionId: 'sess-large',
     });

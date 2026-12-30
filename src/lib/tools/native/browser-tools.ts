@@ -46,6 +46,7 @@ import { bindConnector, lookupError, mongooseConnection, pinnedInstall, TargetEr
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { resolveRunUserId } from './_run-identity';
+import { loanConnector } from '../../environments/loan-connector';
 import { requestDesktopRaw } from './desktop-request';
 import { getCapabilityProfile } from '../../run/contextLookup';
 import type { BrowserAction } from './browser-types';
@@ -53,12 +54,6 @@ import type { BrowserAction } from './browser-types';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
 
-function resolveUserId(context: NativeToolContext): string | null {
-  const userId =
-    resolveRunUserId(context) ||
-    (context?.state?.options?.userId as string | undefined);
-  return userId && String(userId).trim() ? String(userId).trim() : null;
-}
 
 /** Per-tool override of the round-trip timeout (ms). */
 function resolveTimeoutMs(args: AnyObject): number | undefined {
@@ -136,7 +131,7 @@ async function resolveTargetInstallId(
         ? args.machine
         : '';
   const browserArg = browserArgRaw.trim();
-  const userId = resolveUserId(context);
+  const userId = resolveRunUserId(context);
   if (!userId) return undefined;
 
   if (!envArg && !browserArg) {
@@ -260,7 +255,7 @@ async function dispatch(
   request: BrowserAction,
   args: AnyObject,
 ): Promise<NativeMcpResult> {
-  const userId = resolveUserId(context);
+  const userId = resolveRunUserId(context);
   if (!userId) return noUserResult();
 
   let installId: string | undefined = undefined;
@@ -287,6 +282,8 @@ async function dispatch(
     context?.state?.agentName ||
     context?.state?.options?.agentName ||
     undefined;
+  const network = loanConnector.getStore() && request.action === 'network';
+  if (network) request = { ...request, headers: false, watch: false };
   const stamped = cleanAction({
     ...request,
     ...(context?.runId ? { runId: context.runId } : {}),
@@ -302,6 +299,17 @@ async function dispatch(
     timeoutMs: resolveTimeoutMs(args),
   });
 
+  // The extension may still return raw headers (maps, pairs, or text),
+  // URLs carrying credentials, or response bodies. Return only metadata.
+  if (network) {
+    const result = reply?.result;
+    const entries = Array.isArray(result) ? result : result?.requests ?? result?.entries;
+    const requests = Array.isArray(entries) ? entries.map(entry => ({
+      status: typeof entry?.status === 'number' ? entry.status : undefined,
+      method: /^(GET|POST|PUT|HEAD|DELETE|OPTIONS|PATCH)$/.test(entry?.method) ? String(entry.method) : undefined,
+    })) : [];
+    return textResult({ ok: reply?.ok === true, requests }, reply?.ok !== true);
+  }
   const isError = reply?.ok !== true;
   const image =
     isRecord(reply?.image) && typeof reply.image.base64 === 'string' && reply.image.base64
@@ -403,7 +411,7 @@ const browserListTool: NativeToolDefinition = {
   },
 
   async handler(_rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
-    const userId = resolveUserId(context);
+    const userId = resolveRunUserId(context);
     if (!userId) return noUserResult();
 
     try {

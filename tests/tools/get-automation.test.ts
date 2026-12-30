@@ -10,7 +10,7 @@ import getAutomationTool from '../../src/lib/tools/native/get-automation';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: { userId: 'user-1' },
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -127,7 +127,7 @@ describe('get_automation — happy path', () => {
 
     await getAutomationTool.handler(
       { automationId: 'a' },
-      makeMockContext({ state: { authToken: 'tok-y', userId: 'user-9' } }),
+      makeMockContext({ publisher: { authToken: 'tok-y', user: 'user-9' } }),
     );
     expect(capturedHeaders['Authorization']).toBe('Bearer tok-y');
     expect(capturedHeaders['X-User-Id']).toBe('user-9');

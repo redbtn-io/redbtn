@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
 
 const config = {
   configurable: {
+    user_id: 'owner',
     conversation_id: 'conversation-1',
     thread_id: 'thread-1',
     checkpoint_ns: '',
@@ -64,6 +65,7 @@ describe('MongoCheckpointer persistence resilience', () => {
 
     await expect(saver.put(config, checkpoint, 'metadata')).resolves.toEqual({
       configurable: {
+        user_id: 'owner',
         conversation_id: 'conversation-1',
         thread_id: 'thread-1',
         checkpoint_ns: '',

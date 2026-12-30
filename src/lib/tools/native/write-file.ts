@@ -17,7 +17,6 @@
  *     session, calls session.sftpWrite(path, content, { mode }).
  *   - Returns the byte count of the written content (length in UTF-8 bytes
  *     for strings, or buffer length for already-binary input).
- *   - userId source: graph state root, defensive fallback to state.data.
  */
 
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
@@ -103,17 +102,9 @@ const writeFileTool: NativeToolDefinition = {
       mode = args.mode;
     }
 
-    // ── userId source — the DELEGATED caller first (state.callerUserId, set by
-    // buildInitialState iff the run executes as executionIdentity:'caller'),
-    // then the run owner. An environment and its SSH key are caller-side
-    // resources under docs/RUN-AS-CALLER-DELEGATION-SPEC.md, exactly as for the
-    // ssh_* tools. Resolving only the owner here is what denied every file/exec
-    // tool on a delegated run with ENV_ACCESS_DENIED while ssh_run_async on the
-    // SAME environment worked (run_1789534315735_ixbvhn, 2026-09-16).
-    // Undelegated runs carry no callerUserId, so they are unchanged.
     const userId = resolveRunUserIdOrEmpty(context);
     if (!userId) {
-      return toolError('NO_USER', 'write_file requires a userId in graph state — got empty. This usually means the tool was invoked outside a run context.');
+      return toolError('NO_USER', 'write_file requires a userId in the run context — got empty. This usually means the tool was invoked outside a run context.');
     }
 
     // ── Load + access-check + secret-resolve ────────────────────────────────

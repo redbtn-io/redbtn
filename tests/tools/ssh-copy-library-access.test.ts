@@ -27,7 +27,7 @@ vi.mock('mongoose', () => {
 
 function makeContext(): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1', authToken: 'jwt-test' },
     state: { userId: 'user-1', authToken: 'jwt-test' },
     runId: 'run-1',
     nodeId: 'node-1',

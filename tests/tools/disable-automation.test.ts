@@ -10,7 +10,7 @@ import disableAutomationTool from '../../src/lib/tools/native/disable-automation
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: { userId: 'user-1' },
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -138,7 +138,7 @@ describe('disable_automation — happy path', () => {
 
     await disableAutomationTool.handler(
       { automationId: 'a' },
-      makeMockContext({ state: { authToken: 'tok-d', userId: 'user-5' } }),
+      makeMockContext({ publisher: { authToken: 'tok-d', user: 'user-5' } }),
     );
     expect(capturedHeaders['Authorization']).toBe('Bearer tok-d');
     expect(capturedHeaders['X-User-Id']).toBe('user-5');

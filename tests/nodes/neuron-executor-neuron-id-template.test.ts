@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user');
+
 /**
  * neuronExecutor — `neuronId` template resolution.
  *

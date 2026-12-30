@@ -304,8 +304,10 @@ describe('invoke_graph — access check', () => {
     );
     expect(r.isError).toBe(true);
     const body = JSON.parse(r.content[0].text);
-    expect(body.error).toBe('access_denied');
+    expect(body.error).toBe('graph_not_found');
     expect(body.graphId).toBe('g-private');
+    setGraphFixture(null);
+    expect(await invokeGraphTool.handler({ graphId: 'g-private', input: {} }, makeMockContext())).toEqual(r);
   });
 
   test('caller is owner → access granted', async () => {
@@ -392,7 +394,7 @@ describe('invoke_graph — access check', () => {
     expect(r.isError).toBeFalsy();
   });
 
-  test('not owner, not participant, not public, not system → access_denied', async () => {
+  test('not owner, not participant, not public, not system → graph_not_found', async () => {
     setGraphFixture({
       graphId: 'g-private',
       userId: 'someone-else',
@@ -407,8 +409,10 @@ describe('invoke_graph — access check', () => {
     );
     expect(r.isError).toBe(true);
     const body = JSON.parse(r.content[0].text);
-    expect(body.error).toBe('access_denied');
+    expect(body.error).toBe('graph_not_found');
     expect(body.graphId).toBe('g-private');
+    setGraphFixture(null);
+    expect(await invokeGraphTool.handler({ graphId: 'g-private', input: {} }, makeMockContext())).toEqual(r);
   });
 
   test('graph does not exist → graph_not_found', async () => {
@@ -587,6 +591,10 @@ describe('invoke_graph — a parent run handed a grant keeps it in the child', (
   async function invokeFrom(parentRunId: string, wait: boolean) {
     setGraphFixture({ graphId: 'g1', userId: 'user-1', participants: [] });
     setRunBehaviour({ result: { runId: 'child', status: 'completed' } });
+    const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
+    runControlRegistry.attachInfra(parentRunId, {
+      neuronRegistry: {}, memory: {}, graphRegistry: {}, mcpClient: { callTool: async () => ({}) },
+    });
     await invokeGraphTool.handler(
       { graphId: 'g1', input: {}, wait },
       makeMockContext({
@@ -594,10 +602,6 @@ describe('invoke_graph — a parent run handed a grant keeps it in the child', (
         state: {
           userId: 'user-1',
           runId: parentRunId,
-          neuronRegistry: {},
-          memory: {},
-          _graphRegistry: {},
-          mcpClient: { callTool: async () => ({}) },
           data: { userId: 'user-1', runId: parentRunId },
         },
       }),

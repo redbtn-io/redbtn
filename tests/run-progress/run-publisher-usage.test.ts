@@ -1,3 +1,4 @@
+import { runStateEval } from '../setup/run-state-redis';
 import { describe, expect, it, vi } from 'vitest';
 import { RunPublisher } from '../../src/lib/run/run-publisher';
 
@@ -7,6 +8,7 @@ function makeRedis() {
 
   const redis = {
     get: vi.fn(async (key: string) => values.get(key) ?? null),
+    eval: runStateEval(values),
     set: vi.fn(async (key: string, value: string) => {
       values.set(key, value);
       return 'OK';

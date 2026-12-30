@@ -27,7 +27,7 @@ describe('release channel keys', () => {
     expect(channelKey('redlog')).toBe('redlog');
     expect(RunKeys.automationConcurrencyTotal('a1')).toBe('automation:concurrency:{a1}:total');
     expect(RunKeys.automationConcurrencyTrigger('a1', 't1')).toBe('automation:concurrency:{a1}:trigger:t1');
-    expect(jobsHashKey('env_x')).toBe('env:env_x:jobs');
+    expect(jobsHashKey('env_x', 'user-1')).toBe('env:env_x:jobs:user-1');
     expect(bullmqPrefix()).toBe('bull');
   });
 
@@ -43,7 +43,7 @@ describe('release channel keys', () => {
     expect(channelKey('redlog')).toBe('beta:redlog');
     expect(RunKeys.automationConcurrencyTotal('a1')).toBe('beta:automation:concurrency:{a1}:total');
     expect(RunKeys.automationConcurrencyTrigger('a1', 't1')).toBe('beta:automation:concurrency:{a1}:trigger:t1');
-    expect(jobsHashKey('env_x')).toBe('beta:env:env_x:jobs');
+    expect(jobsHashKey('env_x', 'user-1')).toBe('beta:env:env_x:jobs:user-1');
   });
 
   it('archive queue prefix: explicit BULLMQ_PREFIX wins, else channel name', () => {

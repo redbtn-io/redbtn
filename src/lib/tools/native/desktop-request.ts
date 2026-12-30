@@ -41,6 +41,7 @@
  *   REDIS_URL — Redis connection (default redis://localhost:6379)
  */
 
+import { loanConnector } from '../../environments/loan-connector';
 import { randomUUID } from 'crypto';
 import Redis from 'ioredis';
 
@@ -384,7 +385,9 @@ export async function requestDesktop(args: RequestDesktopArgs): Promise<Computer
       sub
         .subscribe(replyChannel)
         .then(() => {
-          const message = JSON.stringify({ kind: 'computer', id, request: args.request });
+          checkLoanRelay(userId, installId);
+          if (settled) return;
+          const message = JSON.stringify({ kind: 'computer', id, request: args.request, loanId: loanConnector.getStore()?.loanId });
           return pub.publish(cmdChannel, message);
         })
         .catch((err: unknown) => {
@@ -430,6 +433,15 @@ export async function requestDesktop(args: RequestDesktopArgs): Promise<Computer
 }
 
 
+// A cancellation or connector change can race the subscription handshake.
+// After abort, only loan_end (sent outside the binding) may reach the peer.
+function checkLoanRelay(userId: string, installId: string) {
+  const loan = loanConnector.getStore();
+  if (!loan) return;
+  if (loan.target.userId !== userId || loan.target.installId !== installId) throw new Error('Wrong lent connector.');
+  loan.signal.throwIfAborted();
+}
+
 export interface RequestDesktopRawArgs {
   userId: string;
   kind: string;
@@ -449,6 +461,10 @@ export interface RequestDesktopRawArgs {
  * { ok:false, error:{ code:'desktop_failed', message } } on any failure.
  */
 export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<AnyObject> {
+  const loan = loanConnector.getStore();
+  if (loan && args.kind === 'exec') {
+    args = { ...args, abortSignal: args.abortSignal ? AbortSignal.any([loan.signal, args.abortSignal]) : loan.signal };
+  }
   const id = args.id || randomUUID();
   const timeoutMs =
     typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0
@@ -503,7 +519,7 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
           }
           return;
         }
-        if (args.kind === 'exec' && parsed.kind === 'ack') {
+        if ((args.kind === 'exec' || args.kind === 'loan_end') && parsed.kind === 'ack') {
           return;
         }
         const isCancelled =
@@ -518,6 +534,7 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
       sub
         .subscribe(...channels)
         .then(() => {
+          checkLoanRelay(userId, installId);
           if (args.abortSignal) {
             if (args.abortSignal.aborted) {
               void pub.publish(cmdChannel, JSON.stringify({ kind: 'exec_cancel', id }));
@@ -536,7 +553,8 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
               args.abortSignal.addEventListener('abort', abortListener, { once: true });
             }
           }
-          const message = JSON.stringify({ kind: args.kind, id, ...(args.payload || {}) });
+          if (settled) return;
+          const message = JSON.stringify({ kind: args.kind, id, ...(args.payload || {}), ...(loan && { loanId: loan.loanId }) });
           return pub.publish(cmdChannel, message);
         })
         .catch((err: unknown) => {

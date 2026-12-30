@@ -35,7 +35,7 @@ import { formatToolResultForModel } from '../../src/lib/nodes/universal/executor
 
 function makeContext(userId = 'user_test'): NativeToolContext {
   return {
-    publisher: { emit: vi.fn() },
+    publisher: { user: userId, emit: vi.fn() },
     state: { userId },
     runId: 'run_test_1',
     nodeId: 'node_test_1',

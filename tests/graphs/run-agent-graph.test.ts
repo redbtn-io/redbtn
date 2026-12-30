@@ -154,7 +154,7 @@ async function simulateRunAgent(opts: SimOpts = {}) {
           tools,
           systemPrompt,
           userPrompt,
-          workspaceId: String(state.data.workspaceId || ''),
+          workspaceId: String(resolveValue(step.config.workspaceId, state) || ''),
           workspaceMode: String(state.data.workspaceMode || ''),
           checkoutKey: String(state.data.checkoutKey || ''),
         };
@@ -227,6 +227,7 @@ describe('run-agent.graph.json — schema, parameters & validation', () => {
     expect(schema.map((f) => f.key)).toEqual([
       'task',
       'where',
+      'use',
       'neuronId',
       'openPullRequest',
       'libraryId',
@@ -238,6 +239,7 @@ describe('run-agent.graph.json — schema, parameters & validation', () => {
       label: 'Where should it work?',
       required: false,
     });
+    expect(fields.use).toMatchObject({ type: 'environments', required: false });
     expect(fields.repo).toBeUndefined();
     expect(fields.branch).toBeUndefined();
     expect(fields.workspace).toBeUndefined();
@@ -301,6 +303,21 @@ describe('run-agent.graph.json — schema, parameters & validation', () => {
 });
 
 describe('run-agent.graph.json — workspace & library selection', () => {
+  it('keeps no-use reports unchanged and includes actual usage beside the agent’s change summary', async () => {
+    const input = { task: 'Playtest' };
+    const normal = await simulateRunAgent({ input });
+    expect(normal.state.data.outcome.body).not.toContain('Environments used');
+    expect(normal.state.data.outcome.metadata.environments).toBeUndefined();
+    const used = [{ environment: 'PC [env_a]', operations: ['desktop_click', 'write_file game.log'] }];
+    const result = await simulateRunAgent({ input, agent: ({ state }) => {
+      state.data._environmentUsage = used;
+      return { output: 'PC — removed the test folder.' };
+    } });
+    expect(result.state.data.outcome.body).toContain('PC [env_a] — attempted desktop_click, write_file game.log');
+    expect(result.state.data.outcome.body).toContain('removed the test folder');
+    expect(result.state.data.outcome.metadata.environments).toEqual(used);
+  });
+
   it('with repo + openPullRequest=yes: uses workspace_for_repo, branch mode with unique run key, includes workspace_ship, links PR & files in report', async () => {
     const r1 = await simulateRunAgent({
       runId: 'run_1001_alpha',
@@ -359,8 +376,8 @@ describe('run-agent.graph.json — workspace & library selection', () => {
     expect(docCall.parameters.content).toContain('doc_csv');
 
     // Workspace binding cleared at end.
-    expect(r1.state.data.workspaceId).toBe('');
-    expect(r1.state.data.ws).toBe('');
+    expect(r1.state.data.workspaceId).toBeUndefined();
+    expect(r1.state.data.ws).toBeUndefined();
     expect(r1.state.data.workspaceMode).toBe('');
     expect(r1.state.data.checkoutKey).toBe('');
   });
@@ -698,7 +715,7 @@ describe('run-agent.graph.json — truthful failures', () => {
     expect(r.nextNode).toBe('error_handler');
     expect(r.state.data.error).toMatch(/WorkspaceSpawnError/);
     expect(r.state.data.response).toBe('');
-    expect(r.state.data.workspaceId).toBe('');
+    expect(r.state.data.workspaceId).toBeUndefined();
 
     const docCall = r.toolCalls.find((c) => c.toolName === 'add_document')!;
     expect(docCall.parameters.content).toContain('Failed:');
@@ -714,7 +731,7 @@ describe('run-agent.graph.json — truthful failures', () => {
     expect(r.nextNode).toBe('error_handler');
     expect(r.state.data.error).toMatch(/no output/i);
     expect(r.state.data.response).toBe('');
-    expect(r.state.data.workspaceId).toBe('');
+    expect(r.state.data.workspaceId).toBeUndefined();
 
     const docCall = r.toolCalls.find((c) => c.toolName === 'add_document')!;
     expect(docCall.parameters.content).toContain('Failed:');

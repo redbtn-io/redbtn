@@ -9,14 +9,18 @@
  * is required downstream.
  */
 
-import { callTool, searchTools } from './all/meta';
+import { loanConnector } from '../environments/loan-connector';
+import { environmentLoans, type EnvironmentLoans, type LoanTarget } from '../permissions/environment-loans';
+import { workspaceCopy } from './native/workspace-copy';
 import { registerElements } from './native/elements';
+import { withInteractiveTurn } from '../run/environment-turns';
+import { callTool, searchTools } from './all/meta';
+import { currentInvocation, RunAccessError, runIdentity, withToolPass, withDispatcher } from '../run/identity';
 import { getCapabilityProfile } from '../run/contextLookup';
 import { enforceToolCapability, isFailClosedResource } from '../permissions/enforce';
 import { CapabilityDeniedError } from '../permissions/types';
 import { persistDenial } from '../permissions/persist-denial';
-import { activeRunContext, privateDesktopContext, type PrivateDesktopStream } from '../run/private-desktops';
-import { pinRunIdentity } from '../run/pin-identity';
+import { privateDesktopContext, type PrivateDesktopStream } from '../run/private-desktops';
 import { isTargetError, withVisibility } from './native/_environment-target';
 import { isGuardedExecTool, runExecGuard, ExecBlockedError, auditAttempt } from '../permissions/exec-guard';
 import { getDataToolRule, isDataTool } from '../permissions/tool-map';
@@ -491,15 +495,29 @@ export class NativeToolRegistry {
    *     LLM can adapt rather than crashing the run.
    */
   async callTool(name: string, args: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
+    try {
+      // A desktop requires the original agent invocation or an authenticated
+      // stream. Re-entering a run by its dispatcher ID would lose that distinction.
+      if (name === 'private_desktop') return await withToolPass(() => this.dispatch(name, args, context));
+      // The gateway pair must not use the legacy { state } server-handler shortcut.
+      const gateway = name === 'search_tools' || name === 'call_tool';
+      const dispatcher = gateway ? { runId: context.runId, publisher: context.publisher } : context;
+      return await withToolPass(() => withDispatcher(dispatcher, () => {
+        if (gateway && !runIdentity()) throw new RunAccessError('No trusted gateway caller available.');
+        // Native handlers also use context.runId directly. Keep it aligned
+        // with the invocation that supplied the identity and permissions.
+        const runId = currentInvocation()?.run.runId;
+        return this.dispatch(name, args, runId && runId !== context.runId ? { ...context, runId } : context);
+      }));
+    } catch (err) {
+      if (err instanceof RunAccessError) return { isError: true, content: [{ type: 'text', text: err.message }] };
+      throw err;
+    }
+  }
+
+  private async dispatch(name: string, args: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
     const tool = this.tools.get(name);
     if (!tool) throw new Error(`Native tool not found: ${name}`);
-
-    if (context) {
-      const state = pinRunIdentity(context.state);
-      const run = activeRunContext();
-      const runId = run?.identity && context.runId ? run.runId : context.runId;
-      if (state !== context.state || runId !== context.runId) context = { ...context, state, runId };
-    }
 
     if (name === 'private_desktop') {
       const verified = privateDesktopContext(context);
@@ -515,15 +533,24 @@ export class NativeToolRegistry {
       console.warn(`[NativeRegistry] tool call unmapped in DATA_TOOL_RULES: tool=${name}`);
     }
 
+    const loans = environmentLoans();
+    if (currentInvocation()?.loans && !loans) throw new RunAccessError('Environment access ended.');
+    if (['invoke_graph', 'trigger_automation', 'call_automation', 'workspace_task'].includes(name) &&
+        (args?.use !== undefined || args?.input?.use !== undefined)) {
+      throw new RunAccessError('Only a direct owner request can lend Environments.');
+    }
+    if (name === 'workspace_copy' && !loans) {
+      return { isError: true, content: [{ type: 'text', text: 'Copy requires a machine lent to this run.' }] };
+    }
+
     // These two tools inherit a preflight environment when omitted. Pin that
     // default before capability matching and audit so both inspect the exact
     // address used by the handler, including delegated/shared checkouts.
-    if ((name === 'run_command' || name === 'view_image') && !(typeof args?.environmentId === 'string' && args.environmentId)) {
+    if (!loans?.tools.includes(name) && (name === 'run_command' || name === 'view_image') && !(typeof args?.environmentId === 'string' && args.environmentId)) {
       const id = context?.state?.data?.environmentId || (name === 'view_image' ? context?.state?.parameters?.environmentId : undefined);
       if (typeof id === 'string' && id) args = { ...args, environmentId: id };
     }
-    // save_file_to_library's environment is strictly platform-pinned from run
-    // state; discard any caller-supplied environmentId before gating and audit.
+    // Match the file reader's selection from state before gating and audit.
     if (name === 'save_file_to_library') {
       const pinnedEnv = resolvePinnedEnvironmentId(context?.state);
       args = { ...(args ?? {}) };
@@ -531,11 +558,31 @@ export class NativeToolRegistry {
       else delete args.environmentId;
     }
 
+    const resource = getDataToolRule(name)?.resource;
+    if (loans && resource && ['computer', 'exec', 'browser', 'device'].includes(resource)) {
+      try {
+        const target = loans.target(name, args ?? {}, context);
+        if (target) {
+          const signals = [loans.run.controller.signal, currentInvocation()?.scopeSignal, context.abortSignal]
+            .filter((s): s is AbortSignal => !!s);
+          return await loanConnector.run({ target, signal: AbortSignal.any(signals), loanId: loans.loanId },
+            () => this.invoke(name, args, context, tool, loans, target));
+        }
+      } catch (err) {
+        return { isError: true, content: [{ type: 'text', text: err instanceof Error ? err.message : 'Environment unavailable.' }] };
+      }
+    }
+    return this.invoke(name, args, context, tool, loans);
+  }
+
+  private async invoke(name: string, args: AnyObject, context: NativeToolContext, tool: NativeToolDefinition,
+    loans?: EnvironmentLoans, target?: LoanTarget): Promise<NativeMcpResult> {
     // Capability enforcement. Wrapped defensively: a failure to RESOLVE the
     // profile (lookup throws) must never crash an otherwise-valid call, but a
     // genuine DENY (CapabilityDeniedError) must be surfaced to the model.
     try {
-      const profile = getCapabilityProfile(context?.state);
+      const base = getCapabilityProfile(context?.state);
+      const profile = loans && target ? loans.profile(base, target) : base;
       // Workspace tools name their target only through the run (its checkouts,
       // the PRs it shipped) or Mongo (an existing workspace's id), so their
       // address is resolved here, before the synchronous gate. null for every
@@ -558,6 +605,7 @@ export class NativeToolRegistry {
       // enforcement entirely for unprofiled runs and defeated fail-closed.)
       enforceToolCapability(profile ?? null, name, args ?? {}, resolved ?? undefined);
     } catch (err) {
+      if (err instanceof RunAccessError) throw err;
       if (err instanceof CapabilityDeniedError) {
         if (err.resource === 'elements') {
           return { isError: true, content: [{ type: 'text', text: 'Use only the Elements mode granted to this conversation.' }] };
@@ -568,7 +616,8 @@ export class NativeToolRegistry {
         // (already live in prod) are ALWAYS enforced — shadow only relaxes the new
         // fail-closed exec/computer resources.
         const shadow =
-          name !== 'private_desktop' && process.env.PERMISSIONS_SHADOW === 'true' && isFailClosedResource(err.resource);
+          name !== 'private_desktop' && process.env.PERMISSIONS_SHADOW === 'true' && isFailClosedResource(err.resource) &&
+          !loans;
         console.warn(
           `[NativeRegistry] capability ${shadow ? 'SHADOW-' : ''}DENY: tool=${name} ` +
             `resource=${err.resource} action=${err.action} address=${err.address} profile=${err.profileName}`,
@@ -585,6 +634,7 @@ export class NativeToolRegistry {
         void auditAttempt(context, name, err.resource, err.action, err.address, 'blocked', 'shadow_capability');
       }
       else {
+        if (loans) return { isError: true, content: [{ type: 'text', text: 'Could not verify the run grant.' }] };
         if (tool.server === 'elements') {
           return { isError: true, content: [{ type: 'text', text: 'Check the Elements grant before trying again.' }] };
         }
@@ -600,14 +650,15 @@ export class NativeToolRegistry {
 
     // Exec runtime gates (kill switch / rate limit / fail-closed audit) — runs
     // AFTER the capability check, only for exec/computer/environment tools.
+    let address: string | undefined;
     if (isGuardedExecTool(name)) {
       try {
-        let address: string | undefined;
         if (tool.bindTarget) {
           try {
             const bound = await tool.bindTarget(args ?? {}, context);
             args = bound.args;
             address = bound.environmentId;
+            if (target && address !== target.environmentId) throw new Error('The Environment changed.');
           } catch (err) {
             // A resolver may describe other machines in an ambiguity error.
             // Only the guarded list tools may disclose their names, so the
@@ -643,7 +694,25 @@ export class NativeToolRegistry {
       }
     }
 
-    return tool.handler(args, context);
+    const resource = getDataToolRule(name)?.resource;
+    const screen = resource === 'computer' || resource === 'browser' || resource === 'device';
+    const execute = async () => {
+      if ((loans && environmentLoans() !== loans) || ((loans || screen) && context.abortSignal?.aborted)) {
+        throw new RunAccessError('Environment access ended.');
+      }
+      if (target && loans) loans.record(target, name, args);
+      return tool.handler(args, context);
+    };
+    // Bind aliases first. Standing grants, loans and sessions all contend
+    // for the very same canonical Environment, across all workers.
+    const id = target?.environmentId ?? address ?? (resource === 'device' ? args?.device : args?.environmentId);
+    if (!target && (!screen || name === 'private_desktop' || !id)) return execute();
+    try {
+      if (target && loans) return await loans.turns.use(id, target.name || id, screen, execute);
+      return await withInteractiveTurn(id, execute, context.abortSignal);
+    } catch (err) {
+      return { isError: true, content: [{ type: 'text', text: err instanceof Error ? err.message : 'Environment unavailable.' }] };
+    }
   }
 }
 
@@ -671,6 +740,7 @@ export function getNativeRegistry(): NativeToolRegistry {
  */
 function registerBuiltinTools(registry: NativeToolRegistry): void {
   registerElements(registry);
+  registry.register('workspace_copy', workspaceCopy);
   registry.register('search_tools', searchTools);
   registry.register('call_tool', callTool);
   try {

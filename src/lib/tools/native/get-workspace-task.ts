@@ -1,3 +1,4 @@
+import { resolveRunOwnerUserId } from '../../run/identity';
 /**
  * get_workspace_task — compact status of a run started by `workspace_task`.
  *
@@ -73,8 +74,7 @@ const tool: NativeToolDefinition = {
   handler: async (args: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> => {
     const runId = str(args?.runId);
     if (!/^run_[A-Za-z0-9_-]{4,80}$/.test(runId)) return toolError('runId is not a run id');
-    const state: AnyObject = context?.state || {};
-    const owner: string = (typeof state.userId === 'string' && state.userId) || str(state.data?.userId);
+    const owner = resolveRunOwnerUserId(context);
     if (!owner) return toolError('the run has no userId', 'NO_USER');
 
     const caller = resolveRunUserId(context);

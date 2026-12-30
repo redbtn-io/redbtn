@@ -1,3 +1,5 @@
+import { runControlRegistry } from '../../run/RunControlRegistry';
+import { childSubjects, currentInvocation, runIdentity } from '../../run/identity';
 /**
  * Invoke Graph — Native Graph Tool (Phase B-7 showstopper)
  *
@@ -56,6 +58,7 @@
  *   and `get_recent_runs` both find invoked runs correctly.
  */
 
+import { inputData } from '../../run/input-data';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -231,26 +234,15 @@ const invokeGraphTool: NativeToolDefinition = {
     // publisher (run-control registry) when the context carries none.
     // Progress events below still go only to a publisher the caller handed in.
     const runPublisher = (publisher ?? getRunPublisher(context?.state) ?? null) as AnyObject | null;
-    // We intentionally use the run-level publisher identity (non-mutable across
-    // graph state updates) and fall back to `state.options.userId` only as a
-    // compatibility path for non-run callers.
-    const publisherUserId = runPublisher?.user;
-    const callerUserId =
-      (typeof publisherUserId === 'string' && publisherUserId.length > 0
-        ? publisherUserId
-        : (context?.state?.options?.userId as string | undefined) ||
-            (context?.state?.data?.options?.userId as string | undefined) ||
-            (context?.state?.userId as string | undefined) ||
-            (context?.state?.data?.userId as string | undefined)) ||
-      null;
-
+    const identity = runIdentity(context);
+    const callerUserId = identity?.userId;
     if (!callerUserId) {
       return {
         content: [
           {
             type: 'text',
             text: JSON.stringify({
-              error: 'No userId available in graph state — cannot perform access check',
+              error: 'No userId available in the run context — cannot perform access check',
               code: 'VALIDATION',
             }),
           },
@@ -311,25 +303,12 @@ const invokeGraphTool: NativeToolDefinition = {
 
     const graphsCol = db.collection('graphs');
     const graph = await graphsCol.findOne({ graphId });
-    if (!graph) {
+    if (!graph || !resolveGraphRole(graph, callerUserId)) {
       return {
         content: [
           {
             type: 'text',
             text: JSON.stringify({ error: 'graph_not_found', graphId }),
-          },
-        ],
-        isError: true,
-      };
-    }
-
-    const role = resolveGraphRole(graph, callerUserId);
-    if (!role) {
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({ error: 'access_denied', graphId }),
           },
         ],
         isError: true,
@@ -355,16 +334,8 @@ const invokeGraphTool: NativeToolDefinition = {
     }
 
     // ── 6. Build the child run's input + options ─────────────────────────────
-    const parentRunId =
-      (context?.state?.runId as string | undefined) ||
-      (context?.state?.data?.runId as string | undefined) ||
-      context?.runId ||
-      undefined;
-
-    const parentConversationId =
-      (context?.state?.data?.conversationId as string | undefined) ||
-      (context?.state?.data?.options?.conversationId as string | undefined) ||
-      undefined;
+    const parentRunId = identity.runId;
+    const parentConversationId = identity.conversationId;
 
     // Stash linkage metadata on the child input. Both `parentRunId` and
     // `_invokeGraphDepth` will end up under `state.data.input.*` in the
@@ -396,8 +367,13 @@ const invokeGraphTool: NativeToolDefinition = {
     const childIsModelDriven =
       context?.untrustedCaller === true || isModelDrivenState(context?.state);
 
+    const parent = currentInvocation()?.run ?? (parentRunId ? runControlRegistry.get(parentRunId) : undefined);
+    const attachments = parent?.authorizedAttachmentIds;
+    const authorizedAttachmentIds = attachments ? [...attachments] : [];
     const enrichedInput: Record<string, unknown> = {
-      ...childInput,
+      ...inputData(childInput),
+      ...(!childIsModelDriven && childInput._configOverrides
+        ? { _configOverrides: childInput._configOverrides } : {}),
       parentRunId,
       _invokeGraphDepth: childDepth,
       ...(childIsModelDriven ? { [MODEL_DRIVEN_STATE_KEY]: true } : {}),
@@ -405,9 +381,7 @@ const invokeGraphTool: NativeToolDefinition = {
         type: 'invoke_graph',
         metadata: {
           parentRunId,
-          parentGraphId:
-            (context?.state?.data?.options?.graphId as string | undefined) ||
-            (context?.state?.graphId as string | undefined),
+          parentGraphId: identity.graphId,
           invokeDepth: childDepth,
         },
       },
@@ -464,6 +438,8 @@ const invokeGraphTool: NativeToolDefinition = {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const submitPromise = run(redShape as any, enrichedInput, {
           userId: callerUserId,
+          ...childSubjects(context),
+          authorizedAttachmentIds,
           graphId,
           // Intentionally omit conversationId — keeps the child's lock keyed
           // on its own runId so it does NOT deadlock on the parent's
@@ -548,6 +524,8 @@ const invokeGraphTool: NativeToolDefinition = {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const result = await run(redShape as any, enrichedInput, {
           userId: callerUserId,
+          ...childSubjects(context),
+          authorizedAttachmentIds,
           graphId,
           runId: childRunId,
           stream: false,

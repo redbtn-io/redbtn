@@ -88,7 +88,8 @@ export interface ConversationPublisherOptions {
 
 export class ConversationPublisher {
   private readonly redis: Redis;
-  private readonly conversationId: string;
+  readonly conversationId: string;
+  get user(): string | undefined { return this.userId; }
   private readonly userId?: string;
   private readonly channel: string;
   private readonly eventsKey: string;

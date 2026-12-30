@@ -29,7 +29,7 @@ import { desktopScreenshot } from '../../src/lib/tools/native/desktop-computer';
 
 function makeContext(userId = 'user_a'): NativeToolContext {
   return {
-    publisher: { emit: vi.fn() },
+    publisher: { user: userId, emit: vi.fn() },
     state: { userId },
     runId: 'run_1',
     nodeId: 'node_1',

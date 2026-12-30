@@ -1,3 +1,4 @@
+import { attachmentHeaders, requireRunIdentity } from '../../run/identity';
 /**
  * Native tool: upload_attachment
  *
@@ -234,7 +235,7 @@ const uploadAttachmentTool: NativeToolDefinition = {
 
       const resp = await fetch(uploadUrl, {
         method: 'POST',
-        headers: { 'x-internal-key': serviceKey },
+        headers: attachmentHeaders(requireRunIdentity(context).userId, serviceKey),
         body: formData,
         signal: controller.signal,
       });

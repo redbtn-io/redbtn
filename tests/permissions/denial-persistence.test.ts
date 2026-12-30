@@ -40,7 +40,7 @@ function makeRegistry(): NativeToolRegistry {
 /** Build a tool context carrying the run-identity + auth fields the helper reads. */
 function ctx() {
   return {
-    publisher: null,
+    publisher: { user: 'u', authToken: 'tok-abc', graphId: 'graph-1', conversationId: 'conv-1', agentId: 'agent-1' },
     state: {
       runId: RUN_ID,
       authToken: 'tok-abc',
@@ -129,7 +129,7 @@ describe('denial persistence — fire-and-forget POST', () => {
 
     const registry = makeRegistry();
     const noAuthCtx = {
-      ...ctx(),
+      ...ctx(), publisher: null,
       state: { runId: RUN_ID, data: { runId: RUN_ID } }, // no authToken
     };
     const res = await registry.callTool(

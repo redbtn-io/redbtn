@@ -56,6 +56,7 @@
  * @module lib/environments/loadAndResolveEnvironment
  */
 
+import { verifyLoanConnector } from './loan-connector';
 import { ENV_DEFAULTS, type IEnvironment, type EnvironmentReconnectPolicy } from './types';
 
 // ---------------------------------------------------------------------------
@@ -304,6 +305,7 @@ export async function loadAndResolveEnvironment(
     throw new EnvironmentNotFoundError(environmentId);
   }
 
+  verifyLoanConnector(raw, userId);
   const env = applyDefaults(raw);
 
   // -------------------------------------------------------------------------

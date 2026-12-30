@@ -1,3 +1,4 @@
+import { resolveRunOwnerUserId } from '../../run/identity';
 /**
  * Validate Graph Config — Native Platform Pack Tool
  *
@@ -47,7 +48,7 @@ interface ValidateGraphConfigArgs {
  * undefined if mongoose isn't connected — the validator just skips the
  * existence check in that case (it still does all structural checks).
  */
-function makeNodeCheck(): NonNullable<ValidateGraphOptions['nodeCheck']> | undefined {
+function makeNodeCheck(userId: string | null): NonNullable<ValidateGraphOptions['nodeCheck']> | undefined {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const mongoose = require('mongoose');
@@ -61,7 +62,7 @@ function makeNodeCheck(): NonNullable<ValidateGraphOptions['nodeCheck']> | undef
               '_PlatformPackNode',
               new mongoose.Schema({}, { collection: 'nodes', strict: false }),
             );
-          const doc = await Model.findOne({ nodeId }).select({ _id: 1 }).lean().exec();
+          const doc = await Model.findOne({ nodeId, $or: [...(userId ? [{ userId }] : []), { isSystem: true }, { isPublic: true }] }).select({ _id: 1 }).lean().exec();
           return !!doc;
         } catch {
           // Be conservative: don't surface false-negatives if Mongo is flaky.
@@ -74,7 +75,7 @@ function makeNodeCheck(): NonNullable<ValidateGraphOptions['nodeCheck']> | undef
   }
 }
 
-function makeNeuronCheck(): NonNullable<ValidateGraphOptions['neuronCheck']> | undefined {
+function makeNeuronCheck(userId: string | null): NonNullable<ValidateGraphOptions['neuronCheck']> | undefined {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const mongoose = require('mongoose');
@@ -88,7 +89,7 @@ function makeNeuronCheck(): NonNullable<ValidateGraphOptions['neuronCheck']> | u
               '_PlatformPackNeuron',
               new mongoose.Schema({}, { collection: 'neurons', strict: false }),
             );
-          const doc = await Model.findOne({ neuronId }).select({ _id: 1 }).lean().exec();
+          const doc = await Model.findOne({ neuronId, $or: [...(userId ? [{ userId }] : []), { isSystem: true }, { isPublic: true }] }).select({ _id: 1 }).lean().exec();
           return !!doc;
         } catch {
           return true;
@@ -144,9 +145,9 @@ const validateGraphConfigTool: NativeToolDefinition = {
     const options: ValidateGraphOptions = {
       toolCheck: makeToolCheck(),
     };
-    const nodeCheck = makeNodeCheck();
+    const nodeCheck = makeNodeCheck(resolveRunOwnerUserId(_context));
     if (nodeCheck) options.nodeCheck = nodeCheck;
-    const neuronCheck = makeNeuronCheck();
+    const neuronCheck = makeNeuronCheck(resolveRunOwnerUserId(_context));
     if (neuronCheck) options.neuronCheck = neuronCheck;
 
     let result: ValidationResult;

@@ -11,7 +11,7 @@ import type { AgentTask } from '../../src/lib/tools/native/_task-helpers';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'run-test-' + Date.now(),
     nodeId: 'test-node',

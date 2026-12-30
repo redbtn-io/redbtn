@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user-order');
+
 import { describe, it, expect, vi } from 'vitest';
 
 // Regression for the first live workspace run through a prod worker (2026-09-14):

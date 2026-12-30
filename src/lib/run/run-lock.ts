@@ -28,6 +28,9 @@ export interface LockResult {
  * Options for lock acquisition
  */
 export interface AcquireLockOptions {
+  /** Identifies duplicate deliveries even before the conversation pointer exists. */
+  runId?: string;
+  holderKind?: 'run' | 'voice' | 'tool';
   ttlSeconds?: number;
   autoRenew?: boolean;
   renewalIntervalMs?: number;
@@ -70,6 +73,10 @@ const RENEW_LOCK_SCRIPT = `
   end
 `;
 
+function deliveryPrefix(runId: string): string {
+  return JSON.stringify(runId) + ':';
+}
+
 function generateToken(): string {
   return `${Date.now()}-${Math.random().toString(36).substring(2, 15)}`;
 }
@@ -79,13 +86,25 @@ function sleep(ms: number): Promise<void> {
 }
 
 export class RunLock {
-  constructor(private readonly redis: Redis) {}
+  constructor(private readonly redis: Redis, private readonly namespace: 'conversation' | 'environment' = 'conversation') {}
+
+  private key(id: string, agentId?: string) {
+    return this.namespace === 'environment' ? 'environment:turn:' + id : RunKeys.lock(id, agentId);
+  }
+
+  async holder(id: string): Promise<string | undefined> {
+    if (this.namespace !== 'environment') return;
+    const value = await this.redis.get(this.key(id));
+    const match = /^(run|voice|tool):(\d{13})-/.exec(value ?? '');
+    if (match) return match[1] + ' since ' + new Date(Number(match[2])).toISOString();
+  }
 
   async acquire(conversationId: string, options?: AcquireLockOptions & { agentId?: string }): Promise<RunLockHandle | null> {
     assertUsableConversationId(conversationId, 'RunLock.acquire');
     const agentId = options?.agentId;
-    const key = RunKeys.lock(conversationId, agentId);
-    const token = generateToken();
+    const key = this.key(conversationId, agentId);
+    const nonce = (options?.holderKind ? options.holderKind + ':' : '') + generateToken();
+    const token = options?.runId ? deliveryPrefix(options.runId) + nonce : nonce;
     const ttl = options?.ttlSeconds ?? RunConfig.LOCK_TTL_SECONDS;
     const waitMs = Math.max(0, options?.waitMs ?? 0);
     const retryIntervalMs = Math.max(25, options?.retryIntervalMs ?? 150);
@@ -130,29 +149,34 @@ export class RunLock {
 
   async release(conversationId: string, token: string, agentId?: string): Promise<boolean> {
     assertUsableConversationId(conversationId, 'RunLock.release');
-    const key = RunKeys.lock(conversationId, agentId);
+    const key = this.key(conversationId, agentId);
     const result = await this.redis.eval(RELEASE_LOCK_SCRIPT, 1, key, token);
     return result === 1;
   }
 
   async renew(conversationId: string, token: string, ttlSeconds?: number, agentId?: string): Promise<boolean> {
     assertUsableConversationId(conversationId, 'RunLock.renew');
-    const key = RunKeys.lock(conversationId, agentId);
+    const key = this.key(conversationId, agentId);
     const ttl = ttlSeconds ?? RunConfig.LOCK_TTL_SECONDS;
     const result = await this.redis.eval(RENEW_LOCK_SCRIPT, 1, key, token, ttl.toString());
     return result === 1;
   }
 
+  async isHeldByRun(conversationId: string, runId: string, agentId?: string): Promise<boolean> {
+    const token = await this.redis.get(this.key(conversationId, agentId));
+    return !!token?.startsWith(deliveryPrefix(runId));
+  }
+
   async isLocked(conversationId: string, agentId?: string): Promise<boolean> {
     assertUsableConversationId(conversationId, 'RunLock.isLocked');
-    const key = RunKeys.lock(conversationId, agentId);
+    const key = this.key(conversationId, agentId);
     const value = await this.redis.get(key);
     return value !== null;
   }
 
   async getLockInfo(conversationId: string, agentId?: string): Promise<{ token: string; ttl: number } | null> {
     assertUsableConversationId(conversationId, 'RunLock.getLockInfo');
-    const key = RunKeys.lock(conversationId, agentId);
+    const key = this.key(conversationId, agentId);
     const [token, ttl] = await Promise.all([this.redis.get(key), this.redis.ttl(key)]);
     if (!token || ttl < 0) return null;
     return { token, ttl };
@@ -160,7 +184,7 @@ export class RunLock {
 
   async forceRelease(conversationId: string, agentId?: string): Promise<boolean> {
     assertUsableConversationId(conversationId, 'RunLock.forceRelease');
-    const key = RunKeys.lock(conversationId, agentId);
+    const key = this.key(conversationId, agentId);
     const result = await this.redis.del(key);
     return result === 1;
   }

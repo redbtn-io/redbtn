@@ -1,3 +1,4 @@
+import { globalStateOptions } from '../../run/identity';
 /**
  * Template Renderer
  *
@@ -34,26 +35,17 @@
  * // Returns: "API Key: sk-xxx..." (fetched from persistent storage)
  */
 
+let operandSequence = 0;
 import { getGlobalStateClient } from '../../globalState';
 import { evaluateExpression } from './safeExpression';
 
 /**
  * Build a GlobalStateClient scoped to the current run's user.
  *
- * TENANT ISOLATION: resolving `{{globalState.ns.key}}` must run under the
- * user who owns THIS run — never a process-wide singleton that another
- * concurrent run may have left behind. We derive the identity from `state`
- * (the same fields transformExecutor uses) and pass explicit options, which
- * `getGlobalStateClient` now honours by returning a fresh, per-call client
- * instead of the shared ambient one. Passing options is required: without an
- * identity the lookup would silently fall through to the internal-key path
- * and lose per-user scoping.
+ * Always request a fresh per-run client, including for prefetch.
  */
 function getTemplateGlobalStateClient(state?: any) {
-    return getGlobalStateClient({
-        userId: state?.data?.userId ?? state?.userId,
-        workflowId: state?.data?.graphId ?? state?.graphId,
-    });
+    return getGlobalStateClient(globalStateOptions(state));
 }
 
 /** A bare dotted path — the only form the two substitution passes below handle. */
@@ -136,6 +128,11 @@ export function findTemplateExpressions(
  */
 function renderTemplateExpressions(template: string, state: any, data: (value: string) => string): string {
     if (!template.includes('{{')) return template;
+    // Bare paths are by far the most common expression. Skip the balanced
+    // expression scanner when there are no other braces to parse.
+    if (/^[^{}]*\{\{(?:state|parameters)\.\w+(?:\.\w+)*\}\}[^{}]*$/.test(template)) {
+        return renderPaths(template, state, 0, data);
+    }
     const groups = findTemplateExpressions(template);
     if (groups.length === 0) return renderPaths(template, state, 0, data);
     let out = '';
@@ -163,19 +160,37 @@ function renderTemplateExpressions(template: string, state: any, data: (value: s
             out += renderPaths(literal, state, 0, data);
             continue;
         }
-        out += typeof value === 'string' && isParameterValue(value, state.parameters)
-            ? renderNested(value, state, 0, data)
-            : data(asText(value));
+        out += data(asText(value));
     }
     return out + renderPaths(template.slice(cursor), state, 0, data);
 }
 
 const asText = (value: any): string => (typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value));
 
-/** Is this exact text one of the graph's parameters (`{{parameters.prompt || '…'}}`)? */
-function isParameterValue(value: string, parameters: any): boolean {
-    if (!value.includes('{{') || typeof parameters !== 'object' || parameters === null) return false;
-    return Object.values(parameters).some((v) => v === value || (typeof v === 'object' && isParameterValue(value, v)));
+// Resolve authored paths before selection (fallbacks, indexing, ternaries).
+// Values from state enter the evaluator as data and are never scanned again.
+function expressionParameters(value: any, state: any): any {
+    if (typeof value === 'string') return renderNested(value, state, 0, text => text);
+    if (Array.isArray(value)) return value.map(item => expressionParameters(item, state));
+    if (value && typeof value === 'object') {
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, expressionParameters(item, state)]));
+    }
+    return value;
+}
+
+/**
+ * For consumers that still have syntax to parse, keep substitutions opaque
+ * until the last operation. Adjacent values cannot assemble new syntax.
+ */
+export function renderWithOperands(template: string, state: any) {
+    const prefix = '\u0001' + (++operandSequence) + ':';
+    const values: string[] = [];
+    const source = renderTemplateExpressions(template, state, value => {
+        values.push(value);
+        return prefix + values.length + ':';
+    });
+    return { source, restore: (text: string) => !text.includes(prefix) ? text : text.replace(/\u0001(\d+):(\d+):/g,
+        (match, seq, i) => '\u0001' + seq + ':' === prefix ? values[Number(i) - 1] : match) };
 }
 
 /** A parameter's own `{{state.Y}}` / `{{parameters.Y}}`, paths only. Bounded, so two that name each other cannot spin. */
@@ -198,7 +213,7 @@ function renderPaths(text: string, state: any, pass: number, data: (value: strin
     return text.replace(/\{\{(parameters|state)\.(\w+(?:\.\w+)*)\}\}/g, (match, source, path) => {
         if (source === 'parameters') {
             const value = getNestedProperty(state.parameters || {}, path);
-            if (value !== undefined) return typeof value === 'string' ? renderNested(value, state, pass, data) : asText(value);
+            if (value !== undefined) return typeof value === 'string' ? renderNested(value, state, pass, data) : data(asText(value));
             console.warn(`[TemplateRenderer] Parameter not found: parameters.${path}`);
             return match; // Return original {{parameters.xxx}} if not found
         }
@@ -285,7 +300,7 @@ export function renderParameters(parameters: Record<string, any>, state: any): R
  */
 export function getNestedProperty(obj: any, path: string): any {
     return path.split('.').reduce((current, key) => {
-        return current?.[key];
+        return current != null && Object.prototype.hasOwnProperty.call(current, key) ? current[key] : undefined;
     }, obj);
 }
 
@@ -382,7 +397,10 @@ export function resolveValue(value: any, state: any, options: ResolveValueOption
         // the raw source. Strictly additive: every expression that already
         // worked still does.
         try {
-            return evaluateExpression(expression, { state, parameters: state?.parameters ?? {} });
+            const parameters = /\bparameters\b/.test(expression)
+                ? expressionParameters(state?.parameters ?? {}, state)
+                : state?.parameters ?? {};
+            return evaluateExpression(expression, { state, parameters });
         } catch (error) {
             console.error('[TemplateRenderer] resolveValue: failed to evaluate expression:', expression, error);
             if (options.throwOnError) {
@@ -460,39 +478,17 @@ export function extractTemplateVariables(template: string): Array<{ type: 'state
  * @returns Promise resolving to rendered string with variables replaced
  */
 export async function renderTemplateAsync(template: string, state: any): Promise<string> {
-    // First, do synchronous replacements for state and parameters. A
-    // `{{globalState.x}}` that arrives inside a value (a chat message, a tool
-    // result) is text, not a reference, so it is masked until the end.
-    const MASK = '{{\u0000globalState.';
-    const unmask = (text: string) => text.split(MASK).join('{{globalState.');
-    let result = renderTemplateExpressions(template, state, (value) => value.split('{{globalState.').join(MASK));
-    // Check if there are any globalState variables to resolve
-    if (!hasGlobalStateVariables(result)) {
-        return unmask(result);
-    }
-    // Find all globalState references
-    const globalStateMatches = Array.from(result.matchAll(/\{\{globalState\.(\w+(?:\.\w+)*)\}\}/g));
-    if (globalStateMatches.length === 0) {
-        return unmask(result);
-    }
-    // Fetch all values in parallel — scoped to this run's user (see
-    // getTemplateGlobalStateClient).
+    const { source, restore } = renderWithOperands(template, state);
+    const pattern = /\{\{globalState\.(\w+(?:\.\w+)*)\}\}/g;
+    const refs = Array.from(source.matchAll(pattern));
+    if (!refs.length) return restore(source);
     const client = getTemplateGlobalStateClient(state);
-    const replacements = await Promise.all(globalStateMatches.map(async (match) => {
-        const fullMatch = match[0];
-        const path = match[1];
-        const value = await client.resolveTemplatePath(path);
-        return { fullMatch, value };
+    const values = await Promise.all(refs.map(match => client.resolveTemplatePath(match[1])));
+    let index = 0;
+    return restore(source.replace(pattern, match => {
+        const value = values[index++];
+        return value === undefined ? match : asText(value);
     }));
-    // Apply replacements
-    for (const { fullMatch, value } of replacements) {
-        if (value !== undefined) {
-            const stringValue = typeof value === 'object' ? JSON.stringify(value) : String(value);
-            result = result.replace(fullMatch, () => stringValue);
-        }
-        // Leave as-is if undefined (original behavior)
-    }
-    return unmask(result);
 }
 
 /**

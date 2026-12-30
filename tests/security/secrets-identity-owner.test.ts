@@ -224,6 +224,11 @@ describe('buildInitialState — records secretsIdentity for audit', () => {
       null,
     );
 
+  it('keeps both sign-ins out of the graph and its options mirror', () => {
+    const state = build({ connectionIdentityUserId: CALLER, authToken: 'rbt_owner', gatewayToken: 'rbt_caller' });
+    expect(JSON.stringify(state)).not.toMatch(/rbt_owner|rbt_caller/);
+  });
+
   it("stamps data.secretsIdentity='owner' on a delegated owner-mode run", () => {
     const state = build({ connectionIdentityUserId: CALLER, secretsIdentity: 'owner' });
 

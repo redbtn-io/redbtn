@@ -1,3 +1,5 @@
+import { serverIdentity, withServerIdentity, RunAccessError, requireRunIdentity, runIdentity } from '../../run/identity';
+import { keepDirectWrites, recordData } from '../../run/state-updates';
 /**
  * Universal Node Orchestrator
  *
@@ -20,8 +22,7 @@
 import { executeStep } from './stepExecutor';
 import { getNodeSystemPrefix } from '../../utils/node-helpers';
 import { runControlRegistry } from '../../run/RunControlRegistry';
-import { getRunPublisher, getMeteringClient } from '../../run/contextLookup';
-import { pinRunIdentity } from '../../run/pin-identity';
+import { resolveRunId, getRunPublisher, getMeteringClient } from '../../run/contextLookup';
 import { stripWorkspaceBinding } from '../../workspaces/workspace-binding';
 import type { NodeConfig } from './types';
 import { PARALLEL_BRANCH_FAILURE_KEY } from '../../run/run-shared-state';
@@ -61,12 +62,7 @@ export class RunInterruptedError extends Error {
  * Returns `undefined` when no signal is available — callers must treat
  * this as "no external interrupt support" and proceed normally.
  */
-function getRunSignal(state: any): AbortSignal | undefined {
-    // Resolve the runId from the canonical paths used across the codebase.
-    // (run.ts seeds this on `state.data.runId` and on `state.runId` for
-    // ergonomic access. Either is authoritative; we check both because the
-    // shape varies depending on where in the pipeline the lookup happens.)
-    const runId = state?.runId || state?.data?.runId;
+function getRunSignal(state: any, runId?: string): AbortSignal | undefined {
     const ctx = runControlRegistry.get(runId);
     if (ctx) return ctx.controller.signal;
     return state?._abortController?.signal;
@@ -82,12 +78,18 @@ function getRunSignal(state: any): AbortSignal | undefined {
  * why this is critical (state-stashed signals don't survive checkpoints).
  */
 export function checkAbort(state: any): void {
-    const runId = state?.runId || state?.data?.runId;
+    let runId: string | undefined;
+    try {
+        runId = resolveRunId(state);
+    } catch (error) {
+        if (error instanceof RunAccessError) throw new RunInterruptedError(error.message);
+        throw error;
+    }
     if (runId && runControlRegistry.isGracefulStopRequested(runId)) {
         const reason = runControlRegistry.get(runId)?.gracefulStopReason || 'steered';
         throw new RunInterruptedError(reason);
     }
-    const signal = getRunSignal(state);
+    const signal = getRunSignal(state, runId);
     if (signal?.aborted) {
         const reason = signal.reason as { reason?: string } | string | undefined;
         const reasonStr =
@@ -155,7 +157,8 @@ function createNodeEventPublisher(state: any): {
  * @returns Partial state with updates from all executed steps
  */
 export const universalNode = async (state: any): Promise<Partial<any>> => {
-    state = pinRunIdentity(state);
+    const server = serverIdentity(state);
+    if (server) return withServerIdentity(server, () => universalNode(state));
     // External-interrupt check at the top of every node invocation.
     // MongoCheckpointer has already persisted state at the prior node's exit,
     // so throwing here gives a clean checkpoint boundary for resume.
@@ -369,7 +372,7 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
         // Update RunControlRegistry diagnostics so the interrupt ACK
         // payload reflects what was running when the interrupt landed.
         // Best-effort — the registry handles unknown runIds gracefully.
-        const _runId = state?.runId || state?.data?.runId;
+        const _runId = resolveRunId(state);
         if (_runId) {
             runControlRegistry.setCurrentStep(_runId, graphNodeId, {
                 type: step.type,
@@ -377,7 +380,7 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
             });
         }
 
-        console.log(`[UniversalNode] Executing step ${stepNumber}/${steps.length}: ${step.type}`);
+        if (DEBUG) console.log(`[UniversalNode] Executing step ${stepNumber}/${steps.length}: ${step.type}`);
 
         // Publish step progress event
         if (eventPublisher) {
@@ -403,8 +406,7 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
             // - Fields set by previous steps/nodes (state.contextMessages, state.routeDecision, etc.)
 
             // Convert flat updates to nested and deep merge with state
-            const nestedUpdates = convertFlatToNested(stateUpdates);
-            const currentState = deepMergeObjects(state, nestedUpdates);
+            const currentState = mergeStepState(state, stateUpdates);
 
             // Hydrate `state.shared` from Redis before each step. This
             // is what makes EXPLICIT cross-branch coordination work for
@@ -443,7 +445,17 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
             }
 
             // Pass state (which contains infrastructure) to step executor
-            const stepUpdate = await executeStep(step, currentState, currentState.parameters || nodeConfig.parameters);
+            const dataBefore = recordData(currentState.data, state.data, stateUpdates);
+            let stepUpdate: Partial<any> = {};
+            try {
+                stepUpdate = await executeStep(step, currentState, currentState.parameters || nodeConfig.parameters);
+            } finally {
+                if (state.data && currentState.data && currentState.data !== state.data) {
+                    for (const [field, value] of keepDirectWrites(state.data, dataBefore, currentState.data, stepUpdate)) {
+                        replaceEarlierUpdate(stateUpdates, field, value);
+                    }
+                }
+            }
 
             // Accumulate state updates at top level (still flat for now)
             Object.assign(stateUpdates, stepUpdate);
@@ -451,7 +463,7 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
             // Clear step index after execution
             state._currentStepIndex = undefined;
 
-            const updatedFields = Object.keys(stepUpdate);
+            const updatedFields = DEBUG || eventPublisher ? Object.keys(stepUpdate) : [];
             if (DEBUG) {
                 console.log(`[UniversalNode] Step ${stepNumber} completed. Updated fields:`, updatedFields.join(', '));
             }
@@ -497,6 +509,8 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
             // generic error and triggering the error_handler fallback.
             // MongoCheckpointer has the prior-node state; resuming will
             // skip whatever this node was working on.
+            if (error instanceof RunAccessError) throw new RunInterruptedError(error.message);
+            checkAbort(state);
             if (error?.name === 'RunInterruptedError') {
                 throw error;
             }
@@ -580,17 +594,17 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
     try {
         const resource = getMeteringClient(state)?.resource;
         if (resource) {
-            const _runId = state?.runId || state?.data?.runId || 'unknown';
+            const _runId = resolveRunId(state) || 'unknown';
             resource.recordCompute({
                 runId: _runId,
-                accountId: state?.userId || state?.data?.userId || 'anonymous',
+                accountId: requireRunIdentity().userId,
                 nodeId: graphNodeId,
                 nodeType: (nodeConfig as any).type || nodeConfig.nodeId || 'universal',
                 units: 1,
                 durationMs: Date.now() - nodeStartMs,
                 loopIteration: typeof state?.loopIteration === 'number' ? state.loopIteration : undefined,
-                conversationId: state?.data?.conversationId || state?.conversationId,
-                graphId: state?.graphId || state?.data?.graphId || state?.data?.options?.graphId,
+                conversationId: runIdentity()?.conversationId,
+                graphId: runIdentity()?.graphId,
                 // Per-execution key (node start time) so graph cycles re-running the
                 // same node don't dedupe to one charge; replay of the same stream
                 // entry keeps this key, so exactly-once on redelivery still holds.
@@ -605,6 +619,38 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
     // LangGraph will merge these using field-specific reducers
     return nestedUpdates;
 };
+
+// A step wrote `field` directly after an earlier step had returned a value for
+// it, or for the object it is in. The later value counts, here and in the
+// node's own update. Other direct writes are already in the state.
+function replaceEarlierUpdate(updates: Record<string, any>, field: string, value: unknown): void {
+    const [, key, ...inside] = field.split('.');
+    const earlier = Object.keys(updates).filter(name => name === field || name.startsWith(field + '.'));
+    const inWhole = updates.data && typeof updates.data === 'object' && Object.prototype.hasOwnProperty.call(updates.data, key);
+    if (!earlier.length && !inWhole && !inside.length) return;
+    for (const name of earlier) delete updates[name];
+    updates[field] = value;
+}
+
+// Avoid allocating a path tree and traversing it again for flat data
+// updates. Nested paths and overlapping objects retain deep merge semantics.
+function mergeStepState(state: any, updates: Record<string, any>) {
+    let data: Record<string, any> | undefined;
+    for (const field of Object.keys(updates)) {
+        if (field === 'nodeCounter') continue;
+        const key = field.slice(5);
+        const value = updates[field];
+        if (!field.startsWith('data.') || key.includes('.') || key === '__proto__' ||
+            (value && typeof value === 'object' && !Array.isArray(value) && state.data?.[key] !== undefined)) {
+            return deepMergeObjects(state, convertFlatToNested(updates));
+        }
+        data ??= { ...state.data };
+        data![key] = value;
+    }
+    const current = { ...state, nodeCounter: updates.nodeCounter };
+    if (data) current.data = data;
+    return current;
+}
 
 /**
  * Convert flat dot-notation object to nested object
@@ -624,7 +670,7 @@ function convertFlatToNested(flat: Record<string, any>): Record<string, any> {
             // Navigate/create nested structure
             for (let i = 0; i < parts.length - 1; i++) {
                 const part = parts[i];
-                if (!(part in current)) {
+                if (!Object.prototype.hasOwnProperty.call(current, part) || !current[part] || typeof current[part] !== 'object') {
                     current[part] = {};
                 }
                 current = current[part];
@@ -678,12 +724,16 @@ function deepMergeObjects(target: any, source: any, depth = 0, seen = new WeakSe
     const result: Record<string, any> = { ...target };
 
     for (const key of Object.keys(source)) {
+        if (key === '__proto__') continue;
         const sourceValue = source[key];
-        const targetValue = result[key];
+        const targetValue = Object.prototype.hasOwnProperty.call(result, key) ? result[key] : undefined;
 
         if (sourceValue && typeof sourceValue === 'object' && !Array.isArray(sourceValue)) {
             // Recursively merge nested objects
-            result[key] = deepMergeObjects(targetValue || {}, sourceValue, depth + 1, seen);
+            // Validated step values can be installed directly when there
+            // is no prior branch to merge. Keep the data container local.
+            result[key] = depth && targetValue === undefined
+                ? sourceValue : deepMergeObjects(targetValue || {}, sourceValue, depth + 1, seen);
         } else {
             // Directly assign primitives, arrays, and null values
             result[key] = sourceValue;

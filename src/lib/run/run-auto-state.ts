@@ -1,3 +1,4 @@
+import { stepUpdates } from './state-updates';
 /**
  * Run Auto-State
  *
@@ -85,8 +86,13 @@ export function applyAutoStateOnto(
   state: Record<string, unknown>,
   autoState: Record<string, unknown>,
 ): void {
-  for (const [path, value] of Object.entries(autoState)) {
-    setNestedProperty(state, path, value);
+  for (const [path, value] of Object.entries(stepUpdates(autoState, [], state))) {
+    // A full data overlay must merge, or it would erase every mirror.
+    if (path === 'data' && value && typeof value === 'object') {
+      for (const [key, item] of Object.entries(value)) setNestedProperty(state, 'data.' + key, item);
+    } else {
+      setNestedProperty(state, path, value);
+    }
   }
 }
 
@@ -113,11 +119,16 @@ function setNestedProperty(
   let cur: Record<string, unknown> = obj;
   for (let i = 0; i < segments.length - 1; i++) {
     const seg = segments[i];
-    const next = cur[seg];
+    const next = Object.prototype.hasOwnProperty.call(cur, seg) ? cur[seg] : undefined;
     if (next === undefined || next === null || typeof next !== 'object') {
       cur[seg] = {};
     }
     cur = cur[seg] as Record<string, unknown>;
   }
-  cur[segments[segments.length - 1]] = value;
+  const key = segments[segments.length - 1];
+  if (['input', 'parameters'].includes(key) && value && typeof value === 'object') {
+    cur[key] = { ...(cur[key] as object), ...value };
+  } else {
+    cur[key] = value;
+  }
 }

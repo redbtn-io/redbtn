@@ -20,7 +20,7 @@ vi.mock('mongoose', () => {
 
 function makeContext(): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1', authToken: 'jwt-test' },
     state: { userId: 'user-1', authToken: 'jwt-test' },
     runId: 'run-1',
     nodeId: 'node-1',
@@ -78,10 +78,9 @@ describe('search_documents', () => {
   });
 
   test('resolves legacy collection names to active libraries before searching', async () => {
-    mocks.findOne.mockResolvedValueOnce({ libraryId: 'lib-resolved' });
-    globalThis.fetch = vi.fn(async () =>
-      new Response(JSON.stringify({ results: [] }), { status: 200 }),
-    ) as unknown as typeof globalThis.fetch;
+    globalThis.fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ libraries: [{ libraryId: 'lib-resolved', vectorCollection: 'col-1' }] }))
+      .mockResolvedValueOnce(Response.json({ results: [] }));
 
     const tool = (await import('../../src/lib/tools/native/search-documents')).default;
     const result = await tool.handler(
@@ -90,9 +89,10 @@ describe('search_documents', () => {
     );
 
     expect(result.isError).toBeFalsy();
-    expect(mocks.findOne).toHaveBeenCalledWith(
-      { vectorCollection: 'col-1', isArchived: { $ne: true } },
-      { projection: { libraryId: 1 } },
+    expect(mocks.findOne).not.toHaveBeenCalled();
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      'http://test-webapp.example/api/v1/libraries?includeShared=true',
+      expect.objectContaining({ headers: expect.objectContaining({ 'X-User-Id': 'user-1' }) }),
     );
     expect(globalThis.fetch).toHaveBeenCalledWith(
       'http://test-webapp.example/api/v1/libraries/lib-resolved/search',

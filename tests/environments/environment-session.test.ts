@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { runIdentity, withRunPublisher } from '../../src/lib/run/identity';
 /**
  * EnvironmentSession — session-level contract tests.
  *
@@ -228,6 +230,24 @@ function unwrapExec(cmd: string): string {
 }
 
 describe('EnvironmentSession — exec()', () => {
+  it('delivers pooled chunks in the requesting run even after the opener returns', async () => {
+    const client = new MockSshClient();
+    const { session } = buildSession({ client });
+    await withRunPublisher({ user: 'owner', id: 'first' }, async () => {
+      client.behaviour.onExec = AsyncLocalStorage.bind((_command, channel) => {
+        channel.pushStdout('out');
+        channel.pushStderr('err');
+        channel.finish(0);
+      });
+      await session.open();
+    });
+    const seen: unknown[] = [];
+    await withRunPublisher({ user: 'owner', id: 'second' }, () =>
+      session.exec('echo', { onChunk: () => seen.push(runIdentity()?.runId) }));
+    expect(seen).toEqual(['second', 'second']);
+    await session.close('done');
+  });
+
   it('returns stdout, stderr, exitCode, durationMs', async () => {
     const client = new MockSshClient();
     client.behaviour.onExec = (_cmd, ch) => {

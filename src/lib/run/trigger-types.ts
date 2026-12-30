@@ -153,12 +153,17 @@ export interface TriggeredRun {
 
   // ── Input ─────────────────────────────────────────────────────────────────
 
+  /** Transitional merged copy for consumers predating runtimeInput. */
+  input?: Record<string, unknown>;
+
+  /** Presence opts into split input, including for an empty request. */
+  runtimeInput?: Record<string, unknown>;
+
   /**
-   * Raw input passed to the graph. The enrich-input pipeline transforms
-   * this before the graph sees it — secrets + state refs are resolved,
-   * automation configOverrides and conversation graphInputs are merged in.
+   * Server-only sibling of input. Only original, owner-authored configuration,
+   * before interpolation or merging with request/event data. Omit if uncertain.
    */
-  input: Record<string, unknown>;
+  storedInput?: Record<string, unknown>;
 
   // ── Trigger ───────────────────────────────────────────────────────────────
 
@@ -184,6 +189,9 @@ export interface TriggeredRun {
   automationId?: string;
 
   // ── Execution options ──────────────────────────────────────────────────────
+
+  /** Hub attachment IDs verified by the producer for this run. Forward to RunOptions. */
+  authorizedAttachmentIds?: readonly string[];
 
   /** Publish SSE events via Redis pub/sub during execution. Default true. */
   stream?: boolean;

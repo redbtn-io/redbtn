@@ -1,3 +1,4 @@
+import { requireRunIdentity } from '../run/identity';
 /**
  * Tool Resolver
  *
@@ -18,7 +19,9 @@
  * @module lib/tools/tool-resolver
  */
 
+import { inputData } from '../run/input-data';
 import type { ToolRef } from '../nodes/universal/types';
+import { environmentLoans } from '../permissions/environment-loans';
 import { getNativeRegistry } from './native-registry';
 import { markStateModelDriven } from './caller-trust';
 import { getMcpClient, getGraphRegistry } from '../run/contextLookup';
@@ -306,8 +309,7 @@ function resolveMcp(
       const result = await client.callTool(toolName, args, {
         // meta — best-effort; webapp passes proper conversation/message ids
         // when the surrounding flow is a chat run.
-        conversationId: (ctx.state as any).options?.conversationId
-          ?? (ctx.state as any).data?.options?.conversationId,
+        conversationId: requireRunIdentity(ctx).conversationId,
         credentials: ctx.credentials,
       }, ctx.abortSignal ?? undefined, serverName);
       // Unwrap MCP shape (same as native path)
@@ -366,9 +368,7 @@ async function resolveGraph(
   state: Record<string, unknown>,
 ): Promise<ResolvedTool> {
   const graphRegistry: any = getGraphRegistry(state);
-  const userId: string = ((state as any).data?.userId as string)
-    ?? ((state as any).userId as string)
-    ?? 'system';
+  const userId = requireRunIdentity().userId;
 
   if (!graphRegistry) {
     throw new Error(`tool-resolver: GraphRegistry not available in run context for graph-as-tool '${graphId}'`);
@@ -423,7 +423,7 @@ async function resolveGraph(
             ...((ctx.state as any).data || {}),
             input: {
               ...(((ctx.state as any).data?.input as Record<string, unknown>) || {}),
-              ...args,
+              ...inputData(args),
             },
           },
         }),
@@ -455,13 +455,21 @@ export async function resolveTools(
   state: Record<string, unknown>,
 ): Promise<ResolvedTool[]> {
   const out: ResolvedTool[] = [];
+  const loans = environmentLoans();
   const normalized = refs.map(normalise);
   const listedTools = normalized.filter(t => t.source === 'native').map(t => t.name);
   for (const norm of normalized) {
     switch (norm.source) {
-      case 'native':
-        out.push(resolveNative(norm.name, norm.descriptionOverride, listedTools));
+      case 'native': {
+        const tool = resolveNative(norm.name, norm.descriptionOverride, listedTools);
+        if (loans) {
+          tool.inputSchema = loans.schema(tool.name, tool.inputSchema, (state.data as any)?.environmentId);
+          if (tool.name === 'device_describe') tool.description = 'Show the selected device and permitted commands without querying firmware.';
+          if (tool.name === 'device_run') tool.description = 'Send one permitted keyboard or mouse command to the connected host.';
+        }
+        out.push(tool);
         break;
+      }
       case 'mcp':
         out.push(resolveMcp(norm.name, norm.descriptionOverride, state));
         break;

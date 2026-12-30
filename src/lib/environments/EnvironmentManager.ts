@@ -3,7 +3,7 @@
  *
  * # What this is
  *
- * A worker-process singleton that owns a `Map<environmentId, EnvironmentSession>`.
+ * A worker-process singleton that owns a `pool keyed by environment, user and credential`.
  * First-call to `acquire()` for a given environmentId opens a fresh session;
  * subsequent calls return the same live session and reset its idle timer.
  * After `idleTimeoutMs` of no activity (or `maxLifetimeMs` of total uptime),
@@ -42,6 +42,8 @@
  * @module lib/environments/EnvironmentManager
  */
 
+import { loanConnector } from './loan-connector';
+import { createHash } from 'node:crypto';
 import { EnvironmentSession, type SshClientFactory, type OnExecCompleteHandler } from './EnvironmentSession';
 import { DesktopAgentSession } from './DesktopAgentSession';
 import { BrowserSession } from './BrowserSession';
@@ -184,7 +186,24 @@ export class EnvironmentManager {
    *   - Verify the `userId` has access to this environment.
    */
   async acquire(env: IEnvironment, sshKey: string, userId: string): Promise<IEnvironmentSession> {
-    const id = env.environmentId;
+    const credential = createHash('sha256').update(sshKey).digest('hex');
+    const id = JSON.stringify([env.environmentId, userId, env.kind, env.installId, credential]);
+
+    // A pooled session keyed only by environmentId can still point at an
+    // earlier installation. Push sessions have no socket and are cheap.
+    const binding = loanConnector.getStore();
+    if (binding) {
+      binding.signal.throwIfAborted();
+      const { target } = binding;
+      if (target.environmentId !== env.environmentId || target.userId !== userId ||
+          target.installId !== env.installId || target.kind !== env.kind ||
+          (target.kind !== 'desktop-agent' && target.kind !== 'cli')) {
+        throw new Error('Invalid lent machine.');
+      }
+      const session = new DesktopAgentSession(env, userId, target.installId, resolveDesktopRelayTimeoutMs(env.idleTimeoutMs));
+      await session.open();
+      return session;
+    }
 
     // 1. Warm path — live session already in the pool.
     const existing = this.sessions.get(id);
@@ -306,18 +325,16 @@ export class EnvironmentManager {
    *
    * Idempotent — closing an unknown environmentId resolves silently.
    */
-  async forceClose(environmentId: string): Promise<void> {
-    const session = this.sessions.get(environmentId);
-    if (!session) return;
-    try {
-      await session.close('force-close');
-    } finally {
-      // The lifecycle listener should have removed it already, but defensive.
-      const current = this.sessions.get(environmentId);
-      if (current === session) {
-        this.sessions.delete(environmentId);
+  async forceClose(environmentId: string, userId?: string): Promise<void> {
+    const matches = [...this.sessions].filter(([, s]) =>
+      s.environmentId === environmentId && (userId === undefined || s.userId === userId));
+    await Promise.all(matches.map(async ([key, session]) => {
+      try {
+        await session.close('force-close');
+      } finally {
+        if (this.sessions.get(key) === session) this.sessions.delete(key);
       }
-    }
+    }));
   }
 
   /**
@@ -325,9 +342,10 @@ export class EnvironmentManager {
    * for an unknown environmentId. Used by Phase B's
    * `GET /api/v1/environments/:id/status` route and by Phase F's UI.
    */
-  status(environmentId: string): EnvironmentStatus | null {
+  status(environmentId: string, userId?: string): EnvironmentStatus | null {
     // SSH-oriented introspection — read the concrete session's runtime fields.
-    const session = this.sessions.get(environmentId) as EnvironmentSession | undefined;
+    const session = [...this.sessions.values()].find(s =>
+      s.environmentId === environmentId && (userId === undefined || s.userId === userId)) as EnvironmentSession | undefined;
     if (!session) return null;
     // The reconnect buffer belongs to `EnvironmentSession`. A push
     // (DesktopAgentSession) entry has no socket to drop and therefore no buffer
@@ -355,7 +373,7 @@ export class EnvironmentManager {
    * diagnostics / operational metrics. Cheap — just a map keys clone.
    */
   ids(): string[] {
-    return Array.from(this.sessions.keys());
+    return [...new Set(Array.from(this.sessions.values(), s => s.environmentId))];
   }
 
   /**

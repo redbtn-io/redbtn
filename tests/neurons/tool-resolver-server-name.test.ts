@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('account-a');
+
 /**
  * tool-resolver — the `conn.` prefix in `mcp:conn.tool` reaches the registry
  * as `serverName`, so two connections exposing the same tool are told apart.

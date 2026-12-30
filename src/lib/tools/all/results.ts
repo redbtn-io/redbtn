@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { NativeMcpResult, NativeToolContext } from '../native-registry';
 import { getCapabilityProfile } from '../../run/contextLookup';
-import { resolveRunUserId } from '../native/_run-identity';
+import { currentInvocation, requireRunIdentity, runOwnerKey } from '../../run/identity';
 import type { Tool } from './gateway';
 
 export const MAX_BYTES = 6000;
@@ -55,10 +55,12 @@ interface Saved {
 
 const pages = new Map<string, Saved>();
 function owner(context: NativeToolContext, tool: Tool) {
+  const identity = requireRunIdentity(context);
+  const active = currentInvocation();
   return createHash('sha256').update(JSON.stringify([
-    resolveRunUserId(context), context.runId, context.state.sessionId, context.nodeId,
-    context.privateDesktopAgentId, getCapabilityProfile(context.state), context.credentials?.headers,
-    context.state.authToken ?? context.state.data?.authToken, tool.source, tool.namespace, tool.name,
+    runOwnerKey(identity), active?.run.runId ?? identity.runId, identity.streamId, identity.sessionId, context.nodeId,
+    context.privateDesktopAgentId, active?.scope, getCapabilityProfile(), context.credentials?.headers,
+    identity.authToken, identity.gatewayToken, tool.source, tool.namespace, tool.name,
   ])).digest('hex');
 }
 
