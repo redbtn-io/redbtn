@@ -237,6 +237,39 @@ it('reads more without rerunning, scoped to the same user and run', async () => 
   expect(handler).toHaveBeenCalledTimes(1);
 });
 
+it.each(['state', 'data'])('never uses the owner bearer for a caller delegated through %s', async location => {
+  const ctx = context();
+  const fetcher = fakeGateway([fixture[0]]);
+  const args = { name: 'gmail_messages_list', args: {} };
+  // A self-triggered automation still uses its normal run credential.
+  const identity: Record<string, unknown> = location === 'state' ? ctx.state : (ctx.state.data = {});
+  identity.callerUserId = ctx.state.userId;
+  expect(parse(await search(ctx, { source: 'gateway' })).areas).toEqual({ 'gateway:google/gmail': 1 });
+  fetcher.mockClear();
+
+  identity.callerUserId = 'different-caller-' + location;
+  expect(parse(await search(ctx, { source: 'gateway' }))).toMatchObject({
+    areas: {}, unavailable: expect.stringContaining('Gateway unavailable'),
+  });
+  expect((await call(ctx, args)).isError).toBe(true);
+  expect(parse(await call(ctx, { name: 'demo', args: { to: 'ok' } }))).toEqual({ ok: true });
+  expect(fetcher).not.toHaveBeenCalled();
+
+  ctx.credentials = {
+    type: 'bearer', providerId: 'gateway', connectionId: 'caller',
+    headers: { authorization: 'Bearer rbt_fixture_caller' },
+  };
+  expect(parse(await call(ctx, args))).toEqual({ ok: true });
+  expect(fetcher).toHaveBeenCalledTimes(3);
+  for (const [, init] of fetcher.mock.calls) {
+    expect(init.headers).toMatchObject({ Authorization: 'Bearer rbt_fixture_caller' });
+  }
+  // A cached caller catalog must not keep a later unsigned call working.
+  delete ctx.credentials;
+  expect((await call(ctx, args)).isError).toBe(true);
+  expect(fetcher).toHaveBeenCalledTimes(3);
+});
+
 it('uses the neuron bearer only at the exact HTTPS gateway and never follows redirects', async () => {
   const ctx = context();
   const secret = 'rbt_neuron_only';

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { NativeMcpResult, NativeToolContext } from '../native-registry';
-import { resolveRunUserId } from '../native/_run-identity';
+import { resolveRunOwnerUserId, resolveRunUserId } from '../native/_run-identity';
 
 export type Tool = {
   name: string;
@@ -20,7 +20,13 @@ export interface Catalog {
 function bearer(context: NativeToolContext) {
   const headers = context.credentials?.headers ?? {};
   const auth = Object.entries(headers).find(([key]) => key.toLowerCase() === 'authorization')?.[1];
-  if (context.requireToolAuthorization && !auth) throw new Error('Gateway sign-in unavailable.');
+  // A delegated run can carry the owner's authToken alongside a different
+  // callerUserId. Only a per-call bearer can select the caller's connections
+  // in that case. Check before cache lookup as well as before dispatch.
+  const delegated = !context.meta?.mintGatewayToken && resolveRunUserId(context) !== resolveRunOwnerUserId(context);
+  if (!auth && (delegated || context.requireToolAuthorization)) {
+    throw new Error('Gateway caller sign-in unavailable.');
+  }
   const token = context.meta?.mintGatewayToken
     ? context.meta.mintGatewayToken()
     : auth !== undefined ? /^Bearer +([^\s]+)$/i.exec(auth)?.[1]
