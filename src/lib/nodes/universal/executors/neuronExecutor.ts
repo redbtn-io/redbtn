@@ -30,7 +30,7 @@ import { resolveRunId, getRunPublisher, getNeuronRegistry, getMcpClient, getGrap
 import { decideWorkspace, workspaceGroups, addDerivedGrant, recordWorkspaceCheckout, revokeCheckoutGrants, repoSlug, listShippedPullRequests } from '../../../permissions/workspace-grants';
 import { listSavedLibraryFiles } from '../../../tools/native/library-upload';
 import { CapabilityDeniedError } from '../../../permissions/types';
-import { HumanMessage } from '@langchain/core/messages';
+import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import {
   resolveToolStrategy,
   resolveHostedToolSpec,
@@ -2289,6 +2289,71 @@ export async function runNativeToolUseLoop(args: NativeToolUseLoopArgs): Promise
   }
 }
 
+const textOf = (content: unknown): string => typeof content === 'string'
+  ? content
+  : Array.isArray(content)
+    ? content.filter((p: any) => p?.type === 'text').map((p: any) => p.text || '').join('')
+    : String(content ?? '');
+
+/** A remark shorter than this before a tool call stays hidden, as it does without streaming. */
+const REMARK_CHARS = 120;
+
+/**
+ * Collect one streamed turn of the tool loop into a message and show its text
+ * on the way. `shown` is how much of the text already went out.
+ */
+export async function collectToolTurn(
+  stream: AsyncIterable<any>,
+  show: (text: string) => Promise<void>,
+  stallMs = DEFAULT_STREAM_INACTIVITY_TIMEOUT,
+): Promise<{ message: any; shown: number }> {
+  const iterator = stream[Symbol.asyncIterator]();
+  let turn: any;
+  let text = '';
+  let shown = 0;
+  let calling = false;
+  try {
+    while (true) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const stalled = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`LLM stream stalled, no output for ${stallMs / 1000} seconds`)), stallMs);
+      });
+      let next: IteratorResult<any>;
+      try {
+        next = await Promise.race([iterator.next(), stalled]);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (next.done) break;
+      const chunk = next.value;
+      turn = turn ? turn.concat(chunk) : chunk;
+      text += textOf(chunk?.content ?? '');
+      calling ||= !!(chunk?.tool_call_chunks?.length || chunk?.tool_calls?.length);
+      if (shown || (!calling && text.length >= REMARK_CHARS)) {
+        const piece = text.slice(shown);
+        shown = text.length;
+        if (piece) await show(piece);
+      }
+    }
+  } catch (err) {
+    // Do not wait: closing a stalled stream can hang as well.
+    void Promise.resolve(iterator.return?.()).catch(() => {});
+    throw err;
+  }
+  if (!turn) throw new Error('The model returned an empty stream');
+  // Later turns and the saved transcript expect a whole message, not a chunk.
+  const message = new AIMessage({
+    content: turn.content,
+    tool_calls: turn.tool_calls ?? [],
+    invalid_tool_calls: turn.invalid_tool_calls ?? [],
+    additional_kwargs: turn.additional_kwargs ?? {},
+    response_metadata: turn.response_metadata ?? {},
+    usage_metadata: turn.usage_metadata,
+    id: turn.id,
+  });
+  return { message, shown };
+}
+
 async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: StepResumeTracker, privateDesktopAgentId: string): Promise<string> {
   const {
     config,
@@ -2391,6 +2456,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
   let lastToolResult: unknown = undefined;
   let lastToolName: string | undefined;
   let finalContent = '';
+  const live = config.stream === true && config.streamToolTurns === true && !!runPublisher && !completionCheck;
 
   for (let iteration = 0; iteration < maxIterations; iteration++) {
     // Persist the transcript at every iteration boundary, so an interrupt at
@@ -2404,12 +2470,11 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       throw err;
     }
 
-    // Invoke the bound model. We use the non-streaming path here for
-    // simplicity and correctness: tool_calls are usually only complete on the
-    // final chunk anyway, and trying to stream + then re-prompt with
-    // tool_calls means re-buffering the whole assistant turn. This is the
-    // same approach used by langchain's standard agent loop.
+    // Invoke the bound model. A turn is only re-prompted once it is complete,
+    // so by default it is not streamed. With `streamToolTurns` its text is
+    // shown on the way and the chunks are joined into the same message.
     let response: any;
+    let shown = 0;
     try {
       // Mark the system block, and (from the second iteration on, once the
       // list holds an assistant turn + tool results) the history prefix, so
@@ -2425,13 +2490,26 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       const turnInvokeOptions = cacheKeyOptions || cachedTurn.invokeOptions
         ? { ...cachedTurn.invokeOptions, ...cacheKeyOptions }
         : undefined;
-      response = await neuronRegistry.callNeuron(neuronId, userId, cachedTurn.messages, {
+      const answer: any = await neuronRegistry.callNeuron(neuronId, userId, cachedTurn.messages, {
         signal: abortSignal,
         runId: callRunId,
-        stream: false,
+        stream: live,
         modelOverride: boundModel,
-        invokeOptions: turnInvokeOptions,
+        // The run forwards streamed model text of a step named "respond" by
+        // itself. This loop shows its own, so keep the two from doubling.
+        invokeOptions: live ? { ...turnInvokeOptions, callbacks: [] } : turnInvokeOptions,
       });
+      if (live) {
+        ({ message: response, shown } = await collectToolTurn(answer, async (text) => {
+          try {
+            await runPublisher.chunk(text);
+          } catch (chunkErr: any) {
+            console.warn('[NeuronExecutor] Failed to publish streamed text:', chunkErr?.message ?? chunkErr);
+          }
+        }));
+      } else {
+        response = answer;
+      }
     } catch (invokeErr: any) {
       throw new Error(
         `LLM invocation failed during tool-use loop (iteration ${iteration + 1}): ${invokeErr instanceof Error ? invokeErr.message : String(invokeErr)}`
@@ -2462,11 +2540,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
     }
 
     const toolCalls: any[] = Array.isArray(response?.tool_calls) ? response.tool_calls : [];
-    const responseContent: string = typeof response?.content === 'string'
-      ? response.content
-      : (Array.isArray(response?.content)
-          ? response.content.filter((p: any) => p?.type === 'text').map((p: any) => p.text || '').join('')
-          : String(response?.content ?? ''));
+    const responseContent = textOf(response?.content);
 
     // No tool calls -> this is the final assistant message, UNLESS the
     // opt-in completion check is on and the text doesn't match: then the
@@ -2492,13 +2566,11 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         );
       }
       finalContent = responseContent;
-      // Stream the final content to the user if requested. We do this once
-      // at the end (rather than incrementally) because the tool-use loop
-      // works against non-streamed invocations — but the final text still
-      // deserves a chunk event for UX.
-      if (config.stream && runPublisher && finalContent) {
+      // Show what the user has not seen yet: all of it, or with
+      // `streamToolTurns` an answer too short to have started streaming.
+      if (config.stream && runPublisher && finalContent.length > shown) {
         try {
-          await runPublisher.chunk(finalContent);
+          await runPublisher.chunk(finalContent.slice(shown));
         } catch (chunkErr: any) {
           console.warn('[NeuronExecutor] Failed to publish final chunk after tool-use loop:', chunkErr.message);
         }
