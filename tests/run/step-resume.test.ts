@@ -91,6 +91,9 @@ describe('transcripts', () => {
   it('step key = graph node id + step index', () => {
     expect(stepResumeKey({ _currentGraphNodeId: 'operator', _currentStepIndex: 3 }, { outputField: 'data.r' })).toBe('operator#3');
     expect(stepResumeKey({}, { outputField: 'data.r' })).toBe('out:data.r');
+    // A child graph can have a node of the same name.
+    expect(stepResumeKey({ _currentGraphNodeId: 'operator', _currentStepIndex: 3, data: { _subgraph: { graphId: 'child' } } }, {}))
+      .toBe('child/operator#3');
   });
 });
 
@@ -141,9 +144,9 @@ describe('API tool loop: interrupt, then continue', () => {
     const registryB = {
       callNeuron: async (_n: string, _u: string, msgs: Any[]) => { seen = msgs; return { content: 'Answered B; steps 1-3 were done, 4-5 left.', tool_calls: [] }; },
     };
-    const out = await withRunPublisher({ user: 'u', id: 'runB' }, () => runNativeToolUseLoop({
+    const out = await withRunPublisher({ user: 'u', id: 'runB', previousRunId: 'runA' }, () => runNativeToolUseLoop({
       config: { userPrompt: 'msg B', outputField: 'data.r' } as Any,
-      state: runState(redis, 'runB', { previousRun: { runId: 'runA' } }),
+      state: runState(redis, 'runB'),
       model: { bindTools: () => ({}) },
       baseMessages: [new SystemMessage('sys'), new HumanMessage('What is the weather?')],
       resolvedTools: tools(log),
@@ -164,8 +167,12 @@ describe('API tool loop: interrupt, then continue', () => {
   it('continueInterrupted:false opts a step out; no redis = today\'s behaviour', async () => {
     const redis = fakeRedis();
     await saveStepResume(redis as Any, 'runA', { v: 1, userId: 'u', stepKey: 'operator#2', kind: 'api', status: 'interrupted', updatedAt: 1, messages: [{ role: 'user', content: 'old' }] });
-    const t = await StepResumeTracker.create({ ...runState(redis, 'runB', { previousRun: { runId: 'runA' } }) }, { outputField: 'data.r', continueInterrupted: false }, 'api');
-    expect(t.resumed).toBeNull();
+    const create = (config: Any, previousRunId?: string) => withRunPublisher({ user: 'u', id: 'runB', previousRunId }, () =>
+      StepResumeTracker.create(runState(redis, 'runB', { previousRun: { runId: 'runA' } }), { outputField: 'data.r', ...config }, 'api', undefined, { log: () => {} }));
+    expect((await create({ continueInterrupted: false }, 'runA')).resumed).toBeNull();
+    // What a graph stores as its previous run is not what this run continues.
+    expect((await create({})).resumed).toBeNull();
+    expect((await create({}, 'runA')).resumed?.messages).toEqual([{ role: 'user', content: 'old' }]);
     const t2 = await StepResumeTracker.create({ data: { previousRun: { runId: 'runA' } } }, { outputField: 'x' }, 'api');
     expect(t2.enabled).toBe(false);
     expect(t2.seed([new HumanMessage('hi')])).toHaveLength(1);

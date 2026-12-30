@@ -186,6 +186,18 @@ graph state and queued payloads. Supply fresh credentials on continuation.
 Steps can write `data.userId`, `data.token`, `data.identity`, `data.runId`
 and other application values. Subsequent templates see those values. The
 server binds the owner, acting principal and job separately in `run/identity.ts`.
+The same holds for the account tier, the secrets identity, the capability scope
+of a child graph, the run to continue from and the chat of the run: a graph can
+store and read values under these names, and none of them is taken from state.
+The scope travels with the execution, also outside a run. In a session a child
+graph can narrow the session's profile, never widen it.
+Parser steps never supply an identity, not even outside a run.
+
+A step may also write into `state.data` directly, at any depth. The next step and
+node see it, whichever step of the node or loop wrote it and also when the step
+then fails. This does not apply to engine fields.
+`tests/run/run-data-and-subjects.test.ts` checks these rules with whole runs.
+
 A reserved write fails the step and names the field. The reserved paths in
 `run/state-updates.ts` cover engine bookkeeping, root service handles and authored
 `parameters`. Unchanged copies are accepted. Step outputs named `memory`,
@@ -202,7 +214,7 @@ resolved target, then the handler checks access locally or via the hub.
 | `workspaceId`, `ws`, `workspaceCheckout`, `checkoutId` and `environmentId` in data or parameters | `nodes/universal/executors/neuronExecutor.ts` acquires for the actor or checks workspace ownership, run, live lease and supplied checkout/environment before binding. An explicit workspace step template is also supported. Use `data.workspaceId` for mixed worker versions. `attachRunArtifacts` uses `workspaces/workspace-pull-requests.ts` to scope history by actor and run. |
 | `data.ws` for shipping and merge history | `permissions/workspace-address.ts` resolves the grant. `tools/native/workspace-ship.ts` checks the actor and active checkout, then routes to the stored node and working copy. Both ship and `workspace-merge.ts` call `workspace-common.ts` to update the matching owner, run and checkout in `WorkspaceRepository.noteCheckoutShip`. |
 | Standalone environment, including `data.ws.environmentId` | The neuron tool loop and the Claude Code, Agy, Codex, Copilot and OpenCode executors pass the selected environment to tools through the resolver or `mcp/run-bridge.ts`. Workspace tree hints set local display paths. `tools/native-registry.ts` supplies defaults for `run-command.ts`, `view-image.ts` and `save-file-to-library.ts` (via `library-upload.ts`). These handlers and the file and SSH tools call `environments/loadAndResolveEnvironment.ts` with the actor before opening a session. Private environments require ownership. |
-| `runId` and `previousRun.runId` | `run/contextLookup.ts` uses the bound registration for infrastructure, grants, signals, tools and artifacts. A standalone state ID cannot select someone else's registered publisher. `run/step-resume.ts` keys and verifies transcripts with the owner and delegation. `get-run.ts` calls the owner-scoped hub route. `read-component-events.ts` checks the saved owner for overrides. `get-workspace-task.ts` checks the owner and acting workspace principal. |
+| `runId` and `previousRun.runId` | `run/contextLookup.ts` uses the bound registration for infrastructure, grants, signals, tools and artifacts. A standalone state ID cannot select someone else's registered publisher. `run.ts` verifies the owner of `resumeFromRunId` once and keeps it in the run identity. `data.previousRun` is a copy for templates. `run/step-resume.ts` keys and verifies transcripts with the owner and delegation, and with the child graph for its steps. `get-run.ts` calls the owner-scoped hub route. `read-component-events.ts` checks the saved owner for overrides. `get-workspace-task.ts` checks the owner and acting workspace principal. |
 | Chat and thread | `push-message.ts` defaults to the bound chat. Named destinations need owner or member access in `_conversation-access.ts`, as for `store-message.ts`. `get-context.ts` checks read access. `tools/elements-access.ts` checks the registered turn against the actor and conversation. Child checkpoint threads in `graphExecutor.ts` use fresh IDs and the bound owner. |
 | Stream and session | `push-stream-event.ts` accepts an argument, input, trigger metadata or the session on state. It sends the bound user to the stream-events route. Start, get, list and end session tools use the hub's authenticated stream routes. `run/private-desktops.ts` checks the dispatcher's stream and session pair or current run registration before forwarding the actor. |
 

@@ -232,6 +232,9 @@ export async function executeGraph(
         subInput.data[MODEL_DRIVEN_STATE_KEY] = true;
     }
     if (subInput.callerUserId && !('callerUserId' in subInput.data)) subInput.data.callerUserId = subInput.callerUserId;
+    if (connectionIdentityUserId && !('secretsIdentity' in subInput.data)) {
+        subInput.data.secretsIdentity = identity.secretsIdentity ?? 'caller';
+    }
     if (!('accountTier' in subInput.data)) subInput.data.accountTier = identity.accountTier;
     for (const key of ['defaultNeuronId', 'defaultWorkerNeuronId', 'systemMessage']) {
         if (!(key in subInput.data)) subInput.data[key] = state.data?.[key];
@@ -390,7 +393,6 @@ export async function executeGraph(
             if (trusted) {
                 capabilityScopeId = threadId;
                 setSubgraphProfile(capabilityScopeId, subProfile);
-                subInput.data._capabilityScope = capabilityScopeId;
                 console.log(`[GraphExecutor] Subgraph '${graphId}' running under its OWN capability profile (trusted).`);
             } else {
                 console.warn(`[GraphExecutor] Subgraph '${graphId}' declares a capability profile but is neither system nor owned by the run user — inheriting parent profile (no self-widen).`);

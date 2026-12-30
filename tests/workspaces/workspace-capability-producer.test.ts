@@ -1,4 +1,4 @@
-import { withRunPublisher } from '../../src/lib/run/identity';
+import { withGraphScope, withRunPublisher } from '../../src/lib/run/identity';
 import { useRun } from '../setup/run';
 useRun('user-cap');
 
@@ -294,14 +294,15 @@ it('checks the actual held list before deriving exec for a narrower subgraph', a
     workspaceId: 'ws_cap', userId: state.userId, config: { repos: pair }, activeCheckouts: [mine],
   }) });
   runControlRegistry.register(RUN, 'test', { neuronRegistry: makeState().neuronRegistry });
-  state.data._capabilityScope = 'child';
   setSubgraphProfile('child', { name: 'narrow', capabilities: ['acme/app', 'tools/api'].map(selector => ({
     selector, resource: 'workspace', actions: ['execute'],
   })) });
   try {
-    await expect(executeNeuron(step, state)).rejects.toThrow(/private\/secret/);
-    expect(() => enforceToolCapability(getCapabilityProfile(state), 'run_command', { environmentId: mine.environmentId }))
-      .toThrow(CapabilityDeniedError);
+    await withGraphScope('child', async () => {
+      await expect(executeNeuron(step, state)).rejects.toThrow(/private\/secret/);
+      expect(() => enforceToolCapability(getCapabilityProfile(state), 'run_command', { environmentId: mine.environmentId }))
+        .toThrow(CapabilityDeniedError);
+    });
   } finally {
     clearSubgraphProfile('child');
   }

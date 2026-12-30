@@ -1,4 +1,4 @@
-import { currentInvocation } from '../../../run/identity';
+import { currentInvocation, withoutStateIdentity } from '../../../run/identity';
 import { markStateModelDriven } from '../../../tools/caller-trust';
 import { ReservedFieldError, stepUpdates } from '../../../run/state-updates';
 /**
@@ -814,7 +814,9 @@ export class ParserExecutor {
         console.log(`[ParserExecutor] subgraph output "${label}": dispatching tool "${toolName}" → graph "${resolvedGraphId}"${output.fireAndForget ? ' (fire-and-forget)' : ''}`);
 
         // Build the common execution helper (shared by both sync and async paths)
+        // The state handed to it was written by parser steps.
         const { executeGraph } = await import('./graphExecutor');
+        const execute = () => withoutStateIdentity(() => executeGraph(stepConfig, fakeState, runtimeOverrides));
         const stepConfig = {
             graphId: resolvedGraphId,
             outputField: '_subgraphOutput',
@@ -853,7 +855,7 @@ export class ParserExecutor {
             // Clear the pending tool call immediately so the parser can continue.
             this._parserState._pendingToolCall = undefined;
 
-            executeGraph(stepConfig, fakeState, runtimeOverrides)
+            execute()
                 .then((result: Record<string, any>) => {
                     const subgraphOutput = result['_subgraphOutput'];
                     console.log(`[ParserExecutor] subgraph output "${label}": async graph "${resolvedGraphId}" completed`);
@@ -866,7 +868,7 @@ export class ParserExecutor {
         }
 
         try {
-            const result = await executeGraph(stepConfig, fakeState, runtimeOverrides);
+            const result = await execute();
             const subgraphOutput = result['_subgraphOutput'];
 
             console.log(`[ParserExecutor] subgraph output "${label}": graph "${resolvedGraphId}" completed`);
@@ -1138,7 +1140,7 @@ export class ParserExecutor {
                         }
                     }
                     const { executeTransform } = require('./transformExecutor');
-                    const result = await executeTransform(step.config, state);
+                    const result = await withoutStateIdentity(() => executeTransform(step.config, state));
                     // Merge result into state — with special handling for nested
                     // paths like `_parserState.X` that should be written into the
                     // actual _parserState object (transformExecutor returns these

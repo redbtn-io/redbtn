@@ -1,4 +1,5 @@
 import { serverIdentity, withServerIdentity, RunAccessError, requireRunIdentity, runIdentity } from '../../run/identity';
+import { keepDirectWrites, recordData } from '../../run/state-updates';
 /**
  * Universal Node Orchestrator
  *
@@ -444,7 +445,17 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
             }
 
             // Pass state (which contains infrastructure) to step executor
-            const stepUpdate = await executeStep(step, currentState, currentState.parameters || nodeConfig.parameters);
+            const dataBefore = recordData(currentState.data, state.data, stateUpdates);
+            let stepUpdate: Partial<any> = {};
+            try {
+                stepUpdate = await executeStep(step, currentState, currentState.parameters || nodeConfig.parameters);
+            } finally {
+                if (state.data && currentState.data && currentState.data !== state.data) {
+                    for (const [field, value] of keepDirectWrites(state.data, dataBefore, currentState.data, stepUpdate)) {
+                        replaceEarlierUpdate(stateUpdates, field, value);
+                    }
+                }
+            }
 
             // Accumulate state updates at top level (still flat for now)
             Object.assign(stateUpdates, stepUpdate);
@@ -608,6 +619,18 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
     // LangGraph will merge these using field-specific reducers
     return nestedUpdates;
 };
+
+// A step wrote `field` directly after an earlier step had returned a value for
+// it, or for the object it is in. The later value counts, here and in the
+// node's own update. Other direct writes are already in the state.
+function replaceEarlierUpdate(updates: Record<string, any>, field: string, value: unknown): void {
+    const [, key, ...inside] = field.split('.');
+    const earlier = Object.keys(updates).filter(name => name === field || name.startsWith(field + '.'));
+    const inWhole = updates.data && typeof updates.data === 'object' && Object.prototype.hasOwnProperty.call(updates.data, key);
+    if (!earlier.length && !inWhole && !inside.length) return;
+    for (const name of earlier) delete updates[name];
+    updates[field] = value;
+}
 
 // Avoid allocating a path tree and traversing it again for flat data
 // updates. Nested paths and overlapping objects retain deep merge semantics.
