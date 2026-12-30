@@ -21,7 +21,7 @@
 import type { ToolRef } from '../nodes/universal/types';
 import { getNativeRegistry } from './native-registry';
 import { markStateModelDriven } from './caller-trust';
-import { LIMITS } from './shorten';
+import { LOOP_LIMIT } from './shorten';
 import { getMcpClient, getGraphRegistry } from '../run/contextLookup';
 import { conversationOfCall } from '../run/pin-identity';
 
@@ -232,8 +232,7 @@ function resolveNative(
         // step is untrusted too; only a literal destination stays trusted. See
         // NativeToolContext.untrustedCaller and lib/tools/caller-trust.
         untrustedCaller: true,
-        caller: 'model',
-        resultLimit: LIMITS.loop,
+        resultLimit: LOOP_LIMIT,
         // The neuron-driven path doesn't currently honour onChunk parsing —
         // the LLM consumes the result wholesale.
         onChunk: undefined,

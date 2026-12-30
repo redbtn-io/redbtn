@@ -139,8 +139,9 @@ export const callTool: NativeToolDefinition = {
     }
     console.log('[call_tool] dispatch', address(tool), context.runId ?? context.state.sessionId);
     try {
-      // Keep the voice signer local to the two gateway operations.
-      const inner = context.meta ? { ...context, meta: undefined } : context;
+      // Keep the voice signer local to the two gateway operations. A large
+      // result is handed out in pages below, so it has to be whole.
+      const inner = { ...context, meta: undefined, resultLimit: undefined };
       const result = native ? await registry.callTool(name, args, inner) : await callGateway(context, tool, args);
       return shortResult(context, tool, result);
     } catch {

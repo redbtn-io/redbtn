@@ -35,7 +35,6 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
-import { FULL, recordAnswer } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -61,7 +60,6 @@ interface ListStreamSessionsArgs {
   streamId?: string;
   status?: SessionStatus;
   limit?: number;
-  full?: boolean;
 }
 
 function getBaseUrl(): string {
@@ -152,7 +150,6 @@ const listStreamSessionsTool: NativeToolDefinition = {
         minimum: 1,
         maximum: 100,
       },
-      ...FULL,
     },
     required: [],
   },
@@ -250,7 +247,14 @@ const listStreamSessionsTool: NativeToolDefinition = {
       sessions.sort((a, b) => parseSortKey(b) - parseSortKey(a));
       sessions = sessions.slice(0, limit);
 
-      return recordAnswer({ sessions }, args, context);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ sessions }),
+          },
+        ],
+      };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       return {

@@ -47,11 +47,6 @@ const matches = (doc: any, query: any): boolean => Object.entries(query ?? {}).e
   return Array.isArray(have) ? have.includes(want) : have === want;
 });
 
-/** A job that printed a line and ended well, told in the order the command asks for it. */
-const PARTS: Record<string, string> = { STDOUT: 'line one\n', STDERR: '', ALIVE: '0\n', EXIT: '0\n', SIZE: '9\n0\n' };
-const job = (command: string) => (command.includes('STDOUT') ? '' : PARTS.STDOUT)
-  + [...command.matchAll(/0(STDOUT|STDERR|ALIVE|EXIT|SIZE)\\/g)].map(([, name]) => `\0\0${name}\0\0${PARTS[name]}`).join('');
-
 /** The hub's answer has a field for whatever a tool looks for. */
 const hubAnswer = {
   ok: true, success: true, id: 'id-1', exists: true, value: { a: 1, list: [1, 2] }, version: 3, status: 'completed', total: 1, count: 1, name: 'N',
@@ -139,7 +134,7 @@ export function openWorld(dist: string) {
       note('ssh', 'exec', command);
       const stream: any = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), stdin: { write() {}, end() {} }, write() {}, end() {}, signal() {}, close() {}, setWindow() {}, resume() {}, pause() {}, destroy() {} });
       rest.at(-1)(undefined, stream);
-      const out = command.includes('echo $!') || command.includes('nohup') ? '4242\n' : command.includes('realpath') ? '/workspace\0/workspace/a.txt\0file' : command.includes('ALIVE') ? job(command) : 'line one\n';
+      const out = command.includes('echo $!') || command.includes('nohup') ? '4242\n' : command.includes('realpath') ? '/workspace\0/workspace/a.txt\0file' : command.includes('ALIVE') ? 'line one\n\0\0STDERR\0\0\0\0ALIVE\0\0' + '0\n\0\0EXIT\0\0NONE\n' : 'line one\n';
       setImmediate(() => { stream.emit('data', Buffer.from(out)); stream.emit('exit', 0); stream.emit('close', 0); });
       return true;
     }

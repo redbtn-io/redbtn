@@ -35,7 +35,6 @@ const ARGS: Record<string, object> = {
   write_log: { level: 'info', message: 'm' }, view_image: { environmentId: 'env-ssh', path: '/workspace/a.png' }, edit_file: { environmentId: 'env-ssh', path: '/workspace/a.txt', oldString: 'alpha', newString: 'gamma' }, save_file_to_library: { path: '/workspace/a.txt', libraryId: 'lib-1' },
   redrun_deploy: { timeoutSeconds: 1 }, redrun_set_env: { env: { A: '1' } }, create_library: { name: 'L' }, update_library: { name: 'L2' }, update_document: { title: 'T2' }, parse_document: { fileBase64: 'aGVsbG8=', mimeType: 'text/plain' }, generate_id: { format: 'uuid' }, list_available_tools: { filter: 'state' }, ssh_shell: { environmentId: 'env-ssh', command: 'echo hi' },
   task_list: { scope: 'conversation' }, task_get: { scope: 'conversation' }, task_update: { status: 'completed' }, task_complete: { result: 'r' }, scrape_url: { url: 'https://example.com/page' }, web_search: { query: 'x', provider: 'duckduckgo' }, now: { format: 'unix' }, create_state_record: { data: { a: 1 } }, regex_match: { text: 'aba', pattern: 'a' },
-  read_file: { path: '/workspace/a.txt' }, list_dir: { path: '/workspace/a.txt' }, grep_files: { pattern: 'a' }, glob: { pattern: 'a' },
 };
 
 export function argumentsFor(tool: any, png: string): any {

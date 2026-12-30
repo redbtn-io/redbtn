@@ -79,10 +79,10 @@ function looksLikeSecretValue(val: string): boolean {
   return true;
 }
 
-function redactKeyValues(text: string, isSecret: (value: string) => boolean = () => true): string {
+function redactKeyValues(text: string): string {
   return text.replace(KEY_VALUE_RE, (match, q1, key, sep, q2, val) => {
     if (!sensitiveKey(key)) return match;
-    if (val === REDACTED || !looksLikeSecretValue(val) || !isSecret(val)) return match;
+    if (val === REDACTED || !looksLikeSecretValue(val)) return match;
     return `${q1}${key}${q1}${sep}${q2}${REDACTED}${q2}`;
   });
 }
@@ -96,52 +96,17 @@ function redactString(value: string): string {
   }
   if (out.includes('://')) out = out.replace(URL_CREDENTIAL_RE, `$1${REDACTED}@`);
   if (out.includes(':') || out.includes('=')) out = redactKeyValues(out);
-  return redactTokens(out.replace(AUTH_SCHEME_RE, `$1 ${REDACTED}`).replace(SK_RE, REDACTED));
-}
-
-function redactTokens(text: string): string {
-  return [JWT_RE, RPAT_RE, RREG_RE, GHP_RE, GH_TOKEN_RE, GITHUB_PAT_RE, AKIA_RE, RFSH_RE]
-    .reduce((out, pattern) => out.replace(pattern, REDACTED), text);
-}
-
-/** The first lines of a key block whose END is missing. */
-const KEY_START_RE = /(-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----)(?:(?:\\[rn]|\s){0,4}[A-Za-z0-9+/=]{20,}){1,400}/g;
-const KEY_END_RE = /-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/;
-const KEY_LINE_RE = /^\s*[A-Za-z0-9+/=]{4,}\s*$/;
-const AUTH_HEADER_RE = /(authorization["']?\s{0,4}[:=]\s{0,4}["']?(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]+/gi;
-const AUTH_WORD_RE = /\b((?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]+)/gi;
-const SK_WORD_RE = /\b(sk-)([A-Za-z0-9_-]+)/g;
-/** `oauth2.getToken(`, `$TOKEN_1`, `process.env.TOKEN2` name a secret and are none. */
-const REFERENCE_RE = /^(?:[$<{]|process\.env\.|os\.environ|[A-Za-z_$][\w$.]*\()/;
-
-/** Masks the lines above the END of a key whose beginning is missing. */
-function redactKeyEnds(text: string): string {
-  const lines = text.split('\n');
-  lines.forEach((line, end) => {
-    if (!KEY_END_RE.test(line)) return;
-    for (let at = end - 1; at >= 0 && KEY_LINE_RE.test(lines[at]); at--) lines[at] = REDACTED;
-  });
-  return lines.join('\n');
-}
-
-/**
- * The same for what a command printed. A model reads and edits code from that,
- * so only the credential itself goes: `redactSensitive` takes everything after
- * the first line of a key that has no end, and any word after "basic". It also
- * works on a part of an output, where a key can lack its beginning.
- */
-export function redactOutput(text: string): string {
-  const ifSecret = (match: string, name: string, value: string) => (looksLikeSecretValue(value) ? name + REDACTED : match);
-  let out = text;
-  if (out.includes('PRIVATE KEY-----')) {
-    out = redactKeyEnds(out.replace(PRIVATE_KEY_RE, REDACTED).replace(KEY_START_RE, `$1${REDACTED}`));
-  }
-  if (out.includes('://')) out = out.replace(URL_CREDENTIAL_RE, `$1${REDACTED}@`);
-  out = redactKeyValues(out, (value) => !REFERENCE_RE.test(value));
-  return redactTokens(out
-    .replace(AUTH_HEADER_RE, `$1${REDACTED}`)
-    .replace(AUTH_WORD_RE, ifSecret)
-    .replace(SK_WORD_RE, ifSecret));
+  return out
+    .replace(AUTH_SCHEME_RE, `$1 ${REDACTED}`)
+    .replace(JWT_RE, REDACTED)
+    .replace(RPAT_RE, REDACTED)
+    .replace(RREG_RE, REDACTED)
+    .replace(SK_RE, REDACTED)
+    .replace(GHP_RE, REDACTED)
+    .replace(GH_TOKEN_RE, REDACTED)
+    .replace(GITHUB_PAT_RE, REDACTED)
+    .replace(AKIA_RE, REDACTED)
+    .replace(RFSH_RE, REDACTED);
 }
 
 /** Return a JSON-compatible, non-mutating copy with credential values masked. */

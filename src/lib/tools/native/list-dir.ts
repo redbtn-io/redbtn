@@ -25,17 +25,12 @@
  *     usual `.git`, `node_modules`, etc. without needing a full glob engine.
  *   - Recursive output paths are joined with `/` from the supplied root, so
  *     callers see them relative to the root they asked about.
- *   - A model gets only the names when sizes and dates would make the answer
- *     longer than its limit (`shorten.ts`).
  */
 
 import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
-import { isModelCaller } from '../caller-trust';
-import { fit, limitFor, LIMITS } from '../shorten';
-import { SKIPPED_FOLDERS } from '../output-patterns';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -58,7 +53,7 @@ interface DirEntry {
 
 const DEFAULT_MAX_ENTRIES = 500;
 const MAX_MAX_ENTRIES = 5000;
-const DEFAULT_IGNORE = SKIPPED_FOLDERS;
+const DEFAULT_IGNORE = ['.git', 'node_modules', '.next', 'dist'];
 const MAX_RECURSE_DEPTH = 16;
 
 function validationError(message: string): NativeMcpResult {
@@ -114,9 +109,9 @@ const listDirTool: NativeToolDefinition = {
     },
     required: ['environmentId', 'path'],
   },
+
   async handler(rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
     const args = rawArgs as Partial<ListDirArgs>;
-
 
     // ── Validation ─────────────────────────────────────────────────────────
     if (!args.environmentId || typeof args.environmentId !== 'string') {
@@ -138,7 +133,8 @@ const listDirTool: NativeToolDefinition = {
       }
       maxEntries = args.maxEntries;
     }
-    const ignoreSet = new Set([...DEFAULT_IGNORE, ...(args.ignore ?? [])]);
+
+    const ignoreSet = new Set<string>([...DEFAULT_IGNORE, ...(args.ignore ?? [])]);
 
     // ── userId source — the DELEGATED caller first (state.callerUserId, set by
     // buildInitialState iff the run executes as executionIdentity:'caller'),
@@ -164,6 +160,7 @@ const listDirTool: NativeToolDefinition = {
       const code = (err as { code?: string })?.code || 'ENV_RESOLVE_FAILED';
       return toolError(code, msg, { environmentId: args.environmentId });
     }
+
     let session;
     try {
       session = await environmentManager.acquire(env, sshKey, userId);
@@ -177,10 +174,11 @@ const listDirTool: NativeToolDefinition = {
     // ── Read entries ───────────────────────────────────────────────────────
     const entries: DirEntry[] = [];
     let truncated = false;
+
     /**
      * Read one directory level via SFTP. Catches ENOENT for graceful errors.
      */
-    const readLevel = async (dir: string) => {
+    const readLevel = async (dir: string): Promise<{ name: string; type: 'file' | 'dir' | 'link' | 'other'; size: number; modifiedAt: Date }[]> => {
       try {
         return await session.sftpReaddir(dir);
       } catch (err: unknown) {
@@ -190,6 +188,7 @@ const listDirTool: NativeToolDefinition = {
         });
       }
     };
+
     if (!recursive) {
       // Single-level: flat readdir. Apply ignore filter but keep ordering as
       // the server returned it (alphabetical on most servers).
@@ -257,26 +256,20 @@ const listDirTool: NativeToolDefinition = {
         if (truncated) break;
       }
     }
-    const answer = (listed: DirEntry[] | string[], note?: string): NativeMcpResult => ({
+
+    return {
       content: [{
         type: 'text',
         text: JSON.stringify({
-          entries: listed,
+          entries,
           total: entries.length,
-          truncated: truncated || listed.length < entries.length,
-          ...(note ? { note } : {}),
+          truncated,
           path: args.path,
           recursive,
           environmentId: args.environmentId,
         }),
       }],
-    });
-    const max = limitFor(context, LIMITS.answer);
-    if (!isModelCaller(context) || fit(entries, max).length === entries.length) return answer(entries);
-    const names = fit(entries.map((e) => (e.type === 'dir' ? `${e.name}/` : e.name)), max);
-    return answer(names, 'Names only: with sizes and dates this would be too long. '
-      + (names.length < entries.length ? `The first ${names.length} of ${entries.length} entries. ` : '')
-      + 'List a folder in it, or set maxEntries, for less.');
+    };
   },
 };
 

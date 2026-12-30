@@ -18,7 +18,6 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
-import { FULL, recordAnswer } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -29,7 +28,6 @@ interface ListDocumentsArgs {
   libraryId: string;
   limit?: number;
   offset?: number;
-  full?: boolean;
 }
 
 function getBaseUrl(): string {
@@ -85,7 +83,6 @@ const listDocumentsTool: NativeToolDefinition = {
         type: 'boolean',
         description: 'List ONLY archived documents (default false).',
       },
-      ...FULL,
     },
     required: ['libraryId'],
   },
@@ -174,7 +171,14 @@ const listDocumentsTool: NativeToolDefinition = {
           ? data.documentCount
           : documents.length;
 
-      return recordAnswer({ documents, total }, args, context);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ documents, total }),
+          },
+        ],
+      };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       return {

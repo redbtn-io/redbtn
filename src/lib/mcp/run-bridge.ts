@@ -106,6 +106,7 @@ import type {
 } from './types';
 import { toolLogInput } from '../tools/elements-access';
 import { getNativeRegistry } from '../tools/native-registry';
+import { AGENT_LIMIT } from '../tools/shorten';
 import type { NativeToolContext } from '../tools/native-registry';
 import { coerceArgsToSchema } from '../tools/coerce-args';
 import { getDataToolRule } from '../permissions/tool-map';
@@ -1449,7 +1450,7 @@ export async function startRunToolBridge(
           abortSignal: abortSignal ?? null,
           credentials: (credentials ?? null) as NativeToolContext['credentials'],
           untrustedCaller: true,
-          caller: 'model',
+          resultLimit: AGENT_LIMIT,
         };
         // Belt: read the flag back through the predicate the tools use.
         assertUntrustedContext(context);

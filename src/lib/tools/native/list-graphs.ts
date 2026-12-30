@@ -23,7 +23,6 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
-import { FULL, recordAnswer } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -32,7 +31,6 @@ interface ListGraphsArgs {
   search?: string;
   mine?: boolean;
   limit?: number;
-  full?: boolean;
 }
 
 function getBaseUrl(): string {
@@ -81,7 +79,6 @@ const listGraphsTool: NativeToolDefinition = {
         minimum: 1,
         maximum: 200,
       },
-      ...FULL,
     },
     required: [],
   },
@@ -146,7 +143,11 @@ const listGraphsTool: NativeToolDefinition = {
 
       mapped = mapped.slice(0, limit);
 
-      return recordAnswer({ graphs: mapped }, args, context);
+      return {
+        content: [
+          { type: 'text', text: JSON.stringify({ graphs: mapped }) },
+        ],
+      };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       return {

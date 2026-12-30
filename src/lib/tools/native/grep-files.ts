@@ -19,21 +19,14 @@
  *   - `contextLines` maps to `-A N -B N` for grep (or `--context N` for rg).
  *   - `maxResults` caps the count both at the rg/grep level (`-m`) and after
  *     parse for safety.
- *   - For a model, grep leaves out the folders ripgrep would skip in most
- *     repositories, and an answer over its limit (`shorten.ts`) loses the far
- *     ends of very long lines first and then the last matches.
  */
 
 import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
-import { isModelCaller } from '../caller-trust';
-import { cutMiddle, fit, limitFor, LIMITS } from '../shorten';
-import { notSearched, skippedFolders } from '../output-patterns';
-import { redactOutput } from '../../utils/redact-sensitive';
-import { execWhole } from './_command-output';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
+import { LOST } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -56,8 +49,6 @@ interface GrepMatch {
 const DEFAULT_CONTEXT_LINES = 0;
 const DEFAULT_MAX_RESULTS = 100;
 const MAX_MAX_RESULTS = 1000;
-/** Kept of a very long line in an answer that is too long. */
-const LINE_CHARS = 1000;
 
 function validationError(message: string): NativeMcpResult {
   return {
@@ -97,6 +88,7 @@ function parseRgJson(stdout: string, contextLines: number, maxResults: number): 
   let lastMatch: GrepMatch | null = null;
   let lastFile = '';
   let pendingContextBefore: string[] = [];
+
   for (const rawLine of stdout.split('\n')) {
     if (!rawLine.trim()) continue;
     let entry: AnyObject;
@@ -117,8 +109,7 @@ function parseRgJson(stdout: string, contextLines: number, maxResults: number): 
         // Strip trailing newline rg includes
         const cleaned = text.replace(/\n$/, '');
         if (lastMatch) {
-          if (!lastMatch.context)
-            lastMatch.context = [];
+          if (!lastMatch.context) lastMatch.context = [];
           lastMatch.context.push(cleaned);
         } else {
           pendingContextBefore.push(cleaned);
@@ -192,8 +183,7 @@ function parseGrepOutput(stdout: string, contextLines: number, maxResults: numbe
         // buffer until the first match arrives.
         if (groupMatches.length > 0) {
           const last = groupMatches[groupMatches.length - 1];
-          if (!last.context)
-            last.context = [];
+          if (!last.context) last.context = [];
           last.context.push(content);
         } else {
           groupContext.push(content);
@@ -207,18 +197,6 @@ function parseGrepOutput(stdout: string, contextLines: number, maxResults: numbe
     if (matches.length >= maxResults) break;
   }
   return matches.slice(0, maxResults);
-}
-
-/** The part of a very long line around what was searched for. */
-function around(line: string, pattern: string): string {
-  if (line.length <= LINE_CHARS) return line;
-  const safe = redactOutput(line);
-  const words = (pattern.replace(/\\./g, ' ').match(/\w{2,}/g) ?? []).sort((a, b) => b.length - a.length);
-  const at = words.map((word) => safe.indexOf(word)).find((i) => i >= 0) ?? 0;
-  const start = Math.max(0, at - LINE_CHARS / 4);
-  const end = start + LINE_CHARS;
-  const left = (n: number) => (n > 0 ? `[... ${n} characters left out ...]` : '');
-  return `${left(start)}${safe.slice(start, end)}${left(safe.length - end)}`;
 }
 
 const grepFilesTool: NativeToolDefinition = {
@@ -259,9 +237,9 @@ const grepFilesTool: NativeToolDefinition = {
     },
     required: ['environmentId', 'pattern'],
   },
+
   async handler(rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
     const args = rawArgs as Partial<GrepFilesArgs>;
-
 
     // ── Validation ─────────────────────────────────────────────────────────
     if (!args.environmentId || typeof args.environmentId !== 'string') {
@@ -315,6 +293,7 @@ const grepFilesTool: NativeToolDefinition = {
       const code = (err as { code?: string })?.code || 'ENV_RESOLVE_FAILED';
       return toolError(code, msg, { environmentId: args.environmentId });
     }
+
     let session;
     try {
       session = await environmentManager.acquire(env, sshKey, userId);
@@ -336,10 +315,9 @@ const grepFilesTool: NativeToolDefinition = {
 
     // ── Build the search command ───────────────────────────────────────────
     const target = args.path ?? '.';
-    const model = isModelCaller(context);
-    const skipped = model && !useRg ? skippedFolders(target) : [];
     const quotedPattern = shellQuote(args.pattern);
     const quotedTarget = shellQuote(target);
+
     let command: string;
     if (useRg) {
       // ripgrep with structured output. --no-heading keeps the JSON event
@@ -352,14 +330,13 @@ const grepFilesTool: NativeToolDefinition = {
       // filename, -E extended regex, -m max-count per file (we apply the
       // global cap during parse). Context flags only emitted when needed.
       const ctxFlag = contextLines > 0 ? `-A ${contextLines} -B ${contextLines} ` : '';
-      const skipFlags = skipped.map((folder) => `--exclude-dir=${folder} `).join('');
-      command = `grep -r -n -H -E -m ${maxResults} ${skipFlags}${ctxFlag}-e ${quotedPattern} ${quotedTarget}`;
+      command = `grep -r -n -H -E -m ${maxResults} ${ctxFlag}-e ${quotedPattern} ${quotedTarget}`;
     }
 
     // ── Exec ────────────────────────────────────────────────────────────────
     let result;
     try {
-      result = await (model ? execWhole(session, command) : session.exec(command, {}));
+      result = await session.exec(command, {});
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       return toolError('GREP_FAILED', `Search exec failed: ${msg}`, {
@@ -368,42 +345,37 @@ const grepFilesTool: NativeToolDefinition = {
         engine: useRg ? 'rg' : 'grep',
       });
     }
+
     // grep returns exit code 1 when there are no matches — that's not an
     // error, just an empty result. rg returns 1 likewise. Anything ≥2 is a
     // real failure.
     if (result.exitCode !== 0 && result.exitCode !== 1) {
-      const why = result.stderr || result.stdout;
-      return toolError('GREP_FAILED', `Search command exited with code ${result.exitCode}: ${model ? cutMiddle(why, limitFor(context, LIMITS.output)) : why}`, {
-        environmentId: args.environmentId,
-        pattern: args.pattern,
-        exitCode: result.exitCode,
-        engine: useRg ? 'rg' : 'grep',
-      });
+      return toolError(
+        'GREP_FAILED',
+        `Search command exited with code ${result.exitCode}: ${result.stderr || result.stdout}`,
+        {
+          environmentId: args.environmentId,
+          pattern: args.pattern,
+          exitCode: result.exitCode,
+          engine: useRg ? 'rg' : 'grep',
+        },
+      );
     }
 
     // ── Parse output ───────────────────────────────────────────────────────
     const matches = useRg
       ? parseRgJson(result.stdout, contextLines, maxResults)
       : parseGrepOutput(result.stdout, contextLines, maxResults);
-    let shown = matches;
-    let note = matches.length === 0 && skipped.length ? notSearched(skipped, 'path') : undefined;
-    const max = limitFor(context, LIMITS.answer);
-    if (model && fit(matches, max).length < matches.length) {
-      shown = fit(matches.map((m) => ({
-        ...m,
-        content: around(m.content, args.pattern!),
-        ...(m.context ? { context: m.context.map((line) => around(line, args.pattern!)) } : {}),
-      })), max);
-      note = `${shown.length} of the ${matches.length} matches found, the rest would be too long for one answer. Narrow the pattern or the path to see it.`;
-    }
+    const lost = Boolean(context?.resultLimit && result.truncated);
+
     return {
       content: [{
         type: 'text',
         text: JSON.stringify({
-          matches: shown,
-          total: shown.length,
-          truncated: matches.length >= maxResults || shown.length < matches.length || (model && result.truncated),
-          ...(note ? { note } : {}),
+          matches,
+          total: matches.length,
+          truncated: matches.length >= maxResults || lost,
+          ...(lost ? { note: LOST } : {}),
           pattern: args.pattern,
           path: target,
           engine: useRg ? 'rg' : 'grep',

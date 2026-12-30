@@ -1,185 +1,163 @@
 /**
- * What a model gets when an answer is much longer than usual.
- *
- * An answer of ordinary size is never touched. A longer one is only ever cut:
- * whatever is left out is replaced by a mark that says how much, and the rest
- * stays as it was. Nothing depends on earlier calls. A fixed step of a graph
- * never gets here: callers ask `isModelCaller` first.
+ * What a model gets when an answer is much longer than usual: everything that
+ * is short (status, exit code, names), the lines and entries that report a
+ * failure, and the beginning and end of the rest. What is left out is marked.
+ * An answer within its limit is never touched, and a fixed step of a graph
+ * never gets here: only callers with a model set `resultLimit`.
  */
-import type { NativeMcpResult, NativeToolContext } from './native-registry';
-import { isModelCaller } from './caller-trust';
-import { redactOutput } from '../utils/redact-sensitive';
-import { FAILURE_LINES, matchesAny, PROGRESS_LINES } from './output-patterns';
+import type { NativeToolContext } from './native-registry';
+
+/** Characters of a tool result in the engine's own tool loop. */
+export const LOOP_LIMIT = 8_000;
+/** The same for an agent that calls the tools over MCP. */
+export const AGENT_LIMIT = 80_000;
 
 /**
- * In characters, about ten times the average answer in production (run_command
- * 834 tokens, read_file 2,093, grep_files 1,919 on 2026-12-30): an ordinary
- * task needs no second call, only the few huge answers are cut. A second call
- * for the rest costs more than it saves, see tests/compat/compare.mjs.
+ * Tools whose answer is shortened, all of which can be asked for less. Several
+ * times their average answer in production (3,000 to 8,000 characters), so that
+ * ordinary work needs no second call.
  */
-export const LIMITS = {
-  /** What a command printed: both streams together. */
-  output: 30_000,
-  /** What a model asked to see: files, searches, listings, records, JSON, diffs. */
-  answer: 80_000,
-  /** All the text of one tool result in the engine's own tool loop. */
-  loop: 8_000,
+const LIMITS: Record<string, number> = {
+  run_command: 30_000,
+  ssh_tail: 30_000,
+  read_file: AGENT_LIMIT,
+  grep_files: 30_000,
+  list_dir: AGENT_LIMIT,
+  get_run_logs: AGENT_LIMIT,
+  get_stream_session: AGENT_LIMIT,
+  list_stream_sessions: AGENT_LIMIT,
+  list_documents: AGENT_LIMIT,
+  list_libraries: AGENT_LIMIT,
+  list_automations: AGENT_LIMIT,
+  list_graphs: AGENT_LIMIT,
 };
 
-/** The limit for this caller. Below its hard limit by what JSON adds to a text. */
-export function limitFor(context: NativeToolContext, limit: number): number {
-  return Math.min(limit, Math.floor((context.resultLimit ?? Infinity) * 0.85));
-}
+/** How long the answer of a tool may be, `Infinity` when nobody shortens it. */
+export const limitFor = (tool: string, context: NativeToolContext | undefined): number =>
+  (context?.resultLimit && LIMITS[tool] ? Math.min(context.resultLimit, LIMITS[tool]) : Infinity);
 
+/** For a model, when the environment itself did not hand over all that a command printed. */
+export const LOST = 'The environment did not keep all of this output, and what is missing is not marked. Where running it again is safe, print less: filter it, or write it to a file and read parts of that.';
+
+/** Lines of test runners, compilers, package managers and shells that say what went wrong. */
+const FAILURE = new RegExp([
+  /^\s*(?:FAIL|FAILED|FATAL|ERROR|PANIC)\b/,
+  /^\s*(?:✗|✘|✕|×|●)\s+\S/,
+  /^\s*(?:not ok\b|--- FAIL:|npm (?:ERR!|error)(?:\s|$)|E\s{2,}\S|! \[(?:remote )?rejected\])/,
+  /^\s*(?:Traceback \(most recent call last\)|[Pp]anic:|[Ff]atal:|Caused by:|thread '.*' panicked|Segmentation fault|Killed$)/,
+  /^\s*(?:Uncaught |Unhandled |\[)?(?:[A-Z][\w.]*)?(?:Error|Exception)(?: \[\w+\])?\]?:/,
+  /(?:^|[\s:)\]])(?:[Ff]atal |[Ii]nternal )?(?:[Ee]rror|ERROR)(?:\s+[A-Z]+\d+|\[\w+\])?:/,
+  /^\s*\d+:\d+\s+error\s/,
+  /^\S+\.go:\d+:\d+: /,
+  /\b[1-9]\d* (?:tests? |suites? )?(?:failed|failures?|errors?)\b/,
+  /\b(?:command not found|No such file or directory|[Pp]ermission denied|Cannot find module|Module not found|[Oo]ut of memory)\b/,
+  /\b(?:exited with (?:code|status)|exit (?:code|status)):? [1-9]/,
+  /^(?:CONFLICT \(|Automatic merge failed)/,
+].map((pattern) => pattern.source).join('|'));
+/** What an image build puts before each line of a command. */
+const BUILD_PREFIX = /^#\d+ (?:\d+\.\d+ )?/;
+/** An entry of a list that reports a failure, as JSON. */
+const FAILED_ENTRY = /"error":(?!null|false|""|\{\}|\[\])|"(?:level|status|severity)":"[^"]*(?:error|fail|fatal)/i;
+/** Colours, cursor movement, window titles. */
+// eslint-disable-next-line no-control-regex
+const TERMINAL = /\x1b\[[0-9;:?]*[A-Za-z]|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)/g;
+
+/** Length in the final answer, where a line break or a quote takes two characters. */
+const size = (value: unknown): number => (JSON.stringify(value) ?? '').length;
 const count = (n: number, what: string) => `${n.toLocaleString('en-US')} ${what}${n === 1 ? '' : 's'}`;
-const lineCount = (text: string) => text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
-/** Room for the marks themselves. */
-const MARKS = 500;
 
-/** Beginning, middle and end: whole lines where that costs little, and no half characters. */
-function split(text: string, head: number, tail: number): [string, string, string] {
-  let from = Math.floor(head);
-  let to = Math.ceil(text.length - tail);
-  const line = text.lastIndexOf('\n', from - 1) + 1;
-  if (line > from / 2) from = line;
-  else if (/[\uD800-\uDBFF]/.test(text[from - 1])) from--;
-  const next = text.indexOf('\n', to - 1) + 1;
-  if (next && next - to < tail / 2) to = next;
-  else if (/[\uDC00-\uDFFF]/.test(text[to])) to++;
-  return [text.slice(0, from), text.slice(from, to), text.slice(to)];
+/** One long line: its beginning and its end. */
+function cutLine(line: string, max: number): string {
+  if (size(line) <= max) return line;
+  const room = Math.max(max - 60, 0) * (line.length / size(line));
+  let from = Math.floor(room * 0.4);
+  let to = line.length - Math.floor(room * 0.6);
+  // No half characters.
+  if (/[\uDC00-\uDFFF]/.test(line[from] ?? '')) from--;
+  if (/[\uDC00-\uDFFF]/.test(line[to] ?? '')) to++;
+  return `${line.slice(0, Math.max(from, 0))}[... ${count(to - from, 'character')} left out ...]${line.slice(to)}`;
 }
 
-/** A text with its middle left out. Masked first: half a credential is not recognised any more. */
-export function cutMiddle(text: string, max: number): string {
-  if (text.length <= max) return text;
-  const safe = redactOutput(text);
-  if (safe.length <= max) return safe;
-  const room = Math.max(max - 50, 20);
-  const [head, middle, tail] = split(safe, room * 0.6, room * 0.4);
-  return `${head}[... ${count(middle.length, 'character')} left out ...]${tail}`;
-}
-
-/** As many of the first items as fit, at least one. */
-export function fit<T>(items: T[], max: number): T[] {
-  let size = 0;
-  const end = items.findIndex((item) => (size += JSON.stringify(item).length + 1) > max);
-  return end < 0 ? items : items.slice(0, Math.max(end, 1));
-}
-
-// ── Output of commands ───────────────────────────────────────────────────────
-
-/** JSON, also one record per line, and diffs: read as a whole, and no line in them is noise. */
-export function isData(text: string): boolean {
-  if (/^(?:diff --git |\+\+\+ \S)/m.test(text.split('\n', 40).join('\n'))) return true;
-  if (!/^\s*[[{]/.test(text)) return false;
-  return [text, text.trimStart().split('\n', 1)[0]].some((json) => { try { return Boolean(JSON.parse(json)); } catch { return false; } });
-}
-
-/** What makes a line one of many: being progress, or being the same sentence again. Table rows and code are neither. */
-function noise(line: string): string | undefined {
-  if (matchesAny(PROGRESS_LINES, line) && !matchesAny(FAILURE_LINES, line)) return 'progress';
-  return line.length < 500 && /[a-z]{3}/i.test(line) && line.trim().includes(' ') && !/[,;|\t{}]/.test(line) ? line : undefined;
-}
-
-/** Leaves out all but the last of five or more such lines in a row. */
-function withoutNoise(text: string): string {
-  if (isData(text)) return text;
-  const lines = text.split('\n').flatMap((line) => {
-    const updates = line.split(/\r(?!$)/);
-    return updates.some((u) => matchesAny(PROGRESS_LINES, u)) ? updates : [line];
+/** The items that fit: first those that failed with the `after` that follow them, then the beginning, then the end. */
+function choose<T>(items: T[], max: number, failed: (item: T) => boolean, after: number, mark: (left: T[]) => T): T[] {
+  const kept = new Set<number>();
+  let room = max;
+  const take = (i: number, leave: number): boolean => {
+    if (kept.has(i)) return true;
+    const left = room - size(items[i]);
+    if (left < leave) return false;
+    room = left;
+    kept.add(i);
+    return true;
+  };
+  items.forEach((item, i) => {
+    if (failed(item)) for (let j = i; j <= i + after && j < items.length && take(j, max * 0.7); j++);
   });
-  const kept: string[] = [];
-  for (let i = 0, end; i < lines.length; i = end) {
-    const kind = noise(lines[i]);
-    for (end = i + 1; kind && end < lines.length && noise(lines[end]) === kind;) end++;
-    if (end - i < 5) kept.push(...lines.slice(i, end));
-    else kept.push(`[... ${count(end - i - 1, 'line')} like the next one left out ...]`, lines[end - 1]);
+  const end = room * 0.6;
+  for (let i = 0; i < items.length && take(i, end); i++);
+  for (let i = items.length - 1; i >= 0 && take(i, 0); i--);
+  if (!kept.size) kept.add(0);
+
+  const chosen: T[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const from = i;
+    while (i < items.length && !kept.has(i)) i++;
+    if (i > from) chosen.push(mark(items.slice(from, i)));
+    if (i < items.length) chosen.push(items[i]);
   }
-  return kept.join('\n');
+  return chosen;
 }
 
-/** The lines of a part that is left out which say what failed, with the three that follow each. */
-function failuresIn(part: string, max: number, firstLine?: number): string {
-  const found: string[] = [];
+function cutText(text: string, max: number): string {
+  if (size(text) <= max) return text;
+  const all = text.replace(TERMINAL, '').split('\n');
+  const lines = all.map((line) => cutLine(line, max / Math.min(all.length, 4)));
+  if (size(lines.join('\n')) <= max) return lines.join('\n');
   const seen = new Set<string>();
-  let size = 0, follow = 0, missed = 0;
-  part.split('\n').forEach((line, i) => {
-    const failure = matchesAny(FAILURE_LINES, line);
-    if (failure ? seen.has(line) : !line.trim() || follow <= 0) return;
-    const row = (firstLine === undefined ? '' : `${firstLine + i}: `) + cutMiddle(line, 500);
-    if (size + row.length > max) { if (failure) missed++; follow = 0; return; }
-    follow = failure ? 3 : follow - 1;
-    if (failure) seen.add(line);
-    found.push(row);
-    size += row.length + 1;
-  });
-  if (!found.length) return '';
-  return `[... lines in that part that look like failures${missed ? `, and ${missed} more of them` : ''}: ...]\n${found.join('\n')}\n[... the output goes on after the part left out ...]\n`;
+  // The start of a line is enough, so that a file in one line costs nothing.
+  const failed = (line: string) => FAILURE.test(line.slice(0, 1000).replace(BUILD_PREFIX, '')) && !seen.has(line) && Boolean(seen.add(line));
+  return choose(lines, max, failed, 3, (left) => `[... ${count(left.length, 'line')} (${count(left.join('\n').length, 'character')}) left out ...]`).join('\n');
 }
 
-/**
- * Output of a command, already masked, cut to about `max` characters: its
- * beginning, what failed in the part left out, and most of all its end.
- * `whole` says where all of it is; `numbered` that line numbers are the same there.
- */
-export function shortenOutput(text: string, max: number, whole: string, numbered = true): string {
-  if (text.length <= max) return text;
-  const tidy = withoutNoise(text);
-  if (tidy.length <= max) return `[... only progress and repeated lines are left out below. ${whole} ...]\n${tidy}`;
-  const room = Math.max(max - MARKS, 100);
-  let [head, middle, tail] = split(tidy, room * 0.4, room * 0.6);
-  let failures = failuresIn(middle, room);
-  if (failures) {
-    [head, middle, tail] = split(tidy, room * 0.25, room * 0.45);
-    failures = failuresIn(middle, room * 0.3, numbered && tidy === text && head.endsWith('\n') ? lineCount(head) + 1 : undefined);
-  }
-  const mark = `[... ${count(lineCount(middle), 'line')} (${count(middle.length, 'character')}) left out here. ${whole} ...]`;
-  return `${head}${mark}${head.endsWith('\n') || failures ? '\n' : ''}${failures}${tail}`;
-}
-
-// ── Records ──────────────────────────────────────────────────────────────────
-
-const failed = (entry: any) => Boolean(entry && typeof entry === 'object'
-  && (entry.error || /error|fail|fatal/i.test(`${entry.level ?? ''} ${entry.status ?? ''}`)));
-
-/** The same record with long texts and long lists cut. Entries that report an error stay longest. */
-function cutRecord(value: any, chars: number, entries: number): any {
-  if (typeof value === 'string') return cutMiddle(value, chars);
+/** The same value with every text and every list in it cut to `max`. */
+function cutValue(value: unknown, max: number): unknown {
+  if (typeof value === 'string') return cutText(value, max);
   if (Array.isArray(value)) {
-    const half = entries / 2;
-    const out: any[] = [];
-    let gap = 0, errors = 0;
-    value.forEach((entry, i) => {
-      if (i >= half && i < value.length - half && !(failed(entry) && errors++ < half)) { gap++; return; }
-      if (gap) out.push(`[... ${gap} left out ...]`);
-      gap = 0;
-      out.push(cutRecord(entry, chars, entries));
-    });
-    return out;
+    if (size(value) <= max) return value;
+    const items = value.map((item) => cutValue(item, (max * 0.8) / Math.min(value.length, 4)));
+    const failed = (item: unknown) => FAILED_ENTRY.test(JSON.stringify(item) ?? '');
+    return choose(items, max, failed, 0, (left) => `[... ${left.length.toLocaleString('en-US')} left out ...]`);
   }
-  if (value && typeof value === 'object' && !(value instanceof Date)) {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, cutRecord(v, chars, entries)]));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, cutValue(inner, max)]));
   }
   return value;
 }
 
-/** For the `properties` of a tool that answers with {@link recordAnswer}. */
-export const FULL = {
-  full: { type: 'boolean', description: 'Return all of a very long answer.' },
-};
-
-/** The answer of a tool that returns records: whole, unless it is huge and a model did not ask for all of it. */
-export function recordAnswer(payload: Record<string, any>, args: { full?: unknown }, context: NativeToolContext): NativeMcpResult {
-  let text = JSON.stringify(payload);
-  const max = limitFor(context, LIMITS.answer);
-  if (isModelCaller(context) && args.full !== true && text.length > max) {
-    const shortened = `All of it is ${count(text.length, 'character')}. What is missing here is marked "left out". `
-      + (context.resultLimit ? 'Ask for less at a time to see it.' : 'Ask for less, or pass full: true to get it all.');
-    for (const [chars, entries] of [[4000, 1000], [1000, 200], [400, 60], [200, 20], [100, 6]]) {
-      text = JSON.stringify({ shortened, ...cutRecord(payload, chars, entries) });
-      if (text.length <= max) break;
+/** A final answer cut to `max` characters. JSON stays JSON, and as much is kept as fits. */
+export function shorten(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const shortened = `The whole answer has ${count(text.length, 'character')}, too many for one answer. What is missing is marked "left out". To see it ask again for less: a filter, an offset or a limit.`;
+  const ways = [(each: number) => `[${shortened}]\n${cutText(text, each)}`];
+  try {
+    const value = JSON.parse(text);
+    if (value && typeof value === 'object') {
+      ways.unshift((each) => {
+        const cut = cutValue(value, each) as Record<string, unknown>;
+        if (Array.isArray(cut)) return JSON.stringify(cut);
+        return JSON.stringify({ shortened, ...cut, ...(typeof cut.truncated === 'boolean' ? { truncated: true } : {}) });
+      });
     }
-    if (text.length > max) text = JSON.stringify({ shortened, start: cutMiddle(JSON.stringify(payload), max * 0.7) });
+  } catch { /* not JSON */ }
+  for (const way of ways) {
+    let best: string | undefined;
+    for (let low = 0, high = max; high - low > max / 100;) {
+      const each = (low + high) / 2;
+      const answer = way(each);
+      if (answer.length <= max) [best, low] = [answer, each];
+      else high = each;
+    }
+    if (best) return best;
   }
-  return { content: [{ type: 'text', text }] };
+  return text.slice(0, max);
 }

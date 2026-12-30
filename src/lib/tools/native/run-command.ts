@@ -29,9 +29,6 @@
  *
  * Returns the same `{ success, exitCode, stdout, stderr, durationMs }` shape
  * as `ssh_shell` so callers that switch between the two see identical output.
- * A model gets it without colours, credentials masked, and when it is very long
- * cut in the middle (`_command-output.ts`); after a timeout it also gets what
- * the command had printed. A fixed step of a graph gets the output as it is.
  *
  * # Timeout
  *
@@ -64,9 +61,7 @@ import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
 import { runControlRegistry } from '../../run/RunControlRegistry';
-import { isModelCaller } from '../caller-trust';
-import { fromNextLine, outputForModel, readable, Stream } from './_command-output';
-import { LIMITS } from '../shorten';
+import { LOST } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -277,11 +272,9 @@ const runCommandTool: NativeToolDefinition = {
         })
       : () => {};
 
-    const model = isModelCaller(context);
-    const streams = { stdout: new Stream(), stderr: new Stream() };
-
     try {
       let streamedBytes = 0;
+      const printed = { stdout: 0, stderr: 0 };
       // Isolate nested CLI invocations: a `redbtn` run inside this tool
       // must not resolve the parent session pointer (phantom turns).
       // The CLI honors REDBTN_NO_SESSION=1 (SessionManager.existing);
@@ -294,7 +287,7 @@ const runCommandTool: NativeToolDefinition = {
         abortSignal: localAbortController.signal,
         onChunk: (chunk) => {
           streamedBytes += chunk.chunk.length;
-          if (model) streams[chunk.stream].add(chunk.chunk);
+          printed[chunk.stream] += chunk.chunk.length;
           if (context?.onChunk) {
             try {
               context.onChunk(chunk.chunk, chunk.stream);
@@ -338,22 +331,9 @@ const runCommandTool: NativeToolDefinition = {
 
       console.log(`[run_command] env=${environmentId} completed in ${duration}ms exitCode=${result.exitCode} stdout=${result.stdout.length}B stderr=${result.stderr.length}B`);
 
-      let output = {
-        stdout: result.stdout,
-        stderr: result.stderr,
-        totalBytes: result.stdout.length + result.stderr.length,
-        truncated: result.truncated,
-      };
-      if (model) {
-        // The result is complete unless the session cut off its beginning; the pieces then have more.
-        for (const name of ['stdout', 'stderr'] as const) {
-          if (result.truncated && streams[name].length > result[name].length) continue;
-          streams[name] = new Stream();
-          streams[name].add(result.truncated && result[name].length > LIMITS.output ? fromNextLine(result[name]) : result[name]);
-        }
-        const forModel = await outputForModel(session, context, streams);
-        output = { ...forModel, truncated: forModel.truncated || (result.truncated && forModel.totalBytes <= output.totalBytes) };
-      }
+      // One flag covers both streams; what arrived tells which of them is not whole.
+      const parts = (['stdout', 'stderr'] as const).filter((name) => printed[name] > result[name].length)
+        .map((name) => `${name} has ${result[name].length} of ${printed[name]} characters. `);
 
       return {
         content: [{
@@ -361,7 +341,11 @@ const runCommandTool: NativeToolDefinition = {
           text: JSON.stringify({
             success,
             exitCode: result.exitCode,
-            ...output,
+            stdout: result.stdout,
+            stderr: result.stderr,
+            totalBytes: result.stdout.length + result.stderr.length,
+            truncated: result.truncated,
+            ...(context?.resultLimit && result.truncated ? { note: parts.join('') + LOST } : {}),
             durationMs: duration,
           }),
         }],
@@ -384,22 +368,15 @@ const runCommandTool: NativeToolDefinition = {
         : (typeof sessionCode === 'string' && sessionCode ? sessionCode : 'EXEC_FAILED');
       const errorMessage = isAbort ? 'Command killed by interrupt' : msg;
       console.error(`[run_command] env=${environmentId} exec failed after ${duration}ms (${code}): ${msg}`);
-
-      // What it printed before it was stopped says why it hung.
-      const partial = model && streams.stdout.length + streams.stderr.length > 0
-        ? await outputForModel(isAbort ? null : session, context, streams)
-        : {};
-
       return {
         content: [{
           type: 'text',
           text: JSON.stringify({
             success: false,
             exitCode: isAbort ? 130 : 1,
-            error: model ? readable(errorMessage) : errorMessage,
+            error: errorMessage,
             code,
             durationMs: duration,
-            ...partial,
           }),
         }],
         isError: true,

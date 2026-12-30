@@ -47,7 +47,7 @@ import {
 import { elementsAccess, elementsAvailable, elementsPrompt, isElementsTool, toolLogInput, toolLogName } from '../../../tools/elements-access';
 import { resolveTools, toolRefKey, toBindToolsPayload, partitionToolRefs, type ResolvedTool } from '../../../tools/tool-resolver';
 import { coerceArgsToSchema } from '../../../tools/coerce-args';
-import { cutMiddle, LIMITS } from '../../../tools/shorten';
+import { LOOP_LIMIT, shorten } from '../../../tools/shorten';
 import { runClaudeCodeStep } from './claudeCodeExecutor';
 import { runAgyCliStep } from './agyCliExecutor';
 import { runCopilotSdkStep } from './copilotSdkExecutor';
@@ -1685,7 +1685,6 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
                   toolId: null,
                   abortSignal: abortSignal ?? null,
                   untrustedCaller: true,
-                  caller: 'step',
                 });
               }
               const mcp = getMcpClient(state);
@@ -2907,8 +2906,6 @@ function safeStringify(value: unknown): string {
   }
 }
 
-/** Text of a tool result for the model. Where it is too long the cut is marked, and its end is kept. */
-const toolText = (text: string): string => cutMiddle(text, LIMITS.loop);
 
 /**
  * Strip inline base64 image payloads out of a text blob so a multi-MB image
@@ -3015,7 +3012,7 @@ export function formatToolResultForModel(result: unknown): { text: string; image
       const text =
         textPieces.join('\n').trim() ||
         (images.length ? `[${images.length} image(s) returned — provided to you below]` : '(no content)');
-      return { text: toolText(text), images };
+      return { text: shorten(text, LOOP_LIMIT), images };
     }
 
     // Shape 2: UNWRAPPED tool result. tool-resolver.ts strips the MCP wrapper
@@ -3029,10 +3026,10 @@ export function formatToolResultForModel(result: unknown): { text: string; image
     // with heavy base64 fields removed.
     const cleaned = extractAndStripImages(obj, images);
     if (images.length > 0) {
-      return { text: toolText(stripInlineImageData(safeStringify(cleaned))), images };
+      return { text: shorten(stripInlineImageData(safeStringify(cleaned)), LOOP_LIMIT), images };
     }
   }
 
   const raw = typeof result === 'string' ? result : safeStringify(result);
-  return { text: toolText(stripInlineImageData(raw)), images };
+  return { text: shorten(stripInlineImageData(raw), LOOP_LIMIT), images };
 }

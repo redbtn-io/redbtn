@@ -64,35 +64,27 @@ const current: Record<string, any> = {};
 /** The file holds every outcome once: `cases` says which one belongs to which case. */
 const file = !RECORD && existsSync(FILE) ? JSON.parse(readFileSync(FILE, 'utf8')) : { cases: {}, outcomes: [] };
 const recorded: Record<string, any> = Object.fromEntries(Object.entries<number>(file.cases).map(([name, i]) => [name, file.outcomes[i]]));
-/** Who gets the short forms. A fixed step of a graph and a hub route never do. */
-const MODEL_KINDS = ['a command line agent of a run', 'a voice session', 'a voice session with few rights'];
-
+// The recorded "state" search has six tool descriptors wherever discovery is
+// allowed. Only state_patch, state_atomic and set_global_state gain a field.
 for (const kind of Object.keys(KINDS)) {
   const list = `list_available_tools in ${kind}`;
   if (recorded[list]?.answer?.content?.[0]?.tools?.[2]?.name === 'get_recent_runs') {
     CHANGED[list] = {
-      why: 'get_recent_runs also answers for all recent activity of the caller',
+      why: 'get_recent_runs now describes caller-wide recent activity',
       at: /^\/answer\/content\/0\/tools\/2\/description: /,
       now: ({ answer }) => answer.content[0].tools[2].description.includes('recent activity'),
     };
   }
-  // The recorded "state" search has six tool descriptors wherever discovery is
-  // allowed. Only state_patch, state_atomic and set_global_state gain a field.
-  const name = `search_tools in ${kind}`;
-  if (recorded[name]?.answer?.content?.[0]?.results?.length) {
-    CHANGED[name] = {
-      why: 'search results include the effect of each non-read tool',
-      at: /^\/answer\/content\/0\/results\/(0|1|4)\/effect: undefined -> "destroy"$/,
-      now: ({ answer }) => [0, 1, 4].every(i => answer?.content?.[0]?.results?.[i]?.effect === 'destroy'),
-    };
-  }
-  if (!MODEL_KINDS.includes(kind)) continue;
   if (recorded[`ssh_tail in ${kind}`]?.answer.content[0].success) {
-    CHANGED[`ssh_tail in ${kind}`] = { why: 'a model asks for the state of the job before its output, so the output of an ended job is complete; the answer is the same', at: /^\/sent\/5\/2: / };
+    CHANGED[`ssh_tail in ${kind}`] = { why: 'a failed read ends the script, the answer is the same', at: /^\/sent\/\d+\/2: .*exec bash -c/ };
   }
-  if (recorded[`glob in ${kind}`]?.answer.content[0].paths) {
-    CHANGED[`glob in ${kind}`] = { why: 'the pattern of a model is expanded, it was handed back as it came', at: /^\/sent\/4\/2: / };
-  }
+  const name = `search_tools in ${kind}`;
+  if (!recorded[name]?.answer?.content?.[0]?.results?.length) continue;
+  CHANGED[name] = {
+    why: 'search results include the effect of each non-read tool',
+    at: /^\/answer\/content\/0\/results\/(0|1|4)\/effect: undefined -> "destroy"$/,
+    now: ({ answer }) => [0, 1, 4].every(i => answer?.content?.[0]?.results?.[i]?.effect === 'destroy'),
+  };
 }
 const keep = (name: string, outcome: any) => { current[name] = short(steady(outcome)); };
 

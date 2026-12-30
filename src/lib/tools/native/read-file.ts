@@ -2,22 +2,32 @@
  * Read File — Native FS Tool (Env Phase C — fs pack)
  *
  * Read a file from a managed Environment via the EnvironmentSession's SFTP
- * channel. Returns the content with each line prefixed by its 1-indexed line
- * number, so an agent can cite exact positions when proposing edits.
+ * channel. Mirrors Claude Code's Read tool semantics: returns content with
+ * line-number prefixes (e.g. `42\tconst x = 1`), supports offset + limit
+ * to slice a window of lines from a large file, and reports total/truncated
+ * info so callers know whether they have the full picture.
  *
- * Supports `offset` + `limit` for paged reads. `truncated` tells the caller
- * whether more content exists beyond the window. A model gets as many whole
- * lines as fit its limit (`shorten.ts`) and where to go on; the lines
- * themselves are always exactly those of the file.
+ * Spec: ENVIRONMENT-HANDOFF.md §2 Phase C / §4.1
+ *   - inputs:  environmentId (required), path (required), offset?, limit?
+ *   - output:  { content, lineCount, totalLines, truncated }
+ *
+ * Implementation:
+ *   - Resolves the environment via loadAndResolveEnvironment (same path as
+ *     ssh_shell when environmentId is set), then acquires the pooled session.
+ *   - Reads the entire file via SFTP (sftpRead returns a Buffer), splits into
+ *     lines, slices to the requested window, and prefixes each line with
+ *     `${1-indexed lineNumber}\t` so the LLM can cite exact line positions.
+ *   - Defaults match the Read tool used by coding agents: offset=0, limit=2000.
+ *   - userId source: graph state root (set by buildInitialState) with
+ *     defensive fallback to state.data.userId.
  */
 
 import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
-import { isModelCaller } from '../caller-trust';
-import { cutMiddle, limitFor, LIMITS } from '../shorten';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
+import { limitFor } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -31,7 +41,7 @@ interface ReadFileArgs {
 
 const DEFAULT_OFFSET = 0;
 const DEFAULT_LIMIT = 2000;
-const MAX_LIMIT = 10000;
+const MAX_LIMIT = 10_000;
 
 function validationError(message: string): NativeMcpResult {
   return {
@@ -48,13 +58,6 @@ function toolError(code: string, message: string, extra?: AnyObject): NativeMcpR
     }],
     isError: true,
   };
-}
-
-/** The lines that fit; of a single line that is longer than that, its beginning and end. */
-function linesThatFit(lines: string[], max: number): string[] {
-  let size = 0;
-  const end = lines.findIndex((line) => (size += line.length + 1) > max);
-  return end < 0 ? lines : end === 0 ? [cutMiddle(lines[0], max)] : lines.slice(0, end);
 }
 
 const readFileTool: NativeToolDefinition = {
@@ -100,6 +103,7 @@ const readFileTool: NativeToolDefinition = {
     if (!args.path || typeof args.path !== 'string') {
       return validationError('path is required and must be a string');
     }
+
     let offset = DEFAULT_OFFSET;
     if (args.offset !== undefined) {
       if (typeof args.offset !== 'number' || !Number.isInteger(args.offset) || args.offset < 0) {
@@ -107,6 +111,7 @@ const readFileTool: NativeToolDefinition = {
       }
       offset = args.offset;
     }
+
     let limit = DEFAULT_LIMIT;
     if (args.limit !== undefined) {
       if (typeof args.limit !== 'number' || !Number.isInteger(args.limit) || args.limit < 1) {
@@ -178,34 +183,40 @@ const readFileTool: NativeToolDefinition = {
 
     const sliceStart = Math.min(offset, totalLines);
     const sliceEnd = Math.min(sliceStart + limit, totalLines);
-    // Prefix each line with its 1-indexed line number + tab.
-    const asked = lines.slice(sliceStart, sliceEnd).map((line, idx) => `${sliceStart + idx + 1}\t${line}`);
-    const numbered = isModelCaller(context)
-      ? linesThatFit(asked, limitFor(context, LIMITS.answer))
-      : asked;
+    const slice = lines.slice(sliceStart, sliceEnd);
 
-    const lineCount = numbered.length;
-    const nextOffset = sliceStart + lineCount;
-    const note = lineCount < asked.length
-      ? `Lines ${sliceStart + 1}-${nextOffset} of ${totalLines}: more would be too long for one answer. Go on with offset ${nextOffset}, or search it with grep_files.`
-      : numbered[0] !== asked[0] ? 'This line is too long for one answer. Read the rest of it with run_command, for example cut -c.' : undefined;
+    // Prefix each line with its 1-indexed line number + tab. This matches
+    // Claude Code's Read tool output format and helps the LLM cite line
+    // numbers when proposing edits or referring back to the file.
+    const prefixed = slice.map((line, idx) => `${sliceStart + idx + 1}\t${line}`);
 
-    return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify({
-          content: numbered.join('\n'),
-          lineCount,
-          totalLines,
-          truncated: lineCount < totalLines,
-          offset: sliceStart,
-          limit,
-          ...(note ? { note } : {}),
-          path: args.path,
-          environmentId: args.environmentId,
-        }),
-      }],
-    };
+    const answer = (lineCount: number, note?: string) => JSON.stringify({
+      content: prefixed.slice(0, lineCount).join('\n'),
+      lineCount,
+      totalLines,
+      truncated: lineCount < totalLines,
+      offset: sliceStart,
+      limit,
+      ...(note ? { note } : {}),
+      path: args.path,
+      environmentId: args.environmentId,
+    });
+    const respond = (text: string): NativeMcpResult => ({ content: [{ type: 'text', text }] });
+
+    // A model gets as many whole lines as fit, and where the next one is.
+    const max = limitFor('read_file', context);
+    const whole = answer(slice.length);
+    if (whole.length <= max) return respond(whole);
+    const withNext = (n: number) => answer(n, n < slice.length
+      ? `More lines would be too long for one answer. Go on with offset ${sliceStart + n}, or search the file.` : undefined);
+    let [fits, over] = [0, slice.length];
+    while (over - fits > 1) {
+      const middle = Math.floor((fits + over) / 2);
+      if (withNext(middle).length <= max) fits = middle;
+      else over = middle;
+    }
+    // One line that is too long by itself is cut like any other answer, by the registry.
+    return respond(withNext(Math.max(fits, 1)));
   },
 };
 

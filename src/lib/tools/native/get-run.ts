@@ -31,14 +31,12 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { redactSensitive } from '../../utils/redact-sensitive';
-import { FULL, recordAnswer } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
 
 interface GetRunArgs {
   runId?: string;
-  full?: boolean;
 }
 
 function getBaseUrl(): string {
@@ -75,7 +73,6 @@ const getRunTool: NativeToolDefinition = {
         type: 'string',
         description: 'The runId of the run to fetch.',
       },
-      ...FULL,
     },
     required: ['runId'],
   },
@@ -133,7 +130,12 @@ const getRunTool: NativeToolDefinition = {
       // Surface it as `{ run: <state> }` so callers can pattern-match the
       // outer shape across all the runs-pack tools.
       const run = (await response.json()) as AnyObject;
-      return recordAnswer({ run: redactSensitive(run) }, args, context);
+
+      return {
+        content: [
+          { type: 'text', text: JSON.stringify({ run: redactSensitive(run) }) },
+        ],
+      };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       return {

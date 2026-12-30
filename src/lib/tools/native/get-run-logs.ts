@@ -32,7 +32,6 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { redactSensitive } from '../../utils/redact-sensitive';
-import { FULL, recordAnswer } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -41,7 +40,6 @@ interface GetRunLogsArgs {
   runId?: string;
   limit?: number;
   level?: 'debug' | 'info' | 'warn' | 'error';
-  full?: boolean;
 }
 
 const DEFAULT_LIMIT = 200;
@@ -105,7 +103,6 @@ const getRunLogsTool: NativeToolDefinition = {
         description:
           "Minimum severity to return. `'warn'` returns warn + error, `'info'` returns info + warn + error, etc.",
       },
-      ...FULL,
     },
     required: ['runId'],
   },
@@ -222,15 +219,22 @@ const getRunLogsTool: NativeToolDefinition = {
     const hasMore = filtered.length > limit;
     const logs = redactSensitive(hasMore ? filtered.slice(0, limit) : filtered);
 
-    return recordAnswer({
-      runId,
-      count: logs.length,
-      totalAvailable: filtered.length,
-      limit,
-      level: level ?? null,
-      hasMore,
-      logs,
-    }, args, context);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            runId,
+            count: logs.length,
+            totalAvailable: filtered.length,
+            limit,
+            level: level ?? null,
+            hasMore,
+            logs,
+          }),
+        },
+      ],
+    };
   },
 };
 

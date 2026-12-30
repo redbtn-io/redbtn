@@ -23,7 +23,6 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
-import { FULL, recordAnswer } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -32,7 +31,6 @@ interface ListAutomationsArgs {
   enabled?: boolean;
   search?: string;
   limit?: number;
-  full?: boolean;
 }
 
 function getBaseUrl(): string {
@@ -81,7 +79,6 @@ const listAutomationsTool: NativeToolDefinition = {
         minimum: 1,
         maximum: 100,
       },
-      ...FULL,
     },
     required: [],
   },
@@ -158,7 +155,14 @@ const listAutomationsTool: NativeToolDefinition = {
         isOwned: a?.isOwned,
       }));
 
-      return recordAnswer({ automations: projected }, args, context);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ automations: projected }),
+          },
+        ],
+      };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       return {

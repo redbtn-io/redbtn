@@ -33,7 +33,6 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { redactSensitive } from '../../utils/redact-sensitive';
-import { FULL, recordAnswer } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -53,7 +52,6 @@ interface GetStreamSessionArgs {
    * Alias for fields.
    */
   projection?: string[] | string;
-  full?: boolean;
 }
 
 function parseFieldList(val: unknown): string[] | null {
@@ -227,7 +225,6 @@ const getStreamSessionTool: NativeToolDefinition = {
         description:
           'Alias for fields. Optional list of field names or dot-separated paths to include.',
       },
-      ...FULL,
     },
     required: ['sessionId'],
   },
@@ -286,9 +283,20 @@ const getStreamSessionTool: NativeToolDefinition = {
 
       const requestedFields =
         parseFieldList(args.fields) ?? parseFieldList(args.projection);
-      const shown = requestedFields && requestedFields.length > 0 ? applyProjection(session, requestedFields) : session;
+      let sessionResult: AnyObject = session;
+      if (requestedFields && requestedFields.length > 0) {
+        sessionResult = applyProjection(session, requestedFields);
+      }
+      sessionResult = redactSensitive(sessionResult);
 
-      return recordAnswer({ session: redactSensitive(shown) }, args, context);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ session: sessionResult }),
+          },
+        ],
+      };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       return {

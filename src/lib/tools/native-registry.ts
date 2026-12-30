@@ -13,6 +13,7 @@ import type { ToolAnnotations } from './tool-annotations';
 import type { ToolEffect } from './all/effect';
 import { callTool, searchTools } from './all/meta';
 import { registerElements } from './native/elements';
+import { limitFor, shorten } from './shorten';
 import { getCapabilityProfile } from '../run/contextLookup';
 import { enforceToolCapability, isFailClosedResource } from '../permissions/enforce';
 import { CapabilityDeniedError } from '../permissions/types';
@@ -158,20 +159,9 @@ export interface NativeToolContext {
    */
   untrustedCaller?: boolean;
   /**
-   * Who invoked this tool call.
-   *
-   * - `'model'`: a language model chose this tool call (neuron tool-use loop,
-   *   per-run MCP agent bridge, voice session).
-   * - `'step'`: a fixed step in a graph or automation (`toolExecutor`) or an
-   *   authored stream parser step.
-   *
-   * Distinct from `untrustedCaller`: a fixed graph `tool` step can carry
-   * `untrustedCaller: true` (e.g. templated params or inside a model-invoked
-   * sub-graph) for SSRF/credential safety, while its downstream graph nodes
-   * still rely on the whole tool response.
+   * Set only where a language model reads the answer: the longest text it can
+   * use. A tool named in `shorten.ts` then answers with less when it is huge.
    */
-  caller?: 'model' | 'step';
-  /** Text of a result beyond this many characters never reaches the model, so a tool that can say less should. */
   resultLimit?: number;
   /** Trusted hooks supplied by a live session, never read from model arguments. */
   meta?: {
@@ -664,7 +654,10 @@ export class NativeToolRegistry {
       }
     }
 
-    return tool.handler(args, context);
+    const result = await tool.handler(args, context);
+    const max = limitFor(name, context);
+    if (max === Infinity) return result;
+    return { ...result, content: result.content.map((part) => (part.type === 'text' && part.text ? { ...part, text: shorten(part.text, max) } : part)) };
   }
 }
 

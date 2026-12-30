@@ -15,26 +15,18 @@
  *   - Builds `cd <basePath || .> && bash -c 'shopt -s globstar dotglob nullglob; printf "%s\\n" <pattern>'`
  *     so:
  *       - `globstar` enables `**` to match any number of directory levels
- *       - `dotglob` includes hidden files
+ *       - `dotglob` includes hidden files (matches Claude Code's expectation)
  *       - `nullglob` returns empty when no matches (instead of literal pattern)
  *   - Pattern is single-quoted in the shell command to prevent the local shell
  *     from expanding it before the remote bash sees it. Pattern itself is
  *     allow-listed to printable ASCII + glob meta-chars to keep injection out.
  *   - Caps total at MAX_RESULTS so a `**` against /usr doesn't OOM the worker.
- *
- * The quotes also keep the remote bash from expanding the pattern, so what a
- * fixed step gets back is the pattern itself. That stays, graphs may count on
- * it. For a model the pattern is expanded, without the folders nobody means.
  */
 
 import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
-import { isModelCaller } from '../caller-trust';
-import { fit, limitFor, LIMITS } from '../shorten';
-import { notSearched, skippedFolders } from '../output-patterns';
-import { execWhole } from './_command-output';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -89,9 +81,9 @@ const globTool: NativeToolDefinition = {
     },
     required: ['environmentId', 'pattern'],
   },
+
   async handler(rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
     const args = rawArgs as Partial<GlobArgs>;
-
 
     // ── Validation ─────────────────────────────────────────────────────────
     if (!args.environmentId || typeof args.environmentId !== 'string') {
@@ -134,6 +126,7 @@ const globTool: NativeToolDefinition = {
       const code = (err as { code?: string })?.code || 'ENV_RESOLVE_FAILED';
       return toolError(code, msg, { environmentId: args.environmentId });
     }
+
     let session;
     try {
       session = await environmentManager.acquire(env, sshKey, userId);
@@ -149,13 +142,8 @@ const globTool: NativeToolDefinition = {
     // remote bash gets `printf "%s\n" pattern` with shopt enabling globstar
     // (** recursion), dotglob (hidden files), nullglob (empty list when no
     // match instead of the literal pattern echoing back).
-    const model = isModelCaller(context);
-    const skipped = model ? skippedFolders(`${args.basePath ?? ''}/${args.pattern}`) : [];
     const quotedPattern = `'${args.pattern.replace(/'/g, `'\\''`)}'`;
-    // The allow-list has no quotes, `$`, `;`, `|` or brackets that bash runs.
-    const expanded = args.pattern.replace(/[ #]/g, '\\$&');
-    const without = skipped.length ? ` | grep -vE '(^|/)(${skipped.join('|').replace(/\./g, '\\.')})(/|$)'; true` : '';
-    const bashScript = `shopt -s globstar dotglob nullglob; printf "%s\\n" ${model ? expanded + without : quotedPattern}`;
+    const bashScript = `shopt -s globstar dotglob nullglob; printf "%s\\n" ${quotedPattern}`;
     // Wrap the whole bash script in single quotes for the outer shell.
     const escapedBash = bashScript.replace(/'/g, `'\\''`);
     const command = `bash -c '${escapedBash}'`;
@@ -163,7 +151,7 @@ const globTool: NativeToolDefinition = {
     // ── Exec ────────────────────────────────────────────────────────────────
     let result;
     try {
-      result = await (model ? execWhole(session, command, args.basePath) : session.exec(command, args.basePath ? { cwd: args.basePath } : {}));
+      result = await session.exec(command, args.basePath ? { cwd: args.basePath } : {});
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       return toolError('GLOB_FAILED', `Glob exec failed: ${msg}`, {
@@ -171,15 +159,20 @@ const globTool: NativeToolDefinition = {
         pattern: args.pattern,
       });
     }
+
     if (result.exitCode !== 0) {
       // Bash returns non-zero only when the script itself fails (syntax,
       // missing bash, etc.). nullglob means no-match is exit 0 with empty
       // stdout. Surface stderr if present.
-      return toolError('GLOB_FAILED', `Glob command exited with code ${result.exitCode}: ${result.stderr || result.stdout}`, {
-        environmentId: args.environmentId,
-        pattern: args.pattern,
-        exitCode: result.exitCode,
-      });
+      return toolError(
+        'GLOB_FAILED',
+        `Glob command exited with code ${result.exitCode}: ${result.stderr || result.stdout}`,
+        {
+          environmentId: args.environmentId,
+          pattern: args.pattern,
+          exitCode: result.exitCode,
+        },
+      );
     }
 
     // ── Parse stdout into paths ────────────────────────────────────────────
@@ -187,24 +180,24 @@ const globTool: NativeToolDefinition = {
       .split('\n')
       .map((p) => p.trim())
       .filter((p) => p.length > 0);
+
     const totalRaw = allPaths.length;
-    const first = totalRaw > MAX_RESULTS ? allPaths.slice(0, MAX_RESULTS) : allPaths;
-    const paths = model ? fit(first, limitFor(context, LIMITS.answer)) : first;
-    const truncated = paths.length < totalRaw || (model && result.truncated);
+    const truncated = totalRaw > MAX_RESULTS;
+    const paths = truncated ? allPaths.slice(0, MAX_RESULTS) : allPaths;
+
     return {
       content: [{
         type: 'text',
         text: JSON.stringify({
-            paths,
-            total: paths.length,
-            totalRaw,
-            truncated,
-            pattern: args.pattern,
-            basePath: args.basePath,
-            ...(totalRaw === 0 && skipped.length ? { note: notSearched(skipped, 'the pattern') } : {}),
-            environmentId: args.environmentId,
-          }),
-        }],
+          paths,
+          total: paths.length,
+          totalRaw,
+          truncated,
+          pattern: args.pattern,
+          basePath: args.basePath,
+          environmentId: args.environmentId,
+        }),
+      }],
     };
   },
 };

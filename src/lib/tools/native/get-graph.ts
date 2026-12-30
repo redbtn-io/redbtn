@@ -29,14 +29,12 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
-import { FULL, recordAnswer } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
 
 interface GetGraphArgs {
   graphId?: string;
-  full?: boolean;
 }
 
 function getBaseUrl(): string {
@@ -114,7 +112,6 @@ const getGraphTool: NativeToolDefinition = {
         type: 'string',
         description: 'The graphId of the graph to fetch.',
       },
-      ...FULL,
     },
     required: ['graphId'],
   },
@@ -169,7 +166,11 @@ const getGraphTool: NativeToolDefinition = {
       // agents don't need to peel off the wrapper.
       const graph = shapeGraphForAgent((data?.graph ?? data) as AnyObject);
 
-      return recordAnswer({ graph }, args, context);
+      return {
+        content: [
+          { type: 'text', text: JSON.stringify({ graph }) },
+        ],
+      };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       return {

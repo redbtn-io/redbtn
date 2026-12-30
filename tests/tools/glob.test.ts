@@ -63,7 +63,6 @@ afterEach(() => {
 describe('glob — schema', () => {
   test('requires environmentId + pattern', () => {
     expect(globTool.inputSchema.required).toEqual(['environmentId', 'pattern']);
-    expect(globTool.inputSchema.properties.pattern).toBeDefined();
     expect(globTool.server).toBe('fs');
   });
 });
@@ -158,7 +157,7 @@ describe('glob — happy path', () => {
     expect(body.total).toBe(0);
   });
 
-  test('caps at 1000 and reports truncated', async () => {
+  test('caps at MAX_RESULTS and reports truncated', async () => {
     const lines = Array.from({ length: 1500 }, (_, i) => `f${i}.txt`).join('\n');
     fakeAcquire({ exec: execOk(lines) });
     const r = await globTool.handler(

@@ -85,7 +85,6 @@ afterEach(() => {
 describe('list_dir — schema', () => {
   test('requires envId + path', () => {
     expect(listDirTool.inputSchema.required).toEqual(['environmentId', 'path']);
-    expect(listDirTool.inputSchema.properties.path).toBeDefined();
     expect(listDirTool.server).toBe('fs');
   });
 });

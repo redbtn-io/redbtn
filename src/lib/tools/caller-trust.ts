@@ -308,25 +308,3 @@ export function resolveToolStepTrust(args: {
   }
   return { untrustedCaller: false, reason: null };
 }
-
-/**
- * True when a language model chose this tool call (neuron tool-use loop,
- * per-run MCP agent bridge, voice session) rather than a fixed graph or
- * automation step (`toolExecutor`).
- *
- * Distinct from `untrustedCaller`: a fixed graph step can still carry
- * `untrustedCaller: true` (templated parameters or inside a model-invoked
- * sub-graph) for SSRF/credential safety, while downstream graph nodes still
- * expect the full response shape.
- */
-export function isModelCaller(
-  context: { caller?: 'model' | 'step'; untrustedCaller?: boolean } | null | undefined,
-): boolean {
-  if (!context) return false;
-  if (context.caller === 'model') return true;
-  if (context.caller === 'step') return false;
-  // External model surfaces (voice sessions and CLI bridge callers that do not
-  // yet stamp `caller`) set `untrustedCaller: true`; every graph/automation
-  // fixed step stamps `caller: 'step'`.
-  return context.untrustedCaller === true;
-}

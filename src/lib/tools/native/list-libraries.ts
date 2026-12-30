@@ -19,7 +19,6 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
-import { FULL, recordAnswer } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -27,7 +26,6 @@ type AnyObject = Record<string, any>;
 interface ListLibrariesArgs {
   search?: string;
   limit?: number;
-  full?: boolean;
 }
 
 function getBaseUrl(): string {
@@ -71,7 +69,6 @@ const listLibrariesTool: NativeToolDefinition = {
         minimum: 1,
         maximum: 200,
       },
-      ...FULL,
     },
     required: [],
   },
@@ -135,7 +132,11 @@ const listLibrariesTool: NativeToolDefinition = {
 
       mapped = mapped.slice(0, limit);
 
-      return recordAnswer({ libraries: mapped }, args, context);
+      return {
+        content: [
+          { type: 'text', text: JSON.stringify({ libraries: mapped }) },
+        ],
+      };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       return {
