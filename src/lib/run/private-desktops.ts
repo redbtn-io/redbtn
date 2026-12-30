@@ -30,7 +30,8 @@ interface Caller {
 // with the *actual* invocation, including concurrent steps and nested runs.
 // A stale task cannot inherit a later registration with the same ID.
 // `profile` is the capability scope the running graph was entered with.
-const activeRun = new AsyncLocalStorage<{ run: RunControlContext; owner: RunControlContext['privateDesktop']; scope?: string; profile?: string }>();
+// `subgraphs` lists the subgraphs entered on the way here, outermost first.
+const activeRun = new AsyncLocalStorage<{ run: RunControlContext; owner: RunControlContext['privateDesktop']; scope?: string; profile?: string; subgraphs?: readonly string[] }>();
 
 export function withPrivateDesktopRun<T>(run: RunControlContext, execute: () => T): T {
   return activeRun.run({ run, owner: run.privateDesktop }, execute);
@@ -38,14 +39,21 @@ export function withPrivateDesktopRun<T>(run: RunControlContext, execute: () => 
 
 // Only graphExecutor can enter a trusted subgraph scope. A model-written
 // state field cannot borrow another invocation's grant or drop a restriction.
-export function withPrivateDesktopScope<T>(scope: string | undefined, execute: () => T, profile = scope): T {
+export function withPrivateDesktopScope<T>(scope: string | undefined, execute: () => T, profile = scope, graphId?: string): T {
   const current = activeRun.getStore();
-  return current ? activeRun.run({ ...current, scope: scope ?? current.scope, profile }, execute) : execute();
+  if (!current) return execute();
+  const subgraphs = graphId === undefined ? current.subgraphs : [...(current.subgraphs ?? []), graphId];
+  return activeRun.run({ ...current, scope: scope ?? current.scope, profile, subgraphs }, execute);
 }
 
 /** Undefined in the run's own graph, and outside a run. */
 export function activeCapabilityScope(): string | undefined {
   return activeRun.getStore()?.profile;
+}
+
+/** The subgraphs this code runs inside, outermost first. Empty in the run's own graph. */
+export function activeSubgraphs(): readonly string[] {
+  return activeRun.getStore()?.subgraphs ?? [];
 }
 
 /** The run this code executes for, whatever its state says. Undefined outside a run. */

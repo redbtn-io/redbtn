@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { activeRunContext, isCurrentRun } from '../../run/private-desktops';
+import { activeRunContext, activeSubgraphs, isCurrentRun } from '../../run/private-desktops';
 import type { NativeMcpResult, NativeToolContext } from '../native-registry';
 import { resolveRunOwnerUserId, resolveRunUserId } from '../native/_run-identity';
 import type { ToolAnnotations } from '../tool-annotations';
@@ -23,7 +23,11 @@ export interface Catalog {
   unavailable?: string;
 }
 
-export type GatewaySigner = (run: { userId: string; runId: string }) => Promise<string>;
+/**
+ * `subgraphs` names every subgraph the call is made from, outermost first. The
+ * host decides from who wrote them whether they may act as the run's owner.
+ */
+export type GatewaySigner = (run: { userId: string; runId: string; subgraphs: readonly string[] }) => Promise<string>;
 
 let signRun: GatewaySigner | undefined;
 
@@ -52,7 +56,7 @@ async function bearer(context: NativeToolContext) {
         context.credentials || !signRun || !isCurrentRun(run) || run.controller.signal.aborted || context.abortSignal?.aborted) {
       throw new Error('Gateway sign-in unavailable.');
     }
-    token = await signRun({ userId: owner.userId, runId: run.runId });
+    token = await signRun({ userId: owner.userId, runId: run.runId, subgraphs: activeSubgraphs() });
     if (!isCurrentRun(run) || run.controller.signal.aborted || context.abortSignal?.aborted) {
       throw new Error('Gateway sign-in unavailable.');
     }

@@ -27,6 +27,7 @@ import {
   isModelDrivenState,
   markStateModelDriven,
 } from '../../src/lib/tools/caller-trust';
+import { activeSubgraphs, withPrivateDesktopRun } from '../../src/lib/run/private-desktops';
 
 // graphExecutor lazily `require`s contextLookup at call time. We stub it so
 // getGraphRegistry returns the registry the tests inject via state._graphRegistry
@@ -282,5 +283,23 @@ describe('Subgraph tool visibility — graphExecutor propagation', () => {
     );
 
     expect(isModelDrivenState(captured)).toBe(false);
+  });
+
+  it('records every subgraph on the way, outside the state a graph can write', async () => {
+    const seen: Record<string, readonly string[]> = {};
+    const state = (registry: any) => ({ runId: 'r', userId: 'user-1', _graphRegistry: registry, data: { runId: 'r', userId: 'user-1' } });
+    const registry: any = {
+      getConfig: async (graphId: string) => ({ graphId, name: graphId }),
+      getGraph: async (graphId: string) => ({ graph: { invoke: async () => {
+        seen[graphId] = activeSubgraphs();
+        if (graphId === 'outer') await executeGraph({ graphId: 'inner', outputField: 'data.r' }, state(registry));
+        return { data: {} };
+      } } }),
+    };
+    await withPrivateDesktopRun({ runId: 'r' } as any, async () => {
+      await Promise.all(['outer', 'beside'].map(graphId => executeGraph({ graphId, outputField: 'data.r' }, state(registry))));
+      expect(activeSubgraphs()).toEqual([]);
+    });
+    expect(seen).toEqual({ outer: ['outer'], inner: ['outer', 'inner'], beside: ['beside'] });
   });
 });

@@ -5,7 +5,7 @@ import { resolveTools, sanitizeSchemaForProvider } from '../../src/lib/tools/too
 import { toolLogInput } from '../../src/lib/tools/elements-access';
 import { rank } from '../../src/lib/tools/all/catalog';
 import { setGatewaySigner, type GatewaySigner, type Tool } from '../../src/lib/tools/all/gateway';
-import { withPrivateDesktopRun } from '../../src/lib/run/private-desktops';
+import { withPrivateDesktopRun, withPrivateDesktopScope } from '../../src/lib/run/private-desktops';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { desktopList } from '../../src/lib/tools/native/desktop-computer';
 import { withVisibility } from '../../src/lib/tools/native/_environment-target';
@@ -660,7 +660,7 @@ describe('host gateway signer', () => {
       ctx.state.data.input = injected;
       const result = await call(ctx, { name: fixture[0].name, args: {}, ...injected });
       expect(parse(result)).toEqual({ ok: true });
-      expect(signer).toHaveBeenCalledWith(expect.objectContaining({ userId: 'owner', runId: pinnedRun }));
+      expect(signer).toHaveBeenCalledWith({ userId: 'owner', runId: pinnedRun, subgraphs: [] });
       expect(forged).not.toHaveBeenCalled();
       expect(fetcher).toHaveBeenCalledTimes(3);
       expect(fetcher.mock.calls.every(([, init]) =>
@@ -700,6 +700,39 @@ describe('host gateway signer', () => {
         JSON.parse(String(init.body)).params.name === 'call_tool')).toBe(false);
       expect(parse(await call(ctx, { name: 'demo', args: { to: 'ok' } }))).toEqual({ ok: true });
       expect(signer).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('tells the host every subgraph a call comes from, whatever the state claims', async () => {
+    fakeGateway([fixture[0]]);
+    signer.mockResolvedValue('owner.chat.fixture');
+    await inRun(async ctx => {
+      ctx.state.data.subgraphs = ctx.state.subgraphs = [];
+      const step = () => search(ctx, { source: 'gateway' });
+      await withPrivateDesktopScope(undefined, async () => {
+        await withPrivateDesktopScope('trusted', step, 'trusted', 'inner');
+        // A nested scope without a graph of its own must not lose the chain.
+        await withPrivateDesktopScope(undefined, step);
+      }, undefined, 'outer');
+      await step();
+      expect(signer.mock.calls.map(([run]) => run.subgraphs)).toEqual([['outer', 'inner'], ['outer'], []]);
+    });
+  });
+
+  it('gives a refused subgraph nothing from the session or list the run already has', async () => {
+    const fetcher = fakeGateway([fixture[0]]);
+    signer.mockImplementation(async ({ subgraphs }) => {
+      if (subgraphs.length) throw new Error('refused');
+      return 'owner.chat.fixture';
+    });
+    await inRun(async ctx => {
+      expect(parse(await call(ctx, { name: fixture[0].name, args: {} }))).toEqual({ ok: true });
+      const sent = fetcher.mock.calls.length;
+      await withPrivateDesktopScope(undefined, async () => {
+        expect(parse(await search(ctx, { source: 'gateway' })).areas).toEqual({});
+        expect((await call(ctx, { name: fixture[0].name, args: {} })).isError).toBe(true);
+      }, undefined, 'foreign');
+      expect(fetcher).toHaveBeenCalledTimes(sent);
     });
   });
 
@@ -748,7 +781,7 @@ describe('host gateway signer', () => {
         resolvedTools: await resolveTools(['search_tools', 'call_tool'], state),
         neuronId: 'fake', userId: 'owner', neuronRegistry: { callNeuron },
       } as any);
-      expect(signer).toHaveBeenCalledWith({ userId: 'owner', runId: ctx.runId });
+      expect(signer).toHaveBeenCalledWith({ userId: 'owner', runId: ctx.runId, subgraphs: [] });
       expect(handler).toHaveBeenCalledTimes(1);
       expect(redis.hset.mock.calls.length).toBeGreaterThan(2);
       expect(publisher.toolComplete).toHaveBeenCalled();
