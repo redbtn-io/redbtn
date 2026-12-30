@@ -40,7 +40,30 @@ const namespacePattern = /^[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+$/;
 // also contain distinct tools, e.g. desktop_window, so dedupe those by name.
 const desktopAliases = new Set(['desktop_alert', 'desktop_get_settings', 'desktop_set_settings']);
 
-async function rpc(token: string, target: string, params: object, signal: AbortSignal) {
+// An aborted fetch can still wait forever. Once the garbage collector has
+// dropped the response, undici no longer cancels a body that stalled halfway.
+// Settle on our own timer too, or a stuck list stays cached for every search.
+async function rpc(token: string, target: string, params: object, ms: number, outer?: AbortSignal) {
+  const controller = new AbortController();
+  let stop = () => {};
+  const stopped = new Promise<never>((_, reject) => {
+    stop = () => {
+      controller.abort();
+      reject(new Error('Gateway request stopped.'));
+    };
+  });
+  const timer = setTimeout(stop, Math.max(0, ms));
+  outer?.addEventListener('abort', stop, { once: true });
+  if (outer?.aborted) stop();
+  try {
+    return await Promise.race([request(token, target, params, controller.signal), stopped]);
+  } finally {
+    clearTimeout(timer);
+    outer?.removeEventListener('abort', stop);
+  }
+}
+
+async function request(token: string, target: string, params: object, signal: AbortSignal) {
   // Never accept a URL, other origin, port, path traversal, or a redirect.
   if (target !== 'all' && !namespacePattern.test(target)) throw new Error('Invalid gateway namespace.');
   const response = await fetch('https://mcp.redbtn.io/' + target, {
@@ -74,8 +97,8 @@ const unavailable: Catalog = { tools: [], unavailable: 'Gateway unavailable. Nat
 async function load(token: string): Promise<Catalog> {
   // /all tools/list only includes pins. Its search caps hits at 25, without
   // paging. Use its ordered directory, then each service's full tools/list.
-  const signal = AbortSignal.timeout(5000);
-  const summary = await rpc(token, 'all', { name: 'search_tools', arguments: {} }, signal);
+  const end = Date.now() + 5000;
+  const summary = await rpc(token, 'all', { name: 'search_tools', arguments: {} }, end - Date.now());
   const directory = JSON.parse(summary.content[0].text);
   const namespaces: string[] = directory.namespaces.map((n: { namespace: string }) => n.namespace)
     .filter((ns: string) => typeof ns === 'string' && namespacePattern.test(ns) && ns !== 'redbtn/default');
@@ -89,7 +112,7 @@ async function load(token: string): Promise<Catalog> {
       const index = next++;
       const namespace = namespaces[index];
       try {
-        const { tools } = await rpc(token, namespace, {}, signal);
+        const { tools } = await rpc(token, namespace, {}, end - Date.now());
         groups[index] = tools.filter((t: Tool) => typeof t.name === 'string' && /^[\w.-]+$/.test(t.name) &&
           !(namespace === 'desktop/default' && desktopAliases.has(t.name))).map((t: Tool): Tool => ({
           name: t.name, namespace, source: 'gateway',
@@ -140,11 +163,9 @@ export function gatewayCatalog(context: NativeToolContext): Promise<Catalog> {
 
 export async function callGateway(context: NativeToolContext, tool: Tool, args: object): Promise<NativeMcpResult> {
   try {
-    const deadline = AbortSignal.timeout(120_000);
-    const signal = context.abortSignal ? AbortSignal.any([context.abortSignal, deadline]) : deadline;
     const result = await rpc(bearer(context), 'all', {
       name: 'call_tool', arguments: { name: tool.name, namespace: tool.namespace, arguments: args },
-    }, signal);
+    }, 120_000, context.abortSignal);
     if (!Array.isArray(result.content)) throw new Error('Invalid response.');
     return { content: result.content, isError: !!result.isError };
   } catch {
