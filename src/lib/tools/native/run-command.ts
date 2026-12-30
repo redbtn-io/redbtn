@@ -29,6 +29,9 @@
  *
  * Returns the same `{ success, exitCode, stdout, stderr, durationMs }` shape
  * as `ssh_shell` so callers that switch between the two see identical output.
+ * A model gets it without colours, credentials masked, and when it is very long
+ * cut in the middle (`_command-output.ts`); after a timeout it also gets what
+ * the command had printed. A fixed step of a graph gets the output as it is.
  *
  * # Timeout
  *
@@ -61,13 +64,9 @@ import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
 import { runControlRegistry } from '../../run/RunControlRegistry';
-import {
-  BoundedOutputCapture,
-  cleanCommandOutput,
-  makeOutputFilePath,
-  needsShortening,
-  shortenCleanedOutput,
-} from './_command-output';
+import { isModelCaller } from '../caller-trust';
+import { fromNextLine, outputForModel, readable, Stream } from './_command-output';
+import { LIMITS } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -114,84 +113,6 @@ interface RunCommandArgs {
   env?: Record<string, string>;
   /** Explicit environmentId override. Normally omitted — resolved from graph state. */
   environmentId?: string;
-  /** Return unshortened output (still strips ANSI colour codes and progress bars). */
-  full?: boolean;
-}
-
-const MAX_ARCHIVE_BYTES = 1_800_000;
-
-function countLines(text: string): number {
-  if (!text) return 0;
-  const body = text.endsWith('\n') ? text.slice(0, -1) : text;
-  if (!body) return 0;
-  let n = 1;
-  for (let i = 0; i < body.length; i++) {
-    if (body.charCodeAt(i) === 0x0a) n++;
-  }
-  return n;
-}
-
-async function formatCommandStreams(
-  session: { sftpWrite?: (path: string, content: Buffer | string) => Promise<void> },
-  rawStdout: string,
-  rawStderr: string,
-  opts: { full: boolean; sessionTruncated?: boolean },
-): Promise<{
-  stdout: string;
-  stderr: string;
-  shortened: boolean;
-  omittedLines: number;
-  omittedChars: number;
-  outputFile?: string;
-}> {
-  const cleanedOut = cleanCommandOutput(rawStdout);
-  const cleanedErr = cleanCommandOutput(rawStderr);
-  const errMaxChars = cleanedOut.text.length === 0 ? 4000 : 2500;
-  const errMaxLines = cleanedOut.text.length === 0 ? 80 : 50;
-
-  const shortenOut = needsShortening(cleanedOut.text, { maxChars: 4000, maxLines: 80, full: opts.full });
-  const shortenErr = needsShortening(cleanedErr.text, { maxChars: errMaxChars, maxLines: errMaxLines, full: opts.full });
-
-  let outputFile: string | undefined;
-  if ((shortenOut || shortenErr) && typeof session.sftpWrite === 'function') {
-    const archiveText =
-      cleanedErr.text.length === 0
-        ? cleanedOut.text
-        : cleanedOut.text.length === 0
-          ? cleanedErr.text
-          : `${cleanedOut.text}${cleanedOut.text.endsWith('\n') ? '' : '\n'}=== STDERR ===\n${cleanedErr.text}`;
-    if (Buffer.byteLength(archiveText, 'utf8') <= MAX_ARCHIVE_BYTES) {
-      const candidate = makeOutputFilePath('redbtn-cmd');
-      try {
-        await session.sftpWrite(candidate, archiveText);
-        outputFile = candidate;
-      } catch {
-        // Non-fatal: e.g. read-only /tmp, Windows desktop connector, or payload cap.
-      }
-    }
-  }
-
-  const outRes = shortenCleanedOutput(cleanedOut, rawStdout.length, countLines(rawStdout), {
-    maxChars: 4000,
-    maxLines: 80,
-    outputFile,
-    full: opts.full,
-  });
-  const errRes = shortenCleanedOutput(cleanedErr, rawStderr.length, countLines(rawStderr), {
-    maxChars: errMaxChars,
-    maxLines: errMaxLines,
-    outputFile,
-    full: opts.full,
-  });
-
-  return {
-    stdout: outRes.text,
-    stderr: errRes.text,
-    shortened: outRes.shortened || errRes.shortened,
-    omittedLines: outRes.omittedLines + errRes.omittedLines,
-    omittedChars: outRes.omittedChars + errRes.omittedChars,
-    outputFile,
-  };
 }
 
 function validationError(message: string): NativeMcpResult {
@@ -211,7 +132,10 @@ function toolError(code: string, message: string, extra?: AnyObject): NativeMcpR
 const runCommandTool: NativeToolDefinition = {
   annotations: destroys(),
   description:
-    'Run a shell command (long output is cleaned and shortened in the middle with full text saved to a file; use ssh_run_async for background jobs).',
+    'Execute a shell command on the configured coding environment. SSH and connection details are handled automatically — just provide the command. ' +
+    'Returns stdout, stderr, exit code, and duration. Use `cwd` to set working directory. ' +
+    'Very long output is cut in the middle and says where all of it is. ' +
+    'For long-running processes (builds, tests, watchers) use ssh_run_async instead.',
   server: 'system',
 
   inputSchema: {
@@ -238,10 +162,6 @@ const runCommandTool: NativeToolDefinition = {
       environmentId: {
         type: 'string',
         description: 'Override the environment to run in. Normally omitted — the graph supplies this automatically from state.',
-      },
-      full: {
-        type: 'boolean',
-        description: 'When true, skip middle shortening and return all cleaned output. Default false.',
       },
     },
     required: ['command'],
@@ -358,8 +278,8 @@ const runCommandTool: NativeToolDefinition = {
         })
       : () => {};
 
-    const stdoutCapture = new BoundedOutputCapture();
-    const stderrCapture = new BoundedOutputCapture();
+    const model = isModelCaller(context);
+    const streams = { stdout: new Stream(), stderr: new Stream() };
 
     try {
       let streamedBytes = 0;
@@ -375,11 +295,7 @@ const runCommandTool: NativeToolDefinition = {
         abortSignal: localAbortController.signal,
         onChunk: (chunk) => {
           streamedBytes += chunk.chunk.length;
-          if (chunk.stream === 'stderr') {
-            stderrCapture.append(chunk.chunk);
-          } else {
-            stdoutCapture.append(chunk.chunk);
-          }
+          if (model) streams[chunk.stream].add(chunk.chunk);
           if (context?.onChunk) {
             try {
               context.onChunk(chunk.chunk, chunk.stream);
@@ -421,20 +337,24 @@ const runCommandTool: NativeToolDefinition = {
         } catch { /* ignore */ }
       }
 
-      const rawStdout = stdoutCapture.bytes > 0 ? stdoutCapture.toString() : result.stdout;
-      const rawStderr = stderrCapture.bytes > 0 ? stderrCapture.toString() : result.stderr;
-      const rawTotalBytes =
-        (stdoutCapture.bytes > 0 ? stdoutCapture.bytes : result.stdout.length) +
-        (stderrCapture.bytes > 0 ? stderrCapture.bytes : result.stderr.length);
+      console.log(`[run_command] env=${environmentId} completed in ${duration}ms exitCode=${result.exitCode} stdout=${result.stdout.length}B stderr=${result.stderr.length}B`);
 
-      const formatted = await formatCommandStreams(session, rawStdout, rawStderr, {
-        full: args.full === true,
-        sessionTruncated: result.truncated,
-      });
-
-      console.log(
-        `[run_command] env=${environmentId} completed in ${duration}ms exitCode=${result.exitCode} stdout=${rawStdout.length}B->${formatted.stdout.length}B stderr=${rawStderr.length}B->${formatted.stderr.length}B`,
-      );
+      let output = {
+        stdout: result.stdout,
+        stderr: result.stderr,
+        totalBytes: result.stdout.length + result.stderr.length,
+        truncated: result.truncated,
+      };
+      if (model) {
+        // The result is complete unless the session cut off its beginning; the pieces then have more.
+        for (const name of ['stdout', 'stderr'] as const) {
+          if (result.truncated && streams[name].length > result[name].length) continue;
+          streams[name] = new Stream();
+          streams[name].add(result.truncated && result[name].length > LIMITS.output ? fromNextLine(result[name]) : result[name]);
+        }
+        const forModel = await outputForModel(session, context, streams);
+        output = { ...forModel, truncated: forModel.truncated || (result.truncated && forModel.totalBytes <= output.totalBytes) };
+      }
 
       return {
         content: [{
@@ -442,18 +362,8 @@ const runCommandTool: NativeToolDefinition = {
           text: JSON.stringify({
             success,
             exitCode: result.exitCode,
-            stdout: formatted.stdout,
-            stderr: formatted.stderr,
-            totalBytes: rawTotalBytes,
-            truncated: result.truncated || formatted.shortened,
+            ...output,
             durationMs: duration,
-            ...(formatted.outputFile ? { outputFile: formatted.outputFile } : {}),
-            ...(formatted.shortened
-              ? {
-                  omittedLines: formatted.omittedLines,
-                  omittedChars: formatted.omittedChars,
-                }
-              : {}),
           }),
         }],
       };
@@ -476,17 +386,10 @@ const runCommandTool: NativeToolDefinition = {
       const errorMessage = isAbort ? 'Command killed by interrupt' : msg;
       console.error(`[run_command] env=${environmentId} exec failed after ${duration}ms (${code}): ${msg}`);
 
-      // Preserve any partial stdout/stderr streamed before the timeout or abort
-      // so errors printed while the command was running are never lost.
-      let partial: Awaited<ReturnType<typeof formatCommandStreams>> | null = null;
-      if (stdoutCapture.bytes > 0 || stderrCapture.bytes > 0) {
-        partial = await formatCommandStreams(
-          session,
-          stdoutCapture.toString(),
-          stderrCapture.toString(),
-          { full: args.full === true },
-        );
-      }
+      // What it printed before it was stopped says why it hung.
+      const partial = model && streams.stdout.length + streams.stderr.length > 0
+        ? await outputForModel(isAbort ? null : session, context, streams)
+        : {};
 
       return {
         content: [{
@@ -494,16 +397,10 @@ const runCommandTool: NativeToolDefinition = {
           text: JSON.stringify({
             success: false,
             exitCode: isAbort ? 130 : 1,
-            error: errorMessage,
+            error: model ? readable(errorMessage) : errorMessage,
             code,
             durationMs: duration,
-            ...(partial
-              ? {
-                  stdout: partial.stdout,
-                  stderr: partial.stderr,
-                  ...(partial.outputFile ? { outputFile: partial.outputFile } : {}),
-                }
-              : {}),
+            ...partial,
           }),
         }],
         isError: true,
