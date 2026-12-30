@@ -35,6 +35,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { FULL_PARAM_SCHEMA, shortError, shortText, wantFullResponse } from './_compact-api';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -60,6 +61,7 @@ interface ListStreamSessionsArgs {
   streamId?: string;
   status?: SessionStatus;
   limit?: number;
+  full?: boolean;
 }
 
 function getBaseUrl(): string {
@@ -146,10 +148,11 @@ const listStreamSessionsTool: NativeToolDefinition = {
       limit: {
         type: 'integer',
         description:
-          'Maximum number of sessions to return (default 50, max 100). When fanning out across multiple streams the limit is applied to the merged + re-sorted list.',
+          'Maximum number of sessions to return (default 20 for models, 50 for fixed steps; max 100).',
         minimum: 1,
         maximum: 100,
       },
+      full: FULL_PARAM_SCHEMA,
     },
     required: [],
   },
@@ -183,10 +186,12 @@ const listStreamSessionsTool: NativeToolDefinition = {
       };
     }
 
+    const full = wantFullResponse(args, context);
+    const defaultLimit = full ? 50 : 20;
     const limit =
       args.limit !== undefined && Number.isFinite(Number(args.limit))
         ? Math.min(100, Math.max(1, Math.floor(Number(args.limit))))
-        : 50;
+        : defaultLimit;
 
     const baseUrl = getBaseUrl();
     const headers = buildHeaders(context);
@@ -245,13 +250,50 @@ const listStreamSessionsTool: NativeToolDefinition = {
 
       // Re-sort merged results by startedAt desc + cap at limit.
       sessions.sort((a, b) => parseSortKey(b) - parseSortKey(a));
+      const totalAvailable = sessions.length;
       sessions = sessions.slice(0, limit);
 
+      if (full) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ sessions }),
+            },
+          ],
+        };
+      }
+
+      const compact = sessions.map((s) => {
+        const row: AnyObject = {
+          sessionId: s?.sessionId,
+          ...(s?.streamId ? { streamId: s.streamId } : {}),
+          ...(s?.status ? { status: s.status } : {}),
+        };
+        const startedAt = s?.startedAt ?? s?.createdAt;
+        if (startedAt) row.startedAt = startedAt;
+        if (s?.endedAt) row.endedAt = s.endedAt;
+        const endReason = shortText(s?.endReason, 100);
+        if (endReason) row.endReason = endReason;
+        const err = shortError(s?.error, 200);
+        if (err !== undefined) row.error = err;
+        if (Array.isArray(s?.runIds) && s.runIds.length > 0) {
+          row.runCount = s.runIds.length;
+        }
+        return row;
+      });
+
+      const truncated = totalAvailable > compact.length;
       return {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({ sessions }),
+            text: JSON.stringify({
+              sessions: compact,
+              total: totalAvailable,
+              ...(truncated ? { truncated: true } : {}),
+              note: 'Compact view; pass full: true or call get_stream_session(sessionId) for full details.',
+            }),
           },
         ],
       };

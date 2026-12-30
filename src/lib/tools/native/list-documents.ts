@@ -18,6 +18,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { FULL_PARAM_SCHEMA, shortText, wantFullResponse } from './_compact-api';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -28,6 +29,7 @@ interface ListDocumentsArgs {
   libraryId: string;
   limit?: number;
   offset?: number;
+  full?: boolean;
 }
 
 function getBaseUrl(): string {
@@ -83,6 +85,7 @@ const listDocumentsTool: NativeToolDefinition = {
         type: 'boolean',
         description: 'List ONLY archived documents (default false).',
       },
+      full: FULL_PARAM_SCHEMA,
     },
     required: ['libraryId'],
   },
@@ -107,10 +110,12 @@ const listDocumentsTool: NativeToolDefinition = {
       };
     }
 
+    const full = wantFullResponse(args, context);
+    const defaultLimit = full ? 50 : 20;
     const limit =
       args.limit !== undefined && Number.isFinite(Number(args.limit))
         ? Math.min(200, Math.max(1, Math.floor(Number(args.limit))))
-        : 50;
+        : defaultLimit;
     const offset =
       args.offset !== undefined && Number.isFinite(Number(args.offset))
         ? Math.max(0, Math.floor(Number(args.offset)))
@@ -171,11 +176,38 @@ const listDocumentsTool: NativeToolDefinition = {
           ? data.documentCount
           : documents.length;
 
+      if (full) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ documents, total }),
+            },
+          ],
+        };
+      }
+
+      const compact = documents.map((d) => ({
+        id: d.id,
+        filename: typeof d.filename === 'string' ? (shortText(d.filename, 120) ?? d.filename) : d.filename,
+        chunks: d.chunks,
+        ...(d.isArchived ? { isArchived: true } : {}),
+      }));
+      const hasMore = offset + compact.length < total;
+      const nextOffset = hasMore ? offset + compact.length : undefined;
+
       return {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({ documents, total }),
+            text: JSON.stringify({
+              documents: compact,
+              total,
+              ...(hasMore ? { truncated: true, nextOffset } : {}),
+              note: hasMore
+                ? `Compact view (${compact.length} of ${total}). Pass offset: ${nextOffset} for more or full: true for timestamps.`
+                : 'Compact view; pass full: true for full filenames and timestamps.',
+            }),
           },
         ],
       };

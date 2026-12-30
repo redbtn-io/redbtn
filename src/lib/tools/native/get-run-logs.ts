@@ -32,6 +32,7 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { redactSensitive } from '../../utils/redact-sensitive';
+import { FULL_PARAM_SCHEMA, shortError, shortText, wantFullResponse } from './_compact-api';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -39,10 +40,13 @@ type AnyObject = Record<string, any>;
 interface GetRunLogsArgs {
   runId?: string;
   limit?: number;
+  offset?: number;
   level?: 'debug' | 'info' | 'warn' | 'error';
+  full?: boolean;
 }
 
 const DEFAULT_LIMIT = 200;
+const DEFAULT_COMPACT_LIMIT = 40;
 const MAX_LIMIT = 1000;
 
 // Severity ordering — `level` acts as a minimum-severity filter.
@@ -93,9 +97,14 @@ const getRunLogsTool: NativeToolDefinition = {
       },
       limit: {
         type: 'integer',
-        description: `Maximum number of log entries to return (default ${DEFAULT_LIMIT}, max ${MAX_LIMIT}).`,
+        description: `Maximum number of log entries to return (default ${DEFAULT_COMPACT_LIMIT} for models, ${DEFAULT_LIMIT} for fixed steps; max ${MAX_LIMIT}).`,
         minimum: 1,
         maximum: MAX_LIMIT,
+      },
+      offset: {
+        type: 'integer',
+        description: 'Pagination offset into the filtered log entries (default 0).',
+        minimum: 0,
       },
       level: {
         type: 'string',
@@ -103,6 +112,7 @@ const getRunLogsTool: NativeToolDefinition = {
         description:
           "Minimum severity to return. `'warn'` returns warn + error, `'info'` returns info + warn + error, etc.",
       },
+      full: FULL_PARAM_SCHEMA,
     },
     required: ['runId'],
   },
@@ -145,10 +155,16 @@ const getRunLogsTool: NativeToolDefinition = {
     }
     const minRank = level !== undefined ? LEVEL_RANK[level] : -1;
 
+    const full = wantFullResponse(args, context);
+    const defaultLimit = full ? DEFAULT_LIMIT : DEFAULT_COMPACT_LIMIT;
     const limit =
       args.limit !== undefined && Number.isFinite(Number(args.limit)) && Number(args.limit) > 0
         ? Math.min(MAX_LIMIT, Math.max(1, Math.floor(Number(args.limit))))
-        : DEFAULT_LIMIT;
+        : defaultLimit;
+    const offset =
+      args.offset !== undefined && Number.isFinite(Number(args.offset)) && Number(args.offset) >= 0
+        ? Math.floor(Number(args.offset))
+        : 0;
 
     const baseUrl = getBaseUrl();
     const url = `${baseUrl}/api/v1/runs/${encodeURIComponent(runId)}/logs`;
@@ -216,21 +232,74 @@ const getRunLogsTool: NativeToolDefinition = {
           })
         : allLogs;
 
-    const hasMore = filtered.length > limit;
-    const logs = redactSensitive(hasMore ? filtered.slice(0, limit) : filtered);
+    const paged = filtered.slice(offset, offset + limit);
+    const hasMore = offset + paged.length < filtered.length;
+    const redactedLogs = redactSensitive(paged) as AnyObject[];
 
+    if (full) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              runId,
+              count: redactedLogs.length,
+              totalAvailable: filtered.length,
+              limit,
+              level: level ?? null,
+              hasMore,
+              logs: redactedLogs,
+            }),
+          },
+        ],
+      };
+    }
+
+    const errorCount = filtered.filter((e) => (LEVEL_RANK[String(e?.level ?? '').toLowerCase()] ?? 0) >= 3).length;
+    const compactLogs = redactedLogs.map((entry) => {
+      if (!entry || typeof entry !== 'object') return entry;
+      const lvl = String(entry.level ?? '').toLowerCase();
+      const isErrOrWarn = (LEVEL_RANK[lvl] ?? 0) >= 2;
+      const msgMax = isErrOrWarn ? 500 : 240;
+      const rawMsg =
+        typeof entry.message === 'string'
+          ? entry.message
+          : typeof entry.msg === 'string'
+            ? entry.msg
+            : undefined;
+      const ts = entry.timestamp ?? entry.time ?? entry.createdAt;
+      const row: AnyObject = {
+        ...(ts !== undefined ? { timestamp: ts } : {}),
+        ...(entry.level !== undefined ? { level: entry.level } : {}),
+        ...(rawMsg !== undefined ? { message: shortText(rawMsg, msgMax) ?? '' } : {}),
+      };
+      if (entry.nodeId) row.nodeId = entry.nodeId;
+      if (entry.tool ?? entry.toolName) row.tool = entry.tool ?? entry.toolName;
+      if (entry.error !== undefined && entry.error !== null) {
+        row.error = shortError(entry.error, 400);
+      }
+      return row;
+    });
+
+    const nextOffset = hasMore ? offset + compactLogs.length : undefined;
     return {
       content: [
         {
           type: 'text',
           text: JSON.stringify({
             runId,
-            count: logs.length,
+            count: compactLogs.length,
             totalAvailable: filtered.length,
             limit,
+            ...(offset > 0 ? { offset } : {}),
             level: level ?? null,
             hasMore,
-            logs,
+            ...(nextOffset !== undefined ? { nextOffset } : {}),
+            ...(errorCount > 0 ? { errorCount } : {}),
+            logs: compactLogs,
+            note: hasMore
+              ? `Compact view (${compactLogs.length} of ${filtered.length}). Pass offset: ${nextOffset}, level: "error", or full: true for raw metadata.`
+              : 'Compact view; pass full: true for raw log metadata.',
           }),
         },
       ],

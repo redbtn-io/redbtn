@@ -23,6 +23,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { FULL_PARAM_SCHEMA, shortText, wantFullResponse } from './_compact-api';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -31,6 +32,8 @@ interface ListAutomationsArgs {
   enabled?: boolean;
   search?: string;
   limit?: number;
+  offset?: number;
+  full?: boolean;
 }
 
 function getBaseUrl(): string {
@@ -75,10 +78,16 @@ const listAutomationsTool: NativeToolDefinition = {
       },
       limit: {
         type: 'integer',
-        description: 'Maximum number of automations to return (default 50, max 100).',
+        description: 'Maximum number of automations to return (default 20 for models, 50 for fixed steps; max 100).',
         minimum: 1,
         maximum: 100,
       },
+      offset: {
+        type: 'integer',
+        description: 'Pagination offset (default 0).',
+        minimum: 0,
+      },
+      full: FULL_PARAM_SCHEMA,
     },
     required: [],
   },
@@ -87,14 +96,20 @@ const listAutomationsTool: NativeToolDefinition = {
     const args = rawArgs as Partial<ListAutomationsArgs>;
     const search = typeof args.search === 'string' ? args.search.trim() : '';
     const enabled = typeof args.enabled === 'boolean' ? args.enabled : undefined;
+    const full = wantFullResponse(args, context);
+    const defaultLimit = full ? 50 : 20;
     const limit =
       args.limit !== undefined && Number.isFinite(Number(args.limit))
         ? Math.min(100, Math.max(1, Math.floor(Number(args.limit))))
-        : 50;
+        : defaultLimit;
+    const offset =
+      args.offset !== undefined && Number.isFinite(Number(args.offset))
+        ? Math.max(0, Math.floor(Number(args.offset)))
+        : 0;
 
     const baseUrl = getBaseUrl();
     const params = new URLSearchParams();
-    params.set('limit', String(limit));
+    params.set('limit', String(Math.min(100, offset + limit)));
     if (search) params.set('search', search);
     const url = `${baseUrl}/api/v1/automations?${params.toString()}`;
 
@@ -135,31 +150,65 @@ const listAutomationsTool: NativeToolDefinition = {
         list = list.filter((a) => Boolean(a?.isEnabled) === enabled);
       }
 
-      // Project a stable, agent-friendly subset of fields. Pass through the
-      // common identifiers + state; full doc is available via get_automation.
-      const projected = list.slice(0, limit).map((a) => ({
-        automationId: a?.automationId,
-        name: a?.name,
-        description: a?.description,
-        graphId: a?.graphId,
-        streamId: a?.streamId,
-        mode: a?.mode,
-        tags: a?.tags ?? [],
-        triggers: a?.triggers ?? [],
-        isEnabled: a?.isEnabled === true,
-        status: a?.status,
-        stats: a?.stats,
-        lastRunAt: a?.lastRunAt,
-        createdAt: a?.createdAt,
-        updatedAt: a?.updatedAt,
-        isOwned: a?.isOwned,
-      }));
+      if (full) {
+        // Project a stable, agent-friendly subset of fields. Pass through the
+        // common identifiers + state; full doc is available via get_automation.
+        const projected = list.slice(offset, offset + limit).map((a) => ({
+          automationId: a?.automationId,
+          name: a?.name,
+          description: a?.description,
+          graphId: a?.graphId,
+          streamId: a?.streamId,
+          mode: a?.mode,
+          tags: a?.tags ?? [],
+          triggers: a?.triggers ?? [],
+          isEnabled: a?.isEnabled === true,
+          status: a?.status,
+          stats: a?.stats,
+          lastRunAt: a?.lastRunAt,
+          createdAt: a?.createdAt,
+          updatedAt: a?.updatedAt,
+          isOwned: a?.isOwned,
+        }));
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ automations: projected }),
+            },
+          ],
+        };
+      }
+
+      const total = list.length;
+      const compact = list.slice(offset, offset + limit).map((a) => {
+        const desc = shortText(a?.description, 80);
+        return {
+          automationId: a?.automationId,
+          name: a?.name,
+          isEnabled: a?.isEnabled === true,
+          ...(a?.status ? { status: a.status } : {}),
+          ...(a?.graphId ? { graphId: a.graphId } : {}),
+          ...(a?.streamId ? { streamId: a.streamId } : {}),
+          ...(desc ? { description: desc } : {}),
+        };
+      });
+      const hasMore = offset + compact.length < total;
+      const nextOffset = hasMore ? offset + compact.length : undefined;
 
       return {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({ automations: projected }),
+            text: JSON.stringify({
+              automations: compact,
+              total,
+              ...(hasMore ? { truncated: true, nextOffset } : {}),
+              note: hasMore
+                ? `Compact view (${compact.length} of ${total}). Pass offset: ${nextOffset}, search, or full: true / get_automation(automationId) for triggers and stats.`
+                : 'Compact view; pass full: true or call get_automation(automationId) for triggers and stats.',
+            }),
           },
         ],
       };

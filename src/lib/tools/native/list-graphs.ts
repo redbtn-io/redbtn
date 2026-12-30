@@ -23,6 +23,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { FULL_PARAM_SCHEMA, shortText, wantFullResponse } from './_compact-api';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -31,6 +32,8 @@ interface ListGraphsArgs {
   search?: string;
   mine?: boolean;
   limit?: number;
+  offset?: number;
+  full?: boolean;
 }
 
 function getBaseUrl(): string {
@@ -75,10 +78,16 @@ const listGraphsTool: NativeToolDefinition = {
       },
       limit: {
         type: 'integer',
-        description: 'Maximum number of graphs to return (default 100, max 200).',
+        description: 'Maximum number of graphs to return (default 25 for models, 100 for fixed steps; max 200).',
         minimum: 1,
         maximum: 200,
       },
+      offset: {
+        type: 'integer',
+        description: 'Pagination offset (default 0).',
+        minimum: 0,
+      },
+      full: FULL_PARAM_SCHEMA,
     },
     required: [],
   },
@@ -87,14 +96,20 @@ const listGraphsTool: NativeToolDefinition = {
     const args = rawArgs as Partial<ListGraphsArgs>;
     const search = typeof args.search === 'string' ? args.search.trim() : '';
     const mine = args.mine === true;
+    const full = wantFullResponse(args, context);
+    const defaultLimit = full ? 100 : 25;
     const limit =
       args.limit !== undefined && Number.isFinite(Number(args.limit))
         ? Math.min(200, Math.max(1, Math.floor(Number(args.limit))))
-        : 100;
+        : defaultLimit;
+    const offset =
+      args.offset !== undefined && Number.isFinite(Number(args.offset))
+        ? Math.max(0, Math.floor(Number(args.offset)))
+        : 0;
 
     const baseUrl = getBaseUrl();
     const params = new URLSearchParams();
-    params.set('limit', String(limit));
+    params.set('limit', String(Math.min(200, offset + limit)));
     if (search) params.set('search', search);
     const url = `${baseUrl}/api/v1/graphs?${params.toString()}`;
 
@@ -141,11 +156,43 @@ const listGraphsTool: NativeToolDefinition = {
         mapped = mapped.filter((g) => g.isOwned);
       }
 
-      mapped = mapped.slice(0, limit);
+      const total = mapped.length;
+      mapped = mapped.slice(offset, offset + limit);
+
+      if (full) {
+        return {
+          content: [
+            { type: 'text', text: JSON.stringify({ graphs: mapped }) },
+          ],
+        };
+      }
+
+      const compact = mapped.map((g) => {
+        const desc = shortText(g.description, 80);
+        return {
+          graphId: g.graphId,
+          name: g.name,
+          ...(desc ? { description: desc } : {}),
+          ...(g.isOwned ? { isOwned: true } : {}),
+          ...(g.isSystem ? { isSystem: true } : {}),
+        };
+      });
+      const hasMore = offset + compact.length < total;
+      const nextOffset = hasMore ? offset + compact.length : undefined;
 
       return {
         content: [
-          { type: 'text', text: JSON.stringify({ graphs: mapped }) },
+          {
+            type: 'text',
+            text: JSON.stringify({
+              graphs: compact,
+              total,
+              ...(hasMore ? { truncated: true, nextOffset } : {}),
+              note: hasMore
+                ? `Compact view (${compact.length} of ${total}). Pass offset: ${nextOffset}, search, or full: true for more.`
+                : 'Compact view; pass full: true for full descriptions.',
+            }),
+          },
         ],
       };
     } catch (err: unknown) {

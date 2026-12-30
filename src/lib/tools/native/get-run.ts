@@ -31,12 +31,125 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { redactSensitive } from '../../utils/redact-sensitive';
+import {
+  FULL_PARAM_SCHEMA,
+  previewValue,
+  shortError,
+  shortText,
+  wantFullResponse,
+} from './_compact-api';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
 
 interface GetRunArgs {
   runId?: string;
+  full?: boolean;
+}
+
+const RUN_SCALAR_KEYS = new Set([
+  'runId',
+  'generationId',
+  'graphId',
+  'status',
+  'startedAt',
+  'completedAt',
+  'updatedAt',
+  'lastProgressAt',
+  'durationMs',
+  'currentNode',
+  'currentNodeId',
+  'conversationId',
+]);
+
+function compactRunState(redacted: AnyObject): { run: AnyObject; omittedFields: string[] } {
+  const out: AnyObject = {};
+  const omittedFields: string[] = [];
+
+  for (const key of RUN_SCALAR_KEYS) {
+    if (redacted[key] !== undefined && redacted[key] !== null && redacted[key] !== '') {
+      out[key] = redacted[key];
+    }
+  }
+  if (redacted.error !== undefined && redacted.error !== null) {
+    out.error = shortError(redacted.error, 500);
+  }
+  if (redacted.graph && typeof redacted.graph === 'object') {
+    const g = redacted.graph as AnyObject;
+    const path = Array.isArray(g.executionPath) ? g.executionPath : [];
+    out.graph = {
+      ...(g.currentNode !== undefined ? { currentNode: g.currentNode } : {}),
+      ...(path.length > 0 ? { executionPath: path.slice(-10), totalNodesExecuted: path.length } : {}),
+    };
+    if (Object.keys(g).some((k) => k !== 'currentNode' && k !== 'executionPath')) {
+      omittedFields.push('graph');
+    }
+  }
+  if (redacted.output !== undefined && redacted.output !== null) {
+    if (typeof redacted.output === 'object' && !Array.isArray(redacted.output)) {
+      const o = redacted.output as AnyObject;
+      const summary: AnyObject = {};
+      if (typeof o.content === 'string') {
+        const p = previewValue(o.content, 600);
+        summary.content = p.value;
+        if (p.truncated) omittedFields.push('output.content');
+      }
+      if (o.data !== undefined) {
+        const p = previewValue(o.data, 400);
+        if (!p.truncated) {
+          summary.data = p.value;
+        } else if (typeof o.data === 'object' && o.data !== null && !Array.isArray(o.data)) {
+          summary.dataKeys = Object.keys(o.data);
+          omittedFields.push('output.data');
+        } else {
+          summary.dataPreview = p.value;
+          omittedFields.push('output.data');
+        }
+      }
+      if (Object.keys(summary).length > 0) {
+        out.output = summary;
+      } else {
+        const p = previewValue(o, 600);
+        out.output = p.value;
+        if (p.truncated) omittedFields.push('output');
+      }
+    } else {
+      const p = previewValue(redacted.output, 600);
+      out.output = p.value;
+      if (p.truncated) omittedFields.push('output');
+    }
+  }
+  if (Array.isArray(redacted.tools)) {
+    out.toolCallCount = redacted.tools.length;
+    if (redacted.tools.length > 0) {
+      out.recentTools = redacted.tools.slice(-5).map((t: AnyObject) => ({
+        name: t?.toolName ?? t?.name,
+        ...(t?.status ? { status: t.status } : {}),
+        ...(t?.error ? { error: shortError(t.error, 120) } : {}),
+      }));
+      omittedFields.push('tools');
+    }
+  }
+  if (redacted.input !== undefined && redacted.input !== null) {
+    const p = previewValue(redacted.input, 200);
+    if (!p.truncated) {
+      out.input = p.value;
+    } else if (typeof redacted.input === 'object' && !Array.isArray(redacted.input)) {
+      out.inputKeys = Object.keys(redacted.input);
+      omittedFields.push('input');
+    } else {
+      out.inputPreview = shortText(String(redacted.input), 200);
+      omittedFields.push('input');
+    }
+  }
+
+  const handled = new Set([...RUN_SCALAR_KEYS, 'error', 'graph', 'output', 'tools', 'input']);
+  for (const [k, v] of Object.entries(redacted)) {
+    if (handled.has(k) || v === undefined || v === null) continue;
+    omittedFields.push(k);
+  }
+
+  return { run: out, omittedFields };
 }
 
 function getBaseUrl(): string {
@@ -73,6 +186,7 @@ const getRunTool: NativeToolDefinition = {
         type: 'string',
         description: 'The runId of the run to fetch.',
       },
+      full: FULL_PARAM_SCHEMA,
     },
     required: ['runId'],
   },
@@ -130,10 +244,27 @@ const getRunTool: NativeToolDefinition = {
       // Surface it as `{ run: <state> }` so callers can pattern-match the
       // outer shape across all the runs-pack tools.
       const run = (await response.json()) as AnyObject;
+      const redacted = redactSensitive(run) as AnyObject;
 
+      if (wantFullResponse(args, context)) {
+        return {
+          content: [
+            { type: 'text', text: JSON.stringify({ run: redacted }) },
+          ],
+        };
+      }
+
+      const { run: compact, omittedFields } = compactRunState(redacted);
       return {
         content: [
-          { type: 'text', text: JSON.stringify({ run: redactSensitive(run) }) },
+          {
+            type: 'text',
+            text: JSON.stringify({
+              run: compact,
+              ...(omittedFields.length > 0 ? { omittedFields } : {}),
+              note: 'Compact view; pass full: true for full run state.',
+            }),
+          },
         ],
       };
     } catch (err: unknown) {
