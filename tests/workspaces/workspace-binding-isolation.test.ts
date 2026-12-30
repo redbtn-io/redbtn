@@ -12,6 +12,7 @@
  * ("never registered an environment") and leaked its container until it was
  * removed by hand.
  */
+import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const h = vi.hoisted(() => {
@@ -211,6 +212,46 @@ describe('error-handler transition', () => {
 
     expect(state.data.workspaceId).toBe('ws_is8EX3zJRoEh');
     expect(update.data).not.toHaveProperty('workspaceId');
+  });
+});
+
+describe('deferred branch checkouts', () => {
+  it.each([
+    ['branch', 'card-a', true],
+    ['branch', 'card-b', false],
+    ['exclusive', 'card-a', false],
+    [undefined, undefined, false],
+  ])('matches both mode %s and key %s', async (workspaceMode, checkoutKey, reuse) => {
+    const runId = 'run-switch';
+    const checkout = {
+      runId, mode: 'branch', checkoutKey: 'card-a', checkoutId: 'chk_a',
+      environmentId: 'env_branch', leaseExpiresAt: new Date(Date.now() + 60_000),
+    };
+    const workspace = { workspaceId: 'ws_bind', userId: 'user-bind', config: {}, activeCheckouts: [checkout] };
+    const state = {
+      runId, userId: workspace.userId, data: { workspaceId: workspace.workspaceId },
+      parameters: { workspaceMode, checkoutKey },
+      workspaceDb: { collection: () => ({ findOne: async () => workspace }) },
+    };
+    const release = vi.fn(async () => {});
+    const ctx = runControlRegistry.register(runId, 'test');
+    ctx.branchReleases = new Map([[checkout.checkoutId, release]]);
+    try {
+      const session = await acquireWorkspaceForStep(state);
+      if (reuse) {
+        expect(session).toBeNull();
+        expect(release).not.toHaveBeenCalled();
+        expect(h.acquireWorkspace).not.toHaveBeenCalled();
+      } else {
+        expect(release).toHaveBeenCalledExactlyOnceWith(false);
+        expect(release.mock.invocationCallOrder[0]).toBeLessThan(h.acquireWorkspace.mock.invocationCallOrder[0]);
+        expect(ctx.branchReleases.size).toBe(0);
+        expect(session?.environmentId).toBe('env_bind_1');
+        await session?.release();
+      }
+    } finally {
+      runControlRegistry.unregister(runId);
+    }
   });
 });
 

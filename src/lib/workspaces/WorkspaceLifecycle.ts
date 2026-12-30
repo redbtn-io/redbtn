@@ -238,8 +238,6 @@ export interface ReleaseJobInput {
   checkoutKey: string;
   /** True on the teardown paths: nothing worth keeping was produced. */
   skipSnapshot: boolean;
-  /** Retain this checkout's volume for recovery without touching trunk. */
-  keepVolume?: boolean;
   /**
    * Keep the runner alive for the next checkout. Only a healthy release parks:
    * a checkout that died before it was handed out has no warm container to
@@ -313,7 +311,7 @@ export function buildReleaseJobData(input: ReleaseJobInput): Record<string, unkn
   // teardown release (`skipSnapshot`) adds no snapshot, so pruning on its way
   // past would delete history this release did nothing to earn.
   const retention = input.skipSnapshot ? null : usableRetention(input.snapshotRetention);
-  const removeVolume = input.mode === 'branch' && !input.keepVolume;
+  const removeVolume = input.mode === 'branch';
   return {
     action: 'snapshot',
     ...(input.repos?.length ? { repos: input.repos } : {}),
@@ -322,9 +320,7 @@ export function buildReleaseJobData(input: ReleaseJobInput): Record<string, unkn
     mode: input.mode,
     checkoutKey: input.checkoutKey,
     skipSnapshot: input.skipSnapshot,
-    // A failed branch may contain untracked files or local-only commits.
     removeVolume,
-    // A retained branch must never be parked for adoption by trunk.
     ...(input.mode !== 'branch' && input.park && input.park.idleSeconds > 0 ? { park: input.park } : {}),
     ...(input.delegatedFromUserId ? { delegatedFromUserId: input.delegatedFromUserId } : {}),
     ...(retention ? { snapshotRetention: retention } : {}),
@@ -518,7 +514,7 @@ export class WorkspaceSession {
     const { workspace, checkout, nodeId } = this.acquired;
     const skipSnapshot = options.skipSnapshot ?? checkout.mode === 'branch';
     // Branch checkouts never update trunk snapshots and never park a runner:
-    // a failed run keeps the volume on its node for recovery.
+    // redRun checks for local work before removing the volume.
     const allowTrunkSnapshot = !skipSnapshot && checkout.mode !== 'branch';
     // Above zero the node keeps the runner alive instead of destroying it, and
     // the next checkout adopts it. The environment id travels with the request
@@ -556,7 +552,6 @@ export class WorkspaceSession {
           mode: checkout.mode,
           checkoutKey: checkout.checkoutKey,
           skipSnapshot,
-          keepVolume: options.failed,
           ...(workspace.config?.snapshotRetention
             ? { snapshotRetention: workspace.config.snapshotRetention }
             : {}),
@@ -568,8 +563,10 @@ export class WorkspaceSession {
         SNAPSHOT_TIMEOUT_MS
       );
       volumeRemoved = result?.volumeRemoved === true;
-      if (options.failed && checkout.mode === 'branch' && !volumeRemoved) {
-        console.warn(`[WorkspaceSession] Retained checkout ${checkout.checkoutId} on ${nodeId}: ${checkout.volumeName}`);
+      if (checkout.mode === 'branch') {
+        const disposition = volumeRemoved ? 'removed' :
+          result?.volumeRemoved === false ? 'retained' : 'removal unconfirmed for';
+        console.info(`[WorkspaceSession] redRun ${disposition} checkout ${checkout.checkoutId} on ${nodeId}: ${checkout.volumeName}`);
       }
       parked = checkout.mode !== 'branch' && result?.parked === true;
       parkedUntil = typeof result?.parkedUntil === 'number' ? new Date(result.parkedUntil) : null;

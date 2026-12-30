@@ -1,3 +1,4 @@
+import { redisCall } from './database-wait';
 /**
  * Automation Concurrency Limiter
  *
@@ -520,8 +521,8 @@ export class AutomationConcurrencyLimiter {
     const triggerId = triggerIdOf(slot);
     const totalKey = RunKeys.automationConcurrencyTotal(slot.automationId);
     const triggerKey = RunKeys.automationConcurrencyTrigger(slot.automationId, triggerId);
-    await this.redis.zrem(totalKey, slot.runId);
-    await this.redis.zrem(triggerKey, slot.runId);
+    await redisCall(() => this.redis.zrem(totalKey, slot.runId));
+    await redisCall(() => this.redis.zrem(triggerKey, slot.runId));
   }
 
   /**

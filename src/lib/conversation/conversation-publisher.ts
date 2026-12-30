@@ -275,7 +275,9 @@ export class ConversationPublisher {
     /** Set when the final content is not a model answer (see response-kind.ts). */
     responseKind?: ResponseKind,
   ): Promise<void> {
-    await this.publish({
+    // Start the live event first. A stalled Redis reply must not prevent
+    // the independently deduplicated Mongo backstop from storing the turn.
+    const delivery = this.publish({
       type: 'run_complete',
       runId,
       messageId,
@@ -284,7 +286,7 @@ export class ConversationPublisher {
       ...(agentId ? { agentId } : {}),
       ...(responseKind ? { responseKind } : {}),
       timestamp: Date.now(),
-    });
+    }).catch(error => console.warn('[ConversationPublisher] Terminal delivery failed:', error));
     // Persist whenever we have a messageId — runs can complete with empty
     // finalContent (tool-only outputs, voice paths, edge cases) and the
     // tools still need to land on the Mongo message. The archiver's $push
@@ -306,6 +308,7 @@ export class ConversationPublisher {
         console.error('[ConversationPublisher] Backstop persistMessage failed:', err);
       }
     }
+    await delivery;
   }
 
   /** Signal a run has failed in this conversation.
@@ -332,14 +335,16 @@ export class ConversationPublisher {
      */
     markAsError = false,
   ): Promise<void> {
-    await this.publish({
+    // Start the live event first. A stalled Redis reply must not prevent
+    // the independently deduplicated Mongo backstop from storing the turn.
+    const delivery = this.publish({
       type: 'run_error',
       runId,
       messageId,
       error,
       ...(agentId ? { agentId } : {}),
       timestamp: Date.now(),
-    });
+    }).catch(error => console.warn('[ConversationPublisher] Terminal delivery failed:', error));
     // Persist when we have tools OR an agentId to stamp. Even with no tool
     // history, we need the message to carry the agentId attribution so reload
     // doesn't render a grey "Assistant" bubble for failed/interrupted agents.
@@ -365,6 +370,7 @@ export class ConversationPublisher {
         console.error('[ConversationPublisher] Failed/interrupted backstop persistMessage failed:', err);
       }
     }
+    await delivery;
   }
 
   /**
@@ -381,14 +387,16 @@ export class ConversationPublisher {
     agentId?: string,
     content?: string,
   ): Promise<void> {
-    await this.publish({
+    // Start the live event first. A stalled Redis reply must not prevent
+    // the independently deduplicated Mongo backstop from storing the turn.
+    const delivery = this.publish({
       type: 'run_interrupted',
       runId,
       messageId,
       reason,
       ...(agentId ? { agentId } : {}),
       timestamp: Date.now(),
-    });
+    }).catch(error => console.warn('[ConversationPublisher] Terminal delivery failed:', error));
 
     if (messageId) {
       try {
@@ -409,6 +417,7 @@ export class ConversationPublisher {
         console.error('[ConversationPublisher] Interrupted persistMessage failed:', err);
       }
     }
+    await delivery;
   }
 
   /**
@@ -632,13 +641,15 @@ export class ConversationPublisher {
       return;
     }
     // Publish to pub/sub for live listeners (always)
-    await this.redis.publish(this.channel, json);
-    // Skip replay list and archive for ephemeral events (e.g. audio chunks)
-    if (!isEphemeral) {
-      await this.redis.rpush(this.eventsKey, json);
-      await this.redis.expire(this.eventsKey, this.ttl);
-      this._enqueueArchive(event).catch(() => {});
+    if (isEphemeral) {
+      // Presence updates are safe to replay and can also meet a silent socket.
+      await waitForDatabase('Redis', () => this.redis.publish(this.channel, json));
+      return;
     }
+    await this.redis.publish(this.channel, json);
+    await this.redis.rpush(this.eventsKey, json);
+    await this.redis.expire(this.eventsKey, this.ttl);
+    this._enqueueArchive(event).catch(() => {});
   }
 
   /**

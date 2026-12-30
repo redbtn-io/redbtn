@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { redisCall } from './database-wait';
 /**
  * Run Lock
@@ -71,10 +72,6 @@ const RENEW_LOCK_SCRIPT = `
   end
 `;
 
-function generateToken(): string {
-  return `${Date.now()}-${Math.random().toString(36).substring(2, 15)}`;
-}
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -86,7 +83,7 @@ export class RunLock {
     assertUsableConversationId(conversationId, 'RunLock.acquire');
     const agentId = options?.agentId;
     const key = RunKeys.lock(conversationId, agentId);
-    const token = generateToken();
+    const token = randomUUID();
     const ttl = options?.ttlSeconds ?? RunConfig.LOCK_TTL_SECONDS;
     const waitMs = Math.max(0, options?.waitMs ?? 0);
     const retryIntervalMs = Math.max(25, options?.retryIntervalMs ?? 150);
@@ -97,15 +94,20 @@ export class RunLock {
     // on millisecond 0; default stays fail-fast.
     const deadline = Date.now() + waitMs;
     for (;;) {
-      // A lost SET reply can leave our own token in Redis. Recognize it
-      // on a retry, while treating every other holder as busy immediately.
-      let attempted = false;
-      const result = await redisCall(async () => {
-        if (attempted && await this.renew(conversationId, token, ttl, agentId)) return 'OK';
-        attempted = true;
-        return this.redis.set(key, token, 'EX', ttl, 'NX');
-      });
-      if (result === 'OK') break;
+      try {
+        const acquired = await redisCall(async () => {
+          const reply = await this.redis.set(key, token, 'EX', ttl, 'NX');
+          // ioredis may replay SET itself after losing the OK reply. NX
+          // then returns null even on our very first visible attempt.
+          return reply === 'OK' || this.renew(conversationId, token, ttl, agentId);
+        });
+        if (acquired) break;
+      } catch (error) {
+        // A queued SET can still land when the socket thaws. Queue a
+        // token-checked delete behind it without extending the deadline.
+        void this.release(conversationId, token, agentId).catch(() => {});
+        throw error;
+      }
       if (Date.now() >= deadline) return null;
       await sleep(Math.min(retryIntervalMs, Math.max(25, deadline - Date.now())));
     }

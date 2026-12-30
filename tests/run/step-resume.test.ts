@@ -2,6 +2,7 @@
  * Interrupt continuation (lib/run/step-resume.ts): an interrupted neuron step
  * keeps its transcript; the run started with resumeFromRunId continues it.
  */
+import { withRunDatabases } from '../../src/lib/run/database-wait';
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -119,14 +120,16 @@ describe('API tool loop: interrupt, then continue', () => {
         return { content: '', tool_calls: [{ id: `a${callsA}`, name: 'step', args: { n: callsA } }] };
       },
     };
-    await expect(runNativeToolUseLoop({
+    await expect(withRunDatabases({
+      runId: 'runA', signal: ac.signal, waiting: new Map(), fail: error => { throw error; },
+    }, () => runNativeToolUseLoop({
       config: { userPrompt: 'task A', outputField: 'data.r' } as Any,
       state: runState(redis, 'runA'),
       model: { bindTools: () => ({}) },
       baseMessages: [new SystemMessage('sys'), new HumanMessage('Do steps 1..5')],
       resolvedTools: tools(log, () => ac.abort()),
       neuronId: 'n', userId: 'u', callRunId: 'runA', abortSignal: ac.signal, neuronRegistry: registryA,
-    } as Any)).rejects.toThrow();
+    } as Any))).rejects.toThrow();
     expect(log).toEqual(['step1', 'step2', 'step3']);
 
     const saved = await loadStepResume(redis as Any, 'runA', 'operator#2');

@@ -38,7 +38,13 @@ export function logStorage(redis: Redis, uri: string) {
           }));
           await waitForDatabase('MongoDB', async () => {
             if (!mongoose.connection.db) await mongoose.connect(uri);
-            await model.collection.bulkWrite(writes, { ordered: false });
+            // RedLog drops this batch on acknowledgement. A standalone
+            // primary can acknowledge w:1 before the next journal flush,
+            // so a crash can erase a successful write with no error to retry.
+            await model.collection.bulkWrite(writes, {
+              ordered: false,
+              writeConcern: { j: true },
+            });
           }, true);
         },
       };

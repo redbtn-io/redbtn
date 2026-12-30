@@ -343,13 +343,13 @@ describe('the release job carries the policy only when it will take a snapshot',
   };
   const retention = { keepLast: 10, keepWithinDays: 14 };
 
-  it('retains a failed branch without parking it or replacing the trunk snapshot', () => {
+  it('requests normal branch cleanup without parking it or replacing the trunk snapshot', () => {
     const checkout = { ...base, mode: 'branch' as const, skipSnapshot: true };
     expect(buildReleaseJobData(checkout).removeVolume).toBe(true);
     const data = buildReleaseJobData({
-      ...checkout, keepVolume: true, park: { idleSeconds: 60, environmentId: 'test' },
+      ...checkout, park: { idleSeconds: 60, environmentId: 'test' },
     });
-    expect(data).toMatchObject({ removeVolume: false, skipSnapshot: true });
+    expect(data).toMatchObject({ removeVolume: true, skipSnapshot: true });
     expect(data).not.toHaveProperty('park');
   });
 

@@ -6,6 +6,12 @@ interface RunScope {
   signal: AbortSignal;
   fail: (error: DatabaseUnavailableError) => void;
   waiting: Map<Database, number>;
+  notify?: (message: string) => Promise<void>;
+  pending?: number;
+  noticeTimer?: ReturnType<typeof setTimeout>;
+  announced?: boolean;
+  exhausted?: Map<Database, DatabaseUnavailableError>;
+  settled?: () => boolean;
 }
 
 const scope = new AsyncLocalStorage<RunScope>();
@@ -28,7 +34,10 @@ export function transientDatabaseError(database: Database, error: unknown): bool
   const code = (error as NodeJS.ErrnoException).code;
   // Unordered bulk writes may wrap the transport error in errorResponse.
   if (error.name === 'MongoBulkWriteError') {
-    return transientDatabaseError(database, (error as { errorResponse?: unknown }).errorResponse);
+    const wrapped = (error as { errorResponse?: unknown }).errorResponse;
+    // Some driver versions only copy the message/code onto the outer
+    // error. Fall through to those checks when the inner value is a POJO.
+    if (wrapped instanceof Error && wrapped !== error && transientDatabaseError(database, wrapped)) return true;
   }
   if (['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH'].includes(String(code))) return true;
   if (database === 'Redis') {
@@ -41,17 +50,51 @@ export function transientDatabaseError(database: Database, error: unknown): bool
     || [6, 7, 89, 91, 189, 9001, 10107, 11600, 11602, 13435, 13436].includes(Number(code));
 }
 
+// Status delivery itself uses Redis. Keep it out of the watched operations
+// so a frozen status channel cannot recursively create another notice.
+function notify(run: RunScope, message: string): void {
+  const deliver = run.notify;
+  if (!deliver || run.signal.aborted || run.settled?.()) return;
+  scope.exit(() => {
+    void deliver(message).catch(error => console.warn('[run] Database status delivery failed:', error));
+  });
+}
+
+function startNotice(run: RunScope): void {
+  if (!run.notify || run.noticeTimer || run.announced) return;
+  run.noticeTimer = setTimeout(() => {
+    run.noticeTimer = undefined;
+    run.announced = true;
+    notify(run, 'Waiting for the database, nothing is lost');
+  }, 15_000);
+}
+
+function finishNotice(run: RunScope, recovered: boolean): void {
+  clearTimeout(run.noticeTimer);
+  run.noticeTimer = undefined;
+  if (run.announced && recovered) notify(run, 'Database connection restored, continuing');
+  run.announced = false;
+}
+
 /** Only pass a single replay-safe database operation. Never retry an executor. */
 export async function waitForDatabase<T>(
   database: Database, operation: () => PromiseLike<T>, background = false,
 ): Promise<T> {
-  const run = scope.getStore();
-  if (run && !background) run.signal.throwIfAborted();
+  // Interrupt handlers save step checkpoints after cancellation. Cancel an
+  // in-flight wait, but let new cleanup operations reach the database.
+  const context = scope.getStore();
+  const run = context?.signal.aborted ? undefined : context;
+  const exhausted = run?.exhausted?.get(database);
+  if (exhausted && !background) throw exhausted;
   const configured = Number(process.env.RUN_DB_WAIT_MS);
   // Terminal cleanup and telemetry may still flush after an abort or a
   // shorter run deadline. Give detached deliveries their own full window.
   const budget = !background && configured > 0 ? Math.min(120_000, configured) : 120_000;
   const started = Date.now();
+  if (run?.notify && !background) {
+    run.pending = (run.pending ?? 0) + 1;
+    startNotice(run);
+  }
   // Race the entire budget, including a driver waiting on a silent socket.
   // Only start another attempt once the previous one actually rejected.
   const deadline = new AbortController();
@@ -97,11 +140,19 @@ export async function waitForDatabase<T>(
     }
   } catch (error) {
     if (deadline.signal.aborted) {
-      if (!background) run?.fail(deadline.signal.reason);
+      if (run && !background) {
+        run.exhausted ??= new Map();
+        run.exhausted.set(database, deadline.signal.reason);
+        run.fail(deadline.signal.reason);
+      }
       throw deadline.signal.reason;
     }
     throw error;
   } finally {
+    if (run?.notify && !background) {
+      run.pending = (run.pending ?? 1) - 1;
+      if (!run.pending) finishNotice(run, recovered && !run.exhausted?.size);
+    }
     clearTimeout(timer);
     clearTimeout(retryTimer);
     clearTimeout(slow);
