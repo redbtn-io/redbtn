@@ -1464,12 +1464,10 @@ async function executeStreaming(
         await publisher.chunk(char);
       }
     }
-    // Prefer RunPublisher's cached output so chunks emitted directly via
-    // publisher.chunk() (tool turns, CLI executors) and intentional
-    // replaceOutputContent() corrections are preserved alongside local buffers.
+    // Use tool-parser-streamed content/thinking if local buffers are empty
     const cachedState = publisher.getCachedState();
-    const finalContent = cachedState?.output?.content || fullContent || '';
-    const finalThinking = cachedState?.output?.thinking || thinkingBuffer || '';
+    const finalContent = fullContent || cachedState?.output?.content || '';
+    const finalThinking = thinkingBuffer || cachedState?.output?.thinking || '';
     // Use graph output data if available, fall back to initial state data
     const finalData = graphOutputData || initialState.data || {};
     // A node failure that reached END with no output is a FAILED run, not a
