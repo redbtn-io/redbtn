@@ -1,3 +1,4 @@
+import { rescueCheckout, type RescueReport } from './rescue';
 import { checkoutRepos, jobRepo, REPOSITORY_RENAMED, repositoryFields, stripRepoCredentials, workerRemote, workspaceRepos } from './repositories';
 import type { WorkspaceRepo, WorkspaceRepoStatus } from './types';
 /**
@@ -407,6 +408,7 @@ export function mongoEnvironmentLookup(db: Db): EnvironmentLookup {
 }
 
 export interface AcquireOptions {
+  rescueOnRelease?: boolean;
   userId?: string;
   /** Recheck the actual document after waiting for a slot, before spawning. */
   authorize?: (workspace: IWorkspace) => void;
@@ -464,6 +466,7 @@ export interface AcquiredWorkspace {
 export class WorkspaceSession {
   private renewTimer: ReturnType<typeof setInterval> | null = null;
   private released = false;
+  rescue: RescueReport[] = [];
 
   constructor(
     private readonly repo: WorkspaceRepository,
@@ -512,9 +515,17 @@ export class WorkspaceSession {
   async release(options: { skipSnapshot?: boolean; computeSeconds?: number } = {}): Promise<void> {
     if (this.released) return;
     this.released = true;
+    const { workspace, checkout, nodeId } = this.acquired;
+    if (checkout.rescueOnRelease && checkout.repos?.length) {
+      try {
+        this.rescue = await rescueCheckout(this.queue, workspaceNodeQueue(nodeId), workspace, checkout);
+      } catch {
+        this.rescue = [{ repository: workspace.workspaceId, branch: '', status: 'failed' }];
+      }
+    }
     this.stopRenewing();
 
-    const { workspace, checkout, nodeId } = this.acquired;
+    const retain = this.rescue.some(r => !['saved', 'clean', 'pushed'].includes(r.status));
     const skipSnapshot = options.skipSnapshot ?? checkout.mode === 'branch';
     // Branch checkouts never update trunk snapshots and never park a runner:
     // their per-run volume is removed on release so later runs start clean.
@@ -522,7 +533,7 @@ export class WorkspaceSession {
     // Above zero the node keeps the runner alive instead of destroying it, and
     // the next checkout adopts it. The environment id travels with the request
     // so an operator finding the marker knows what is registered in there.
-    const idleSeconds = checkout.mode === 'branch' ? 0 : hotIdleSeconds(workspace.config);
+    const idleSeconds = retain || checkout.mode === 'branch' ? 0 : hotIdleSeconds(workspace.config);
     let snapshotMeta:
       | { snapshotId: string; snapshotSizeBytes: number; fileCount: number; computeSeconds: number }
       | undefined;
@@ -542,13 +553,13 @@ export class WorkspaceSession {
     // Whether the release ran clean. The checkout is given back either way, but
     // the history entry says which, so a workspace whose snapshots keep failing
     // is visible on its own page instead of only in a worker log.
-    let outcome: 'released' | 'error' = 'released';
+    let outcome: 'released' | 'error' = retain ? 'error' : 'released';
 
     try {
       const result = await this.queue.runJob(
         workspaceNodeQueue(nodeId),
         'snapshot',
-        buildReleaseJobData({
+        { ...buildReleaseJobData({
           workspaceId: workspace.workspaceId,
           repos: workspaceRepos(workspace.config),
           checkoutId: checkout.checkoutId,
@@ -562,7 +573,7 @@ export class WorkspaceSession {
             ? { park: { idleSeconds, environmentId: this.acquired.environmentId } }
             : {}),
           ...(this.delegatedFromUserId ? { delegatedFromUserId: this.delegatedFromUserId } : {}),
-        }),
+        }), ...(retain ? { removeVolume: false, failed: true } : {}) },
         SNAPSHOT_TIMEOUT_MS
       );
       volumeRemoved = result?.volumeRemoved === true;
@@ -627,6 +638,7 @@ export class WorkspaceSession {
       commitTrunkSnapshot: allowTrunkSnapshot && !!snapshotMeta,
       snapshotMeta,
       outcome,
+      ...(this.rescue.length ? { rescue: this.rescue } : {}),
       volumeRemoved,
       parked: parked && !volumeRemoved,
       ...(retention ? { retention } : {}),
@@ -753,6 +765,7 @@ export async function acquireWorkspace(
         userId: options.userId,
         runId: options.runId,
         workerId: options.workerId,
+        rescueOnRelease: options.rescueOnRelease,
         checkoutKey: options.checkoutKey,
         mode: options.mode,
         leaseDurationMs,

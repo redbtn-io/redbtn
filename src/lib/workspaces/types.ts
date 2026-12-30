@@ -18,6 +18,7 @@ export type WorkspaceStatus =
   | 'error';
 
 export interface IWorkspaceCheckout {
+  rescueOnRelease?: boolean;
   repos?: WorkspaceRepoStatus[];
   /** Unique checkout identifier, e.g. "chk_a1b2c3d4e5". */
   checkoutId: string;
@@ -92,6 +93,7 @@ export interface ICheckoutPullRequest {
  * CHECKOUT_HISTORY_LIMIT, oldest first.
  */
 export interface ICheckoutHistoryEntry {
+  rescue?: import('./rescue').RescueReport[];
   checkoutId: string;
   runId: string;
   mode: CheckoutMode;
@@ -312,6 +314,7 @@ export interface IWorkspace {
 }
 
 export interface ICheckoutOptions {
+  rescueOnRelease?: boolean;
   /** When a run opens a workspace, also pin its verified principal in the atomic checkout. */
   userId?: string;
   workspaceId: string;
@@ -328,6 +331,7 @@ export interface ICheckoutOptions {
 }
 
 export interface IReleaseOptions {
+  rescue?: import('./rescue').RescueReport[];
   workspaceId: string;
   checkoutId: string;
   runId: string;

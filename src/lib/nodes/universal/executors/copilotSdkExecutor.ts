@@ -7,6 +7,7 @@
  * session's explicit `gitHubToken`; its runtime environment is an allowlist
  * and never inherits GH_TOKEN, GITHUB_TOKEN, or direct model API keys.
  */
+import { laneFor } from '../../../run/lane';
 import {
   CopilotClient,
   ToolSet,
@@ -540,7 +541,8 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
 
   const model = resolveCopilotSdkModel(neuronCfg.model);
   const mount = resolveWorkspaceMount(state);
-  const timeoutMs = resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
+  const lane = laneFor(runId);
+  const timeoutMs = lane ? Infinity : resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
   const dir = path.join(
     runDirRoot(),
     sanitizeSegment(runId, 'norun'),
@@ -658,7 +660,7 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
     const resolved = await resolveTools(clientRefs, state);
     const servable: RunBridgeToolRef[] = resolved.filter((tool) => !isForbiddenForBridge(tool.name));
     const rawWait = Number.parseInt(process.env.COPILOT_SDK_QUEUE_WAIT_MS || '', 10);
-    const maxWaitMs = Number.isFinite(rawWait) && rawWait > 0 ? Math.min(timeoutMs, rawWait) : timeoutMs;
+    const maxWaitMs = lane ? Infinity : Number.isFinite(rawWait) && rawWait > 0 ? Math.min(timeoutMs, rawWait) : timeoutMs;
     const localQueueStart = Date.now();
     await slots.acquire(
       abortSignal,
@@ -739,8 +741,8 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
       onTimeout();
       throw timeoutError;
     }
-    wallTimer = setTimeout(onTimeout, remainingMs);
-    wallTimer.unref?.();
+    if (!lane) wallTimer = setTimeout(onTimeout, remainingMs);
+    wallTimer?.unref?.();
 
     // The cancel registry and caller signal must cover bridge startup as well
     // as the SDK turn. requestStop aborts bridgeAbortController, which the
@@ -832,6 +834,7 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
     unsubscribe.push(session.on('assistant.message_delta', (event) => {
       if (event.agentId != null || typeof event.data?.deltaContent !== 'string') return;
       const delta = redactSecret(event.data.deltaContent, token);
+      if (delta) lane?.activity();
       streamedBytes += Buffer.byteLength(delta, 'utf8');
       if (streamedBytes > MAX_ASSISTANT_OUTPUT_BYTES) {
         requestStop('assistant output limit exceeded', new CopilotSdkError(
@@ -869,7 +872,14 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
       bucket.calls += 1;
     }));
 
-    const response = await controlled(session.sendAndWait({ prompt: prompts.user }, remainingMs));
+    // SDK sendAndWait always installs a timer, even for Infinity (1ms in Node).
+    const response = lane ? await controlled(new Promise<undefined>((resolve, reject) => {
+      unsubscribe.push(session!.on('session.idle', event => {
+        if (event.data.mode !== 'autopilot') resolve(undefined);
+      }));
+      unsubscribe.push(session!.on('session.error', event => reject(new Error(event.data.message))));
+      void session!.send({ prompt: prompts.user }).catch(reject);
+    })) : await controlled(session.sendAndWait({ prompt: prompts.user }, remainingMs));
     if (ctl.leaseLost) throw new CopilotSdkError('copilot_sdk_lease_lost', 'Copilot SDK stopped because its fleet-wide subscription lease was lost');
     if (ctl.timedOut) throw timeoutError;
     if (ctl.stopReason) throw abortError(`Copilot SDK step stopped: ${ctl.stopReason}`);

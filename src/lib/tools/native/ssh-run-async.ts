@@ -80,6 +80,8 @@
  * @module lib/tools/native/ssh-run-async
  */
 
+import { watchBackground } from '../../workspaces/lane-command';
+import { laneFor } from '../../run/lane';
 import { destroys } from '../tool-annotations';
 import { randomBytes } from 'crypto';
 import type {
@@ -448,6 +450,8 @@ const sshRunAsync: NativeToolDefinition = {
     // Best-effort. If Redis is unavailable, the job still ran and the user
     // can interact with it via tail/kill (they need the jobId — we return
     // it in the response). ssh_jobs would just miss this entry.
+    const lane = laneFor(context.runId ?? context.state?.runId);
+    if (lane) watchBackground(lane, session, jobId, pid);
     const meta: AsyncJobMetadata = {
       jobId,
       command,

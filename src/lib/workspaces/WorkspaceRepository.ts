@@ -276,6 +276,7 @@ export class WorkspaceRepository {
     const environmentId = generateEnvironmentId();
 
     const newCheckout: IWorkspaceCheckout = {
+      ...(options.rescueOnRelease ? { rescueOnRelease: true } : {}),
       checkoutId,
       checkoutKey,
       mode,
@@ -562,6 +563,7 @@ export class WorkspaceRepository {
       releasedAt,
       durationMs: Math.max(0, releasedAt.getTime() - acquiredAt.getTime()),
       outcome: options.outcome === 'error' ? 'error' : 'released',
+      ...(options.rescue?.length ? { rescue: options.rescue } : {}),
       ...(options.volumeRemoved === true ? { volumeRemoved: true } : {}),
       ...(options.parked === true ? { parked: true } : {}),
       ...(snapshotId ? { snapshotId } : {}),
@@ -683,7 +685,26 @@ export class WorkspaceRepository {
       );
       if (expiredCheckouts.length === 0) continue;
 
-      const expiredIds = expiredCheckouts.map((c) => c.checkoutId);
+      const expiredIds = [];
+      for (const checkout of expiredCheckouts) {
+        if (checkout.rescueOnRelease && checkout.nodeId && checkout.repos?.length) {
+          // Only the owner of the expired lease can initiate rescue.
+          const claimed = await this.collection.updateOne(
+            { workspaceId: ws.workspaceId, activeCheckouts: { $elemMatch: {
+              checkoutId: checkout.checkoutId, runId: checkout.runId, leaseExpiresAt: { $lt: now },
+            } } } as Filter<IWorkspace>,
+            { $set: { 'activeCheckouts.$.leaseExpiresAt': new Date(Date.now() + DEFAULT_LEASE_DURATION_MS) } },
+          );
+          if (claimed.modifiedCount !== 1) continue;
+          const { rescueCheckout } = await import('./rescue');
+          const { bullLifecycleQueue, workspaceNodeQueue } = await import('./WorkspaceLifecycle');
+          const rescue = await rescueCheckout(bullLifecycleQueue, workspaceNodeQueue(checkout.nodeId), ws, checkout);
+          await this.releaseWorkspace({ workspaceId: ws.workspaceId, checkoutId: checkout.checkoutId,
+            runId: checkout.runId, outcome: 'error', rescue });
+          reapedCount++;
+        } else expiredIds.push(checkout.checkoutId);
+      }
+      if (!expiredIds.length) continue;
       const res = await this.collection.updateOne(
         { workspaceId: ws.workspaceId, version: ws.version },
         {

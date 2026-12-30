@@ -79,6 +79,8 @@ export interface GraphEdgeConfig {
  * Graph-level configuration options
  */
 export interface GraphGlobalConfig {
+  /** Managed agent checkout. Only actual inactivity can time out the run. */
+  lane?: boolean;
   /** Maximum number of planner replans allowed (default: 3) */
   maxReplans?: number;
   /** Maximum search loop iterations (default: 5) */

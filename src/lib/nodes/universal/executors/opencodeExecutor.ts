@@ -90,6 +90,7 @@
  * @module lib/nodes/universal/executors/opencodeExecutor
  */
 
+import { laneFor } from '../../../run/lane';
 import { spawn, type ChildProcessByStdio } from 'child_process';
 import type { Readable, Writable } from 'stream';
 import * as fs from 'fs';
@@ -922,7 +923,8 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
   const secret =
     (typeof neuronCfg?.apiKey === 'string' && neuronCfg.apiKey) || process.env.OPENCODE_NEURON_SECRET || '';
   const credential = resolveProviderCredential(model, secret || undefined);
-  const timeoutMs = resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
+  const lane = laneFor(runId);
+  const timeoutMs = lane ? Infinity : resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
 
   const dir = path.join(
     runDirRoot(),
@@ -979,7 +981,7 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
     const queueStartedAt = Date.now();
     await slots.acquire(
       abortSignal,
-      Math.min(timeoutMs, queueWaitMs(timeoutMs)),
+      lane ? Infinity : Math.min(timeoutMs, queueWaitMs(timeoutMs)),
       slotWaitReporter({
         publisher,
         currentNodeId: () => runControlRegistry.get(runId)?.currentNodeId,
@@ -1137,11 +1139,11 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
         abortSignal.addEventListener('abort', onAbort, { once: true });
       }
     }
-    wallTimer = setTimeout(() => {
+    if (!lane) wallTimer = setTimeout(() => {
       ctl.timedOut = true;
       requestKill(`wall-clock timeout after ${runTimeoutMs} ms`);
     }, runTimeoutMs);
-    wallTimer.unref?.();
+    wallTimer?.unref?.();
     if (publisher?.getState) {
       pollTimer = setInterval(() => {
         void (async () => {
@@ -1166,6 +1168,7 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
     let publishChain: Promise<void> = Promise.resolve();
     let published = '';
     const publishText = (text: string): void => {
+      if (text) lane?.activity();
       if (!streamToUser || !publisher?.chunk) return;
       const piece = published && !published.endsWith('\n') ? `\n\n${text}` : text;
       published += piece;

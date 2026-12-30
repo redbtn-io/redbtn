@@ -123,6 +123,7 @@
  * @module lib/nodes/universal/executors/codexCliExecutor
  */
 
+import { laneFor } from '../../../run/lane';
 import { spawn, type ChildProcessByStdio } from 'child_process';
 import type { Readable, Writable } from 'stream';
 import * as fs from 'fs';
@@ -1093,7 +1094,8 @@ export async function runCodexCliStep(
   const model = resolveCodexModel(neuronCfg?.model);
   const effort = resolveCodexEffort(state, neuronCfg);
   const mount = resolveWorkspaceMount(state);
-  const timeoutMs = resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
+  const lane = laneFor(runId);
+  const timeoutMs = lane ? Infinity : resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
 
   const dir = path.join(
     runDirRoot(),
@@ -1180,7 +1182,7 @@ export async function runCodexCliStep(
     }
 
     // ── Worker slot queue ──────────────────────────────────────────────────
-    const queueBudgetMs = Math.min(timeoutMs, queueWaitMs(timeoutMs));
+    const queueBudgetMs = lane ? Infinity : Math.min(timeoutMs, queueWaitMs(timeoutMs));
     const queueStartedAt = Date.now();
     await acquireSlot(
       abortSignal,
@@ -1408,11 +1410,11 @@ export async function runCodexCliStep(
         abortSignal.addEventListener('abort', onAbort, { once: true });
       }
     }
-    wallTimer = setTimeout(() => {
+    if (!lane) wallTimer = setTimeout(() => {
       ctl.timedOut = true;
       requestKill(`wall-clock timeout after ${runTimeoutMs} ms`);
     }, runTimeoutMs);
-    wallTimer.unref?.();
+    wallTimer?.unref?.();
 
     if (publisher?.getState) {
       pollTimer = setInterval(() => {
@@ -1456,6 +1458,7 @@ export async function runCodexCliStep(
         return;
       }
       if (ev.type === 'item.started' || ev.type === 'item.updated' || ev.type === 'item.completed') {
+        if (ev.item?.text) lane?.activity();
         const forbidden = checkForbiddenCodexItem(ev.item);
         if (forbidden) {
           if (liveForbidden.length < 20 && !liveForbidden.includes(forbidden)) {

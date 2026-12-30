@@ -15,6 +15,7 @@
 import { loadAccountDoc } from '../lib/accounts/account-doc';
 import type { Red } from '../index';
 import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
+import { Lane, laneFor, LANE_IDLE_MS } from '../lib/run/lane';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
 import { endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/private-desktops';
 import { runControlRegistry, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
@@ -327,7 +328,7 @@ const DEFAULT_RUN_PROGRESS_WATCHDOG_INTERVAL_MS = 30 * 1000;
 // - Explicit timeout: 0 or "unlimited" is treated as "no graph limit" and receives the platform ceiling (7 days).
 // - Explicit positive timeouts are honoured, capped at the platform ceiling (DEFAULT_MAX_RUN_TIMEOUT_S / ENGINE_MAX_RUN_TIMEOUT_S).
 // In parallel, the progress-idle watchdog (DEFAULT_RUN_PROGRESS_IDLE_TIMEOUT_MS, 30 min of NO progress)
-// protects against genuinely-stuck runs. There is never a truly unbounded run.
+// protects ordinary graphs. Lanes have a separate activity clock and no wall timer.
 
 function generateRunId(): string {
   return `run_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
@@ -515,7 +516,12 @@ function readPositiveMs(raw: unknown, fallback: number): number {
   return fallback;
 }
 
+function isLane(compiledGraph: any): boolean {
+  return (compiledGraph?.config?.config?.lane ?? compiledGraph?.config?.lane) === true;
+}
+
 function getRunProgressIdleTimeoutMs(compiledGraph: any): number {
+  if (isLane(compiledGraph)) return LANE_IDLE_MS;
   // Same nesting issue as getRunConfigTimeoutMs — read both nested
   // (`config.config.X`) and legacy top-level positions.
   return readPositiveMs(
@@ -560,9 +566,10 @@ export function getRunConfigTimeoutMs(compiledGraph: any): number {
   // Decided semantics:
   // - unset: default 24h (ENGINE_DEFAULT_RUN_TIMEOUT_S, default 86400s), capped at ceiling.
   // - explicit 0 / "unlimited": treated as "no graph limit", so it receives the platform ceiling.
-  //   There is NEVER a truly unbounded run.
+  // - Only an explicit lane opts out of both default and ceiling.
   // - explicit positive: honoured, capped at the platform ceiling (ENGINE_MAX_RUN_TIMEOUT_S, default 604800s / 7 days).
   // - RUN_CONFIG_TIMEOUT_MS env var: if set and positive, honoured (when graph timeout is unset), capped at ceiling.
+  if (isLane(compiledGraph)) return 0;
   const maxTimeoutMs = getMaxRunTimeoutSeconds() * 1000;
   const configuredSeconds =
     compiledGraph?.config?.config?.timeout ?? compiledGraph?.config?.timeout;
@@ -614,7 +621,7 @@ function startRunProgressWatchdog(args: {
   /** Called right before the watchdog aborts the run for its own terminal error. */
   onTerminal?: () => void;
 }): { promise: Promise<never>; stop: () => void } {
-  const intervalMs = args.intervalMs ?? getRunProgressWatchdogIntervalMs(args.idleTimeoutMs);
+  const intervalMs = args.intervalMs ?? (laneFor(args.runId) ? 30_000 : getRunProgressWatchdogIntervalMs(args.idleTimeoutMs));
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
 
@@ -635,12 +642,14 @@ function startRunProgressWatchdog(args: {
 
     const check = async () => {
       if (stopped) return;
-      const lastProgressAt = await getLastProgressAt(args.publisher);
+      const lane = laneFor(args.runId);
+      if (lane) void args.publisher.refreshProgress?.().catch(() => {});
+      const lastProgressAt = lane ? new Date(lane.lastActivity).toISOString() : await getLastProgressAt(args.publisher);
       // stop() may have been called while the state read was in flight
       // (run settled / interrupted) — don't abort a run we no longer own.
       if (stopped) return;
       const lastProgressMs = lastProgressAt ? Date.parse(lastProgressAt) : NaN;
-      const stale =
+      const stale = lane ? lane.expired() :
         !Number.isFinite(lastProgressMs)
         || Date.now() - lastProgressMs >= args.idleTimeoutMs;
       if (stale) {
@@ -773,7 +782,7 @@ async function interruptRunFromWatchdog(
   publisher: RunPublisher,
   error: RunInterruptedError,
 ): Promise<RunResult> {
-  const reason = error.reason;
+  const reason = await terminalMessage(publisher, error.reason);
   if (!isRunSettled(publisher)) {
     try {
       await publisher.interrupt(reason);
@@ -819,8 +828,9 @@ async function failRunFromWatchdog(
   error: RunProgressWatchdogError | RunConfigTimeoutError,
 ): Promise<RunResult> {
   const stack = error.stack;
+  const message = await terminalMessage(publisher, error.message);
   try {
-    if (!isRunSettled(publisher)) await publisher.fail(error.message, stack);
+    if (!isRunSettled(publisher)) await publisher.fail(message, stack);
   } catch (publishErr) {
     console.error('[run:watchdog] publisher.fail() failed:', publishErr);
     try {
@@ -841,7 +851,7 @@ async function failRunFromWatchdog(
     content: '',
     thinking: '',
     data: {},
-    error: error.message,
+    error: message,
     metadata: {
       startedAt: state?.startedAt || Date.now(),
       completedAt: Date.now(),
@@ -864,6 +874,12 @@ async function failRunFromWatchdog(
   };
 }
 
+async function terminalMessage(publisher: RunPublisher, message?: string): Promise<string> {
+  const lane = laneFor(publisher.id);
+  if (lane) await lane.finish();
+  return [message, ...(lane?.reports ?? [])].filter(Boolean).join('\n\n');
+}
+
 async function executeWithRunProgressWatchdog(
   operation: () => Promise<RunResult>,
   args: {
@@ -881,8 +897,7 @@ async function executeWithRunProgressWatchdog(
   let terminalAbortInFlight = false;
   const onTerminal = () => { terminalAbortInFlight = true; };
   const progressWatchdog = startRunProgressWatchdog({ ...args, onTerminal });
-  // Wall-clock timeout is always enforced (capped at platform ceiling).
-  // Default 24h for unset, 7-day ceiling for explicit 0 / "unlimited". There is never a truly unbounded run.
+  // Only the explicit lane policy returns zero.
   const configTimeout = args.configTimeoutMs > 0 ? startRunConfigTimeout({ ...args, onTerminal }) : null;
   // Race the run's AbortSignal too. A graph step that ignores the abort would
   // otherwise keep the run (and its lock renewal) alive until it finished on
@@ -1165,10 +1180,11 @@ async function executeNonStreaming(
         : typeof rawResponse === 'string'
         ? rawResponse
         : rawResponse?.content || '';
-    const { thinking, cleanedContent } = extractThinkingFromContent(responseContent);
+    const { thinking, cleanedContent: answer } = extractThinkingFromContent(responseContent);
+    const cleanedContent = await terminalMessage(publisher, answer);
     // A node failure that reached END with no output is a FAILED run, not a
     // completed one — report it as such instead of a silent empty success.
-    const nodeError = unconsumedNodeError(result.data, cleanedContent);
+    const nodeError = unconsumedNodeError(result.data, answer);
     if (nodeError) {
       throw new Error(nodeError);
     }
@@ -1213,15 +1229,16 @@ async function executeNonStreaming(
     };
   } catch (error) {
     const recursionLimit = resolveRecursionLimit(compiledGraph?.config);
-    const errorMessage = isGraphRecursionError(error)
+    const failureMessage = isGraphRecursionError(error)
       ? formatRecursionLimitError(error, recursionLimit)
       : error instanceof Error ? error.message : String(error);
+    const errorMessage = await terminalMessage(publisher, failureMessage);
     const errorStack = error instanceof Error ? error.stack : undefined;
     // External interrupt — emit a terminal `run_interrupted` event instead of
     // `run_error`. State at the last completed graph node is already in
     // MongoCheckpointer; a successor run can replay it via resumeFromRunId.
     if (isRunInterruptedError(error)) {
-      const reason = (error as RunInterruptedError).reason;
+      const reason = await terminalMessage(publisher, (error as RunInterruptedError).reason);
       try {
         if (!isRunSettled(publisher)) await publisher.interrupt(reason);
       } catch (publishErr) {
@@ -1466,13 +1483,14 @@ async function executeStreaming(
     }
     // Use tool-parser-streamed content/thinking if local buffers are empty
     const cachedState = publisher.getCachedState();
-    const finalContent = fullContent || cachedState?.output?.content || '';
+    const answer = fullContent || cachedState?.output?.content || '';
+    const finalContent = await terminalMessage(publisher, answer);
     const finalThinking = thinkingBuffer || cachedState?.output?.thinking || '';
     // Use graph output data if available, fall back to initial state data
     const finalData = graphOutputData || initialState.data || {};
     // A node failure that reached END with no output is a FAILED run, not a
     // completed one — report it as such instead of a silent empty success.
-    const nodeError = unconsumedNodeError(finalData, finalContent);
+    const nodeError = unconsumedNodeError(finalData, answer);
     if (nodeError) {
       throw new Error(nodeError);
     }
@@ -1517,14 +1535,15 @@ async function executeStreaming(
     };
   } catch (error) {
     const recursionLimit = resolveRecursionLimit(compiledGraph?.config);
-    const errorMessage = isGraphRecursionError(error)
+    const failureMessage = isGraphRecursionError(error)
       ? formatRecursionLimitError(error, recursionLimit)
       : error instanceof Error ? error.message : String(error);
+    const errorMessage = await terminalMessage(publisher, failureMessage);
     const errorStack = error instanceof Error ? error.stack : undefined;
     // External interrupt — clean shutdown via publisher.interrupt() so
     // subscribers see a terminal `run_interrupted` event (not `run_error`).
     if (isRunInterruptedError(error)) {
-      const reason = (error as RunInterruptedError).reason;
+      const reason = await terminalMessage(publisher, (error as RunInterruptedError).reason);
       try {
         if (!isRunSettled(publisher)) await publisher.interrupt(reason);
       } catch (publishErr) {
@@ -2131,7 +2150,10 @@ export async function run(
     throw err;
   }
 
+  const lane = isLane(compiledGraph) ? new Lane(runId) : undefined;
   const cleanup = async () => {
+    await lane?.finish();
+    lane?.close();
     // Stop renewing the lock first: nothing below may be allowed to keep an
     // abandoned run's lock alive. release() below still deletes it only if
     // we hold the token.

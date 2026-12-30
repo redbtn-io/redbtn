@@ -58,6 +58,7 @@
  * @module lib/nodes/universal/executors/claudeCodeExecutor
  */
 
+import { laneFor } from '../../../run/lane';
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -1251,7 +1252,8 @@ export async function runClaudeCodeStep(
   const mount = resolveWorkspaceMount(state);
   // null = unlimited (no --max-turns, no bridge call budget). lib/neurons/run-limits.
   const maxTurns = resolveToolIterationLimit(config.maxToolIterations, DEFAULT_MAX_TURNS);
-  const timeoutMs = resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
+  const lane = laneFor(runId);
+  const timeoutMs = lane ? Infinity : resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
 
   // The CLI is the whole node's turn: stream whenever the node asked for it.
   //
@@ -1372,7 +1374,7 @@ export async function runClaudeCodeStep(
     // time the caller has already granted. `CLAUDE_CODE_QUEUE_WAIT_MS` can cap
     // it tighter (fail fast and let the graph retry elsewhere) but never
     // looser.
-    const queueBudgetMs = Math.min(timeoutMs, queueWaitMs(timeoutMs));
+    const queueBudgetMs = lane ? Infinity : Math.min(timeoutMs, queueWaitMs(timeoutMs));
     const queueStartedAt = Date.now();
     // A QUEUED step is not a STALLED run. The run-level watchdog only knows
     // `lastProgressAt`, and a step waiting for a slot writes nothing until its
@@ -1603,11 +1605,11 @@ export async function runClaudeCodeStep(
         abortSignal.addEventListener('abort', onAbort, { once: true });
       }
     }
-    wallTimer = setTimeout(() => {
+    if (!lane) wallTimer = setTimeout(() => {
       ctl.timedOut = true;
       requestKill(`wall-clock timeout after ${runTimeoutMs} ms`);
     }, runTimeoutMs);
-    wallTimer.unref?.();
+    wallTimer?.unref?.();
     if (publisher?.getState) {
       pollTimer = setInterval(() => {
         void (async () => {
@@ -1665,10 +1667,10 @@ export async function runClaudeCodeStep(
     const handler = createStreamHandler({
       onText: streamToUser && publisher?.chunk
         ? (text) => enqueuePublish(() => publisher.chunk(text), 'chunk')
-        : undefined,
+        : lane ? text => { if (text) lane.activity(); } : undefined,
       onThinking: streamToUser && publisher?.thinkingChunk
         ? (text) => enqueuePublish(() => publisher.thinkingChunk(text), 'thinkingChunk')
-        : undefined,
+        : lane ? text => { if (text) lane.activity(); } : undefined,
       onInit: (init) => {
         const failure = assertInitEvent(init, expectedTools);
         if (failure) {

@@ -55,6 +55,8 @@
  * `ssh_run_async`.
  */
 
+import { laneCommand } from '../../workspaces/lane-command';
+import { laneFor } from '../../run/lane';
 import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
@@ -204,7 +206,8 @@ const runCommandTool: NativeToolDefinition = {
     const command = args.command;
     const workingDir = args.cwd;
     // Omitted timeout = DEFAULT_TIMEOUT_MS, NOT "unbounded" (see the constant).
-    const timeout = args.timeout ?? DEFAULT_TIMEOUT_MS;
+    const lane = laneFor(context.runId ?? state?.runId);
+    const timeout = args.timeout ?? (lane ? 0 : DEFAULT_TIMEOUT_MS);
     const envVars = args.env;
     const startTime = Date.now();
     const publisher = context?.publisher ?? null;
@@ -278,7 +281,10 @@ const runCommandTool: NativeToolDefinition = {
       // The CLI honors REDBTN_NO_SESSION=1 (SessionManager.existing);
       // the connector allowlists it through its env scrub.
       const childEnv = { ...(envVars ?? {}), REDBTN_NO_SESSION: '1' };
-      const result = await session.exec(command, {
+      const exec: typeof session.exec = lane
+        ? (cmd, opts) => laneCommand(lane, session, cmd, opts ?? {})
+        : session.exec.bind(session);
+      const result = await exec(command, {
         cwd: workingDir,
         env: childEnv,
         timeout: timeout > 0 ? timeout : undefined,

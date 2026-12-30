@@ -64,6 +64,7 @@ import type { RedLog } from '@redbtn/redlog';
 import { ConversationPublisher, createConversationPublisher } from '../conversation';
 import { isUsableConversationId } from '../conversation/conversation-id';
 import { assertChatComponentSpec } from '../chat-components/spec-schema';
+import { laneFor } from './lane';
 import { heartbeatAutomationSlot, releaseAutomationSlot } from './automation-concurrency';
 import { redactSensitive } from '../utils/redact-sensitive';
 import { clampForLog } from '../utils/clamp-for-log';
@@ -1676,28 +1677,38 @@ export class RunPublisher {
     await this.redis.set(RunKeys.state(this.runId), JSON.stringify(this.state), 'EX', this.stateTtl);
   }
 
+  /** Keep the durable run and automation slot leased independently of lane idleness. */
+  async refreshProgress(): Promise<void> {
+    const heartbeat = await touchRunProgress({
+      redis: this.redis,
+      runId: this.runId,
+      automationRunId: this.automationRunId,
+      automationRunsCollection: this.automationRunsCollection,
+      generationId: this.generationId,
+      generationsCollection: this.generationsCollection,
+      stateTtlSeconds: this.stateTtl,
+    });
+    if (this.state && heartbeat.redisUpdated) {
+      this.state.lastProgressAt = heartbeat.lastProgressAt;
+    }
+    // Keep this run's automation concurrency slot alive. A live run must never
+    // age out of its cap slot; only a crashed/zombie run (which stops emitting
+    // progress) does. No-op for non-automation runs.
+    await this.heartbeatConcurrencySlot();
+  }
+
   async publish(event: RunEvent): Promise<void> {
+    if ((event.type === 'chunk' && event.content) || event.type === 'tool_start' ||
+        event.type === 'tool_complete' || event.type === 'tool_error' ||
+        (event.type === 'tool_output' && event.data?.chunk)) {
+      laneFor(this.runId)?.activity();
+    }
     const channel = RunKeys.stream(this.runId);
     const eventsKey = RunKeys.events(this.runId);
     const pub = new StreamPublisher({ redis: this.redis, channel, eventsKey, ttl: this.stateTtl });
     await pub.publish(event as any);
     if (isProgressEvent(event)) {
-      const heartbeat = await touchRunProgress({
-        redis: this.redis,
-        runId: this.runId,
-        automationRunId: this.automationRunId,
-        automationRunsCollection: this.automationRunsCollection,
-        generationId: this.generationId,
-        generationsCollection: this.generationsCollection,
-        stateTtlSeconds: this.stateTtl,
-      });
-      if (this.state && heartbeat.redisUpdated) {
-        this.state.lastProgressAt = heartbeat.lastProgressAt;
-      }
-      // Keep this run's automation concurrency slot alive. A live run must never
-      // age out of its cap slot; only a crashed/zombie run (which stops emitting
-      // progress) does. No-op for non-automation runs.
-      await this.heartbeatConcurrencySlot();
+      await this.refreshProgress();
     }
     // Terminal delivery is awaited so a process cannot emit/log completion and
     // then exit before the durable archive job has even reached BullMQ. Other
