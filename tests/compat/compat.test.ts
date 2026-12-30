@@ -67,6 +67,14 @@ const recorded: Record<string, any> = Object.fromEntries(Object.entries<number>(
 // The recorded "state" search has six tool descriptors wherever discovery is
 // allowed. Only state_patch, state_atomic and set_global_state gain a field.
 for (const kind of Object.keys(KINDS)) {
+  const list = `list_available_tools in ${kind}`;
+  if (recorded[list]?.answer?.content?.[0]?.tools?.[2]?.name === 'get_recent_runs') {
+    CHANGED[list] = {
+      why: 'get_recent_runs now describes caller-wide recent activity',
+      at: /^\/answer\/content\/0\/tools\/2\/description: /,
+      now: ({ answer }) => answer.content[0].tools[2].description.includes('recent activity'),
+    };
+  }
   const name = `search_tools in ${kind}`;
   if (!recorded[name]?.answer?.content?.[0]?.results?.length) continue;
   CHANGED[name] = {
