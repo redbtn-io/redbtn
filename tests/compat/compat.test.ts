@@ -66,22 +66,152 @@ const file = !RECORD && existsSync(FILE) ? JSON.parse(readFileSync(FILE, 'utf8')
 const recorded: Record<string, any> = Object.fromEntries(Object.entries<number>(file.cases).map(([name, i]) => [name, file.outcomes[i]]));
 // The recorded "state" search has six tool descriptors wherever discovery is
 // allowed. Only state_patch, state_atomic and set_global_state gain a field.
+const MODEL_KINDS = new Set([
+  'a command line agent of a run',
+  'a voice session',
+  'a voice session with few rights',
+]);
+const succeeded = (caseName: string) => Boolean(recorded[caseName] && !recorded[caseName].answer?.isError && !recorded[caseName].answer?.threw);
+
 for (const kind of Object.keys(KINDS)) {
   const list = `list_available_tools in ${kind}`;
   if (recorded[list]?.answer?.content?.[0]?.tools?.[2]?.name === 'get_recent_runs') {
     CHANGED[list] = {
-      why: 'get_recent_runs now describes caller-wide recent activity',
-      at: /^\/answer\/content\/0\/tools\/2\/description: /,
-      now: ({ answer }) => answer.content[0].tools[2].description.includes('recent activity'),
+      why: 'get_recent_runs describes caller-wide recent activity, and get_stream_session / list_automations / get_run now have one-sentence descriptions naming the shortest path',
+      at: /^\/answer\/content\/0\/tools\/(2|19|20|22)\/description: /,
+      now: ({ answer }) =>
+        answer.content[0].tools[2].description.includes('recent activity') &&
+        answer.content[0].tools[19].description.includes('compact') &&
+        answer.content[0].tools[20].description.includes('compact') &&
+        answer.content[0].tools[22].description.includes('compact'),
     };
   }
   const name = `search_tools in ${kind}`;
-  if (!recorded[name]?.answer?.content?.[0]?.results?.length) continue;
-  CHANGED[name] = {
-    why: 'search results include the effect of each non-read tool',
-    at: /^\/answer\/content\/0\/results\/(0|1|4)\/effect: undefined -> "destroy"$/,
-    now: ({ answer }) => [0, 1, 4].every(i => answer?.content?.[0]?.results?.[i]?.effect === 'destroy'),
-  };
+  if (recorded[name]?.answer?.content?.[0]?.results?.length) {
+    CHANGED[name] = {
+      why: 'search results include the effect of each non-read tool',
+      at: /^\/answer\/content\/0\/results\/(0|1|4)\/effect: undefined -> "destroy"$/,
+      now: ({ answer }) => [0, 1, 4].every(i => answer?.content?.[0]?.results?.[i]?.effect === 'destroy'),
+    };
+  }
+
+  // Step 1: incremental ssh_tail reads new bytes since last look and tracks file sizes.
+  if (succeeded(`ssh_tail in ${kind}`)) {
+    CHANGED[`ssh_tail in ${kind}`] = {
+      why: 'ssh_tail now reads incrementally by byte offset and tracks stdout/stderr byte sizes (TAG_SIZES)',
+      at: /^\/sent\/5\/2: /,
+      now: ({ sent }) => String(sent?.[5]?.[2] ?? '').includes('if [ -f /tmp/job_<id> ]; then sz=$(wc -c'),
+    };
+  }
+
+  // Step 2: sensible FS limits, default ignored folders, and compact model list_dir entries.
+  if (recorded[`read_file in ${kind}`]?.answer?.content?.[0]?.limit === 2000) {
+    CHANGED[`read_file in ${kind}`] = {
+      why: 'read_file default line limit lowered from 2000 to 200',
+      at: /^\/answer\/content\/0\/limit: 2000 -> 200$/,
+      now: ({ answer }) => answer?.content?.[0]?.limit === 200,
+    };
+  }
+  if (succeeded(`grep_files in ${kind}`)) {
+    CHANGED[`grep_files in ${kind}`] = {
+      why: 'grep_files now excludes noisy dirs (node_modules/.git/dist/...) by default and uses a lower default match cap (30)',
+      at: /^\/sent\/5\/2: /,
+      now: ({ sent }) => String(sent?.[5]?.[2] ?? '').includes('-m 31'),
+    };
+  }
+  if (succeeded(`glob in ${kind}`)) {
+    CHANGED[`glob in ${kind}`] = {
+      why: 'glob now filters out noisy dirs (node_modules/.git/dist/...) on the remote side by default',
+      at: /^\/sent\/4\/2: /,
+      now: ({ sent }) => String(sent?.[4]?.[2] ?? '').includes('shopt -s globstar dotglob') && String(sent?.[4]?.[2] ?? '').includes('… 307 '),
+    };
+  }
+
+  // Model-only compact defaults (fixed graph/automation steps and hub routes stay identical).
+  if (!MODEL_KINDS.has(kind)) continue;
+
+  if (succeeded(`list_dir in ${kind}`)) {
+    CHANGED[`list_dir in ${kind}`] = {
+      why: 'list_dir returns compact entry names by default for model callers (details: true for stat objects)',
+      at: /^\/answer\/content\/0\/entries\/0: /,
+      now: ({ answer }) => answer?.content?.[0]?.entries?.[0] === 'a.txt',
+    };
+  }
+  if (succeeded(`list_stream_sessions in ${kind}`)) {
+    CHANGED[`list_stream_sessions in ${kind}`] = {
+      why: 'list_stream_sessions returns compact summaries with default limit 20 for model callers (full: true for raw docs)',
+      at: /^(\/answer\/content\/0\/(total|note)|\/sent\/1\/2): /,
+      now: ({ answer, sent }) => String(sent?.[1]?.[2] ?? '').includes('limit=20') && typeof answer?.content?.[0]?.note === 'string',
+    };
+  }
+  if (succeeded(`get_stream_session in ${kind}`)) {
+    CHANGED[`get_stream_session in ${kind}`] = {
+      why: 'get_stream_session returns compact summary with note for model callers (full: true for full doc)',
+      at: /^\/answer\/content\/0\/note: /,
+      now: ({ answer }) => typeof answer?.content?.[0]?.note === 'string',
+    };
+  }
+  if (succeeded(`list_documents in ${kind}`)) {
+    CHANGED[`list_documents in ${kind}`] = {
+      why: 'list_documents returns compact entries (without createdAt) with default limit 20 for model callers (full: true for full entries)',
+      at: /^(\/answer\/content\/0\/(documents\/0\/createdAt|note)|\/sent\/0\/2): /,
+      now: ({ answer, sent }) =>
+        String(sent?.[0]?.[2] ?? '').includes('limit=20') &&
+        answer?.content?.[0]?.documents?.[0]?.createdAt === undefined &&
+        typeof answer?.content?.[0]?.note === 'string',
+    };
+  }
+  if (succeeded(`list_libraries in ${kind}`)) {
+    CHANGED[`list_libraries in ${kind}`] = {
+      why: 'list_libraries returns compact summaries (omitting empty description) with total/note for model callers',
+      at: /^\/answer\/content\/0\/(libraries\/0\/description|total|note): /,
+      now: ({ answer }) => answer?.content?.[0]?.libraries?.[0]?.description === undefined && typeof answer?.content?.[0]?.note === 'string',
+    };
+  }
+  if (succeeded(`list_automations in ${kind}`)) {
+    CHANGED[`list_automations in ${kind}`] = {
+      why: 'list_automations returns compact summaries (omitting tags/triggers) with default limit 20 for model callers',
+      at: /^(\/answer\/content\/0\/(automations\/0\/(tags|triggers)|total|note)|\/sent\/0\/2): /,
+      now: ({ answer, sent }) =>
+        String(sent?.[0]?.[2] ?? '').includes('limit=20') &&
+        answer?.content?.[0]?.automations?.[0]?.triggers === undefined &&
+        typeof answer?.content?.[0]?.note === 'string',
+    };
+  }
+  if (succeeded(`list_graphs in ${kind}`)) {
+    CHANGED[`list_graphs in ${kind}`] = {
+      why: 'list_graphs returns compact summaries (omitting empty/false metadata) with default limit 25 for model callers',
+      at: /^(\/answer\/content\/0\/(graphs\/0\/(description|isOwned|isSystem)|total|note)|\/sent\/0\/2): /,
+      now: ({ answer, sent }) =>
+        String(sent?.[0]?.[2] ?? '').includes('limit=25') &&
+        answer?.content?.[0]?.graphs?.[0]?.description === undefined &&
+        typeof answer?.content?.[0]?.note === 'string',
+    };
+  }
+  if (succeeded(`get_graph in ${kind}`)) {
+    CHANGED[`get_graph in ${kind}`] = {
+      why: 'get_graph returns compact summary (nodeCount/edgeCount/note, omitting layout/node configs) for model callers',
+      at: /^\/answer\/content\/0\/(graph\/(nodeCount|edgeCount)|note): /,
+      now: ({ answer }) => answer?.content?.[0]?.graph?.nodeCount === 0 && typeof answer?.content?.[0]?.note === 'string',
+    };
+  }
+  if (succeeded(`get_run in ${kind}`)) {
+    CHANGED[`get_run in ${kind}`] = {
+      why: 'get_run returns compact run summary (omitting raw payload fields into omittedFields) for model callers',
+      at: /^\/answer\/content\/0\/(run\/|omittedFields|note)/,
+      now: ({ answer }) =>
+        answer?.content?.[0]?.run?.runId === 'run-9' &&
+        Array.isArray(answer?.content?.[0]?.omittedFields) &&
+        typeof answer?.content?.[0]?.note === 'string',
+    };
+  }
+  if (succeeded(`get_run_logs in ${kind}`)) {
+    CHANGED[`get_run_logs in ${kind}`] = {
+      why: 'get_run_logs returns compact log lines with default limit 40 and note for model callers',
+      at: /^\/answer\/content\/0\/(limit|note): /,
+      now: ({ answer }) => answer?.content?.[0]?.limit === 40 && typeof answer?.content?.[0]?.note === 'string',
+    };
+  }
 }
 const keep = (name: string, outcome: any) => { current[name] = short(steady(outcome)); };
 
