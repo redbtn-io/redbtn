@@ -144,7 +144,8 @@ class DatabaseManager {
         }
         
         this.client = new MongoClient(this.mongoUrl, {
-          serverSelectionTimeoutMS: 5000,
+          serverSelectionTimeoutMS: 60_000,
+          socketTimeoutMS: 60_000,
           connectTimeoutMS: 10000,
         });
         

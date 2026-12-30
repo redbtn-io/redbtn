@@ -6,6 +6,7 @@ export interface AutomationRunsCollection {
   updateOne(
     filter: Record<string, unknown>,
     update: Record<string, unknown>,
+    options?: { signal: AbortSignal },
   ): Promise<{ matchedCount?: number; modifiedCount?: number }>;
 }
 

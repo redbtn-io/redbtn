@@ -19,6 +19,7 @@
  *
  * @module lib/run/run-publisher
  */
+import { guardedUpdate } from './guarded-update';
 import { resolveResponseKind } from '../conversation/response-kind';
 import type { Redis } from 'ioredis';
 import {
@@ -345,7 +346,7 @@ export class RunPublisher {
       if (!collection || !runId) return;
       writes.push((async () => {
         try {
-          await collection.updateOne(
+          await guardedUpdate(collection,
             { runId, status: nonTerminalFilter },
             {
               $set: {
@@ -355,6 +356,7 @@ export class RunPublisher {
                 ...(includeError && error ? { error } : {}),
               },
             },
+            status === 'interrupted' ? undefined : this.runId,
           );
         } catch (err) {
           // Do not turn a successfully-executed graph into run_error because a
@@ -915,6 +917,7 @@ export class RunPublisher {
    */
   async interrupt(reason?: string): Promise<void> {
     this.ensureInitialized();
+    if (this.state!.status === 'interrupted') return;
     this.state!.status = 'interrupted';
     this.state!.completedAt = Date.now();
     if (reason) this.state!.error = `interrupted: ${reason}`;

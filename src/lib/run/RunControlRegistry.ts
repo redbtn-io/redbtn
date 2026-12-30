@@ -624,3 +624,16 @@ export class RunControlRegistry {
  * for BullMQ workers with concurrency > 1).
  */
 export const runControlRegistry = new RunControlRegistry();
+
+/** Give best-effort cleanup a chance to finish without holding cancellation
+ * or process shutdown open for a database reconnect. */
+export async function finishOnStop<T>(work: Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([work, new Promise<undefined>(resolve => {
+      timer = setTimeout(() => resolve(undefined), 50);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}

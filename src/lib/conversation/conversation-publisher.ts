@@ -17,6 +17,7 @@
  *   archived.
  */
 
+import { guardedUpdate } from '../run/guarded-update';
 import { storedMessageKind, type ResponseKind } from './response-kind';
 import type Redis from 'ioredis';
 import { ConversationKeys, ConversationConfig, type ConversationEvent } from './types';
@@ -712,7 +713,10 @@ export class ConversationPublisher {
       // Import dynamically to avoid circular deps and work in both webapp and worker
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const mongoose = require('mongoose');
-      if (mongoose.connection.readyState !== 1) return; // Skip if not connected
+      // During a restart the existing Db can still select a server. Don't
+      // discard the completed answer just because Mongoose reports disconnected.
+      const runId = params.graphRun && typeof params.metadata?.runId === 'string' ? params.metadata.runId : undefined;
+      if (mongoose.connection.readyState !== 1 && !runId) return;
 
       const db = mongoose.connection.db;
       if (!db) return;
@@ -739,7 +743,7 @@ export class ConversationPublisher {
         ? { ...(params.metadata ?? {}), agentId: params.agentId }
         : params.metadata;
 
-      await db.collection('user_conversations').updateOne(
+      await guardedUpdate(db.collection('user_conversations'),
         { ...filter, 'messages.id': { $ne: params.messageId } },
         {
           $push: {
@@ -760,7 +764,8 @@ export class ConversationPublisher {
             lastMessageAt: new Date(),
             updatedAt: new Date(),
           },
-        }
+        },
+        runId,
       );
 
       // Always bump lastMessageAt/updatedAt on the conversation doc, even if

@@ -27,6 +27,14 @@ import {
   InvalidConversationIdError,
 } from '../conversation/conversation-id';
 
+// The default 20 attempts total 10.5s. Keep that limit and its error, but
+// spread them over 62s. Queue unsent work only: a lost XADD reply is ambiguous.
+export const redisOptions = {
+  retryStrategy: (attempt: number) => Math.min(attempt * 400, 4000),
+  commandTimeout: 63_000,
+  autoResendUnfulfilledCommands: false,
+};
+
 export interface ConversationMessage {
   id?: string; // Optional message ID (e.g., msg_1234567890_abc123def)
   role: 'system' | 'user' | 'assistant';
@@ -71,7 +79,7 @@ export class MemoryManager {
 
   constructor(redisUrl: string) {
     this.redisUrl = redisUrl;
-    this.redis = new Redis(redisUrl);
+    this.redis = new Redis(redisUrl, redisOptions);
   }
 
   /**

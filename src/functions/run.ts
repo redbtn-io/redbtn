@@ -17,7 +17,7 @@ import type { Red } from '../index';
 import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
 import { endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/private-desktops';
-import { runControlRegistry, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
+import { finishOnStop, runControlRegistry, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
 import { getOrCreateMeteringClient, withOrgStamp } from '../lib/run/meteringClient';
 import { resolveCapabilityProfile } from '../lib/permissions/resolve';
@@ -328,6 +328,12 @@ const DEFAULT_RUN_PROGRESS_WATCHDOG_INTERVAL_MS = 30 * 1000;
 // - Explicit positive timeouts are honoured, capped at the platform ceiling (DEFAULT_MAX_RUN_TIMEOUT_S / ENGINE_MAX_RUN_TIMEOUT_S).
 // In parallel, the progress-idle watchdog (DEFAULT_RUN_PROGRESS_IDLE_TIMEOUT_MS, 30 min of NO progress)
 // protects against genuinely-stuck runs. There is never a truly unbounded run.
+
+// A fallback publish on the same failed client would spend the entire
+// reconnect budget again and could replace the original driver error.
+function redisTimedOut(err: unknown): boolean {
+  return err instanceof Error && (err.name === 'MaxRetriesPerRequestError' || err.message === 'Command timed out');
+}
 
 function generateRunId(): string {
   return `run_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
@@ -776,20 +782,19 @@ async function interruptRunFromWatchdog(
   const reason = error.reason;
   if (!isRunSettled(publisher)) {
     try {
-      await publisher.interrupt(reason);
+      await finishOnStop(publisher.interrupt(reason));
     } catch (publishErr) {
       console.error('[run:watchdog] publisher.interrupt() failed:', publishErr);
     }
   }
-  const state = await publisher.getState();
-  const cached = publisher.getCachedState?.();
+  const state = publisher.getCachedState();
   return {
     runId: publisher.id,
     graphId: state?.graphId || '',
     graphName: state?.graphName || '',
     status: 'interrupted',
-    content: cached?.output?.content || '',
-    thinking: cached?.output?.thinking || '',
+    content: state?.output?.content || '',
+    thinking: state?.output?.thinking || '',
     data: {},
     interruptedReason: reason,
     metadata: {
@@ -1212,6 +1217,7 @@ async function executeNonStreaming(
       tools: state?.tools || [],
     };
   } catch (error) {
+    if (redisTimedOut(error)) throw error;
     const recursionLimit = resolveRecursionLimit(compiledGraph?.config);
     const errorMessage = isGraphRecursionError(error)
       ? formatRecursionLimitError(error, recursionLimit)
@@ -1516,6 +1522,7 @@ async function executeStreaming(
       tools: state?.tools || [],
     };
   } catch (error) {
+    if (redisTimedOut(error)) throw error;
     const recursionLimit = resolveRecursionLimit(compiledGraph?.config);
     const errorMessage = isGraphRecursionError(error)
       ? formatRecursionLimitError(error, recursionLimit)
@@ -1645,19 +1652,22 @@ async function subscribeForInterrupt(
   }
   const url = process.env.REDIS_URL || 'redis://localhost:6379';
   // Dedicated subscriber connection — required for ioredis subscribe mode.
-  const sub = new RedisCtor(url, { maxRetriesPerRequest: null, enableReadyCheck: false });
+  const sub = new RedisCtor(url, { commandTimeout: 60_000, enableReadyCheck: false });
   // Dedicated publisher connection for the ACK channel. We don't reuse `sub`
   // (it's in subscriber mode) and don't reuse the engine's main client
   // because ioredis can be in subscriber mode there too. Cheap and isolated.
-  const ackPub = new RedisCtor(url, { maxRetriesPerRequest: null, enableReadyCheck: false });
+  const ackPub = new RedisCtor(url, { commandTimeout: 60_000, enableReadyCheck: false, autoResendUnfulfilledCommands: false });
+  const close = () => { sub.disconnect?.(); ackPub.disconnect?.(); };
+  controller.signal.addEventListener('abort', close, { once: true });
   const channel = RunKeys.interrupt(runId);
   const ackChannel = RunKeys.interruptAck(runId);
   try {
     await sub.subscribe(channel);
+    controller.signal.removeEventListener('abort', close);
   } catch (err) {
     console.warn(`[run] subscribeForInterrupt(${runId}): subscribe failed:`, err);
-    try { await sub.quit(); } catch { /* ignore */ }
-    try { await ackPub.quit(); } catch { /* ignore */ }
+    controller.signal.removeEventListener('abort', close);
+    close();
     return { quit: async () => { /* noop */ } };
   }
   sub.on('message', async (_chan: string, raw: string) => {
@@ -1785,6 +1795,7 @@ async function subscribeForInterrupt(
   });
   return {
     quit: async () => {
+      if (controller.signal.aborted && sub.disconnect) return close();
       try {
         await sub.unsubscribe(channel);
       } catch { /* ignore */ }
@@ -1831,7 +1842,7 @@ export async function run(
   // until their 60s timeout.
   const redisForFallback = red.redis;
   const publishFallbackError = async (err: unknown, where: string) => {
-    if (!redisForFallback) return;
+    if (!redisForFallback || redisTimedOut(err)) return;
     const message = err instanceof Error ? err.message : String(err);
     const stack = err instanceof Error ? err.stack : undefined;
     try {
@@ -1937,7 +1948,7 @@ export async function run(
     // the publisher isn't usable for `fail()` — emit a terminal error via the
     // bare helper and release the lock before rethrowing.
     await publishFallbackError(err, 'publisher-init');
-    try { await lock.release(); } catch { /* ignore */ }
+    try { await finishOnStop(lock.release()); } catch { /* ignore */ }
     throw err;
   }
   console.log(`[run] ${new Date().toISOString()} publisher.init() complete for run ${runId}`);
@@ -2132,6 +2143,7 @@ export async function run(
   }
 
   const cleanup = async () => {
+    const stopping = abortController.signal.aborted;
     // Stop renewing the lock first: nothing below may be allowed to keep an
     // abandoned run's lock alive. release() below still deletes it only if
     // we hold the token.
@@ -2158,8 +2170,8 @@ export async function run(
     // would find no context and ack:false even though the run was healthy.
     await endPrivateDesktopAgents(runCtx);
     runControlRegistry.unregister(runId);
-    await lock.release();
-    console.log(`[run] Released lock for conversation ${lockKey}`);
+    if (stopping || (redis.status && redis.status !== 'ready')) await finishOnStop(lock.release()).catch(() => {});
+    else await lock.release();
   };
 
   if (stream) {

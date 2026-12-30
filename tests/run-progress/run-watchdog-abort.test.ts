@@ -127,6 +127,24 @@ describe('executeWithRunProgressWatchdog — abort signal', () => {
     expect(getEventListeners(abortController.signal, 'abort')).toHaveLength(0);
   });
 
+  it('returns the cached interrupt when Redis stops responding during cancellation', async () => {
+    vi.useFakeTimers();
+    const { __test__ } = await import('../../src/functions/run');
+    const { publisher } = makeFakePublisher();
+    publisher.interrupt.mockImplementation(neverSettles);
+    publisher.getState.mockImplementation(neverSettles);
+    const abortController = new AbortController();
+    const pending = __test__.executeWithRunProgressWatchdog(neverSettles<any>, {
+      runId: publisher.id, publisher, abortController, idleTimeoutMs: 60_000, configTimeoutMs: 60_000,
+    });
+    abortController.abort({ reason: 'stop' });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await Promise.race([pending, Promise.resolve('still waiting')])).toMatchObject({
+      status: 'interrupted', interruptedReason: 'stop', graphId: 'g',
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('clears every watchdog timer and the abort listener when interrupted (no leaked handles)', async () => {
     vi.useFakeTimers();
     const { __test__ } = await import('../../src/functions/run');
