@@ -11,7 +11,7 @@
  *   - Domain filtering via 'site' parameter
  */
 
-import { destroys } from '../tool-annotations';
+import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { fetchAndParse, DEFAULT_BROWSER_HEADERS, createParseWindow, stripResourceHints } from '../../nodes/scrape/parser';
 
@@ -198,7 +198,7 @@ function normaliseGoogleItem(item: AnyObject): NormalisedResult {
 }
 
 const webSearchTool: NativeToolDefinition = {
-  annotations: destroys(),
+  annotations: reads(),
   description:
     'Search the web for up-to-date information, documentation, and technical resources with multi-provider fallbacks and optional deep content extraction.',
   server: 'web',

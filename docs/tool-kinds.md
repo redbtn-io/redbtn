@@ -5,7 +5,7 @@ Each kind covers the strongest effect available across all arguments. Permission
 
 | Read | Change | Destroy | Total |
 | ---: | ---: | ---: | ---: |
-| 74 | 34 | 101 | 209 |
+| 78 | 35 | 96 | 209 |
 
 | Tool | Kind |
 | --- | --- |
@@ -187,15 +187,15 @@ Each kind covers the strongest effect available across all arguments. Permission
 | `state_patch` | destroy |
 | `store_message` | change |
 | `strip_formatting` | read |
-| `synthesize_speech` | destroy |
+| `synthesize_speech` | read |
 | `task_complete` | destroy |
 | `task_create` | change |
 | `task_get` | read |
 | `task_list` | read |
 | `task_update` | destroy |
-| `transcribe_audio` | destroy |
+| `transcribe_audio` | read |
 | `trigger_automation` | destroy |
-| `tts_synthesize` | destroy |
+| `tts_synthesize` | read |
 | `update_automation` | destroy |
 | `update_document` | destroy |
 | `update_graph` | destroy |
@@ -207,9 +207,9 @@ Each kind covers the strongest effect available across all arguments. Permission
 | `upload_attachment` | destroy |
 | `upload_to_library` | change |
 | `validate_graph_config` | read |
-| `view_image` | destroy |
+| `view_image` | change |
 | `wait` | read |
-| `web_search` | destroy |
+| `web_search` | read |
 | `workspace_by_name` | change |
 | `workspace_for_repo` | change |
 | `workspace_get` | read |
