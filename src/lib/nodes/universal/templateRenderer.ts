@@ -124,8 +124,7 @@ export function findTemplateExpressions(
  * transform steps evaluating the same expression in the same run resolved it
  * (report 39, defect D2). `red-coder-node-opus` uses that idiom three times.
  *
- * Deliberately NOT applied to substituted values (see `renderTemplate`'s
- * `pass` argument): this pass can execute JavaScript, so it runs on the
+ * Deliberately NOT applied to substituted values (see `renderPaths`): this pass can execute JavaScript, so it runs on the
  * template a graph author wrote and never on a value — a chat message, a tool
  * result, a fetched document — that merely happens to contain braces.
  *
@@ -135,14 +134,14 @@ export function findTemplateExpressions(
  *   - anything that never mentions `state` or `parameters` (a mustache in
  *     prose or a code sample is not ours to evaluate).
  */
-function renderTemplateExpressions(template: string, state: any): string {
+function renderTemplateExpressions(template: string, state: any, data: (value: string) => string): string {
     if (!template.includes('{{')) return template;
     const groups = findTemplateExpressions(template);
-    if (groups.length === 0) return template;
+    if (groups.length === 0) return renderPaths(template, state, 0, data);
     let out = '';
     let cursor = 0;
     for (const { start, end, expression } of groups) {
-        out += template.slice(cursor, start);
+        out += renderPaths(template.slice(cursor, start), state, 0, data);
         cursor = end;
         const literal = template.slice(start, end);
         if (
@@ -151,7 +150,7 @@ function renderTemplateExpressions(template: string, state: any): string {
             /\bglobalState\b/.test(expression) ||
             !/\b(state|parameters)\b/.test(expression)
         ) {
-            out += literal;
+            out += renderPaths(literal, state, 0, data);
             continue;
         }
         const value = resolveValue(`{{${expression}}}`, state);
@@ -161,12 +160,58 @@ function renderTemplateExpressions(template: string, state: any): string {
             // Either way the author gets the source back plus a warning rather
             // than a silently empty prompt.
             console.warn(`[TemplateRenderer] Expression did not resolve: ${expression}`);
-            out += literal;
+            out += renderPaths(literal, state, 0, data);
             continue;
         }
-        out += typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value);
+        out += typeof value === 'string' && isParameterValue(value, state.parameters)
+            ? renderNested(value, state, 0, data)
+            : data(asText(value));
     }
-    return out + template.slice(cursor);
+    return out + renderPaths(template.slice(cursor), state, 0, data);
+}
+
+const asText = (value: any): string => (typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value));
+
+/** Is this exact text one of the graph's parameters (`{{parameters.prompt || '…'}}`)? */
+function isParameterValue(value: string, parameters: any): boolean {
+    if (!value.includes('{{') || typeof parameters !== 'object' || parameters === null) return false;
+    return Object.values(parameters).some((v) => v === value || (typeof v === 'object' && isParameterValue(value, v)));
+}
+
+/** A parameter's own `{{state.Y}}` / `{{parameters.Y}}`, paths only. Bounded, so two that name each other cannot spin. */
+function renderNested(value: string, state: any, pass: number, data: (value: string) => string): string {
+    return value.includes('{{') && pass + 1 < MAX_RENDER_PASSES ? renderPaths(value, state, pass + 1, data) : value;
+}
+
+/**
+ * Fill in the bare `{{parameters.x}}` and `{{state.x}}` paths of text a graph
+ * author wrote, in ONE scan.
+ *
+ * What comes from `state` (a chat message, a task, a tool result, a fetched
+ * page) goes in exactly as it is and is never scanned again. It used to be: a
+ * message containing `{{state.data}}` put the run's whole state into the prompt,
+ * and a 64 KB task that quoted graph definitions became a 76 MB one (2026-12-30).
+ * What comes from `parameters` is the author's too, so its own paths are filled in.
+ * `data` sees every value from `state`, so that a later step can tell it from the author's text.
+ */
+function renderPaths(text: string, state: any, pass: number, data: (value: string) => string): string {
+    return text.replace(/\{\{(parameters|state)\.(\w+(?:\.\w+)*)\}\}/g, (match, source, path) => {
+        if (source === 'parameters') {
+            const value = getNestedProperty(state.parameters || {}, path);
+            if (value !== undefined) return typeof value === 'string' ? renderNested(value, state, pass, data) : asText(value);
+            console.warn(`[TemplateRenderer] Parameter not found: parameters.${path}`);
+            return match; // Return original {{parameters.xxx}} if not found
+        }
+        const value = getNestedProperty(state, path);
+        if (value !== undefined) return data(asText(value));
+        // Fallback: try data. prefix (migration support)
+        if (!path.startsWith('data.')) {
+            const dataValue = getNestedProperty(state, `data.${path}`);
+            if (dataValue !== undefined) return data(String(dataValue));
+        }
+        console.warn(`[TemplateRenderer] Variable not found: state.${path}`);
+        return match; // Return original {{state.xxx}} if not found
+    });
 }
 
 /**
@@ -177,64 +222,10 @@ function renderTemplateExpressions(template: string, state: any): string {
  *
  * @param template - Template string with {{state.field}} or {{parameters.field}} placeholders
  * @param state - State object containing values to substitute (includes parameters)
- * @param pass - Internal. 0 for the author's template; >0 for a re-render of a
- *               substituted value, where expression evaluation is OFF.
  * @returns Rendered string with variables replaced
  */
-export function renderTemplate(template: string, state: any, pass = 0): string {
-    // Expressions first, and only on the author's own template.
-    const seed = pass === 0 ? renderTemplateExpressions(template, state) : template;
-    // First, replace {{parameters.xxx}} patterns
-    let result = seed.replace(/\{\{parameters\.(\w+(?:\.\w+)*)\}\}/g, (match, path) => {
-        // Get value from state.parameters
-        const value = getNestedProperty(state.parameters || {}, path);
-        if (value !== undefined) {
-            if (typeof value === 'object' && value !== null) {
-                return JSON.stringify(value);
-            }
-            return String(value);
-        } else {
-            console.warn(`[TemplateRenderer] Parameter not found: parameters.${path}`);
-            return match; // Return original {{parameters.xxx}} if not found
-        }
-    });
-    // Then, replace {{state.xxx}} patterns (supports nested paths like state.user.name)
-    result = result.replace(/\{\{state\.(\w+(?:\.\w+)*)\}\}/g, (match, path) => {
-        // Get value from state (handles nested paths)
-        const value = getNestedProperty(state, path);
-        // If value exists, convert to string; otherwise leave template variable as-is
-        if (value !== undefined) {
-            if (typeof value === 'object' && value !== null) {
-                return JSON.stringify(value);
-            }
-            return String(value);
-        } else {
-            // Fallback: try data. prefix (migration support)
-            if (!path.startsWith('data.')) {
-                const dataPath = `data.${path}`;
-                const dataValue = getNestedProperty(state, dataPath);
-                if (dataValue !== undefined) {
-                    // console.log(`[TemplateRenderer] Legacy variable 'state.${path}' not found, using 'state.${dataPath}' instead`);
-                    return String(dataValue);
-                }
-            }
-            console.warn(`[TemplateRenderer] Variable not found: state.${path}`);
-            return match; // Return original {{state.xxx}} if not found
-        }
-    });
-    // Multi-pass: if result still contains unresolved templates after first pass,
-    // do one more pass (handles {{parameters.X}} resolving to {{state.Y}}).
-    // PATH SUBSTITUTION ONLY — `pass > 0` turns expression evaluation off, so a
-    // value that was substituted into the template can never be executed as
-    // source. Bounded so a value that resolves to another template cannot spin.
-    if (
-        result !== seed &&
-        pass + 1 < MAX_RENDER_PASSES &&
-        (result.includes('{{state.') || result.includes('{{parameters.'))
-    ) {
-        result = renderTemplate(result, state, pass + 1);
-    }
-    return result;
+export function renderTemplate(template: string, state: any): string {
+    return renderTemplateExpressions(template, state, (value) => value);
 }
 
 /**
@@ -469,16 +460,20 @@ export function extractTemplateVariables(template: string): Array<{ type: 'state
  * @returns Promise resolving to rendered string with variables replaced
  */
 export async function renderTemplateAsync(template: string, state: any): Promise<string> {
-    // First, do synchronous replacements for state and parameters
-    let result = renderTemplate(template, state);
+    // First, do synchronous replacements for state and parameters. A
+    // `{{globalState.x}}` that arrives inside a value (a chat message, a tool
+    // result) is text, not a reference, so it is masked until the end.
+    const MASK = '{{\u0000globalState.';
+    const unmask = (text: string) => text.split(MASK).join('{{globalState.');
+    let result = renderTemplateExpressions(template, state, (value) => value.split('{{globalState.').join(MASK));
     // Check if there are any globalState variables to resolve
     if (!hasGlobalStateVariables(result)) {
-        return result;
+        return unmask(result);
     }
     // Find all globalState references
     const globalStateMatches = Array.from(result.matchAll(/\{\{globalState\.(\w+(?:\.\w+)*)\}\}/g));
     if (globalStateMatches.length === 0) {
-        return result;
+        return unmask(result);
     }
     // Fetch all values in parallel — scoped to this run's user (see
     // getTemplateGlobalStateClient).
@@ -493,11 +488,11 @@ export async function renderTemplateAsync(template: string, state: any): Promise
     for (const { fullMatch, value } of replacements) {
         if (value !== undefined) {
             const stringValue = typeof value === 'object' ? JSON.stringify(value) : String(value);
-            result = result.replace(fullMatch, stringValue);
+            result = result.replace(fullMatch, () => stringValue);
         }
         // Leave as-is if undefined (original behavior)
     }
-    return result;
+    return unmask(result);
 }
 
 /**
