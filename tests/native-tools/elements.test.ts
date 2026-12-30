@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { tools, buildGuidance } from '@redbtn/elements/agent';
+import { ApplyRequestSchema, catalog, complete, literalSource, validateDoc } from '@redbtn/elements/core';
 import { getNativeRegistry, type NativeToolContext } from '../../src/lib/tools/native-registry';
 import listTools from '../../src/lib/tools/native/list-available-tools';
 import getSchema from '../../src/lib/tools/native/get-tool-schema';
@@ -9,6 +10,7 @@ import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { normalizeProfile } from '../../src/lib/permissions/enforce';
 import { prepareElements, executeNeuron } from '../../src/lib/nodes/universal/executors/neuronExecutor';
 import { executeTool } from '../../src/lib/nodes/universal/executors/toolExecutor';
+import { worked } from '../../src/lib/tools/native/elements-examples';
 import { toolLogInput } from '../../src/lib/tools/elements-access';
 
 type Data = Record<string, any>;
@@ -181,6 +183,35 @@ test('only a listed reader and its exact read grant can forward a resource to th
   expect((await call('elements_read', read, node)).json().source.value).toEqual([{ day: 'Fri' }]);
   expect(hub.calls.at(-1)).toMatchObject({ method: 'POST', body: { ref: 'src_a' } });
   expect(hub.calls.every(c => c.headers.get('x-elements-data') === 'library:lib_a')).toBe(true);
+});
+
+test('an edit can name a source by the id find returned, and a repeat sends the same body', async () => {
+  const node = { listedTools: ['elements_find', 'elements_apply', 'list_documents'] };
+  run().capabilityProfile.capabilities.push({ resource: 'knowledge', selector: 'lib_a', actions: ['read'] });
+  const { matches } = (await call('elements_find', { q: '', scope: 'sources' }, node)).json();
+  const doc = { v: 1, kind: 'table', title: 'Trips', data: { ref: matches[0].id, shape: 'rows', mode: 'live' } };
+  const edit = { host: 'answer', base: 0, key: 'k1', ops: [{ op: 'put', as: 'a', doc }, { op: 'patch', id: 'el_1', rev: 1, set: { data: doc.data } },
+    { op: 'use', save: 'sv_1', version: 1, mode: 'copy', as: 'b', slots: { main: matches[0].id } }] };
+  const first = await call('elements_apply', edit, node);
+  expect(first.failed).toBe(false);
+  const sent = hub.calls.at(-1)!.body;
+  expect(sent.ops.map((op: Data) => (op.doc ?? op.set)?.data.ref ?? op.slots.main)).toEqual(['src_a', 'src_a', 'src_a']);
+  expect(hub.calls.filter(c => c.path === '/api/elements/resolve')).toHaveLength(1);
+  expect((await call('elements_apply', edit, node)).text).toBe(first.text);
+  expect(hub.calls.at(-1)!.body).toEqual(sent);
+  expect(doc.data.ref).toBe(matches[0].id);
+  const before = hub.calls.length;
+  const other = { ...edit, key: 'k2', ops: [{ op: 'put', as: 'a', doc: { ...doc, data: { ref: 'data_unknown' } } }] };
+  expect((await call('elements_apply', other, node)).text).toMatch(/^Find an available source/);
+  expect(hub.calls).toHaveLength(before);
+});
+
+test('an unknown id in an edit says what to fix, and only Elements being off says to use plain text', async () => {
+  const edit = { host: 'answer', base: 0, key: 'k1', ops };
+  hub.fetch.mockResolvedValueOnce(fail(404, 'NOT_AVAILABLE'));
+  expect((await call('elements_apply', edit)).text).toMatch(/^Nothing changed because .*data\.ref/);
+  hub.off = true;
+  expect((await call('elements_apply', edit)).text).toMatch(/^Elements is unavailable/);
 });
 
 test('apply pins the caller, exact assistant segment and run, and retries keep the call key', async () => {
@@ -388,4 +419,15 @@ test('graph tool step retries keep the generated key and no request body goes to
   expect(hub.revisions.get('cn_thread1')).toBe(1);
   expect(run().runPublisher.toolStart.mock.calls[0][3].input).toBeUndefined();
   expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toContain('Hello');
+});
+
+test('every kind an agent can fill itself comes with an example that is accepted as it is', () => {
+  const live = ['citations', 'approval', 'feed', 'tail', 'captions', 'screen', 'file', 'audio', 'transcript', 'image', 'sketch'];
+  expect(Object.keys(catalog).filter(kind => !worked(kind))).toEqual(live);
+  for (const kind of Object.keys(catalog).filter(k => !live.includes(k))) {
+    const { ops } = ApplyRequestSchema.parse({ base: 0, key: 'k', ops: worked(kind)!.ops }) as Data;
+    const from = literalSource(ops[0].literal, 'lit_1');
+    const doc = complete({ ...ops[1].doc, data: { ref: 'lit_1' } }, from);
+    expect(() => validateDoc(doc, from), kind).not.toThrow();
+  }
 });

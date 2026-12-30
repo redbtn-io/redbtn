@@ -1276,6 +1276,27 @@ describe('lifecycle', () => {
 // =============================================================================
 
 describe('hard call cap', () => {
+  it('still lets an agent save its work when the budget is used up, a few times and nothing else', async () => {
+    const ship = { name: 'workspace_ship', description: 'x', inputSchema: { type: 'object', properties: {} }, source: 'native' };
+    const registry = getNativeRegistry();
+    if (!registry.has('workspace_ship')) {
+      registry.register('workspace_ship', { description: 'x', inputSchema: ship.inputSchema as any, handler: async () => ({ content: [{ type: 'text', text: 'shipped' }] }) });
+    }
+    const { bridge: b } = await start({ maxToolIterations: 1, resolvedTools: [...nodeTools(), ship] });
+    const c = await client(b);
+    for (let i = 0; i < 12; i++) await c.send('tools/call', { name: 'run_command', arguments: { command: `echo ${i}` } });
+
+    const over = await c.send('tools/call', { name: 'run_command', arguments: { command: 'echo over' } });
+    expect(over.result.content[0].text).toMatch(/tool budget exhausted.*Only workspace_ship still works/s);
+    for (let i = 0; i < 5; i++) {
+      const saved = await c.send('tools/call', { name: 'workspace_ship', arguments: { title: `t${i}` } });
+      expect(JSON.stringify(saved)).not.toMatch(/tool budget exhausted/);
+    }
+    const sixth = await c.send('tools/call', { name: 'workspace_ship', arguments: { title: 'again' } });
+    expect(sixth.result.content[0].text).toMatch(/tool budget exhausted/);
+    expect(sixth.result.content[0].text).not.toMatch(/still works/);
+  });
+
   it('caps callsTotal at maxToolIterations * 4 + 8', async () => {
     const { bridge: b } = await start({ maxToolIterations: 2 });
     expect(b.maxCalls).toBe(16);
