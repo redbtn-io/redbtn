@@ -103,6 +103,7 @@ import type {
   Tool,
   CallToolResult,
 } from './types';
+import { toolLogInput } from '../tools/elements-access';
 import { getNativeRegistry } from '../tools/native-registry';
 import type { NativeToolContext } from '../tools/native-registry';
 import { coerceArgsToSchema } from '../tools/coerce-args';
@@ -930,6 +931,8 @@ export async function startRunToolBridge(
 
   const tools = buildBridgeToolTable(resolvedTools ?? []);
   const toolsByName = new Map<string, Tool>(tools.map((t) => [t.name, t]));
+  const listedTools = (resolvedTools ?? []).filter(t =>
+    (!t.source || t.source === 'native') && toolsByName.has(t.name)).map(t => t.name);
   const nonce = crypto.randomBytes(32).toString('hex');
   const privateDesktopAgentId = crypto.randomUUID();
   // Budget and runaway guard: lib/neurons/run-limits (unlimited = Infinity).
@@ -1206,7 +1209,7 @@ export async function startRunToolBridge(
       await publishBounded(
         'toolStart(denied)',
         publisher.toolStart(toolId, safeName, 'native', {
-          input: boundPublishedInput(args, MAX_DENIED_INPUT_BYTES),
+          input: boundPublishedInput(toolLogInput(name, args), MAX_DENIED_INPUT_BYTES),
           triggeredBy: 'neuron',
           neuronStepId,
           bridge: true,
@@ -1236,7 +1239,7 @@ export async function startRunToolBridge(
    * true for every branch instead of just the happy one.
    */
   async function handleToolsCall(
-    params: AnyObject | undefined,
+    params: AnyObject | undefined, callId: string,
   ): Promise<CallToolResult | { rpcError: JsonRpcError }> {
     // ── The caps come FIRST, before the allowlist and before the args check ──
     // Those two branches each publish a `tool_start` and a `tool_error` to the
@@ -1290,7 +1293,7 @@ export async function startRunToolBridge(
     stats.callsTotal += 1;
     inflight += 1;
     try {
-      const result = await dispatchToolsCall(params);
+      const result = await dispatchToolsCall(params, callId);
       repeatGuard.record(guardName, guardArgs, result);
       return result;
     } finally {
@@ -1300,7 +1303,7 @@ export async function startRunToolBridge(
 
   /** The body of an accepted-into-the-caps `tools/call`. */
   async function dispatchToolsCall(
-    params: AnyObject | undefined,
+    params: AnyObject | undefined, callId: string,
   ): Promise<CallToolResult | { rpcError: JsonRpcError }> {
     const name = typeof params?.name === 'string' ? params.name : '';
     const rawArgs = params?.arguments;
@@ -1363,7 +1366,7 @@ export async function startRunToolBridge(
             // Scrubbed and bounded, exactly like the result at `toolComplete`:
             // an API key handed to a tool as an argument is the same secret in
             // the same archive as one that comes back in a result.
-            input: boundPublishedInput(args, MAX_PUBLISHED_INPUT_BYTES),
+            input: boundPublishedInput(toolLogInput(name, args), MAX_PUBLISHED_INPUT_BYTES),
             triggeredBy: 'neuron',
             neuronStepId,
             bridge: true,
@@ -1425,7 +1428,9 @@ export async function startRunToolBridge(
           state: state as AnyObject,
           runId,
           privateDesktopAgentId,
-          nodeId: null,
+          nodeId: (state as AnyObject).nodeConfig?.graphNodeId || neuronStepId,
+          listedTools,
+          callId,
           toolId,
           abortSignal: abortSignal ?? null,
           credentials: (credentials ?? null) as NativeToolContext['credentials'],
@@ -1568,7 +1573,7 @@ export async function startRunToolBridge(
         reply(socket, id, { prompts: [] });
         return;
       case 'tools/call': {
-        const outcome = await handleToolsCall(params as AnyObject | undefined);
+        const outcome = await handleToolsCall(params as AnyObject | undefined, JSON.stringify([neuronStepId, id]));
         if ('rpcError' in outcome) replyError(socket, id, outcome.rpcError);
         else reply(socket, id, outcome);
         return;

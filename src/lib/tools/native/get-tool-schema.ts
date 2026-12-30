@@ -26,6 +26,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { elementsAccess, elementsAvailable, isElementsTool } from '../elements-access';
 import { getNativeRegistry } from '../native-registry';
 import { META_TOOL_NAMES, isAllowed, type ToolToolsConfig } from './list-available-tools';
 
@@ -104,7 +105,8 @@ const getToolSchemaTool: NativeToolDefinition = {
 
     // Apply deny/allow BEFORE the registry lookup so the response is identical
     // to the not-found case — denied tools must not reveal their existence.
-    if (!isAllowed(toolName, config)) {
+    if (!isAllowed(toolName, config) ||
+        (isElementsTool(toolName) && !await elementsAvailable(elementsAccess(context?.state ?? {}, false)))) {
       return errorResult('TOOL_NOT_FOUND', `Tool not found: ${toolName}`);
     }
 
