@@ -1,3 +1,4 @@
+import { channelKey } from '../channel';
 /**
  * RunPublisher
  *
@@ -20,7 +21,7 @@
  * @module lib/run/run-publisher
  */
 import { resolveResponseKind } from '../conversation/response-kind';
-import { initializeRunState, RunStateConflictError, writeRunState } from './run-state';
+import { initializeRunState, RunStateConflictError, matchesRunOwner, type RunOwner, writeRunState } from './run-state';
 import type { Redis } from 'ioredis';
 import {
   readSharedState,
@@ -147,13 +148,11 @@ function getArchiveQueue(name: string, _redis: unknown, prefix: string): Instanc
 /**
  * Options for RunPublisher constructor
  */
-export interface RunPublisherOptions {
+export interface RunPublisherOptions extends RunOwner {
   /** Redis client instance */
   redis: Redis;
   /** Unique run identifier */
   runId: string;
-  /** User executing the run */
-  userId: string;
   /**
    * Optional agent/graph id used as the conversation participant in multi-agent
    * chats. When set, this value is stamped onto the persisted assistant message
@@ -204,6 +203,7 @@ export interface RunSubscription {
 export class RunPublisher {
   private readonly redis: Redis;
   private readonly runId: string;
+  readonly owner: RunOwner;
   private readonly userId: string;
   /** Agent id for multi-agent attribution — stamped onto persisted messages. */
   private readonly agentId?: string;
@@ -252,7 +252,12 @@ export class RunPublisher {
   constructor(options: RunPublisherOptions) {
     this.redis = options.redis;
     this.runId = options.runId;
-    this.userId = options.userId;
+    const { userId, connectionIdentityUserId, connectionOrgId, secretsOrgId, runsAsIdentityId, orgStamp } = options;
+    this.owner = Object.freeze({
+      userId, connectionIdentityUserId, connectionOrgId, secretsOrgId, runsAsIdentityId,
+      orgStamp: orgStamp && Object.freeze({ ...orgStamp }),
+    });
+    this.userId = userId;
     this.agentId = options.agentId;
     this.automationRunId = options.automationRunId;
     this.automationRunsCollection = options.automationRunsCollection;
@@ -423,6 +428,9 @@ export class RunPublisher {
         // exactly the same thing. See lib/utils/clamp-for-log.
         metadata: clampForLog(redactSensitive(meta)),
       });
+      // RedLog refreshes the scope TTL on every append, even after individual
+      // entries expire. Keep the newest IDs for continuously active accounts.
+      await this.redis.ltrim(channelKey(`redlog:logs:userId:${this.userId}`), -10_000, -1);
     } catch (error) {
       if (DEBUG) console.error('[RunPublisher] redlog error:', error);
     }
@@ -482,7 +490,7 @@ export class RunPublisher {
     }
     const initial = await initializeRunState(this.redis, {
       runId: this.runId,
-      userId: this.userId,
+      ...this.owner,
       graphId,
       graphName,
       input: resolvedInput,
@@ -1598,10 +1606,8 @@ export class RunPublisher {
   // ===========================================================================
 
   async getState(): Promise<RunState | null> {
-    const data = await this.redis.get(RunKeys.state(this.runId));
-    if (!data) return null;
-    const state = JSON.parse(data);
-    return state?.userId === this.userId ? state : null;
+    const [owner, data] = await this.redis.mget(RunKeys.owner(this.runId), RunKeys.state(this.runId));
+    return data && matchesRunOwner(owner, this.owner) ? JSON.parse(data) as RunState : null;
   }
 
   getCachedState(): RunState | null {
@@ -1654,7 +1660,7 @@ export class RunPublisher {
   private async saveState(): Promise<void> {
     if (!this.state) return;
     if (this.state.userId !== this.userId || this.state.runId !== this.runId ||
-        await writeRunState(this.redis, this.state, this.stateTtl) === 'conflict') {
+        await writeRunState(this.redis, this.state, this.stateTtl, this.owner) === 'conflict') {
       throw new RunStateConflictError();
     }
   }
@@ -1668,7 +1674,7 @@ export class RunPublisher {
       const heartbeat = await touchRunProgress({
         redis: this.redis,
         runId: this.runId,
-        userId: this.userId,
+        ...this.owner,
         automationRunId: this.automationRunId,
         automationRunsCollection: this.automationRunsCollection,
         generationId: this.generationId,
@@ -1908,15 +1914,15 @@ export async function publishRunError(
   redis: Redis,
   runId: string,
   error: string,
-  options?: {
+  options: RunOwner & {
     errorStack?: string;
     stateTtl?: number;
-    userId?: string;
     graphId?: string;
     conversationId?: string;
   },
 ): Promise<void> {
-  const ttl = options?.stateTtl ?? RunConfig.STATE_TTL_SECONDS;
+  if (!options?.userId) throw new TypeError('publishRunError requires userId');
+  const ttl = options.stateTtl ?? RunConfig.STATE_TTL_SECONDS;
   const truncatedStack =
     options?.errorStack && options.errorStack.length > 4000
       ? options.errorStack.slice(0, 4000) + '\n...[truncated]'
@@ -1924,7 +1930,6 @@ export async function publishRunError(
   const ts = Date.now();
 
   // Pre-init failures also need a successful claim before publishing events.
-  if (!options?.userId) return;
   try {
     const existingRaw = await redis.get(RunKeys.state(runId));
     const existing = existingRaw ? (JSON.parse(existingRaw) as RunState) : null;
@@ -1944,7 +1949,7 @@ export async function publishRunError(
       graph: existing?.graph ?? { executionPath: [], nodesExecuted: 0, nodeProgress: {} },
       tools: existing?.tools ?? [],
     };
-    if (await writeRunState(redis, errorState, ttl) === 'conflict') return;
+    if (await writeRunState(redis, errorState, ttl, options) === 'conflict') return;
     const convId = options?.conversationId ?? existing?.conversationId;
     if (convId) {
       // Compare-and-delete: only clear the pointer while it still names this run,

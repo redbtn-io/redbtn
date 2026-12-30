@@ -39,6 +39,7 @@ function makeRedis(runState?: Record<string, unknown>) {
     values,
     redis: {
       get: vi.fn(async (key: string) => values.get(key) ?? null),
+      mget: async (...keys: string[]) => keys.map(k => values.get(k) ?? null),
     },
   };
 }

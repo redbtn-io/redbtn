@@ -1,3 +1,4 @@
+import { checkpointScope } from './run-state';
 import { runIdentity } from './identity';
 /**
  * Interrupt CONTINUATION for neuron steps.
@@ -52,6 +53,7 @@ export interface StoredMessage {
 }
 
 export interface StepResumeRecord {
+  runOwner?: string;
   userId: string;
   v: 1;
   stepKey: string;
@@ -120,12 +122,12 @@ export async function saveStepResume(
     body = JSON.stringify({ ...record, files: undefined, messages: undefined, tooLarge: true });
   }
   // Step records may outlive run state. Scope deletion and replacement too.
-  await redis.hset(key, JSON.stringify([record.userId, record.stepKey]), body);
+  await redis.hset(key, JSON.stringify([record.runOwner ?? record.userId, record.stepKey]), body);
   await redis.expire(key, stepResumeTtlSeconds());
 }
 
-export async function deleteStepResume(redis: StepResumeRedis, runId: string, stepKey: string, userId: string): Promise<void> {
-  await redis.hdel(RunKeys.stepResume(runId), JSON.stringify([userId, stepKey]));
+export async function deleteStepResume(redis: StepResumeRedis, runId: string, stepKey: string, userId: string, runOwner?: string): Promise<void> {
+  await redis.hdel(RunKeys.stepResume(runId), JSON.stringify([runOwner ?? userId, stepKey]));
 }
 
 export async function loadStepResume(
@@ -133,13 +135,14 @@ export async function loadStepResume(
   runId: string,
   stepKey: string,
   userId: string,
+  runOwner?: string,
 ): Promise<StepResumeRecord | null> {
   if (!userId) return null;
-  const raw = await redis.hget(RunKeys.stepResume(runId), JSON.stringify([userId, stepKey]));
+  const raw = await redis.hget(RunKeys.stepResume(runId), JSON.stringify([runOwner ?? userId, stepKey]));
   if (!raw) return null;
   try {
     const rec = JSON.parse(raw) as StepResumeRecord;
-    return rec && rec.v === 1 && rec.userId === userId ? rec : null;
+    return rec && rec.v === 1 && rec.userId === userId && rec.runOwner === runOwner ? rec : null;
   } catch {
     return null;
   }
@@ -156,15 +159,15 @@ export async function awaitStepResume(
   runId: string,
   stepKey: string,
   userId: string,
-  opts: { kind?: 'api' | 'cli'; maxWaitMs?: number; pollMs?: number } = {},
+  opts: { runOwner?: string; kind?: 'api' | 'cli'; maxWaitMs?: number; pollMs?: number } = {},
 ): Promise<StepResumeRecord | null> {
   const maxWait = opts.maxWaitMs ?? 15_000;
   const poll = opts.pollMs ?? 500;
   const deadline = Date.now() + maxWait;
-  let rec = await loadStepResume(redis, runId, stepKey, userId);
+  let rec = await loadStepResume(redis, runId, stepKey, userId, opts.runOwner);
   while (rec && rec.status === 'in-progress' && (opts.kind ?? rec.kind) === 'cli' && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, poll));
-    rec = await loadStepResume(redis, runId, stepKey, userId);
+    rec = await loadStepResume(redis, runId, stepKey, userId, opts.runOwner);
   }
   return rec;
 }
@@ -446,6 +449,8 @@ export class StepResumeTracker {
     readonly neuronId: string | undefined,
     readonly previousRunId: string | undefined,
     private readonly userId: string | undefined,
+    private readonly runOwner?: string,
+    private readonly secrets: string[] = [],
   ) {}
 
   static async create(
@@ -463,7 +468,8 @@ export class StepResumeTracker {
         redis = null;
       }
     }
-    const runId = runIdentity()?.runId ?? null;
+    const identity = runIdentity();
+    const runId = identity?.runId ?? null;
     const tracker = new StepResumeTracker(
       redis,
       runId,
@@ -471,16 +477,18 @@ export class StepResumeTracker {
       kind,
       neuronId,
       previousRunIdFor(state, config),
-      runIdentity()?.userId,
+      identity?.userId,
+      identity && checkpointScope(identity).run_owner,
+      Object.values(state.data?.input?._secrets ?? {}).filter((v): v is string => typeof v === 'string' && !!v),
     );
     if (redis && tracker.userId && tracker.previousRunId && tracker.previousRunId !== runId) {
       try {
-        const rec = await awaitStepResume(redis, tracker.previousRunId, tracker.stepKey, tracker.userId, { kind });
+        const rec = await awaitStepResume(redis, tracker.previousRunId, tracker.stepKey, tracker.userId, { kind, runOwner: tracker.runOwner });
         if (rec && rec.kind === kind) {
           tracker.resumed = rec;
           // Consumed: a second execution of this step in THIS run (a loop)
           // must not be seeded again.
-          await deleteStepResume(redis, tracker.previousRunId, tracker.stepKey, tracker.userId);
+          await deleteStepResume(redis, tracker.previousRunId, tracker.stepKey, tracker.userId, tracker.runOwner);
           (deps?.log ?? console.log)(
             `[StepResume] ${tracker.stepKey}: continuing interrupted run ${tracker.previousRunId} ` +
               `(${kind}${rec.messages ? `, ${rec.messages.length} messages` : ''}${rec.sessionId ? `, session ${rec.sessionId}` : ''})`,
@@ -536,7 +544,7 @@ export class StepResumeTracker {
   async complete(): Promise<void> {
     if (!this.enabled) return;
     try {
-      await deleteStepResume(this.redis!, this.runId!, this.stepKey, this.userId!);
+      await deleteStepResume(this.redis!, this.runId!, this.stepKey, this.userId!, this.runOwner);
     } catch {
       /* best-effort */
     }
@@ -555,9 +563,18 @@ export class StepResumeTracker {
 
   private async save(partial: Partial<StepResumeRecord>): Promise<void> {
     try {
+      // Session files can embed the original prompt, even when compressed.
+      // A continuation with credentials must start its own provider session.
+      const transcript = this.secrets.length ? JSON.stringify(partial.messages ?? []) : '';
+      if (this.secrets.length && (this.kind === 'cli' ||
+          this.secrets.some(value => transcript.includes(JSON.stringify(value).slice(1, -1))))) {
+        await this.complete();
+        return;
+      }
       await saveStepResume(this.redis!, this.runId!, {
         v: 1,
         userId: this.userId,
+        runOwner: this.runOwner,
         stepKey: this.stepKey,
         kind: this.kind,
         status: 'in-progress',

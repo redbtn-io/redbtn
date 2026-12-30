@@ -11,7 +11,7 @@ vi.mock('@redbtn/redsecrets', () => ({ repository: { resolve } }));
 const getValue = vi.fn();
 const models = mongoose.models as any;
 const original = { db: mongoose.connection.db, ...models };
-const base = { runId: 'r', userId: 'owner', trigger: { type: 'chat' as const }, input: {} };
+const base = { runId: 'r', userId: 'owner', trigger: { type: 'chat' as const }, runtimeInput: {} };
 const secret = '{{secret:KEY}}';
 const ref = '{{state:ns.key}}';
 
@@ -42,7 +42,7 @@ describe('stored and runtime run inputs', () => {
       connectionId: 'c', environmentId: 'e', fileId: 'f', libraryId: 'l',
       expression: '{{state.data.input.key}}',
     };
-    const result = await enrichInput({ ...base, trigger: { type }, input: {
+    const result = await enrichInput({ ...base, trigger: { type }, runtimeInput: {
       ...input, _configOverrides: { step: { prompt: 'override' } }, _secrets: {}, _state: {},
     } });
     expect(result.input).toEqual({ ...input, _trigger: { type } });
@@ -52,10 +52,62 @@ describe('stored and runtime run inputs', () => {
     expect(JSON.stringify(vi.mocked(console.warn).mock.calls)).not.toContain('KEY');
   });
 
-  it('resolves only original stored text and preserves exact types and inline values', async () => {
+  it('ignores the merged copy during the transition and treats old merged jobs as literal', async () => {
+    const job = { ...base, input: { task: secret, text: 'merged', _configOverrides: { n: {} } },
+      storedInput: { task: secret }, runtimeInput: { text: ref } };
+    expect((await enrichInput(job)).input).toMatchObject({ task: 'value', text: ref });
+    resolve.mockClear();
+    const old = await enrichInput({ ...job, runtimeInput: undefined });
+    expect(old.input).toEqual({ task: secret, text: 'merged', _trigger: base.trigger });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(getValue).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('expands owner and system graph defaults outside chat (system=%s)', async system => {
+    const id = new mongoose.Types.ObjectId();
+    (mongoose.connection as any).db = { collection: () => ({
+      findOne: async () => ({ userId: system ? '000000000000000000000001' : id,
+        inputSchema: [{ key: 'schema', default: ref }, { key: 'literal', default: secret }] }),
+    }) };
+    const { input } = await enrichInput({ ...base, graphId: 'g', userId: String(id), runtimeInput: { literal: secret } });
+    expect(input).toMatchObject({ schema: '{"count":3}', literal: secret });
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it('resolves state placeholders as text while leaving the state map typed', async () => {
+    getValue.mockResolvedValue(73);
+    const { input } = await enrichInput({ ...base, storedInput: { result: ref } });
+    expect(input).toMatchObject({ result: '73', _state: { 'ns.key': 73 } });
+  });
+
+  it('accepts an ObjectId automation owner and uses the org principal without a separate org option', async () => {
+    const id = new mongoose.Types.ObjectId();
+    const doc = { automationId: 'a', userId: id, inputMapping: { title: secret } };
+    models.Automation = { findOne: () => ({ lean: async () => doc }) };
+    expect((await enrichInput({ ...base, userId: String(id), automationId: 'a' })).input.title).toBe('value');
+    expect(resolve.mock.calls[0][1].userId).toBe(String(id));
+    Object.assign(doc, { ownerKind: 'org', orgId: id });
+    resolve.mockClear();
+    expect((await enrichInput({ ...base, userId: 'org:' + id, automationId: 'a' })).input.title).toBe('value');
+    expect(resolve.mock.calls[0][1]).toMatchObject({ userId: 'org:' + id, scope: 'org' });
+  });
+
+  it('preserves mapped lists and parent node settings on whole-input mapping', async () => {
+    const invoke = vi.fn(async (s: any) => s);
+    const input = { _configOverrides: { node: { model: 'saved' } }, items: [1, 2] };
+    const state = { data: { input }, _graphRegistry: { getGraph: async () => ({ graph: { invoke } }) } };
+    for (const field of ['input.items', 'input']) {
+      await executeGraph({ graphId: 'g', outputField: 'out', inputMapping: { input: 'state.data.' + field } }, state);
+    }
+    expect(invoke.mock.calls[0][0].data.input).toEqual([1, 2]);
+    expect(invoke.mock.calls[1][0].data.input._configOverrides).toEqual(input._configOverrides);
+    expect(input).not.toHaveProperty('_trigger');
+  });
+
+  it('resolves only original stored text and preserves exact text and inline values', async () => {
     const storedInput = { key: secret, item: ref, text: 'count ' + ref, nested: { item: ref }, timeout: 25 };
-    const result = await enrichInput({ ...base, storedInput, input: { message: secret, copy: ref } });
-    expect(result.input).toMatchObject({ key: 'value', item: { count: 3 }, text: 'count {"count":3}',
+    const result = await enrichInput({ ...base, storedInput, runtimeInput: { message: secret, copy: ref } });
+    expect(result.input).toMatchObject({ key: 'value', item: '{"count":3}', text: 'count {"count":3}',
       nested: { item: ref }, message: secret, copy: ref, _secrets: { KEY: 'value' }, _state: { 'ns.key': { count: 3 } } });
     expect(getValue).toHaveBeenCalledExactlyOnceWith('owner', 'ns', 'key');
     expect(storedInput.key).toBe(secret);
@@ -76,8 +128,8 @@ describe('stored and runtime run inputs', () => {
       inputMapping: { title: secret, item: ref, a: '{{secret:OTHER}}' }, configOverrides: { node: { max: 1 } },
     }) }) };
     const result = await enrichInput({ ...base, automationId: 'a', storedInput: { a: 'custom', task: ref },
-      input: { title: secret, task: ref, _configOverrides: { node: { max: 9 } } } });
-    expect(result.input).toMatchObject({ title: secret, task: ref, a: 'custom', item: { count: 3 },
+      runtimeInput: { title: secret, task: ref, _configOverrides: { node: { max: 9 } } } });
+    expect(result.input).toMatchObject({ title: secret, task: ref, a: 'custom', item: '{"count":3}',
       _configOverrides: { node: { max: 1 } }, _secrets: { KEY: 'value' } });
     expect(resolve.mock.calls[0][1]).toMatchObject({ names: ['KEY'], scopeId: 'a', userId: 'owner' });
     expect(result.graphId).toBe('g');
@@ -88,16 +140,26 @@ describe('stored and runtime run inputs', () => {
       userId: 'other', graphInputs: { chat: secret, _configOverrides: { node: {} } }, configOverrides: { n: {} },
     }) }) };
     const result = await enrichInput({ ...base, graphId: 'graph', conversationId: '1234567890abcdef12345678',
-      storedInput: { task: secret, key: ref }, input: { task: secret, key: null } });
+      storedInput: { task: secret, key: ref }, runtimeInput: { task: secret, key: null } });
     expect(result.input).toEqual({ chat: secret, schema: ref, task: secret, key: null, _trigger: base.trigger });
     expect(resolve).not.toHaveBeenCalled();
+    expect(getValue).not.toHaveBeenCalled();
+  });
+
+  it('requires field provenance even in a chat owned by this user', async () => {
+    const id = new mongoose.Types.ObjectId();
+    models.Conversation = { findById: () => ({ lean: async () => ({
+      userId: id, graphInputs: { prompt: secret, name: ref }, configOverrides: { model: { temperature: 0.6 } },
+    }) }) };
+    const result = await enrichInput({ ...base, userId: String(id), conversationId: String(id), storedInput: { prompt: secret } });
+    expect(result.input).toMatchObject({ prompt: 'value', name: ref, _configOverrides: { model: { temperature: 0.6 } } });
     expect(getValue).not.toHaveBeenCalled();
   });
 
   it('uses the explicitly stored agent settings and keeps the message literal', async () => {
     const storedInput = { task: secret, _configOverrides: { n: { prompt: 'owner setting' } } };
     const { input } = await enrichInput({ ...base, storedInput,
-      input: { message: secret, _configOverrides: { n: { prompt: 'runtime' } } } });
+      runtimeInput: { message: secret, _configOverrides: { n: { prompt: 'runtime' } } } });
     expect(input).toMatchObject({ task: 'value', message: secret, _configOverrides: storedInput._configOverrides });
   });
 
@@ -113,7 +175,7 @@ describe('stored and runtime run inputs', () => {
     models.Automation = { findOne: () => ({ lean: async () => ({
       automationId: 'a', ownerKind: 'org', orgId: 'org1', userId: 'creator', inputMapping: { key: secret },
     }) }) };
-    const options = { ...base, automationId: 'a', input: { message: secret } };
+    const options = { ...base, automationId: 'a', runtimeInput: { message: secret } };
     await expect(enrichInput({ ...options, secretsOrgId: 'other' })).rejects.toThrow(/execution identity/);
     expect(resolve).not.toHaveBeenCalled();
     const { input } = await enrichInput({ ...options, secretsOrgId: 'org1' });
@@ -126,7 +188,7 @@ describe('stored and runtime run inputs', () => {
 
   it('preserves delegated fail-closed resolution for configured names only', async () => {
     resolve.mockResolvedValue({});
-    const options = { ...base, secretsIdentityUserId: 'caller', input: { message: secret } };
+    const options = { ...base, secretsIdentityUserId: 'caller', runtimeInput: { message: secret } };
     await expect(enrichInput(options)).resolves.toMatchObject({ secretsInjected: 0 });
     await expect(enrichInput({ ...options, storedInput: { key: secret } })).rejects.toBeInstanceOf(SecretsDelegationError);
     expect(resolve.mock.calls[0][1]).toMatchObject({ scopeId: 'caller', userId: 'caller' });

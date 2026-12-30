@@ -1,3 +1,4 @@
+import { runOwnerKey } from '../../src/lib/run/run-state';
 import { runStateEval } from '../setup/run-state-redis';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -11,6 +12,7 @@ function makeRedis(initialState: Record<string, unknown>) {
   const values = new Map<string, string>();
   const setCalls: Array<{ key: string; value: string; mode: string; ttl: number }> = [];
   values.set(RunKeys.state(String(initialState.runId)), JSON.stringify(initialState));
+  values.set(RunKeys.owner(String(initialState.runId)), runOwnerKey({ userId: String(initialState.userId) }) + ":initial");
 
   return {
     values,

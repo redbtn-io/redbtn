@@ -37,6 +37,7 @@ function makeRedis() {
 
   const redis = {
     get: vi.fn(async (key: string) => values.get(key) ?? null),
+    mget: async (...keys: string[]) => keys.map(k => values.get(k) ?? null),
     set: vi.fn(async (key: string, value: string, ...args: unknown[]) => {
       if (args.includes('NX') && values.has(key)) return null;
       values.set(key, value);
@@ -51,7 +52,7 @@ function makeRedis() {
       return deleted;
     }),
     eval: vi.fn(async (script: string, _keyCount: number, key: string, token: string, ...args: [string, number, string?]) => {
-      if (script.includes('cjson.decode')) return runStateEval(values)(script, _keyCount, key, token, ...args);
+      if (script.includes('KEYS[3]')) return runStateEval(values)(script, _keyCount, key, token, ...args);
       if (values.get(key) === token) {
         values.delete(key);
         return 1;

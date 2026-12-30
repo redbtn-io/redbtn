@@ -60,6 +60,22 @@ function state(over: Any = {}): Any {
   };
 }
 
+it.each([
+    'state.data.custom || parameters.prompt',
+    'state.data.custom ?? parameters.prompt',
+    'state.data.custom ? state.data.custom : parameters.prompt',
+    'parameters["prompt"]',
+    '(parameters.prompt)',
+    'parameters.prompt || state.data.custom',
+    '(() => parameters.prompt)()',
+    '[parameters.prompt][0]',
+])('expands parameter paths before evaluating %s', expression => {
+    const message = '{{state.data.secret}}';
+    const state = { data: { input: { message }, secret: 'private' }, parameters: { prompt: '{{state.data.input.message}}' } };
+    expect(renderTemplate(`{{${expression}}}`, state)).toBe(message);
+    expect(renderTemplate(`{{${expression}}}`, { ...state, data: { ...state.data, custom: message } })).toBe(message);
+});
+
 describe('renderTemplate — expression forms (defect D2)', () => {
   it("resolves {{a || 'fallback'}} to the value when the path exists", () => {
     const out = renderTemplate(
@@ -283,6 +299,19 @@ describe('neuronExecutor prompts — any provider (platform-wide)', () => {
       } as Any,
     };
   }
+
+  it('streams an image and text in a step without tools', async () => {
+    const url = 'https://example.org/scene.png';
+    const { state: s, seen } = makeState({
+      data: { input: { attachments: [{ kind: 'image', mimeType: 'image/png', url }] } },
+    });
+    await executeNeuron({
+      neuronId: 'gemini-flash', outputField: 'data.out', stream: false, userPrompt: 'describe this',
+    } as Any, s);
+    expect(seen[0].find((m: Any) => Array.isArray(m.content)).content).toContainEqual({
+      type: 'image_url', image_url: { url },
+    });
+  });
 
   it('resolves a || fallback in systemPrompt and userPrompt for a non-claude-code neuron', async () => {
     const { state: s, seen } = makeState({ data: { transcript: TRANSCRIPT } });

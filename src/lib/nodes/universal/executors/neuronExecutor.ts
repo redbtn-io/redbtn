@@ -1562,7 +1562,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
         previews: messages.map((m: any, i: number) => ({
           idx: i,
           role: m.role,
-          contentStart: m.content?.substring(0, 80),
+          contentStart: typeof m.content === 'string' ? m.content.slice(0, 80) : undefined,
           contentLength: m.content?.length
         }))
       });

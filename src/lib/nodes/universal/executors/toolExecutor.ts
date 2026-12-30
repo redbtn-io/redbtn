@@ -18,7 +18,7 @@ import { awaitWithCancelGrace } from '../../../run/tool-cancel';
 import { resolveRunId, getRunPublisher, getMcpClient, getConnectionManager, getGraphRegistry, getMeteringClient } from '../../../run/contextLookup';
 import { ToolHangError, withToolIdleWatchdog, type ToolIdleWatchdogHandle } from '../../../tools/tool-idle-watchdog';
 import { getNativeRegistry } from '../../../tools/native-registry';
-import { resolveToolStepTrust } from '../../../tools/caller-trust';
+import { isTemplatedValue, resolveToolStepTrust } from '../../../tools/caller-trust';
 import { isUsableConversationId } from '../../../conversation/conversation-id';
 import type { ToolStepConfig } from '../types';
 
@@ -626,7 +626,12 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                 listedTools: [config.toolName],
                 callId,
                 abortSignal: getRunSignal(state) || null,
-                untrustedCaller: trust.untrustedCaller,
+                untrustedCaller: trust.untrustedCaller ||
+                    (config.toolName === 'invoke_graph' && (
+                        isTemplatedValue(config.parameters.graphId) ||
+                        isTemplatedValue(config.parameters.input) ||
+                        isTemplatedValue(JSON.stringify(config.parameters.input?._configOverrides))
+                    )),
                 onChunk,
                 credentials: resolvedCredentials,
             };

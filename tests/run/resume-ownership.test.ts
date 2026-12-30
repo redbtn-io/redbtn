@@ -1,10 +1,11 @@
+import { runOwnerKey } from '../../src/lib/run/run-state';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadPreviousRunSnapshot } from '../../src/functions/run';
 import { MongoCheckpointer } from '../../src/lib/graphs/MongoCheckpointer';
 import { StepResumeTracker } from '../../src/lib/run/step-resume';
 
 const prior = (userId?: string) => ({
-  get: vi.fn(async () => userId ? JSON.stringify({ runId: 'prev', userId }) : null),
+  get: vi.fn(async () => userId ? runOwnerKey({ userId }) + ":revision" : null),
 });
 const checkpoint = (userId?: string) => ({
   userId,
@@ -34,6 +35,17 @@ describe('resume ownership', () => {
       { conversation_id: 'chat', thread_id: 'prev', user_id: 'owner' },
       { conversation_id: 'prev', thread_id: 'prev', user_id: 'owner' },
     ]);
+  });
+
+  it('uses the saver identity even when the graph wrote data.userId and takes only current secrets', async () => {
+    const tuple = checkpoint('owner');
+    Object.assign(tuple.checkpoint.channel_values.data, {
+      userId: 'from-graph', input: { _secrets: { KEY: 'old' }, tokenField: 'old', answer: 7 },
+    });
+    vi.spyOn(MongoCheckpointer.prototype, 'getTuple').mockResolvedValue(tuple);
+    const result = await loadPreviousRunSnapshot('prev', 'owner', prior() as any, 'chat', { _secrets: { KEY: 'fresh' } });
+    expect(result?.state).toMatchObject({ data: { task: 'continue', input: { answer: 7 } } });
+    expect(JSON.stringify(result)).not.toContain('old');
   });
 
   it('only enables checkpoint-free continuation for verified runs', async () => {

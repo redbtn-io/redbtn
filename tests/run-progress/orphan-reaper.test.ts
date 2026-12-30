@@ -56,17 +56,14 @@ function makeRedis(seed: Record<string, unknown> = {}): FakeRedis {
     }),
     expire: vi.fn(async (key: string) => (store.has(key) ? 1 : 0)),
     // Minimal Lua interpreter for the reaper's two ownership scripts.
-    eval: vi.fn(async (script: string, _numKeys: number, key: string, arg: string) => {
-      if (script.includes('cjson.decode')) {
+    eval: vi.fn(async (script: string, _numKeys: number, key: string, arg: string, proposed: string) => {
+      if (script.includes('redis.call("set", KEYS[2]')) {
         const current = store.get(key);
-        if (current) {
-          try {
-            const state = JSON.parse(current);
-            if (['completed', 'error', 'interrupted'].includes(state.status)) return current;
-          } catch { /* corrupt non-terminal state is replaced */ }
-        }
-        store.set(key, arg);
-        return arg;
+        if (!current) return null;
+        const state = JSON.parse(current);
+        if (['completed', 'error', 'interrupted'].includes(state.status)) return current;
+        store.set(key, proposed);
+        return proposed;
       }
       if (store.get(key) === arg) {
         store.delete(key);
@@ -167,7 +164,7 @@ function finishedRun(runId: string) {
 }
 
 const claims = (redis: FakeRedis) =>
-  vi.mocked(redis.eval).mock.calls.filter(([script]) => String(script).includes('cjson.decode')).length;
+  vi.mocked(redis.eval).mock.calls.filter(([script]) => String(script).includes('redis.call("set", KEYS[2]')).length;
 
 const NOW = new Date('2026-07-16T04:00:00.000Z');
 const STALE_MS = RunConfig.RUN_ORPHAN_STALE_MS; // 150_000
@@ -774,7 +771,7 @@ describe('reapOrphanedRuns', () => {
     let acquired = false;
     (redis.eval as any) = vi.fn(async (...args: any[]) => {
       const out = await realEval(...args);
-      if (!acquired && String(args[0]).includes('cjson.decode')) {
+      if (!acquired && String(args[0]).includes('redis.call("set", KEYS[2]')) {
         acquired = true;
         redis.store.set(RunKeys.lock(conv), freshToken); // fresh run's live lock
         redis.store.set(RunKeys.conversationRun(conv), freshId); // fresh run repoints
