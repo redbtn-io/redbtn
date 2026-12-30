@@ -413,6 +413,29 @@ describe.skipIf(!installed('mongod') || !installed('redis-server'))('run databas
     }
   });
 
+  it('journals the log batch before acknowledgement and replays a lost reply by log id', async () => {
+    const name = 'OutageJournal';
+    const storage = logStorage(redis, `mongodb://127.0.0.1:${mongoPort}/outage`);
+    const writer = storage.mongoose.model(name, new mongoose.Schema({ logId: String }));
+    const collection = mongoose.models[name].collection;
+    const execute = collection.bulkWrite.bind(collection);
+    const batch = vi.spyOn(collection, 'bulkWrite').mockImplementationOnce(async (...args: any[]) => {
+      await (execute as any)(...args);
+      throw Object.assign(new Error('lost write reply'), { code: 'ECONNRESET' });
+    });
+    try {
+      const logId = crypto.randomUUID();
+      await writer.insertMany([{ logId, timestamp: new Date() }]);
+      expect(batch).toHaveBeenCalledTimes(2);
+      for (const [, options] of batch.mock.calls) {
+        expect(options).toMatchObject({ writeConcern: { j: true } });
+      }
+      expect(await collection.countDocuments({ logId })).toBe(1);
+    } finally {
+      batch.mockRestore();
+    }
+  });
+
   it('deduplicates lost acknowledgements but preserves equal emissions', async () => {
     const execute = redis.eval.bind(redis);
     const lostReply = () => vi.spyOn(redis, 'eval').mockImplementationOnce(async (...args: any[]) => {
