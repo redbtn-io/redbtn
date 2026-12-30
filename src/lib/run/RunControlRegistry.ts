@@ -208,6 +208,8 @@ export interface RunControlContext {
    * tools) then stay inside that grant: see `getOverrideCeiling`.
    */
   capabilityProfileIsOverride?: boolean;
+  /** Who the run acts for, from its options. What state says is checked against it (`pin-identity.ts`). */
+  identity?: Readonly<{ userId: string; callerUserId?: string; secretsIdentity?: string; accountTier?: number }>;
   /** Server-supplied owner and actual graph. Never read either from a tool's arguments. */
   privateDesktop?: { readonly userId: string; readonly graphId: string; agents: Set<string> };
   /**
@@ -313,6 +315,7 @@ export class RunControlRegistry {
       | 'capabilityProfile'
       | 'capabilityProfileIsOverride'
       | 'privateDesktop'
+      | 'identity'
       | 'elements'
     >>,
   ): RunControlContext {
