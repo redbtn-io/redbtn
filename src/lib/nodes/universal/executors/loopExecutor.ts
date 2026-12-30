@@ -221,6 +221,8 @@ export async function executeLoop(
                 // Inject loop metadata into data object
                 const iterationState = {
                     ...loopState,
+                    // Metering keys include the enclosing iteration as well as the tool turn.
+                    loopIteration: iteration,
                     data: {
                         ...(loopState.data || {}),
                         loopIteration: iteration,

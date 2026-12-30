@@ -169,3 +169,17 @@ export async function waitForDatabase<T>(
 
 export const mongo = <T>(operation: () => PromiseLike<T>) => waitForDatabase('MongoDB', operation);
 export const redisCall = <T>(operation: () => PromiseLike<T>) => waitForDatabase('Redis', operation);
+
+/**
+ * Preserve terminal write order while a database is responsive. After a
+ * silent socket, let the independent store proceed. The caller still joins
+ * the original promise, so its retry budget and errors stay in force.
+ */
+export async function waitForTerminalWrite(write: Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([write, new Promise<void>(resolve => { timer = setTimeout(resolve, 100); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
