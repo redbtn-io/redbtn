@@ -80,6 +80,7 @@ describe('run state ownership', () => {
       peer.disconnect();
     }
   });
+
   it.runIf(process.env.TEST_REDIS_SOCKET)('saves opaque Unicode, scopes retries and resets replay only on a verified start', async () => {
     const redis = new Redis({ path: process.env.TEST_REDIS_SOCKET });
     const runId = randomUUID();
@@ -95,6 +96,7 @@ describe('run state ownership', () => {
       await redis.rpush(events, 'old error');
       expect(await writeRunState(redis, initial.state, 300, client)).toBe('retry');
       expect(await redis.get(state)).toBe(JSON.stringify(initial.state));
+      expect(await writeRunState(redis, initial.state, 300, other)).toBe('conflict');
       expect((await redis.get(owner))!.length).toBeLessThan(256);
       expect(await redis.ttl(owner)).toEqual(await redis.ttl(state));
       expect(await redis.ttl(owner)).toBeGreaterThan(290);

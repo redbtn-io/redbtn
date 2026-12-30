@@ -42,21 +42,25 @@ export function checkpointScope(owner: RunOwner): { run_owner?: string } {
 // additionally needs a CAS on the version it read to avoid undoing completion.
 const WRITE_STATE = `
   local owner = redis.call('GET', KEYS[2])
-  if owner and string.sub(owner, 1, #ARGV[1]) ~= ARGV[1] then return 0 end
+  local conflict = owner and string.sub(owner, 1, #ARGV[1]) ~= ARGV[1]
   local exists = redis.call('EXISTS', KEYS[1])
-  if not owner and exists == 1 then return 0 end
-  if ARGV[4] == 'init' then
-    redis.call('DEL', KEYS[3])
-  elseif ARGV[6] and owner ~= ARGV[6] then
+  if conflict or (not owner and exists == 1) or (ARGV[6] and owner ~= ARGV[6]) then
+    if KEYS[4] then redis.call('UNLINK', KEYS[4]) end
     return 0
   end
+  if KEYS[4] then
+    redis.call('RENAME', KEYS[4], KEYS[1])
+    redis.call('EXPIRE', KEYS[1], ARGV[3])
+  else
+    redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+  end
   redis.call('SET', KEYS[2], ARGV[1] .. ARGV[5], 'EX', ARGV[3])
-  redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+  if ARGV[4] == 'init' then redis.call('DEL', KEYS[3]) end
   return exists + 1
 `;
 
 export async function writeRunState(
-  redis: Pick<Redis, 'eval'>,
+  redis: Pick<Redis, 'eval' | 'set'>,
   state: RunState,
   ttl: number,
   owner: RunOwner = state,
@@ -65,8 +69,20 @@ export async function writeRunState(
 ): Promise<InitializeRunStateResult['status']> {
   if (typeof state.userId !== 'string' || !state.userId.trim() || state.userId !== owner.userId ||
       typeof state.runId !== 'string' || !state.runId.trim()) return 'conflict';
-  const result = await redis.eval(WRITE_STATE, 3, RunKeys.state(state.runId), RunKeys.owner(state.runId),
-    RunKeys.events(state.runId), runOwnerKey(owner) + ':', JSON.stringify(state), ttl, mode, randomUUID(),
+  const raw = JSON.stringify(state);
+  const revision = randomUUID();
+  const keys = [RunKeys.state(state.runId), RunKeys.owner(state.runId), RunKeys.events(state.runId)];
+  // Lua copies every argument into its VM, even when the script never reads
+  // it. Large saves use a plain SET and move the value by reference at commit.
+  // A dropped connection before the claim leaves only a short-lived scratch key.
+  const stage = raw.length >= 64 * 1024;
+  if (stage) {
+    const temporary = 'pending-run-state:' + revision;
+    await redis.set(temporary, raw, 'EX', 60);
+    keys.push(temporary);
+  }
+  const result = await redis.eval(WRITE_STATE, keys.length, ...keys,
+    runOwnerKey(owner) + ':', stage ? '' : raw, ttl, mode, revision,
     ...(expected === undefined ? [] : [expected]));
   if (result === 1) return 'created';
   if (result === 2) return 'retry';
@@ -75,7 +91,7 @@ export async function writeRunState(
 
 /** Reserve before enqueue. Only the same owner can reinitialize the run. */
 export async function initializeRunState(
-  redis: Pick<Redis, 'eval'>,
+  redis: Pick<Redis, 'eval' | 'set'>,
   params: Parameters<typeof createInitialRunState>[0] & RunOwner,
   ttl: number = RunConfig.STATE_TTL_SECONDS,
 ): Promise<InitializeRunStateResult> {

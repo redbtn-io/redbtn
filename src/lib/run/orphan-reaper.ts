@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 /**
  * Cross-Process Orphan Reaper
  *
@@ -78,6 +77,7 @@ import { randomUUID } from 'node:crypto';
  *
  * @module lib/run/orphan-reaper
  */
+import { randomUUID } from 'node:crypto';
 import type { Redis } from 'ioredis';
 import { RunConfig, RunKeys, type RunStatus } from './types';
 import { classifyRunProgressStaleness } from './progress-contract';

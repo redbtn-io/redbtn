@@ -18,7 +18,7 @@ export interface GenerationsCollection {
 }
 
 export interface TouchRunProgressOptions extends Partial<RunOwner> {
-  redis: Pick<Redis, 'get' | 'eval'>;
+  redis: Pick<Redis, 'get' | 'eval' | 'set'>;
   runId: string;
   /**
    * Identifier for the AutomationRun document. In current worker paths this is
