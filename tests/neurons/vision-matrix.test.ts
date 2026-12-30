@@ -88,6 +88,11 @@ describe('resolveVisionCapability — non-vision OpenAI/Anthropic/Google models'
     expect(resolveVisionCapability('anthropic', 'claude-instant-1.2')).toBe(false);
   });
 
+  it('returns true for newer gemini names without a version in front', () => {
+    expect(resolveVisionCapability('google', 'gemini-helium')).toBe(true);
+    expect(resolveVisionCapability('google', 'gemini-4-neon')).toBe(true);
+  });
+
   it('returns false for gemini-1.0', () => {
     expect(resolveVisionCapability('google', 'gemini-1.0-pro')).toBe(false);
     expect(resolveVisionCapability('google', 'gemini-pro')).toBe(false);

@@ -71,9 +71,11 @@ const MATRIX: Record<NeuronProvider, MatrixEntry[]> = {
       hasVision: true,
     },
   ],
-  // Google — Gemini 1.5+ is multimodal by default.
+  // Google — Gemini 1.5+ is multimodal by default; newer ids lead with a name
+  // (gemini-helium), so match the family minus the text-only 1.0 models.
   google: [
-    { patterns: ['gemini-1.5*', 'gemini-2*', 'gemini-3*'], hasVision: true },
+    { patterns: ['gemini-1.0*', 'gemini-pro*'], hasVision: false },
+    { patterns: ['gemini-*'], hasVision: true },
   ],
   // Ollama — only explicitly multimodal model families. Everything else
   // (granite4, llama3, qwen2.5 without -vl) cannot see.
