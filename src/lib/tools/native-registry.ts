@@ -157,6 +157,20 @@ export interface NativeToolContext {
    * `REDRUN_URL`, `STT_URL`, ...) is deliberately not on it.
    */
   untrustedCaller?: boolean;
+  /**
+   * Who invoked this tool call.
+   *
+   * - `'model'`: a language model chose this tool call (neuron tool-use loop,
+   *   per-run MCP agent bridge, voice session).
+   * - `'step'`: a fixed step in a graph or automation (`toolExecutor`) or an
+   *   authored stream parser step.
+   *
+   * Distinct from `untrustedCaller`: a fixed graph `tool` step can carry
+   * `untrustedCaller: true` (e.g. templated params or inside a model-invoked
+   * sub-graph) for SSRF/credential safety, while its downstream graph nodes
+   * still rely on the full un-compacted tool response.
+   */
+  caller?: 'model' | 'step';
   /** Trusted hooks supplied by a live session, never read from model arguments. */
   meta?: {
     mintGatewayToken: () => string;

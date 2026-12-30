@@ -311,6 +311,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                             toolId: null,
                             abortSignal: getRunSignal(state) || null,
                             untrustedCaller: true,
+                            caller: 'step' as const,
                         });
                     }
                     // Fall back to MCP — pass abort signal so parser-driven tool
@@ -631,6 +632,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                 callId,
                 abortSignal: getRunSignal(state) || null,
                 untrustedCaller: trust.untrustedCaller,
+                caller: 'step' as const,
                 onChunk,
                 credentials: resolvedCredentials,
             };

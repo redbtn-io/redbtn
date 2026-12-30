@@ -74,18 +74,45 @@ import {
   getRedisClient,
   type AsyncJobMetadata,
 } from './ssh-run-async';
+import { shortenCommandOutput } from './_command-output';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
 
 const DEFAULT_LINES = 50;
 const MAX_LINES = 10_000;
+const MAX_TAIL_CURSORS = 2000;
+const MAX_INCREMENTAL_TRANSFER_BYTES = 262_144;
+
+interface TailCursor {
+  outOffset: number;
+  errOffset: number;
+  updatedAt: number;
+}
+
+const tailCursors = new Map<string, TailCursor>();
+
+export function __clearSshTailCursorsForTests(): void {
+  tailCursors.clear();
+}
+
+function setTailCursor(key: string, cursor: TailCursor): void {
+  if (tailCursors.has(key)) {
+    tailCursors.delete(key);
+  } else if (tailCursors.size >= MAX_TAIL_CURSORS) {
+    const oldest = tailCursors.keys().next().value;
+    if (oldest !== undefined) tailCursors.delete(oldest);
+  }
+  tailCursors.set(key, cursor);
+}
 
 interface SshTailArgs {
   environmentId?: string;
   jobId?: string;
   lines?: number;
   follow?: boolean;
+  sinceLast?: boolean;
+  full?: boolean;
 }
 
 function validationError(message: string, code = 'VALIDATION'): NativeMcpResult {
@@ -116,36 +143,69 @@ function resolveUserId(context: NativeToolContext): string {
 const TAG_STDERR = '\0\0STDERR\0\0';
 const TAG_ALIVE = '\0\0ALIVE\0\0';
 const TAG_EXIT = '\0\0EXIT\0\0';
+const TAG_SIZES = '\0\0SIZES\0\0';
+
+function buildIncrementalRead(file: string, offset: number): string {
+  const cap = MAX_INCREMENTAL_TRANSFER_BYTES;
+  const headBytes = 65_536;
+  const tailBytes = cap - headBytes;
+  if (offset > 0) {
+    return (
+      `if [ -f ${file} ]; then sz=$(wc -c < ${file} 2>/dev/null || echo 0); ` +
+      `if [ "$sz" -lt ${offset} ]; then tail -c ${cap} ${file}; ` +
+      `elif [ $((sz - ${offset})) -gt ${cap} ]; then tail -c +${offset + 1} ${file} | head -c ${headBytes}; printf '\\n... [bytes skipped in transit; full file at ${file}] ...\\n'; tail -c ${tailBytes} ${file}; ` +
+      `else tail -c +${offset + 1} ${file}; fi; fi 2>/dev/null`
+    );
+  }
+  return (
+    `if [ -f ${file} ]; then sz=$(wc -c < ${file} 2>/dev/null || echo 0); ` +
+    `if [ "$sz" -gt ${cap} ]; then head -c ${headBytes} ${file}; printf '\\n... [bytes skipped in transit; full file at ${file}] ...\\n'; tail -c ${tailBytes} ${file}; ` +
+    `else cat ${file}; fi; fi 2>/dev/null`
+  );
+}
 
 /**
  * Build the composite read script. Echoes happen via printf `\0\0TAG\0\0`
  * because plain `echo` will quote-mangle the NULs on some shells. printf is
  * portable.
  *
- * `tail -n N FILE 2>/dev/null` returns empty (and a 0 exit) if the file
- * doesn't exist yet — fine for our purposes (an agent might race the wrapper
- * and call ssh_tail before the redirect targets are even created).
+ * When `incremental` is true, reads only bytes written after `outOffset` /
+ * `errOffset` (tracking file byte sizes via `TAG_SIZES` so repeated polls
+ * never repeat earlier output). When false (explicit `lines` or
+ * `sinceLast: false`), reads the last `lines` lines with `tail -n`.
  */
-function buildReadScript(jobId: string, pid: number, lines: number): string {
+function buildReadScript(
+  jobId: string,
+  pid: number,
+  opts: { incremental: boolean; lines: number; outOffset: number; errOffset: number },
+): string {
   const outFile = `/tmp/${jobId}_out`;
   const errFile = `/tmp/${jobId}_err`;
   const exitFile = `/tmp/${jobId}_exit`;
   // printf with \0 produces literal NUL bytes; the surrounding quoting keeps
   // bash from interpreting any of the tag characters.
   const sep = (label: string) => `printf '\\0\\0${label}\\0\\0'`;
+  const readOut = opts.incremental
+    ? buildIncrementalRead(outFile, opts.outOffset)
+    : `tail -n ${opts.lines} ${outFile} 2>/dev/null`;
+  const readErr = opts.incremental
+    ? buildIncrementalRead(errFile, opts.errOffset)
+    : `tail -n ${opts.lines} ${errFile} 2>/dev/null`;
   return [
-    `tail -n ${lines} ${outFile} 2>/dev/null`,
+    readOut,
     `${sep('STDERR')}`,
-    `tail -n ${lines} ${errFile} 2>/dev/null`,
+    readErr,
     `${sep('ALIVE')}`,
     `kill -0 ${pid} 2>/dev/null && echo 1 || echo 0`,
     `${sep('EXIT')}`,
     `cat ${exitFile} 2>/dev/null || echo NONE`,
+    `${sep('SIZES')}`,
+    `printf '%s %s\\n' "$(wc -c < ${outFile} 2>/dev/null || echo 0)" "$(wc -c < ${errFile} 2>/dev/null || echo 0)"`,
   ].join('; ');
 }
 
 /**
- * Split the composite stdout into stdout / stderr / alive / exitCode
+ * Split the composite stdout into stdout / stderr / alive / exitCode / sizes
  * sections. The separators are NUL-flanked tags written by printf.
  *
  * Robustness: if a tag is missing (e.g. SSH closed the channel mid-read) we
@@ -157,6 +217,8 @@ function parseReadOutput(raw: string): {
   stderr: string;
   isRunning: boolean;
   exitCodeRaw: string;
+  outSize: number | null;
+  errSize: number | null;
 } {
   const parts = raw.split(TAG_STDERR);
   const stdout = parts[0] ?? '';
@@ -168,7 +230,21 @@ function parseReadOutput(raw: string): {
 
   const parts3 = rest2.split(TAG_EXIT);
   const aliveRaw = (parts3[0] ?? '').trim();
-  const exitCodeRaw = (parts3[1] ?? '').trim();
+  const rest3 = parts3[1] ?? '';
+
+  const parts4 = rest3.split(TAG_SIZES);
+  const exitCodeRaw = (parts4[0] ?? '').trim();
+  const sizesRaw = (parts4[1] ?? '').trim();
+
+  let outSize: number | null = null;
+  let errSize: number | null = null;
+  if (sizesRaw) {
+    const tokens = sizesRaw.split(/\s+/);
+    const o = Number.parseInt(tokens[0] ?? '', 10);
+    const e = Number.parseInt(tokens[1] ?? '', 10);
+    if (Number.isFinite(o) && o >= 0) outSize = o;
+    if (Number.isFinite(e) && e >= 0) errSize = e;
+  }
 
   // `kill -0 PID && echo 1 || echo 0` produces exactly "0" or "1" on its own
   // line. If the line ends up multi-line (shouldn't happen but defensive),
@@ -176,7 +252,7 @@ function parseReadOutput(raw: string): {
   const aliveToken = aliveRaw.split(/\s+/).pop() ?? '0';
   const isRunning = aliveToken === '1';
 
-  return { stdout, stderr, isRunning, exitCodeRaw };
+  return { stdout, stderr, isRunning, exitCodeRaw, outSize, errSize };
 }
 
 const sshTail: NativeToolDefinition = {
@@ -208,6 +284,16 @@ const sshTail: NativeToolDefinition = {
         description: 'Reserved for future streaming mode. Currently always returns a single snapshot.',
         default: false,
       },
+      sinceLast: {
+        type: 'boolean',
+        description: 'When true (default when lines is omitted), return only output written since the previous ssh_tail call for this job. Pass false to read the last `lines` lines.',
+        default: true,
+      },
+      full: {
+        type: 'boolean',
+        description: 'When true, skip middle shortening and return all cleaned new output. Default false.',
+        default: false,
+      },
     },
     required: ['environmentId', 'jobId'],
   },
@@ -235,6 +321,12 @@ const sshTail: NativeToolDefinition = {
 
     if (args.follow !== undefined && typeof args.follow !== 'boolean') {
       return validationError('follow must be a boolean when provided');
+    }
+    if (args.sinceLast !== undefined && typeof args.sinceLast !== 'boolean') {
+      return validationError('sinceLast must be a boolean when provided');
+    }
+    if (args.full !== undefined && typeof args.full !== 'boolean') {
+      return validationError('full must be a boolean when provided');
     }
 
     const userId = resolveUserId(context);
@@ -321,11 +413,28 @@ const sshTail: NativeToolDefinition = {
     }
 
     // ── Composite read ──────────────────────────────────────────────────────
+    // Default to incremental mode ("only what is new since the last look")
+    // unless the caller explicitly passed `sinceLast: false` or asked for a
+    // fixed trailing line window via `lines` without `sinceLast: true`.
+    const incremental =
+      args.sinceLast === false
+        ? false
+        : args.lines !== undefined && args.sinceLast !== true
+          ? false
+          : true;
+
+    const viewerKey = String(context?.runId || context?.state?.sessionId || userId);
+    const cursorKey = `${viewerKey}:${environmentId}:${jobId}`;
+    const prevCursor = tailCursors.get(cursorKey);
+    const outOffset = incremental && prevCursor ? prevCursor.outOffset : 0;
+    const errOffset = incremental && prevCursor ? prevCursor.errOffset : 0;
+
     let composite;
     try {
-      composite = await session.exec(buildReadScript(jobId, meta.pid, lines), {
-        timeout: 30_000,
-      });
+      composite = await session.exec(
+        buildReadScript(jobId, meta.pid, { incremental, lines, outOffset, errOffset }),
+        { timeout: 30_000 },
+      );
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       return {
@@ -352,6 +461,39 @@ const sshTail: NativeToolDefinition = {
     }
 
     const parsed = parseReadOutput(composite.stdout);
+
+    // Advance the per-viewer byte cursor so the next poll only returns newly
+    // appended output. Prefer exact `wc -c` file sizes from TAG_SIZES; fall
+    // back to measured chunk byte lengths when running against minimal stubs.
+    const nextOutOffset =
+      parsed.outSize !== null
+        ? parsed.outSize
+        : outOffset + Buffer.byteLength(parsed.stdout, 'utf8');
+    const nextErrOffset =
+      parsed.errSize !== null
+        ? parsed.errSize
+        : errOffset + Buffer.byteLength(parsed.stderr, 'utf8');
+    setTailCursor(cursorKey, {
+      outOffset: nextOutOffset,
+      errOffset: nextErrOffset,
+      updatedAt: Date.now(),
+    });
+
+    const outFile = `/tmp/${jobId}_out`;
+    const errFile = `/tmp/${jobId}_err`;
+    const full = args.full === true;
+    const outShort = shortenCommandOutput(parsed.stdout, {
+      maxChars: 4000,
+      maxLines: 80,
+      outputFile: outFile,
+      full,
+    });
+    const errShort = shortenCommandOutput(parsed.stderr, {
+      maxChars: outShort.text.length === 0 ? 4000 : 2500,
+      maxLines: outShort.text.length === 0 ? 80 : 50,
+      outputFile: errFile,
+      full,
+    });
 
     // ── Resolve exitCode ────────────────────────────────────────────────────
     // The exit-code file may legitimately not yet exist (cat returned NONE),
@@ -395,6 +537,8 @@ const sshTail: NativeToolDefinition = {
       ? 'running'
       : (statusUpdate ?? meta.status);
 
+    const anyShortened = outShort.shortened || errShort.shortened;
+
     return {
       content: [{
         type: 'text',
@@ -402,14 +546,23 @@ const sshTail: NativeToolDefinition = {
           success: true,
           jobId,
           environmentId,
-          stdout: parsed.stdout,
-          stderr: parsed.stderr,
+          stdout: outShort.text,
+          stderr: errShort.text,
           isRunning: parsed.isRunning,
           // Only include exitCode key when we actually have one — avoids
           // misleading callers into thinking exitCode=null === "still running".
           ...(exitCode !== undefined ? { exitCode } : {}),
           status,
           pid: meta.pid,
+          ...(anyShortened
+            ? {
+                truncated: true,
+                omittedLines: outShort.omittedLines + errShort.omittedLines,
+                omittedChars: outShort.omittedChars + errShort.omittedChars,
+                ...(outShort.shortened ? { stdoutFile: outFile } : {}),
+                ...(errShort.shortened ? { stderrFile: errFile } : {}),
+              }
+            : {}),
         }),
       }],
     };

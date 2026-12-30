@@ -1684,6 +1684,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
                   toolId: null,
                   abortSignal: abortSignal ?? null,
                   untrustedCaller: true,
+                  caller: 'step',
                 });
               }
               const mcp = getMcpClient(state);

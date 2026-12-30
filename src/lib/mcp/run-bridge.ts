@@ -1449,6 +1449,7 @@ export async function startRunToolBridge(
           abortSignal: abortSignal ?? null,
           credentials: (credentials ?? null) as NativeToolContext['credentials'],
           untrustedCaller: true,
+          caller: 'model',
         };
         // Belt: read the flag back through the predicate the tools use.
         assertUntrustedContext(context);

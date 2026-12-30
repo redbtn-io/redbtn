@@ -231,6 +231,7 @@ function resolveNative(
         // step is untrusted too; only a literal destination stays trusted. See
         // NativeToolContext.untrustedCaller and lib/tools/caller-trust.
         untrustedCaller: true,
+        caller: 'model',
         // The neuron-driven path doesn't currently honour onChunk parsing —
         // the LLM consumes the result wholesale.
         onChunk: undefined,
