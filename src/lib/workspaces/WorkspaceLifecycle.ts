@@ -781,7 +781,13 @@ export async function acquireWorkspace(
   try {
     options.authorize?.(workspace);
     const repos = workspaceRepos(workspace.config);
-    const spawnQueue = await resolveSpawnQueue(queue, workspace, options.nodeId, now());
+    // A branch checkout starts from a fresh clone, so the machine that ran this
+    // repository last has nothing for it. Following the pin put four lanes of one
+    // repository on one machine. The shared queue knows how busy each machine is,
+    // and which one still holds the kept copy of the same checkout key.
+    const spawnQueue = checkout.mode === 'branch' && !options.nodeId
+      ? WORKSPACE_QUEUE
+      : await resolveSpawnQueue(queue, workspace, options.nodeId, now());
     // A parked runner only counts for exclusive trunk checkouts on the node
     // holding it. Branch checkouts start clean and never adopt a parked runner.
     const parked = checkout.mode === 'exclusive' ? activeParkedCheckout(workspace, now()) : null;
@@ -817,38 +823,18 @@ export async function acquireWorkspace(
     const budgetMs = spawnTimeoutMs();
     // On the shared queue redRun picks the machine and tries another when one
     // fails. A machine's own queue has only that machine behind it.
-    const spawnOn = (queueName: string, timeoutMs: number, data: Record<string, unknown>) =>
-      queue.runJob(
-        queueName,
-        'spawn',
-        queueName === WORKSPACE_QUEUE
-          ? { ...data, spawnTimeoutMs: timeoutMs }
-          : { ...data, deadlineAt: Date.now() + timeoutMs - NODE_GIVES_UP_EARLY_MS },
-        timeoutMs
-      ).catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : String(err);
-        const safe = stripRepoCredentials(message);
-        throw safe === message ? err : new WorkspaceSpawnError(safe);
-      });
-    // A pin is a preference for a warm copy, not a requirement: a per-key
-    // checkout can always start from a fresh clone somewhere else. The trunk
-    // cannot be assumed to, and an explicit nodeId is the caller's decision.
-    const canMove = spawnQueue !== WORKSPACE_QUEUE && !options.nodeId && checkout.mode === 'branch';
-    let spawn: any;
-    if (canMove) {
-      const startedAt = Date.now();
-      try {
-        spawn = await spawnOn(spawnQueue, Math.floor(budgetMs / 2), spawnData);
-      } catch (err) {
-        console.warn(
-          `[acquireWorkspace] ${workspace.workspaceId}: ${err instanceof Error ? err.message : String(err)}; letting the fleet choose another machine`
-        );
-        const { preferParked: _parkedElsewhere, ...freshData } = spawnData as Record<string, unknown>;
-        spawn = await spawnOn(WORKSPACE_QUEUE, Math.max(60_000, budgetMs - (Date.now() - startedAt)), freshData);
-      }
-    } else {
-      spawn = await spawnOn(spawnQueue, budgetMs, spawnData);
-    }
+    const spawn: any = await queue.runJob(
+      spawnQueue,
+      'spawn',
+      spawnQueue === WORKSPACE_QUEUE
+        ? { ...spawnData, spawnTimeoutMs: budgetMs }
+        : { ...spawnData, deadlineAt: Date.now() + budgetMs - NODE_GIVES_UP_EARLY_MS },
+      budgetMs
+    ).catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      const safe = stripRepoCredentials(message);
+      throw safe === message ? err : new WorkspaceSpawnError(safe);
+    });
 
     if (!spawn?.ok || !spawn?.nodeId) {
       // The spawn itself failed: the worker already destroyed whatever it had
