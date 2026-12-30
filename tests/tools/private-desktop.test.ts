@@ -5,6 +5,7 @@ import { setSubgraphProfile, clearSubgraphProfile } from '../../src/lib/run/cont
 import { endPrivateDesktopAgents, withPrivateDesktopRun, withPrivateDesktopScope } from '../../src/lib/run/private-desktops';
 import { getNativeRegistry, NativeToolRegistry, type NativeToolContext } from '../../src/lib/tools/native-registry';
 import privateDesktop from '../../src/lib/tools/native/private-desktop';
+import { desktopList } from '../../src/lib/tools/native/desktop-computer';
 import { __setRedisForTest } from '../../src/lib/permissions/exec-guard';
 import { enforceToolCapability } from '../../src/lib/permissions/enforce';
 
@@ -298,6 +299,44 @@ describe('private desktop protocol', () => {
       expect((await call({ action: 'screenshot' })).isError).toBe(true);
     }
   });
+});
+
+it.each(['desktop_list', 'call_tool'])('audits the voice computer list and filters machine names through %s', async outer => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const ctx = stream();
+    ctx.untrustedCaller = true;
+    ctx.state.capabilityProfile = { name: 'voice', capabilities: [
+      { resource: 'tool', actions: ['execute'], selector: '*' },
+      { resource: 'computer', actions: ['read'], selector: '*' },
+    ] };
+    ctx.listComputers = vi.fn(async () => [
+      { environmentId: 'env_1', name: 'Mac', online: true },
+      { environmentId: 'env_2', name: 'Hidden', online: true },
+    ]);
+    const registry = getNativeRegistry();
+    registry.register('desktop_list', desktopList);
+    const args = outer === 'call_tool' ? { name: 'desktop_list', args: {} } : {};
+    auditReply = () => Response.json({ ok: true, visibleEnvironmentIds: ['env_1'] });
+    const result = await registry.callTool(outer, args, ctx);
+    expect(result.isError).toBeFalsy();
+    expect(requests.map(r => r.path)).toEqual([audit]);
+    expect(requests[0].body).toMatchObject({ toolName: 'desktop_list', action: 'read', resource: 'computer' });
+    expect(requests[0].headers.get('X-User-Id')).toBe('owner');
+    expect(JSON.parse((result.content[0] as any).text)).toEqual({
+      ok: true, desktops: [{ environmentId: 'env_1', name: 'Mac', machine: 'Mac', online: true }],
+    });
+
+    // An unavailable audit sink must block the lookup before it sees names.
+    auditReply = () => new Response(null, { status: 503 });
+    const denied = await registry.callTool(outer, args, ctx);
+    expect(denied.isError).toBe(true);
+    expect(JSON.stringify(denied)).not.toContain('Mac');
+    expect(ctx.listComputers).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.restoreAllMocks();
+  }
 });
 
 it('call_tool preserves the verified voice identity and real private desktop gates', async () => {
