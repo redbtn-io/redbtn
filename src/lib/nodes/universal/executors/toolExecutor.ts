@@ -218,7 +218,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
         const tool = getMeteringClient(state)?.tool;
         if (!tool) return;
         tool.recordToolCall({
-          runId: state?.data?.runId || state?.runId || 'unknown',
+          runId: state?.runId || state?.data?.runId || 'unknown',
           accountId: state?.userId || state?.data?.userId || 'anonymous',
           toolName: config.toolName,
           source,

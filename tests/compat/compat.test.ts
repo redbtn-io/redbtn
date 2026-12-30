@@ -26,6 +26,7 @@ const dist = RECORD || process.env.COMPAT_DIST || DIST;
 /** Cases that answer differently on purpose: the places that differ, and why. */
 const CHANGED: Record<string, { why: string; at: RegExp }> = {
   'job: a graph that uses names of its own': { why: 'no tool signs in with, or sees, a field the graph calls authToken', at: /\/(authToken|authorization|resultLength): / },
+  'job: a graph that stores a card in data.runId': { why: 'tools are counted for the run, not for the card', at: /^\/sent\/\d+\/2\/(runId|idempotencyKey): "card-7/ },
   'job: a list in data.options': { why: 'a subgraph gets the list, not an object made of it', at: /\/(options|resultLength): / },
 };
 

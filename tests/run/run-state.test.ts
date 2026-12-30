@@ -166,4 +166,14 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
       expect(seen[0].runId).toBe(seen[0].state.data.runId);
     });
   });
+
+  it('the usage of a tool is counted for the run, not for a field called runId', async () => {
+    await engine.run([graph('top', [[set('data.x', 1)]])]); // the counter exists from the first run on
+    const count = vi.spyOn(engine.load('lib/run/meteringClient.js').getProcessMeteringClient().tool, 'recordToolCall');
+    const seen = watch();
+    const result = await engine.run([graph('top', [[set('data.runId', 'card-7')], [tool('look')]])], { runId: 'run-own' });
+    expect(count.mock.calls.map(([usage]: any) => usage.runId)).toEqual(['run-own']);
+    expect(seen[0].state.data.runId).toBe('card-7');
+    expect(result.data.runId).toBe('card-7');
+  });
 });
