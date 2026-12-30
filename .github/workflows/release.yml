@@ -21,7 +21,9 @@ concurrency:
 
 jobs:
   publish:
-    runs-on: [self-hosted, linux]
+    # The fenced runner CI uses. Any self-hosted runner could mean zeta, where
+    # the install of 0.0.357 was killed for lack of memory.
+    runs-on: { group: redserver-light }
     timeout-minutes: 20
     env:
       NPM_REGISTRY: https://registry.redbtn.io
