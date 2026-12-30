@@ -1,3 +1,4 @@
+import { withRunContext } from '../../src/lib/run/identity';
 import { withGraphScope, withRunPublisher } from '../../src/lib/run/identity';
 import { useRun } from '../setup/run';
 useRun('user-cap');
@@ -136,15 +137,15 @@ describe('workspace producer + derived grants', () => {
     ).toThrow(CapabilityDeniedError);
   });
 
-<<<<<<< HEAD
   it('lends only the verified tools to the agent step alongside its checkout', async () => {
-    const { EnvironmentLoans, withEnvironmentRun, resolveLoans } = await import('../../src/lib/permissions/environment-loans');
+    const { EnvironmentLoans, resolveLoans } = await import('../../src/lib/permissions/environment-loans');
     const { EnvironmentTurns } = await import('../../src/lib/run/environment-turns');
     const { readFileSync } = await import('node:fs');
     const graph = JSON.parse(readFileSync('ops/run-agent/run-agent.graph.json', 'utf8'));
     const config = graph.nodes[0].config.steps.find((s: any) => s.type === 'neuron').config;
-    const run = runControlRegistry.register(RUN, 'test', { capabilityProfile: graph.capabilities });
+    const run = runControlRegistry.register(RUN, 'test', { runPublisher: { user: 'user-cap' }, neuronRegistry: makeState().neuronRegistry, capabilityProfile: graph.capabilities });
     const state = makeState();
+    state.data.workspacePrep = { workspaceId: state.data.workspaceId };
     state.data.agentTools = ['run_command', 'read_file'];
     state.data.input = { use: ['some-other-environment'] };
     state.data.cfg = { neuronId: 'opus-5' };
@@ -152,7 +153,7 @@ describe('workspace producer + derived grants', () => {
       name: 'Work', environmentId: 'env_work', installId: 'web', userId: state.userId, kind: 'browser',
     }], async () => 1);
     run.environmentLoans = new EnvironmentLoans(run, targets, new EnvironmentTurns({} as any, run.controller.signal, vi.fn()));
-    const result = await withEnvironmentRun(run, () => executeNeuron(config, state));
+    const result = await withRunContext(run, () => executeNeuron(config, state));
     expect(h.agentConfig.tools).toEqual(expect.arrayContaining(['run_command', 'browser_navigate', 'browser_snapshot']));
     expect(h.agentConfig.tools).not.toContain('desktop_click');
     expect(h.agentConfig.systemPrompt).toContain('environmentId=env_work');
@@ -160,7 +161,8 @@ describe('workspace producer + derived grants', () => {
     expect(h.agentConfig.systemPrompt).not.toContain('agentContext.boundary');
     expect(result['data._environmentUsage']).toEqual([]);
     expect(h.released).toBe(1);
-=======
+  });
+
   it('binds a templated workspace to just the requesting neuron step', async () => {
     const state = makeState();
     delete state.data.workspaceId;
@@ -173,7 +175,6 @@ describe('workspace producer + derived grants', () => {
     expect(h.released).toBe(1);
     expect(state.data.workspaceId).toBeUndefined();
     expect(state.data.environmentId).toBeUndefined();
->>>>>>> origin/pr711
   });
 
   it('no workspace grant: refused before any container is acquired', async () => {

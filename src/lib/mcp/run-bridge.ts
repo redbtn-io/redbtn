@@ -110,7 +110,6 @@ import type { NativeToolContext } from '../tools/native-registry';
 import { coerceArgsToSchema } from '../tools/coerce-args';
 import { getDataToolRule } from '../permissions/tool-map';
 import { runControlRegistry } from '../run/RunControlRegistry';
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { environmentLoans } from '../permissions/environment-loans';
 import { endPrivateDesktopAgents } from '../run/private-desktops';
 import { awaitWithCancelGrace } from '../run/tool-cancel';
@@ -937,7 +936,7 @@ export async function startRunToolBridge(
     typeof instructions === 'string' && instructions.trim() ? instructions.slice(0, 4096) : '';
 
   const tools = buildBridgeToolTable(resolvedTools ?? []);
-  const loans = environmentLoans(state);
+  const loans = environmentLoans();
   if (loans) {
     for (const tool of tools) {
       tool.inputSchema = loans.schema(tool.name, tool.inputSchema, environmentId) as Tool['inputSchema'];
@@ -946,7 +945,7 @@ export async function startRunToolBridge(
   // Socket callbacks run in the peer's async context. Bind dispatch to the
   // original invocation, never look up a replacement grant by run ID.
   const nativeCall = (name: string, args: AnyObject, context: NativeToolContext) => {
-    if (loans && environmentLoans(state) !== loans) throw new Error('Environment access ended.');
+    if (loans && environmentLoans() !== loans) throw new Error('Environment access ended.');
     return getNativeRegistry().callTool(name, args, context);
   };
   const callNative = loans ? AsyncLocalStorage.bind(nativeCall) : nativeCall;

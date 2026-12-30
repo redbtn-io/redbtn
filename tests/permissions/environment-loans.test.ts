@@ -1,5 +1,6 @@
+import { withRunContext } from '../../src/lib/run/identity';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { resolveLoans, startLoans, EnvironmentLoans, environmentLoans, withEnvironmentRun } from '../../src/lib/permissions/environment-loans';
+import { resolveLoans, startLoans, EnvironmentLoans, environmentLoans } from '../../src/lib/permissions/environment-loans';
 import { loanConnector } from '../../src/lib/environments/loan-connector';
 import { loadAndResolveEnvironment } from '../../src/lib/environments/loadAndResolveEnvironment';
 import { EnvironmentTurns } from '../../src/lib/run/environment-turns';
@@ -14,6 +15,7 @@ import { addDerivedGrant, recordWorkspaceCheckout, RUN_SCOPE } from '../../src/l
 
 vi.mock('mongoose', () => {
   const connection = { db: { collection: () => ({
+    findOneAndUpdate: async (_key: any, update: any) => update.$setOnInsert,
     findOne: async ({ environmentId }: any) => environmentId === 'checkout'
       ? { ...cli, environmentId, installId: 'ws_checkout' } : rows.find(r => r.environmentId === environmentId),
     find: (q: any) => {
@@ -46,16 +48,17 @@ function locks() {
       keys.set(key, token);
       return 'OK';
     },
+    get: async (key: string) => keys.get(key) ?? null,
     eval: async (script: string, _: number, key: string, token: string) => {
       if (keys.get(key) !== token) return 0;
       if (script.includes('"del"')) keys.delete(key);
       return 1;
     },
-  } as any);
+  } as any, 'environment');
 }
 function register() {
   return runControlRegistry.register(runId, 'worker', {
-    capabilityProfile: profile, privateDesktop: { userId, graphId: 'run-agent', agents: new Set() },
+    runPublisher: { user: userId, authToken: 'token' }, capabilityProfile: profile, privateDesktop: { userId, graphId: 'run-agent', agents: new Set() },
   });
 }
 async function setup() {
@@ -69,7 +72,9 @@ beforeEach(() => {
   __setRedisForTest({ get: async () => null, incr: async () => 1, expire: async () => 1 });
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true })));
 });
-afterEach(() => {
+afterEach(async () => {
+  await runControlRegistry.get(runId)?.environmentLoans?.turns.close();
+  vi.clearAllMocks();
   runControlRegistry.unregister(runId);
   __setRedisForTest(null);
   vi.restoreAllMocks();
@@ -138,14 +143,14 @@ it('dispatches only matching tools and exact IDs, even in shadow mode, and never
     registry.register(name, { description: name, inputSchema: {}, handler });
     return registry.callTool(name, args, context);
   };
-  await withEnvironmentRun(run, async () => {
+  await withRunContext(run, async () => {
     expect(getCapabilityProfile(state)).toEqual(profile);
-    expect(withEnvironmentRun(undefined, () => environmentLoans(state))).toBeUndefined();
-    expect(environmentLoans({ ...state, data: { _subgraph: {} } })).toBeUndefined();
-    expect(environmentLoans({ ...state, data: { _capabilityScope: 'forged' } })).toBeUndefined();
+    expect(environmentLoans()).toBe(loans);
+
     expect((await call('run_command', { environmentId: 'pc' })).isError).toBeFalsy();
     expect((await call('desktop_click', { environmentId: 'pc' })).isError).toBeFalsy();
-    expect((await call('browser_evaluate', { environmentId: 'chrome' })).isError).toBeFalsy();
+    expect((await call('browser_evaluate', { environmentId: 'chrome' })).isError).toBe(true);
+    expect((await call('browser_click', { environmentId: 'chrome' })).isError).toBeFalsy();
     expect((await call('device_run', { device: 'board', command: 'hid.move' })).isError).toBeFalsy();
     for (const [name, args] of [
       ['run_command', {}], ['run_command', { environmentId: 'board' }], ['desktop_settings', { environmentId: 'pc' }],
@@ -163,9 +168,10 @@ it('dispatches only matching tools and exact IDs, even in shadow mode, and never
     expect(profile.capabilities).toEqual([]);
     run.controller.abort();
     expect((await call('run_command', { environmentId: 'pc' })).isError).toBe(true);
+    await loans.turns.close();
     runControlRegistry.unregister(runId);
     register();
-    expect(environmentLoans(state)).toBeUndefined();
+    expect(environmentLoans()).toBeUndefined();
   });
 });
 
@@ -177,7 +183,7 @@ it('keeps credentials and live device probes out of passive details', async () =
   const signal = run.controller.signal;
   const target = loans.targets.find(t => t.kind === 'device')!;
   const secretsResolver = vi.fn();
-  await loanConnector.run({ target, signal }, async () => {
+  await loanConnector.run({ target, signal, loanId: loans.loanId }, async () => {
     await expect(loadAndResolveEnvironment('board', userId, {
       findEnvironment: async () => ({ ...board, kind: 'self-hosted', secretRef: 'key' }), secretsResolver,
     })).rejects.toThrow(/changed/);
@@ -187,7 +193,7 @@ it('keeps credentials and live device probes out of passive details', async () =
   const registry = new NativeToolRegistry();
   registry.register('device_describe', DEVICE_TOOLS.device_describe);
   registry.register('device_key', DEVICE_TOOLS.device_key);
-  await withEnvironmentRun(run, async () => {
+  await withRunContext(run, async () => {
     const reply = await registry.callTool('device_describe', { device: 'board' }, context);
     expect(reply.content[0]).toMatchObject({ text: expect.stringContaining('"passive":true') });
     expect(requestDesktopRaw).not.toHaveBeenCalled();
@@ -204,8 +210,8 @@ it('never promotes a state claim and preserves the existing checkout grant witho
   const registry = new NativeToolRegistry();
   const handler = vi.fn(async () => ({ content: [] }));
   registry.register('run_command', { description: '', inputSchema: {}, handler });
-  await withEnvironmentRun(run, async () => {
-    expect(environmentLoans(forged)).toBeUndefined();
+  await withRunContext(run, async () => {
+    expect(environmentLoans()).toBeUndefined();
     expect((await registry.callTool('run_command', {}, { ...context, state: forged })).isError).toBeFalsy();
     expect((await registry.callTool('run_command', { environmentId: 'pc' }, context)).isError).toBe(true);
     expect(handler).toHaveBeenCalledOnce();
@@ -264,7 +270,7 @@ it('checks the live checkout and transfers in both directions through the regist
   const transfer = (direction: string) => registry.callTool('workspace_copy', {
     environmentId: 'pc', workspacePath: '/workspace/artifact', machinePath: '/out', direction,
   }, context);
-  await withEnvironmentRun(run, async () => {
+  await withRunContext(run, async () => {
     expect((await transfer('to_machine')).isError).toBe(true);
     expect(session).not.toHaveBeenCalled();
     addDerivedGrant(runId, RUN_SCOPE, { resource: 'exec', actions: ['execute'], selector: 'checkout' });
@@ -307,4 +313,65 @@ it('bounds both sides of a binary copy and never returns content', async () => {
   stat.size = 2;
   await expect(copyFile(from, 'in', to, 'out', signal)).rejects.toThrow(/changed/);
   expect(to.sftpWrite).toHaveBeenCalledOnce();
+});
+
+it('allows another attempt after a timeout, a Redis error and a lost lease', async () => {
+  const redis = locks();
+  const turns = new EnvironmentTurns(redis, new AbortController().signal, vi.fn(), 0);
+  const action = vi.fn(async () => 'done');
+  const use = () => turns.use('pc', 'PC', true, action);
+  const busy = await redis.acquire('desktop:pc', { holderKind: 'voice' });
+  try {
+    await expect(use()).rejects.toThrow(/voice since .*Z/);
+    await busy!.release();
+    vi.spyOn(redis, 'acquire').mockRejectedValueOnce(new Error('Redis unavailable'));
+    await expect(use()).rejects.toThrow('Redis unavailable');
+    expect(await use()).toBe('done');
+    vi.spyOn(redis, 'renew').mockResolvedValueOnce(false);
+    await expect(use()).rejects.toThrow('Lost the turn');
+    expect(await use()).toBe('done');
+    expect(action).toHaveBeenCalledTimes(2);
+  } finally {
+    await busy!.release();
+    await turns.close();
+  }
+});
+
+it('gives unresponsive connectors one shared ten-second deadline and logs the failed cleanup', async () => {
+  vi.useFakeTimers();
+  const redis = locks();
+  const warn = vi.fn(async () => {});
+  const turns = new EnvironmentTurns(redis, new AbortController().signal, vi.fn(), 0, 'run', warn);
+  for (const id of ['pc', 'board']) {
+    await turns.use(id, id, true, async () => true);
+    turns.onClose(id, () => new Promise(() => {}));
+  }
+  const done = turns.close();
+  await vi.advanceTimersByTimeAsync(9999);
+  expect(await redis.isLocked('desktop:pc')).toBe(true);
+  await vi.advanceTimersByTimeAsync(1);
+  await done;
+  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/pc.*board.*10 second/));
+  expect(await redis.isLocked('desktop:pc')).toBe(false);
+});
+
+it('bounds a stalled acquire and releases a grant that arrives after timeout', async () => {
+  vi.useFakeTimers();
+  const redis = locks();
+  const turns = new EnvironmentTurns(redis, new AbortController().signal, vi.fn(), 50);
+  let respond!: () => void;
+  const acquire = redis.acquire.bind(redis);
+  vi.spyOn(redis, 'acquire').mockImplementationOnce((...args) => new Promise(resolve => {
+    respond = () => resolve(acquire(...args));
+  }));
+  const action = vi.fn(async () => true);
+  const timedOut = expect(turns.use('pc', 'PC', true, action)).rejects.toThrow(/Timed out/);
+  await vi.advanceTimersByTimeAsync(50);
+  await timedOut;
+  respond();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await redis.isLocked('desktop:pc')).toBe(false);
+  await turns.use('pc', 'PC', true, action);
+  expect(action).toHaveBeenCalledOnce();
+  await turns.close();
 });

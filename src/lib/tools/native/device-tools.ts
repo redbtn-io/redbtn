@@ -109,7 +109,7 @@ function makeTool(
               // Gate the wire command as well as device_run. In particular,
               // never let a helper issue a sys.* call on a lent board.
               if (!HID_COMMANDS.includes(mod + '.' + cmd)) throw new DeviceError('denied', 'Device management is unavailable.');
-              if (cmd !== 'key_up') loan.signal.throwIfAborted();
+              loan.signal.throwIfAborted();
             }
             return (await requestDesktopRaw({
               userId,

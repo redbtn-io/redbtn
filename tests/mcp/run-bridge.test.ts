@@ -812,13 +812,13 @@ describe('CLI neuron tool parity', () => {
 
 describe('environmentId pin', () => {
   it('preserves only explicitly lent destinations across the real CLI socket', async () => {
-    const { EnvironmentLoans, withEnvironmentRun } = await import('../../src/lib/permissions/environment-loans');
+    const { EnvironmentLoans } = await import('../../src/lib/permissions/environment-loans');
     const run = runControlRegistry.get(RUN_ID)!;
-    const turns = { use: async (_id: string, _label: string, _screen: boolean, fn: any) => fn(), close: async () => {} };
+    const turns = { onClose: vi.fn(), use: async (_id: string, _label: string, _screen: boolean, fn: any) => fn(), close: async () => {} };
     run.environmentLoans = new EnvironmentLoans(run, [{
       environmentId: 'env_pc', userId: 'u-test', kind: 'cli', installId: 'relay', name: 'PC', tools: ['run_command'],
     }], turns as any);
-    const { bridge: b } = await withEnvironmentRun(run, () => start({ maxToolIterations: 8 }));
+    const { bridge: b } = await withRunContext(run, () => start({ maxToolIterations: 8 }));
     const c = await client(b);
     const list = await c.send('tools/list');
     const cmd = list.result.tools.find((t: any) => t.name === 'run_command');

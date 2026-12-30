@@ -1,5 +1,6 @@
 import type { Redis } from 'ioredis';
 import type { RunOptions } from '../../functions/run';
+import { checkLoanRequest, withoutUse } from './loan-request';
 import { createRunIdentity } from './identity';
 import { initializeRunState, RunStateConflictError, type RunOwner } from './run-state';
 import { publishRunError } from './run-publisher';
@@ -7,7 +8,7 @@ import { enrichInput } from './enrich-input';
 import type { TriggeredRun } from './trigger-types';
 
 export type RunJob = TriggeredRun & RunOwner & Pick<RunOptions,
-  'secretsIdentity' | 'messageId' | 'threadId' | 'automationRunId' | 'resumeFromRunId'> & {
+  'use' | 'secretsIdentity' | 'messageId' | 'threadId' | 'automationRunId' | 'resumeFromRunId'> & {
     runId: string;
     graphId: string;
     graphName?: string;
@@ -18,6 +19,10 @@ export async function prepareRunJob(redis: Redis, job: Omit<RunJob, 'input'> & {
   runtimeInput: Record<string, unknown>;
 }): Promise<RunJob> {
   const { userId, connectionIdentityUserId } = createRunIdentity(job);
+  checkLoanRequest(job, job.runtimeInput);
+  job = { ...job, runtimeInput: withoutUse(job.runtimeInput),
+    ...(job.storedInput && { storedInput: withoutUse(job.storedInput) }),
+    ...(job.use && { use: [...job.use] }) };
   const input = { ...job.storedInput, ...job.runtimeInput };
   const payload = { ...job, userId, connectionIdentityUserId, input };
   const result = await initializeRunState(redis, { ...payload, graphName: job.graphName ?? job.graphId });
@@ -34,7 +39,8 @@ export async function prepareWorkerRun(redis: Redis, job: RunJob) {
     if (!runId || !userId || !graphId || !job.trigger?.type) {
       throw new Error('This job is missing its run, owner, graph or trigger. Please recreate the job and try again.');
     }
-    const options: RunOptions = { runId, graphId, userId, connectionIdentityUserId, connectionOrgId, secretsIdentity,
+    checkLoanRequest(job, job.runtimeInput ?? job.input ?? {});
+    const options: RunOptions = { ...(job.use && { use: [...job.use] }), runId, graphId, userId, connectionIdentityUserId, connectionOrgId, secretsIdentity,
       secretsOrgId, orgStamp, runsAsIdentityId, conversationId, threadId, messageId, automationRunId,
       resumeFromRunId, authorizedAttachmentIds, stream };
     createRunIdentity(options);

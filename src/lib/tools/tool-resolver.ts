@@ -455,7 +455,7 @@ export async function resolveTools(
   state: Record<string, unknown>,
 ): Promise<ResolvedTool[]> {
   const out: ResolvedTool[] = [];
-  const loans = environmentLoans(state);
+  const loans = environmentLoans();
   const normalized = refs.map(normalise);
   const listedTools = normalized.filter(t => t.source === 'native').map(t => t.name);
   for (const norm of normalized) {

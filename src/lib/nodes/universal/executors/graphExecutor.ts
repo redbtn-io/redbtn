@@ -24,11 +24,6 @@ import {
     clearSubgraphProfile,
     getOverrideCeiling,
 } from '../../../run/contextLookup';
-<<<<<<< HEAD
-import { withEnvironmentRun } from '../../../permissions/environment-loans';
-import { withPrivateDesktopScope } from '../../../run/private-desktops';
-=======
->>>>>>> origin/pr711
 import { intersectProfiles } from '../../../permissions/constrain';
 import { resolveCapabilityProfile } from '../../../permissions/resolve';
 import { MODEL_DRIVEN_STATE_KEY, isModelDrivenState } from '../../../tools/caller-trust';
@@ -411,13 +406,9 @@ export async function executeGraph(
 
     let result: any;
     const t0 = Date.now();
-<<<<<<< HEAD
-    const invoke = () => withEnvironmentRun(undefined, () => withPrivateDesktopScope(capabilityScopeId,
-        () => compiledGraph.graph.invoke(subInput, invokeConfig)));
-=======
+    const lifetime = new AbortController();
     const invoke = () => withGraphScope(capabilityScopeId,
-        () => compiledGraph.graph.invoke(subInput, invokeConfig), subInput);
->>>>>>> origin/pr711
+        () => compiledGraph.graph.invoke(subInput, invokeConfig), subInput, lifetime.signal);
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     const invocation = Promise.resolve().then(invoke).finally(() => {
@@ -427,6 +418,7 @@ export async function executeGraph(
         if (timeout && timeout > 0) {
             const timeoutPromise = new Promise<never>((_, reject) => {
                 timer = setTimeout(() => {
+                    lifetime.abort();
                     // The invocation can outlive the caller. Deny further work until it settles.
                     if (capabilityScopeId) setSubgraphProfile(capabilityScopeId, { name: 'expired', capabilities: [] });
                     reject(new Error(`Subgraph '${graphId}' timed out after ${timeout}ms`));

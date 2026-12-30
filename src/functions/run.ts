@@ -19,13 +19,10 @@ import { loadAccountDoc } from '../lib/accounts/account-doc';
 import type { Red } from '../index';
 import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
-<<<<<<< HEAD
 import { EnvironmentTurns } from '../lib/run/environment-turns';
-import { startLoans, withEnvironmentRun } from '../lib/permissions/environment-loans';
-import { endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/private-desktops';
-=======
+import { checkLoanRequest, withoutUse } from '../lib/run/loan-request';
+import { startLoans } from '../lib/permissions/environment-loans';
 import { endPrivateDesktopAgents } from '../lib/run/private-desktops';
->>>>>>> origin/pr711
 import { runControlRegistry, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
 import { getOrCreateMeteringClient, withOrgStamp } from '../lib/run/meteringClient';
@@ -132,6 +129,8 @@ export interface ConnectionFetcher {
 }
 
 export interface RunOptions {
+  /** Owner-confirmed selection for this run only. Never populated from graph input. */
+  use?: readonly string[];
   userId: string;
   /** Server-supplied owner sign-in. Keep credentials out of graph input and checkpoints. */
   authToken?: string;
@@ -1869,11 +1868,17 @@ export async function run(
   input: Record<string, unknown>,
   options: RunOptions,
 ): Promise<RunResult | StreamingRunResult> {
-  return outsideRun(() => startRun(red, input, { ...options, orgStamp: options.orgStamp && { ...options.orgStamp } }));
+  const direct = checkLoanRequest(options, input);
+  // Keep the selection out of the public options mirror, including on failure.
+  const { use, ...rest } = options;
+  const selection = direct ? use?.slice() ?? [] : undefined;
+  return outsideRun(() => startRun(red, withoutUse(input), selection, {
+    ...rest, orgStamp: options.orgStamp && { ...options.orgStamp },
+  }));
 }
 
 async function startRun(
-  red: Red, input: Record<string, unknown>, options: RunOptions,
+  red: Red, input: Record<string, unknown>, selection: readonly string[] | undefined, options: RunOptions,
 ): Promise<RunResult | StreamingRunResult> {
   const runId = options.runId || generateRunId();
   let subjects: ReturnType<typeof createRunIdentity>;
@@ -2110,12 +2115,6 @@ async function startRun(
   let interruptSub: { quit: () => Promise<void> } | null = null;
   let initialState: any;
   try {
-<<<<<<< HEAD
-    if (actualGraphId === 'run-agent' && input.use !== undefined && !(Array.isArray(input.use) && input.use.length === 0)) {
-      await startLoans(runCtx, input.use, options, input, key => redis.exists(key),
-        new EnvironmentTurns(runLock, runCtx.controller.signal, message => publisher.status('waiting', message)));
-    }
-=======
     let runCtxConnectionManager: ConnectionManager | undefined;
     if (options.connectionFetcher) {
       // Run-as-caller delegation: the ConnectionManager's ownership gate
@@ -2207,7 +2206,14 @@ async function startRun(
       console.warn(`[run] Could not subscribe to interrupt channel for ${runId}:`, subErr);
     }
 
->>>>>>> origin/pr711
+    const turns = new EnvironmentTurns(new RunLock(redis, 'environment'),
+      runCtx.controller.signal, message => publisher.status('waiting', message), undefined, 'run',
+      message => publisher.log('warn', message));
+    runCtx.environmentTurns = turns;
+    if (selection?.length && actualGraphId !== 'run-agent') throw new Error('The requested agent is unavailable.');
+    if (actualGraphId === 'run-agent' && selection) {
+      await startLoans(runCtx, selection, options, input, key => redis.exists(key), turns);
+    }
     initialState = buildInitialState(
       red, input, options, userSettings, runId, publisher, abortController, previousRun,
     );
@@ -2259,7 +2265,7 @@ async function startRun(
     // Unregister AFTER the interrupt subscriber has stopped accepting
     // messages. If we unregistered first, an interrupt arriving in the gap
     // would find no context and ack:false even though the run was healthy.
-    await runCtx.environmentLoans?.turns.close();
+    await runCtx.environmentTurns?.close();
     await endPrivateDesktopAgents(runCtx);
     runControlRegistry.unregister(runId);
     await lock.release();
@@ -2271,12 +2277,7 @@ async function startRun(
       try {
         console.log(`[run] ${new Date().toISOString()} Starting execution for run ${runId}`);
         return await executeWithRunProgressWatchdog(
-<<<<<<< HEAD
-          () => withEnvironmentRun(runCtx, () => withPrivateDesktopRun(runCtx,
-            () => executeStreaming(red, compiledGraph, initialState, publisher, userSettings))),
-=======
           () => withRunContext(runCtx, () => executeStreaming(red, compiledGraph, initialState, publisher, userSettings), initialState),
->>>>>>> origin/pr711
           {
             runId,
             publisher,
@@ -2293,12 +2294,7 @@ async function startRun(
   } else {
     try {
       return await executeWithRunProgressWatchdog(
-<<<<<<< HEAD
-        () => withEnvironmentRun(runCtx, () => withPrivateDesktopRun(runCtx,
-            () => executeNonStreaming(red, compiledGraph, initialState, publisher, userSettings))),
-=======
         () => withRunContext(runCtx, () => executeNonStreaming(red, compiledGraph, initialState, publisher, userSettings), initialState),
->>>>>>> origin/pr711
         {
           runId,
           publisher,
