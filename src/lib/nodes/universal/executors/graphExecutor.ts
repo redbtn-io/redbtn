@@ -416,7 +416,7 @@ export async function executeGraph(
     // input carries none.
     const invoke = () => withPrivateDesktopScope(capabilityScopeId,
         () => compiledGraph.graph.invoke(subInput, invokeConfig),
-        capabilityScopeId ?? (mapped ? undefined : subInput.data._capabilityScope));
+        capabilityScopeId ?? (mapped ? undefined : subInput.data._capabilityScope), graphId);
 
     try {
         if (timeout && timeout > 0) {

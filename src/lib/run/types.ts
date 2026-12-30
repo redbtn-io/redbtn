@@ -153,6 +153,8 @@ export interface RunUsage {
  * Key pattern: `run:{runId}`
  */
 export interface RunState {
+  /** Set by graphStart from the run options, never from graph input. */
+  delegated?: boolean;
   runId: string;
   userId: string;
   graphId: string;
