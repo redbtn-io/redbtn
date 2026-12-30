@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('owner');
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import mongoose from 'mongoose';
 import { enrichInput, SecretsDelegationError } from '../../src/lib/run/enrich-input';

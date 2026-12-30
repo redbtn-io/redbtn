@@ -46,7 +46,7 @@ type McpResult = { content: Array<{ type: string; text?: string }>; isError?: bo
 
 function makeContext(userId = 'user_a'): NativeToolContext {
   return {
-    publisher: { emit: vi.fn() },
+    publisher: { user: userId, emit: vi.fn() },
     state: { userId },
     runId: 'run_1',
     nodeId: 'node_1',

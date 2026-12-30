@@ -1,3 +1,4 @@
+import { buildHeaders } from '../../run/identity';
 /**
  * Search Documents — Native RAG Tool
  *
@@ -27,23 +28,6 @@ interface SearchDocumentsArgs {
 
 function getBaseUrl(): string {
   return process.env.WEBAPP_URL || 'http://localhost:3000';
-}
-
-function buildHeaders(context: NativeToolContext): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const authToken =
-    (context?.state?.authToken as string | undefined) ||
-    (context?.state?.data?.authToken as string | undefined);
-  const userId =
-    (context?.state?.userId as string | undefined) ||
-    (context?.state?.data?.userId as string | undefined);
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-
-  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-  if (userId) headers['X-User-Id'] = userId;
-  if (internalKey) headers['X-Internal-Key'] = internalKey;
-
-  return headers;
 }
 
 async function resolveLibraryId(args: SearchDocumentsArgs): Promise<string> {

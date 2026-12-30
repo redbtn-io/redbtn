@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user');
+
 /**
  * `{{a || 'fallback'}}` in a neuron step's prompts — report 39, defect D2.
  *

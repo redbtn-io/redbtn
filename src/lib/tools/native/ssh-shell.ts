@@ -1,3 +1,4 @@
+import { resolveRunUserIdOrEmpty } from '../../run/identity';
 /**
  * SSH Shell — Native System Tool
  *
@@ -776,28 +777,12 @@ interface ExecuteViaEnvironmentArgs {
  * caller should use the inline path or the upcoming `ssh_run_async` (Phase
  * D) which is purpose-built for long-running commands.
  *
- * # Userid
- *
- * Pulled from `context.state.userId` (graph state root) — this is the
- * userId of the run that triggered the tool. The access check inside
- * `loadAndResolveEnvironment` enforces owner-OR-public.
+ * Environment access is checked against the verified acting principal.
  */
 async function executeViaEnvironment(args: ExecuteViaEnvironmentArgs): Promise<NativeMcpResult> {
   const { environmentId, command, workingDir, timeout, env, context, publisher, runId, nodeId } = args;
   const startTime = Date.now();
-  // Identity source — the DELEGATED caller identity (state.callerUserId, set
-  // by buildInitialState iff the run executes as executionIdentity:'caller')
-  // takes precedence: a delegated run must resolve environments and SSH
-  // credentials against the CALLER, never the automation owner. Falls back to
-  // the run owner (state.userId) for normal runs, with a defensive
-  // state.data.* fallback for callers that didn't go through the standard
-  // graph init path.
-  const userId =
-    (context?.state as AnyObject | undefined)?.callerUserId
-    || (context?.state as AnyObject | undefined)?.data?.callerUserId
-    || (context?.state as AnyObject | undefined)?.userId
-    || (context?.state as AnyObject | undefined)?.data?.userId
-    || '';
+  const userId = resolveRunUserIdOrEmpty(context);
 
   console.log(`[ssh_shell] env=${environmentId} cmd: ${command.substring(0, 200)}${command.length > 200 ? '...' : ''}`);
   if (runId) console.log(`[ssh_shell] Run: ${runId}, Node: ${nodeId}, User: ${userId}`);
@@ -808,7 +793,7 @@ async function executeViaEnvironment(args: ExecuteViaEnvironmentArgs): Promise<N
         type: 'text',
         text: JSON.stringify({
           success: false,
-          error: `ssh_shell with environmentId requires a userId in graph state — got empty. This usually means the tool was invoked outside a run context.`,
+          error: `ssh_shell with environmentId requires a userId in the run context — got empty. This usually means the tool was invoked outside a run context.`,
         }),
       }],
       isError: true,

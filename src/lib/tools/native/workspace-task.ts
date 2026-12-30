@@ -1,3 +1,4 @@
+import { childSubjects, requireRunIdentity } from '../../run/identity';
 /**
  * workspace_task — start a worker run that checks a managed workspace out and
  * does one task in it, and return at once.
@@ -101,7 +102,8 @@ const tool: NativeToolDefinition = {
     const state: AnyObject = context?.state || {};
     const caller = resolveRunUserId(context);
     if (!caller) return toolError('the run has no userId', 'NO_USER');
-    const owner: string = (typeof state.userId === 'string' && state.userId) || (state.data?.userId as string) || caller;
+    const identity = requireRunIdentity(context);
+    const owner = identity.userId;
     const db = resolveWorkspaceDb(context);
     if (!db) return toolError('workspace database unavailable', 'UNAVAILABLE');
 
@@ -177,7 +179,7 @@ const tool: NativeToolDefinition = {
 
     const childRunId = `run_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
     const checkoutKey = `task-${childRunId.slice(-9)}`;
-    const parentRunId = state.runId || state.data?.runId || context?.runId;
+    const parentRunId = identity.runId;
     const childIsModelDriven = context?.untrustedCaller === true || isModelDrivenState(state);
     const input: AnyObject = {
       workspaceId,
@@ -195,16 +197,13 @@ const tool: NativeToolDefinition = {
       ...(childIsModelDriven ? { [MODEL_DRIVEN_STATE_KEY]: true } : {}),
       _trigger: { type: 'workspace_task', metadata: { parentRunId, workspaceId, ship } },
     };
-    const callerUserId = caller !== owner ? caller : undefined;
-    const secretsIdentity = state.data?.secretsIdentity;
 
     const runModule = await import('../../../functions/run');
     const { run, isStreamingResult } = runModule;
     try {
       const submitted = run(redShape as any, input, {
         userId: owner,
-        ...(callerUserId ? { connectionIdentityUserId: callerUserId } : {}),
-        ...(callerUserId && (secretsIdentity === 'owner' || secretsIdentity === 'caller') ? { secretsIdentity } : {}),
+        ...childSubjects(context),
         graphId: WORKSPACE_TASK_GRAPH_ID,
         runId: childRunId,
         stream: false,

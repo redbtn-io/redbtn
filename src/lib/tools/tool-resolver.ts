@@ -1,3 +1,4 @@
+import { requireRunIdentity } from '../run/identity';
 /**
  * Tool Resolver
  *
@@ -304,8 +305,7 @@ function resolveMcp(
       const result = await client.callTool(toolName, args, {
         // meta — best-effort; webapp passes proper conversation/message ids
         // when the surrounding flow is a chat run.
-        conversationId: (ctx.state as any).options?.conversationId
-          ?? (ctx.state as any).data?.options?.conversationId,
+        conversationId: requireRunIdentity(ctx).conversationId,
         credentials: ctx.credentials,
       }, ctx.abortSignal ?? undefined, serverName);
       // Unwrap MCP shape (same as native path)
@@ -364,9 +364,7 @@ async function resolveGraph(
   state: Record<string, unknown>,
 ): Promise<ResolvedTool> {
   const graphRegistry: any = getGraphRegistry(state);
-  const userId: string = ((state as any).data?.userId as string)
-    ?? ((state as any).userId as string)
-    ?? 'system';
+  const userId = requireRunIdentity().userId;
 
   if (!graphRegistry) {
     throw new Error(`tool-resolver: GraphRegistry not available in run context for graph-as-tool '${graphId}'`);

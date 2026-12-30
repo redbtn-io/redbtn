@@ -58,7 +58,7 @@ function harness(config: Any = WS_DOC.config) {
       },
     },
   };
-  const ctx: Any = { state, runId: RUN, publisher: null, nodeId: 'n', toolId: 't', abortSignal: null };
+  const ctx: Any = { state, runId: RUN, publisher: { user: 'user_b' }, nodeId: 'n', toolId: 't', abortSignal: null };
   return { ctx, calls };
 }
 
@@ -125,7 +125,7 @@ describe('workspace_ship with multiple repositories', () => {
   it('refuses a foreign checkout even under a workspace grant', async () => {
     runControlRegistry.register(RUN, 'w', { capabilityProfile: writeOn('ws_b') });
     const { ctx, calls } = harness();
-    ctx.state.data.callerUserId = 'another-user';
+    ctx.publisher = { user: 'user_b', connectionIdentityUserId: 'another-user' };
     expect(parse(await ship.handler(args, ctx)).code).toBe('NOT_FOUND');
     expect(calls).toHaveLength(0);
   });

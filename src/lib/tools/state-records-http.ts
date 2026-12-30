@@ -1,3 +1,4 @@
+import { buildHeaders } from '../run/identity';
 /**
  * Shared HTTP plumbing for the State Records native tools.
  *
@@ -30,27 +31,7 @@ export function getBaseUrl(): string {
   return process.env.WEBAPP_URL || 'http://localhost:3000';
 }
 
-/**
- * Auth headers — mirrors `GlobalStateClient.getHeaders()` and every existing
- * state tool: Bearer first, then internal-key + user-id, then anonymous.
- */
-export function buildHeaders(context: Pick<NativeToolContext, 'state'>): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-
-  const authToken =
-    (context?.state?.authToken as string | undefined) ||
-    (context?.state?.data?.authToken as string | undefined);
-  const userId =
-    (context?.state?.userId as string | undefined) ||
-    (context?.state?.data?.userId as string | undefined);
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-
-  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-  if (userId) headers['X-User-Id'] = userId;
-  if (internalKey) headers['X-Internal-Key'] = internalKey;
-
-  return headers;
-}
+export { buildHeaders } from '../run/identity';
 
 /** Build a `.../records` collection URL for a namespace. */
 export function recordsUrl(namespace: string, suffix = ''): string {

@@ -1,3 +1,4 @@
+import { boundPublisher, requireRunIdentity, runIdentity } from '../../../run/identity';
 /**
  * Tool Step Executor
  *
@@ -14,7 +15,7 @@ import { ParserExecutor } from './parserExecutor';
 import { getToolResultErrorMessage } from './toolResultError';
 import { runControlRegistry } from '../../../run/RunControlRegistry';
 import { awaitWithCancelGrace } from '../../../run/tool-cancel';
-import { getRunPublisher, getMcpClient, getConnectionManager, getGraphRegistry, getMeteringClient } from '../../../run/contextLookup';
+import { resolveRunId, getRunPublisher, getMcpClient, getConnectionManager, getGraphRegistry, getMeteringClient } from '../../../run/contextLookup';
 import { ToolHangError, withToolIdleWatchdog, type ToolIdleWatchdogHandle } from '../../../tools/tool-idle-watchdog';
 import { getNativeRegistry } from '../../../tools/native-registry';
 import { resolveToolStepTrust } from '../../../tools/caller-trust';
@@ -61,7 +62,7 @@ function resolveSubgraphTag(
  * direct/test callers.
  */
 function getRunSignal(state: any): AbortSignal | undefined {
-    const runId = state?.runId || state?.data?.runId;
+    const runId = resolveRunId(state);
     const ctx = runControlRegistry.get(runId);
     if (ctx) return ctx.controller.signal;
     return state?._abortController?.signal;
@@ -216,16 +217,16 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
         const tool = getMeteringClient(state)?.tool;
         if (!tool) return;
         tool.recordToolCall({
-          runId: state?.data?.runId || state?.runId || 'unknown',
-          accountId: state?.userId || state?.data?.userId || 'anonymous',
+          runId: runIdentity()?.runId ?? 'unknown',
+          accountId: requireRunIdentity().userId,
           toolName: config.toolName,
           source,
           nodeId: state?.nodeConfig?.graphNodeId || state?.nodeConfig?.nodeId || state?.nodeId || state?.data?.currentNodeId,
           // Per-node-execution token disambiguates graph edge-cycles (see universalNode).
           stepId: typeof state?._nodeExecToken === 'number' ? `${config.outputField}:x${state._nodeExecToken}` : config.outputField,
           loopIteration: typeof state?.loopIteration === 'number' ? state.loopIteration : undefined,
-          conversationId: state?.data?.conversationId || state?.conversationId,
-          graphId: state?.graphId || state?.data?.graphId || state?.data?.options?.graphId,
+          conversationId: runIdentity()?.conversationId,
+          graphId: runIdentity()?.graphId,
         });
       } catch (e) {
         console.warn('[metering] tool emit failed (non-fatal):', e instanceof Error ? e.message : e);
@@ -251,9 +252,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
             const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
             streamRedis = new Redis(redisUrl);
             // Determine target conversationId
-            const targetConvId = streamTarget === true
-                ? (state.data?.conversationId || state.conversationId || state.options?.conversationId)
-                : String(streamTarget);
+            const targetConvId = requireRunIdentity().conversationId;
             if (isUsableConversationId(targetConvId)) {
                 const { createConversationPublisher } = require('../../../conversation/index.js');
                 convPublisher = createConversationPublisher({
@@ -304,7 +303,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                         return nativeReg.callTool(toolName, params, {
                             publisher: null,
                             state,
-                            runId: state?.data?.runId || state?.runId || null,
+                            runId: runIdentity()?.runId ?? null,
                             nodeId: null,
                             toolId: null,
                             abortSignal: getRunSignal(state) || null,
@@ -320,7 +319,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                             mcpClient,
                             toolName,
                             params,
-                            {},
+                            { conversationId: requireRunIdentity().conversationId },
                             getRunSignal(state),
                             runPublisher || null,
                             toolId,
@@ -451,6 +450,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
         // -------------------------------------------------------------------------
         let resolvedCredentials: ResolvedToolCredentials | null = null;
         if (config.connectionId || config.providerId) {
+            requireRunIdentity();
             const connectionManager = getConnectionManager(state);
             if (connectionManager) {
                 try {
@@ -618,9 +618,9 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
             // Build context for the native tool handler
             // Signal resolved from RunControlRegistry — survives checkpoints.
             const nativeContext = {
-                publisher: runPublisher || null,
+                publisher: boundPublisher() ?? null,
                 state,
-                runId: state.data?.runId || state.runId || null,
+                runId: runIdentity()?.runId ?? null,
                 nodeId: state.nodeConfig?.graphNodeId || state.nodeConfig?.nodeId || null,
                 toolId: toolId,
                 listedTools: [config.toolName],
@@ -743,14 +743,9 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
             });
         }
 
-        // Get metadata for tool execution
-        // Note: messageId in meta is set by legacy respond() callers only.
-        // In the run() path, state.messageId is undefined and MCP registry event
-        // publishing is skipped. Tool events are published via RunPublisher instead.
+        const { conversationId, generationId, messageId } = requireRunIdentity();
         const meta: Record<string, any> = {
-            conversationId: state.options?.conversationId || state.data?.options?.conversationId,
-            generationId: state.options?.generationId || state.data?.options?.generationId,
-            messageId: state.messageId || state.data?.messageId,
+            conversationId, generationId, messageId,
             credentials: resolvedCredentials,
         };
         if (DEBUG)

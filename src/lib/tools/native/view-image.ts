@@ -141,7 +141,7 @@ const viewImageTool: NativeToolDefinition = {
       return toolError('VALIDATION', 'no environment: view_image needs the environment the image lives in (environmentId)');
     }
     const userId = resolveRunUserIdOrEmpty(context);
-    if (!userId) return toolError('NO_USER', 'view_image requires a userId in graph state (called outside a run?)');
+    if (!userId) return toolError('NO_USER', 'view_image requires a userId in the run context (called outside a run?)');
 
     let env: AnyObject, sshKey: AnyObject;
     try {

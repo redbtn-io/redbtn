@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user');
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { executeTool } from '../../src/lib/nodes/universal/executors/toolExecutor';
 import { ToolHangError } from '../../src/lib/tools/tool-idle-watchdog';

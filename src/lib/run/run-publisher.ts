@@ -378,6 +378,10 @@ export class RunPublisher {
     return (toolId && this.toolSegmentIds.get(toolId)) || this.convMessageId;
   }
 
+  get conversationId(): string | undefined {
+    return this.state?.conversationId;
+  }
+
   get user(): string {
     return this.userId;
   }

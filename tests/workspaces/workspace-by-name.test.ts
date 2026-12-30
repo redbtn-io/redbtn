@@ -47,7 +47,7 @@ afterAll(async () => {
 const parse = (r: Any) => JSON.parse(r.content[0].text);
 const ctx = (state: Any): Any => ({
   state,
-  publisher: null,
+  publisher: { user: state.userId ?? state.data?.userId, accountTier: state.data?.accountTier },
   runId: 'run-ws-name-1',
   nodeId: 'n',
   toolId: 't',

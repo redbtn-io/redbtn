@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user_tf');
+
 /**
  * neuronExecutor — `toolsFrom` end to end through `executeNeuron`.
  *

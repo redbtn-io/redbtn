@@ -1,3 +1,4 @@
+import { attachmentHeaders } from '../../../run/identity';
 /**
  * Turn hub-stored image attachments into pixels a model can read.
  *
@@ -72,7 +73,7 @@ export async function resolveImageAttachments(
       continue;
     }
     try {
-      const headers = { 'x-internal-key': serviceKey, 'x-on-behalf-of-user': opts.userId };
+      const headers = attachmentHeaders(opts.userId, serviceKey);
       const res = await fetchFn(`${baseUrl}/api/v1/attachments/${encodeURIComponent(id)}`, {
         headers,
         redirect: 'error',

@@ -1,3 +1,5 @@
+import { stepUpdates } from '../../../run/state-updates';
+import { requireRunIdentity, withGraphScope } from '../../../run/identity';
 /**
  * Graph Step Executor
  *
@@ -21,7 +23,6 @@ import {
     clearSubgraphProfile,
     getOverrideCeiling,
 } from '../../../run/contextLookup';
-import { withPrivateDesktopScope } from '../../../run/private-desktops';
 import { intersectProfiles } from '../../../permissions/constrain';
 import { resolveCapabilityProfile } from '../../../permissions/resolve';
 import { MODEL_DRIVEN_STATE_KEY, isModelDrivenState } from '../../../tools/caller-trust';
@@ -157,8 +158,8 @@ export async function executeGraph(
         );
     }
 
-    const userId: string = state.data?.userId || state.userId;
-    if (!userId) throw new Error('Graph step requires userId in state');
+    const identity = requireRunIdentity();
+    const { userId, connectionIdentityUserId } = identity;
 
     console.log(`[GraphExecutor] Invoking subgraph '${graphId}' at depth ${currentDepth + 1} for user ${userId}`);
 
@@ -188,14 +189,9 @@ export async function executeGraph(
     // We propagate runId/userId here so the registry lookups inside the
     // subgraph resolve correctly.
     const subInput: Record<string, any> = {
-        runId: state.runId,
-        userId: state.userId,
-        // Run-as-caller delegation survives subgraph invocation: without this
-        // a delegated parent would spawn an OWNER-identity subgraph, and any
-        // ssh_shell inside it would silently resolve the owner's environments.
-        ...(state.callerUserId || state.data?.callerUserId
-            ? { callerUserId: state.callerUserId || state.data?.callerUserId }
-            : {}),
+        runId: identity.runId,
+        userId,
+        ...(connectionIdentityUserId ? { callerUserId: connectionIdentityUserId } : {}),
         // Track depth to prevent recursion
         _subgraphDepth: currentDepth + 1,
         data: {},
@@ -206,7 +202,8 @@ export async function executeGraph(
         // Apply explicit field mapping: subgraph field ← resolved parent path
         for (const [subKey, parentPath] of Object.entries(inputMapping)) {
             const value = resolveStatePath(parentPath, state);
-            setNestedPath(subInput.data, subKey, value);
+            const mappedValue = stepUpdates({ [subKey]: value }, ['data']);
+            if (Object.prototype.hasOwnProperty.call(mappedValue, subKey)) setNestedPath(subInput.data, subKey, mappedValue[subKey]);
         }
     } else {
         // Default: pass a shallow clone of the parent's data
@@ -226,7 +223,7 @@ export async function executeGraph(
         subInput.data[MODEL_DRIVEN_STATE_KEY] = true;
     }
     if (subInput.callerUserId) subInput.data.callerUserId = subInput.callerUserId;
-    subInput.data.accountTier = state.data?.accountTier;
+    subInput.data.accountTier = identity.accountTier;
     subInput.data.defaultNeuronId = state.data?.defaultNeuronId;
     subInput.data.defaultWorkerNeuronId = state.data?.defaultWorkerNeuronId;
     subInput.data.systemMessage = state.data?.systemMessage;
@@ -235,27 +232,10 @@ export async function executeGraph(
         subInput.messages = state.messages || [];
     }
 
-    // -----------------------------------------------------------------------
-    // CRITICAL: propagate the parent run's runId INTO subInput.data.
-    //
-    // `RedGraphState` (lib/graphs/state.js) does NOT declare a top-level
-    // `runId` channel — only `data` is a channel. So `subInput.runId` set
-    // above is DROPPED by LangGraph when the subgraph runs, and the subgraph's
-    // nodes resolve the run context via `resolveRunId(state) = state.runId ||
-    // state.data.runId` (lib/run/contextLookup.ts). Without `data.runId`, the
-    // inner tool/neuron executors get NO runPublisher/logger → their tool
-    // calls and logs never surface on the parent run.
-    //
-    // When inputMapping is used, subInput.data starts empty and never carries
-    // data.runId, which is exactly the bug observed on run
-    // run_K5bQmNvIHTxjpHNbRrfC_ (graph LpERO9iVE-u4): the subgraph's inner
-    // get_context_history / now tool calls were invisible at the parent level.
-    //
-    // We therefore force-set data.runId and data.options.runId to the PARENT
-    // runId so every subgraph node resolves the parent's RunPublisher.
-    // -----------------------------------------------------------------------
-    const parentRunId: string | undefined =
-        state.runId || state.data?.runId || state.data?.options?.runId;
+    // Keep the parent's run id visible in templates after LangGraph
+    // drops top-level fields that are not channels.
+    const parentRunId = identity.runId;
+    subInput.data.conversationId = identity.conversationId;
     if (parentRunId) {
         subInput.data.runId = parentRunId;
         subInput.data.options = {
@@ -278,7 +258,7 @@ export async function executeGraph(
         type: 'subgraph',
         metadata: {
             parentRunId,
-            parentGraphId: state.data?.options?.graphId,
+            parentGraphId: identity.graphId,
             subgraphDepth: currentDepth + 1,
         },
     };
@@ -412,8 +392,8 @@ export async function executeGraph(
 
     let result: any;
     const t0 = Date.now();
-    const invoke = () => withPrivateDesktopScope(capabilityScopeId,
-        () => compiledGraph.graph.invoke(subInput, invokeConfig));
+    const invoke = () => withGraphScope(capabilityScopeId,
+        () => compiledGraph.graph.invoke(subInput, invokeConfig), subInput);
 
     try {
         if (timeout && timeout > 0) {
@@ -449,7 +429,7 @@ export async function executeGraph(
     // Extract meaningful output — prefer result.data (standard graph output), fall back to root
     const output = result?.data ?? result;
 
-    return { [outputField]: output };
+    return stepUpdates({ [outputField]: output });
 }
 
 export default executeGraph;

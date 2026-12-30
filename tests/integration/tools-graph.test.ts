@@ -107,6 +107,7 @@ vi.mock('../../src/functions/run', () => ({
 
 function makeMockPublisher() {
   return {
+    user: 'user-int',
     redis: {},
     redlog: undefined,
     toolProgress: vi.fn().mockResolvedValue(undefined),
@@ -335,7 +336,7 @@ describe('graph pack integration — registration + chained execution', () => {
       );
     });
 
-    test('agent flow honours access_denied for private graphs they don\'t own', async () => {
+    test('agent flow honours graph_not_found for private graphs they don\'t own', async () => {
       const registry = getNativeRegistry();
       const ctx = makeMockContext();
 
@@ -365,7 +366,7 @@ describe('graph pack integration — registration + chained execution', () => {
       );
       expect(invokeResult.isError).toBe(true);
       const body = JSON.parse(invokeResult.content[0].text);
-      expect(body.error).toBe('access_denied');
+      expect(body.error).toBe('graph_not_found');
       expect(body.graphId).toBe('g-private');
     });
   });

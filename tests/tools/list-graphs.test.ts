@@ -10,7 +10,7 @@ import listGraphsTool from '../../src/lib/tools/native/list-graphs';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -134,7 +134,7 @@ describe('list_graphs — happy path', () => {
 
     await listGraphsTool.handler(
       {},
-      makeMockContext({ state: { authToken: 'tok123', userId: 'user-1' } }),
+      makeMockContext({ publisher: { authToken: 'tok123', user: 'user-1' } }),
     );
     expect(capturedHeaders['Authorization']).toBe('Bearer tok123');
     expect(capturedHeaders['X-User-Id']).toBe('user-1');

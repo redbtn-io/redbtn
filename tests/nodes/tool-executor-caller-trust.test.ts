@@ -1,3 +1,5 @@
+import { useRun } from '../setup/run';
+useRun('user-parser', { id: 'run-parser' });
 /**
  * toolExecutor — caller trust and the registry chokepoint.
  *

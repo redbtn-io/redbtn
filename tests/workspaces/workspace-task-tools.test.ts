@@ -206,7 +206,8 @@ describe('workspace_task', () => {
   it('keeps the parent run-as-caller delegation', async () => {
     runControlRegistry.register(RUN, 'w', { capabilityProfile: work });
     const c = ctx();
-    c.state.callerUserId = 'user_caller';
+    c.publisher.connectionIdentityUserId = 'user_caller';
+    c.publisher.secretsIdentity = 'owner';
     c.state.data.secretsIdentity = 'owner';
     WS_DOC.userId = 'user_caller';
     try {
@@ -222,6 +223,8 @@ describe('workspace_task', () => {
     runControlRegistry.register(RUN, 'w', { capabilityProfile: work });
     const c = ctx();
     const callerUserId = 'delegated-user';
+    c.publisher.connectionIdentityUserId = callerUserId;
+    c.publisher.secretsIdentity = 'owner';
     c.state.workspaceDb.collection = () => ({ findOne: async () => ({ ...WS_DOC, userId: callerUserId }) });
     const graph = new StateGraph(RedGraphState)
       .addNode('task', async (state: Any) => {
@@ -289,7 +292,7 @@ describe('get_workspace_task', () => {
 
   it('hides another delegated caller’s task even under the same automation owner', async () => {
     const c = ctx({ 'run:run_child_1': mk({ status: 'completed' }) });
-    c.state.data.callerUserId = 'different_caller';
+    c.publisher.connectionIdentityUserId = 'different_caller';
     const result = body(await getWorkspaceTask.handler({ runId: 'run_child_1' }, c));
     expect(result.code).toBe('NOT_FOUND');
     expect(result).not.toHaveProperty('prUrl');

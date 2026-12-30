@@ -56,6 +56,7 @@ function convertFlatToNested(flat: Record<string, any>): Record<string, any> {
  */
 function deepMergeInPlace(target: Record<string, any>, source: Record<string, any>): void {
     for (const key of Object.keys(source)) {
+        if (['__proto__', 'constructor', 'prototype'].includes(key)) continue;
         if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key])) {
             // Recursively merge nested objects
             if (!target[key]) {

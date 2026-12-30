@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user');
+
 /**
  * Image blocks returned by tools reach the MODEL (engine 0.0.300).
  *

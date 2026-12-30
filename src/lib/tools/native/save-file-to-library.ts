@@ -126,7 +126,7 @@ const saveFileToLibraryTool: NativeToolDefinition = {
     if (!userId) {
       return toolError(
         'NO_USER',
-        'save_file_to_library requires a userId in graph state',
+        'save_file_to_library requires a userId in the run context',
       );
     }
 
@@ -318,7 +318,7 @@ const saveFileToLibraryTool: NativeToolDefinition = {
       );
     }
 
-    const runId = context?.runId || context?.state?.runId || context?.state?.data?.runId;
+    const runId = context?.runId;
     recordSavedLibraryFile(runId, {
       documentId: uploaded.documentId,
       name: filename,

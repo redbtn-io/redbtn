@@ -1,3 +1,4 @@
+import { withRunPublisher } from '../../src/lib/run/identity';
 /**
  * `codex-cli` neuron executor contract tests.
  *
@@ -1507,7 +1508,7 @@ describe('runCodexCliStep (fake codex binary)', () => {
 
     const { store } = makeInMemoryAuthStore(FRESH_AUTH_JSON);
     const ac = new AbortController();
-    const runA = runCodexCliStep({
+    const runA = withRunPublisher({ user: 'user_test', id: 'run_int_A' }, () => runCodexCliStep({
       config: { neuronId: 'codex-gpt-6-sol', outputField: 'data.out', userPrompt: 'step one', tools: [] } as Any,
       state: {
         runId: 'run_int_A',
@@ -1524,11 +1525,11 @@ describe('runCodexCliStep (fake codex binary)', () => {
       abortSignal: ac.signal,
       emitUsage: () => {},
       dependencies: { authStore: store },
-    });
+    }));
     setTimeout(() => ac.abort(), 180);
     await expect(runA).rejects.toMatchObject({ name: 'AbortError' });
 
-    const runB = await runCodexCliStep({
+    const runB = await withRunPublisher({ user: 'user_test', id: 'run_int_B' }, () => runCodexCliStep({
       config: { neuronId: 'codex-gpt-6-sol', outputField: 'data.out', userPrompt: 'new user msg', tools: [] } as Any,
       state: {
         runId: 'run_int_B',
@@ -1545,7 +1546,7 @@ describe('runCodexCliStep (fake codex binary)', () => {
       abortSignal: undefined,
       emitUsage: () => {},
       dependencies: { authStore: store },
-    });
+    }));
 
     expect(runB['data.out']).toBe('RESUMED_OK');
     const seenB = JSON.parse(fs.readFileSync(resumeDump, 'utf8'));

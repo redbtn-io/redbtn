@@ -126,7 +126,7 @@ const storeMessage: NativeToolDefinition = {
             type: 'text',
             text: JSON.stringify({
               success: false,
-              error: 'No userId available in graph state — cannot perform access check',
+              error: 'No userId available in the run context — cannot perform access check',
             }),
           },
         ],

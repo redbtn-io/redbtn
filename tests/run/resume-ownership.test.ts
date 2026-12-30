@@ -7,6 +7,7 @@ const prior = (userId?: string) => ({
   get: vi.fn(async () => userId ? JSON.stringify({ runId: 'prev', userId }) : null),
 });
 const checkpoint = (userId?: string) => ({
+  userId,
   checkpoint: { channel_values: { data: { userId, task: 'continue' } } },
 });
 

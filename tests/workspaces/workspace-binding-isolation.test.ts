@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user-bind');
+
 /**
  * Workspace bindings must not outlive the node that set them.
  *

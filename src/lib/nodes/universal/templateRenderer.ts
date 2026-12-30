@@ -1,3 +1,4 @@
+import { globalStateOptions } from '../../run/identity';
 /**
  * Template Renderer
  *
@@ -41,20 +42,10 @@ import { evaluateExpression } from './safeExpression';
 /**
  * Build a GlobalStateClient scoped to the current run's user.
  *
- * TENANT ISOLATION: resolving `{{globalState.ns.key}}` must run under the
- * user who owns THIS run — never a process-wide singleton that another
- * concurrent run may have left behind. We derive the identity from `state`
- * (the same fields transformExecutor uses) and pass explicit options, which
- * `getGlobalStateClient` now honours by returning a fresh, per-call client
- * instead of the shared ambient one. Passing options is required: without an
- * identity the lookup would silently fall through to the internal-key path
- * and lose per-user scoping.
+ * Always request a fresh per-run client, including for prefetch.
  */
-function getTemplateGlobalStateClient(state?: any) {
-    return getGlobalStateClient({
-        userId: state?.data?.userId ?? state?.userId,
-        workflowId: state?.data?.graphId ?? state?.graphId,
-    });
+function getTemplateGlobalStateClient() {
+    return getGlobalStateClient(globalStateOptions());
 }
 
 /** A bare dotted path — the only form the two substitution passes below handle. */
@@ -482,7 +473,7 @@ export async function renderTemplateAsync(template: string, state: any): Promise
     const pattern = /\{\{globalState\.(\w+(?:\.\w+)*)\}\}/g;
     const refs = Array.from(source.matchAll(pattern));
     if (!refs.length) return restore(source);
-    const client = getTemplateGlobalStateClient(state);
+    const client = getTemplateGlobalStateClient();
     const values = await Promise.all(refs.map(match => client.resolveTemplatePath(match[1])));
     let index = 0;
     return restore(source.replace(pattern, match => {
@@ -539,6 +530,6 @@ export async function prefetchGlobalStateForTemplate(template: string, state?: a
         namespaces.add(match[1]);
     }
     if (namespaces.size === 0) return;
-    const client = getTemplateGlobalStateClient(state);
+    const client = getTemplateGlobalStateClient();
     await Promise.all(Array.from(namespaces).map(ns => client.prefetch(ns)));
 }

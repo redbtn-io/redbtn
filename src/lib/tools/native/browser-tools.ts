@@ -53,12 +53,6 @@ import type { BrowserAction } from './browser-types';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
 
-function resolveUserId(context: NativeToolContext): string | null {
-  const userId =
-    resolveRunUserId(context) ||
-    (context?.state?.options?.userId as string | undefined);
-  return userId && String(userId).trim() ? String(userId).trim() : null;
-}
 
 /** Per-tool override of the round-trip timeout (ms). */
 function resolveTimeoutMs(args: AnyObject): number | undefined {
@@ -136,7 +130,7 @@ async function resolveTargetInstallId(
         ? args.machine
         : '';
   const browserArg = browserArgRaw.trim();
-  const userId = resolveUserId(context);
+  const userId = resolveRunUserId(context);
   if (!userId) return undefined;
 
   if (!envArg && !browserArg) {
@@ -260,7 +254,7 @@ async function dispatch(
   request: BrowserAction,
   args: AnyObject,
 ): Promise<NativeMcpResult> {
-  const userId = resolveUserId(context);
+  const userId = resolveRunUserId(context);
   if (!userId) return noUserResult();
 
   let installId: string | undefined = undefined;
@@ -403,7 +397,7 @@ const browserListTool: NativeToolDefinition = {
   },
 
   async handler(_rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
-    const userId = resolveUserId(context);
+    const userId = resolveRunUserId(context);
     if (!userId) return noUserResult();
 
     try {

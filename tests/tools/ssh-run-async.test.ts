@@ -143,7 +143,7 @@ let fake: FakeRedis;
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: { userId: 'user-1' },
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -222,7 +222,7 @@ describe('ssh_run_async — validation', () => {
   test('missing userId → MISSING_USER', async () => {
     const r = await sshRunAsyncTool.handler(
       { environmentId: 'env_proc', command: 'ls' },
-      makeMockContext({ state: {} }),
+      makeMockContext({ publisher: null, state: {} }),
     );
     expect(r.isError).toBe(true);
     expect(JSON.parse(r.content[0].text).code).toBe('MISSING_USER');

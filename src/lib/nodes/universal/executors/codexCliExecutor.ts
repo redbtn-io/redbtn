@@ -1,3 +1,4 @@
+import { runIdentity } from '../../../run/identity';
 /**
  * `codex-cli` neuron executor: an OpenAI Codex CLI child, not a chat model.
  *
@@ -1072,7 +1073,7 @@ export async function runCodexCliStep(
   const { config, state, neuronCfg, neuronId, userId, callRunId, abortSignal, emitUsage } = options;
 
   const stepId = config.outputField;
-  const runId = callRunId || state?.runId || state?.data?.runId || 'norun';
+  const runId = runIdentity()?.runId || callRunId || 'norun';
   const publisher: AnyObject | undefined = getRunPublisher(state);
 
   const resumeTracker = await StepResumeTracker.create(state, config as AnyObject, 'cli', neuronId);

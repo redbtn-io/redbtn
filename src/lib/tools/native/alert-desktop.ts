@@ -88,27 +88,9 @@ function makeAlertId(): string {
   return `alert_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-/**
- * The identity this tool targets — the DELEGATED caller first
- * (`state.callerUserId`, set by `buildInitialState` iff the run executes as
- * `executionIdentity:'caller'`), then the run owner, then the legacy
- * `state.options.userId` this tool has always accepted as a last resort.
- *
- * A desktop is reached through an Environment, and environments are
- * caller-resolved under docs/RUN-AS-CALLER-DELEGATION-SPEC.md — resolving only
- * the owner sent a delegated run's desktop calls at the OWNER's machine, or
- * more often failed the environment access check outright. Undelegated runs
- * carry no `callerUserId`, so they are unchanged.
- */
-function resolveUserId(context: NativeToolContext): string | null {
-  const userId =
-    resolveRunUserId(context) ||
-    (context?.state?.options?.userId as string | undefined);
-  return userId && String(userId).trim() ? String(userId).trim() : null;
-}
 
 async function resolveInstallId(context: NativeToolContext, environmentId: string): Promise<string | undefined> {
-  const userId = resolveUserId(context);
+  const userId = resolveRunUserId(context);
   if (!userId) return undefined;
 
   try {
@@ -185,7 +167,7 @@ const alertDesktopTool: NativeToolDefinition = {
       };
     }
 
-    const userId = resolveUserId(context);
+    const userId = resolveRunUserId(context);
 
     if (!userId) {
       // No user context → nothing to target. Fail safe: return delivered:0,

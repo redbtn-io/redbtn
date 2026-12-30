@@ -1,3 +1,4 @@
+import { requireRunIdentity } from '../../run/identity';
 /**
  * Write Log — Native Logs Tool
  *
@@ -178,29 +179,7 @@ const writeLogTool: NativeToolDefinition = {
         : undefined;
 
     // --- Scope (auto-derived from context) ------------------------------------
-    // Match the convention used by RunPublisher (run-publisher.ts:176): runId
-    // is stored under `generationId` so existing readers find it, and
-    // conversationId comes from state when present.
-    const runId =
-      pickString(
-        context?.runId,
-        (context?.state as AnyObject | undefined)?.runId,
-        (context?.state as AnyObject | undefined)?.data?.runId,
-      ) ?? undefined;
-
-    const conversationId =
-      pickString(
-        (context?.state as AnyObject | undefined)?.conversationId,
-        (context?.state as AnyObject | undefined)?.data?.conversationId,
-      ) ?? undefined;
-
-    const userId =
-      pickString(
-        context?.publisher?.user,
-        (context?.state as AnyObject | undefined)?.userId,
-        (context?.state as AnyObject | undefined)?.data?.userId,
-      ) ?? undefined;
-
+    const { runId, conversationId, userId } = requireRunIdentity(context);
     const nodeId = pickString(context?.nodeId) ?? undefined;
 
     const scope: Record<string, string> = {};

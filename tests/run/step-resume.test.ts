@@ -1,3 +1,4 @@
+import { withRunPublisher } from '../../src/lib/run/identity';
 /**
  * Interrupt continuation (lib/run/step-resume.ts): an interrupted neuron step
  * keeps its transcript; the run started with resumeFromRunId continues it.
@@ -119,14 +120,14 @@ describe('API tool loop: interrupt, then continue', () => {
         return { content: '', tool_calls: [{ id: `a${callsA}`, name: 'step', args: { n: callsA } }] };
       },
     };
-    await expect(runNativeToolUseLoop({
+    await expect(withRunPublisher({ user: 'u', id: 'runA' }, () => runNativeToolUseLoop({
       config: { userPrompt: 'task A', outputField: 'data.r' } as Any,
       state: runState(redis, 'runA'),
       model: { bindTools: () => ({}) },
       baseMessages: [new SystemMessage('sys'), new HumanMessage('Do steps 1..5')],
       resolvedTools: tools(log, () => ac.abort()),
       neuronId: 'n', userId: 'u', callRunId: 'runA', abortSignal: ac.signal, neuronRegistry: registryA,
-    } as Any)).rejects.toThrow();
+    } as Any))).rejects.toThrow();
     expect(log).toEqual(['step1', 'step2', 'step3']);
 
     const saved = await loadStepResume(redis as Any, 'runA', 'operator#2', 'u');
@@ -140,14 +141,14 @@ describe('API tool loop: interrupt, then continue', () => {
     const registryB = {
       callNeuron: async (_n: string, _u: string, msgs: Any[]) => { seen = msgs; return { content: 'Answered B; steps 1-3 were done, 4-5 left.', tool_calls: [] }; },
     };
-    const out = await runNativeToolUseLoop({
+    const out = await withRunPublisher({ user: 'u', id: 'runB' }, () => runNativeToolUseLoop({
       config: { userPrompt: 'msg B', outputField: 'data.r' } as Any,
       state: runState(redis, 'runB', { previousRun: { runId: 'runA' } }),
       model: { bindTools: () => ({}) },
       baseMessages: [new SystemMessage('sys'), new HumanMessage('What is the weather?')],
       resolvedTools: tools(log),
       neuronId: 'n', userId: 'u', callRunId: 'runB', abortSignal: undefined, neuronRegistry: registryB,
-    } as Any);
+    } as Any));
     expect(out).toMatch(/Answered B/);
     expect(log).toEqual(['step1', 'step2', 'step3']); // nothing redone
     const types = seen.map((m: Any) => (m._getType ? m._getType() : m.role));

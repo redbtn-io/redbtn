@@ -1,3 +1,4 @@
+import { restoreRunChannels, restoreRunWrite } from '../run/state-updates';
 /**
  * MongoDB Checkpointer for LangGraph
  *
@@ -177,15 +178,21 @@ function getWritesModel(): any {
 // MongoCheckpointer class
 // ============================================================================
 
-/**
- * Older checkpoints carry the run identity only in the data channel.
- * Never infer it from input, thread id or conversation membership. Reject
- * conflicting stamps, including when a graph has rewritten a mirror.
- */
-export function checkpointBelongsTo(userId: string, storedOwner: unknown, channels: any): boolean {
-  const owners = [storedOwner, channels?.userId, channels?.data?.userId, channels?.data?.options?.userId]
-    .filter(id => id !== undefined);
-  return typeof userId === 'string' && !!userId.trim() && owners.length > 0 && owners.every(id => id === userId);
+// Only the owner column written by the saver is authoritative. Legacy
+// documents without that column need independent server verification.
+export function checkpointBelongsTo(userId: string, storedOwner: unknown): boolean {
+  return typeof userId === 'string' && !!userId.trim() && storedOwner === userId;
+}
+
+// Pre-owner checkpoints are usable only when a server-side run record
+// independently binds that exact thread to this account.
+async function ownsCheckpoint(doc: any, userId: string, threadId: string): Promise<boolean> {
+  if (doc.userId !== undefined) return checkpointBelongsTo(userId, doc.userId);
+  const { default: { connection } } = await import('mongoose');
+  const record = await connection?.db?.collection('runEvents').findOne(
+    { runId: threadId }, { projection: { userId: 1 } },
+  );
+  return checkpointBelongsTo(userId, record?.userId);
 }
 
 export class MongoCheckpointer extends BaseCheckpointSaver {
@@ -244,11 +251,10 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
           : CheckpointModel.findOne(query).sort({ checkpointId: -1 }).lean();
       };
       const doc = await find(userId) ?? await find({ $exists: false });
-      if (!doc || (doc.userId !== undefined && doc.userId !== userId)) return undefined;
+      if (!doc || !(await ownsCheckpoint(doc, userId, threadId))) return undefined;
       const checkpointBytes = Buffer.from(doc.checkpoint, 'base64');
       const metadataBytes = Buffer.from(doc.metadata, 'base64');
       const decoded = await this.serde.loadsTyped('json', checkpointBytes);
-      if (!checkpointBelongsTo(userId, doc.userId, decoded?.channel_values)) return undefined;
       const deserializedCheckpoint = await this._restore(decoded);
       const deserializedMetadata = await this.serde.loadsTyped('json', metadataBytes);
       // Refuse corrupted checkpoints written by an old engine before the put-time
@@ -265,13 +271,13 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
         writeDocs.filter((w: any) => w.userId === doc.userId).map(async (w: any) => {
           const valueBytes = Buffer.from(w.value, 'base64');
           const deserializedValue = await this._restore(await this.serde.loadsTyped('json', valueBytes));
-          return [w.taskId, w.channel, deserializedValue];
+          return [w.taskId, w.channel, restoreRunWrite(w.channel, deserializedValue)];
         })
       );
       const tuple: any = {
         userId,
         config: { configurable: { user_id: userId, conversation_id: conversationId, thread_id: threadId, checkpoint_ns: checkpointNs, checkpoint_id: doc.checkpointId } },
-        checkpoint: deserializedCheckpoint,
+        checkpoint: { ...deserializedCheckpoint, channel_values: restoreRunChannels(deserializedCheckpoint.channel_values) },
         metadata: deserializedMetadata,
         pendingWrites,
       };
@@ -311,7 +317,7 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
         let deserializedCheckpoint: any;
         try {
           const decoded = await this.serde.loadsTyped('json', checkpointBytes);
-          if (!checkpointBelongsTo(userId, doc.userId, decoded?.channel_values)) continue;
+          if (!(await ownsCheckpoint(doc, userId, threadId))) continue;
           deserializedCheckpoint = await this._restore(decoded);
         } catch (error) {
           console.error(`[MongoCheckpointer] Skipping checkpoint in list() for thread ${threadId} (checkpointId=${doc.checkpointId}): blob restore failed:`, error);
@@ -328,13 +334,13 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
           writeDocs.filter((w: any) => w.userId === doc.userId).map(async (w: any) => {
             const valueBytes = Buffer.from(w.value, 'base64');
             const deserializedValue = await this._restore(await this.serde.loadsTyped('json', valueBytes));
-            return [w.taskId, w.channel, deserializedValue];
+            return [w.taskId, w.channel, restoreRunWrite(w.channel, deserializedValue)];
           })
         );
         const tuple: any = {
           userId,
           config: { configurable: { user_id: userId, conversation_id: conversationId, thread_id: threadId, checkpoint_ns: doc.checkpointNs, checkpoint_id: doc.checkpointId } },
-          checkpoint: deserializedCheckpoint,
+          checkpoint: { ...deserializedCheckpoint, channel_values: restoreRunChannels(deserializedCheckpoint.channel_values) },
           metadata: deserializedMetadata,
           pendingWrites,
         };

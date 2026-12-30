@@ -31,7 +31,7 @@ import { RELAY_GRACE_MS } from '../../src/lib/environments/DesktopAgentSession';
 
 function makeContext(userId = 'user_a'): NativeToolContext {
   return {
-    publisher: { emit: vi.fn() },
+    publisher: { user: userId, emit: vi.fn() },
     state: { userId },
     runId: 'run_1',
     nodeId: 'node_1',

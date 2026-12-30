@@ -106,7 +106,7 @@ const getToolSchemaTool: NativeToolDefinition = {
     // Apply deny/allow BEFORE the registry lookup so the response is identical
     // to the not-found case — denied tools must not reveal their existence.
     if (!isAllowed(toolName, config) ||
-        (isElementsTool(toolName) && !await elementsAvailable(elementsAccess(context?.state ?? {}, false)))) {
+        (isElementsTool(toolName) && !await elementsAvailable(elementsAccess(context?.state ?? {}, false, null, [], context)))) {
       return errorResult('TOOL_NOT_FOUND', `Tool not found: ${toolName}`);
     }
 

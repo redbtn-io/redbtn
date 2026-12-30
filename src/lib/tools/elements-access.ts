@@ -5,7 +5,8 @@ import { isFailClosedResource } from '../permissions/enforce';
 import { decide } from '../permissions/matcher';
 import { getCapabilityProfile, getCapabilityScopeKey } from '../run/contextLookup';
 import { runControlRegistry } from '../run/RunControlRegistry';
-import { buildHeaders, getBaseUrl } from './state-records-http';
+import { buildHeaders, runIdentity } from '../run/identity';
+import { getBaseUrl } from './state-records-http';
 import type { NativeToolContext } from './native-registry';
 
 type State = NativeToolContext['state'];
@@ -79,11 +80,14 @@ function dataGrants(profile: CapabilityProfile | undefined, names: readonly stri
   return entries;
 }
 
-export function elementsAccess(state: State, listed: boolean, toolId?: string | null, names: readonly string[] = []) {
-  const runId = state.runId || state.data?.runId;
-  const run = runControlRegistry.get(runId);
+export function elementsAccess(state: State, listed: boolean, toolId?: string | null,
+  names: readonly string[] = [], context?: NativeToolContext) {
+  const principal = runIdentity(context);
+  if (!principal?.runId || !principal.conversationId) return;
+  const run = runControlRegistry.get(principal.runId);
   const identity = run?.elements;
-  if (!run || !identity?.userId || !identity.conversationId || identity.mode === 'off') return;
+  if (!run || !identity || identity.mode === 'off' ||
+      identity.userId !== principal.actor || identity.conversationId !== principal.conversationId) return;
   const messageId = run.runPublisher?.messageForTool?.(toolId);
   if (!messageId) return;
 
@@ -95,11 +99,9 @@ export function elementsAccess(state: State, listed: boolean, toolId?: string | 
   const mode = canvas ? 'canvas' : 'chat';
   const sources = dataGrants(profile, names, identity.userId);
 
-  const headers = buildHeaders({ state });
-  // Never elevate a bearer or fall back after a rejected request.
+  const headers = buildHeaders(context ?? {}, 'application/json', true);
   if (headers.Authorization) delete headers['X-Internal-Key'];
   else if (!headers['X-Internal-Key']) return;
-  headers['X-User-Id'] = identity.userId;
   headers['X-Run-Id'] = run.runId;
   headers['X-Message-Id'] = messageId;
   headers['X-Elements-Mode'] = mode;

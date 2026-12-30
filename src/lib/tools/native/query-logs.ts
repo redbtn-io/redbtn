@@ -1,3 +1,4 @@
+import { resolveRunOwnerUserId } from '../../run/identity';
 /**
  * Query Logs — Native Logs Tool
  *
@@ -187,7 +188,7 @@ const queryLogsTool: NativeToolDefinition = {
     // --- Build scope ---------------------------------------------------------
     // runId maps to generationId (redlog indexing convention — see RunPublisher
     // and the /api/v1/runs/:runId/logs route, both of which use generationId).
-    const userId = context.publisher?.user ?? context.state?.userId ?? context.state?.data?.userId;
+    const userId = resolveRunOwnerUserId(context);
     if (typeof userId !== 'string' || !userId.trim()) {
       return {
         content: [{ type: 'text', text: JSON.stringify({ error: 'Run owner required', code: 'AUTH' }) }],

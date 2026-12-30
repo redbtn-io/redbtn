@@ -16,7 +16,7 @@ import queryLogsTool, {
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: { userId: 'user-1' },
     runId: 'run-test',
     nodeId: 'node-1',
@@ -142,7 +142,7 @@ describe('query_logs — happy path', () => {
   });
 
   test('requires an execution identity and ignores argument identities', async () => {
-    const r = await queryLogsTool.handler({ runId: 'r', userId: 'user-1' }, makeMockContext({ state: {} }));
+    const r = await queryLogsTool.handler({ runId: 'r', userId: 'user-1' }, makeMockContext({ publisher: null, state: {} }));
     expect(r.isError).toBe(true);
     expect(fake.calls).toHaveLength(0);
   });

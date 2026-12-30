@@ -220,10 +220,19 @@ describe('MongoCheckpointer with blob offload', () => {
     expect(await lookup('other')).toEqual([false, 0]);
     expect(await lookup('owner')).toEqual([true, 1]);
     docs[0].userId = 'other';
-    expect(await lookup('other')).toEqual([false, 0]);
+    expect(await lookup('owner')).toEqual([false, 0]);
     delete docs[0].userId;
-    expect(await lookup('owner')).toEqual([true, 1]);
+    expect(await lookup('owner')).toEqual([false, 0]);
     expect(await lookup('other')).toEqual([false, 0]);
+    const db = mongoose.connection.db;
+    const findOne = vi.fn(async ({ runId }) => runId === 't1' ? { userId: 'owner' } : null);
+    try {
+      mongoose.connection.db = { collection: () => ({ findOne }) } as any;
+      expect(await lookup('owner')).toEqual([true, 1]);
+      expect(await lookup('other')).toEqual([false, 0]);
+    } finally {
+      mongoose.connection.db = db;
+    }
   });
 
   test('CHECKPOINT_BLOBS=off writes everything inline', async () => {

@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user-1');
+
 /**
  * Per-installation GitHub tokens — the engine half.
  *

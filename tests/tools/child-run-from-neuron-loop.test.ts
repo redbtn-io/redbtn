@@ -176,15 +176,15 @@ describe('from the neuron tool-use loop (context.publisher is null)', () => {
     runControlRegistry.register(RUN, 'w', { capabilityProfile: WORK } as Any);
     const wt = await callFromLoop('workspace_task', { workspaceId: 'ws_1', brief: 'x' }, loopState());
     expect(wt.isError).toBe(true);
-    expect(wt.body).toMatchObject({ code: 'UNAVAILABLE' });
-    expect(String(wt.body.error)).toMatch(/cannot start a child run from this context/);
+    expect(wt.body).toMatchObject({ code: 'NO_USER' });
 
     runControlRegistry.unregister(RUN);
     runControlRegistry.register(RUN, 'w', {} as Any);
     h.graphDoc = { graphId: 'child-graph', userId: OWNER };
     const ig = await callFromLoop('invoke_graph', { graphId: 'child-graph', input: {}, wait: false }, loopState());
     expect(ig.isError).toBe(true);
-    expect(ig.body).toMatchObject({ error: 'parent_state_incomplete' });
+    expect(ig.body).toMatchObject({ code: 'VALIDATION' });
+    expect(ig.body.error).toMatch(/No userId/);
     expect(h.runCalls).toHaveLength(0);
   });
 });

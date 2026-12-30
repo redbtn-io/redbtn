@@ -67,7 +67,7 @@ function makeFakeRedis() {
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: { userId: 'user-1' },
     runId: 'test-run',
     nodeId: 'test-node',
@@ -144,7 +144,7 @@ describe('ssh_kill — validation', () => {
   test('missing userId → MISSING_USER', async () => {
     const r = await sshKillTool.handler(
       { environmentId: 'env_proc', jobId: 'job_x' },
-      makeMockContext({ state: {} }),
+      makeMockContext({ publisher: null, state: {} }),
     );
     expect(r.isError).toBe(true);
     expect(JSON.parse(r.content[0].text).code).toBe('MISSING_USER');

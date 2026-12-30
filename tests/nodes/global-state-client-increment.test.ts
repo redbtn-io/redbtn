@@ -39,12 +39,12 @@ describe('GlobalStateClient.increment', () => {
 
   it('reports an old webapp (bare 404) as unsupported', async () => {
     respond(404, '<html>Not Found</html>');
-    expect(await new GlobalStateClient({ baseUrl: 'http://w' }).increment('ns', 'k', 1)).toEqual({ supported: false });
+    expect(await new GlobalStateClient({ baseUrl: 'http://w', userId: 'u' }).increment('ns', 'k', 1)).toEqual({ supported: false });
   });
 
   it('reports API errors as supported failures and never retries', async () => {
     const spy = respond(403, JSON.stringify({ error: 'Forbidden', code: 'forbidden' }));
-    const r = await new GlobalStateClient({ baseUrl: 'http://w' }).increment('ns', 'k', 1);
+    const r = await new GlobalStateClient({ baseUrl: 'http://w', userId: 'u' }).increment('ns', 'k', 1);
     expect(r).toEqual({ supported: true, ok: false, error: 'Forbidden' });
     expect(spy).toHaveBeenCalledTimes(1);
   });

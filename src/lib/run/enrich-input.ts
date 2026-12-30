@@ -1,3 +1,4 @@
+import { createRunIdentity } from './identity';
 /**
  * Unified Input Enrichment Pipeline
  *
@@ -836,16 +837,13 @@ export interface EnrichInputOptions extends Pick<TriggeredRun, 'input' | 'stored
  * @returns EnrichmentResult containing the fully enriched input and derived metadata
  */
 export async function enrichInput(options: EnrichInputOptions): Promise<EnrichmentResult> {
-  const {
-    runId,
-    userId,
-    trigger,
-    automationId,
-    conversationId,
-    secretsIdentityUserId,
-    secretsIdentity,
-    secretsOrgId,
-  } = options;
+  const { trigger, automationId, runId } = options;
+  // Enrichment runs before the publisher is initialized. Use the same
+  // server-only subject selection as dispatch, never stored or trigger input.
+  const { userId, conversationId, connectionIdentityUserId: secretsIdentityUserId,
+    secretsIdentity, secretsOrgId } = createRunIdentity({
+      ...options, connectionIdentityUserId: options.secretsIdentityUserId,
+    });
 
   let { graphId } = options;
   const runtime = inputData(options.input);

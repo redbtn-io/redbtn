@@ -234,7 +234,7 @@ const tool: NativeToolDefinition = {
       // covers merging what the run itself shipped into its base. See
       // permissions/workspace-address.ts.
       if (result?.prUrl) {
-        recordShippedPullRequest(context?.runId || context?.state?.runId || context?.state?.data?.runId, result.prUrl, {
+        recordShippedPullRequest(context?.runId, result.prUrl, {
           workspaceId: ws.workspaceId,
           aliases,
           repo: repoSlug(gitRepoUrl),

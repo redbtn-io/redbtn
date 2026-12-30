@@ -1,3 +1,4 @@
+import { resolveRunUserIdOrEmpty } from '../../run/identity';
 /**
  * ssh_tail — Native System Tool (Env Phase D — process pack)
  *
@@ -97,13 +98,6 @@ function validationError(message: string, code = 'VALIDATION'): NativeMcpResult 
     ],
     isError: true,
   };
-}
-
-function resolveUserId(context: NativeToolContext): string {
-  const state = (context?.state ?? {}) as AnyObject;
-  // Delegated caller identity first (run-as-caller): SSH session ownership
-  // must follow the identity whose environment/credentials opened it.
-  return String(state.callerUserId || state?.data?.callerUserId || state.userId || state?.data?.userId || '');
 }
 
 /**
@@ -235,10 +229,10 @@ const sshTail: NativeToolDefinition = {
       return validationError('follow must be a boolean when provided');
     }
 
-    const userId = resolveUserId(context);
+    const userId = resolveRunUserIdOrEmpty(context);
     if (!userId) {
       return validationError(
-        'ssh_tail requires a userId in graph state — got empty.',
+        'ssh_tail requires a userId in the run context — got empty.',
         'MISSING_USER',
       );
     }

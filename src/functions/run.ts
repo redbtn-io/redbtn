@@ -1,3 +1,5 @@
+import { stepUpdates } from '../lib/run/state-updates';
+import { createRunIdentity, outsideRun, requireRunIdentity, withRunContext } from '../lib/run/identity';
 /**
  * Graph Execution
  *
@@ -16,7 +18,7 @@ import { loadAccountDoc } from '../lib/accounts/account-doc';
 import type { Red } from '../index';
 import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
 import { RunPublisher, RunStateConflictError, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
-import { endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/private-desktops';
+import { endPrivateDesktopAgents } from '../lib/run/private-desktops';
 import { runControlRegistry, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
 import { getOrCreateMeteringClient, withOrgStamp } from '../lib/run/meteringClient';
@@ -955,8 +957,8 @@ export async function loadPreviousRunSnapshot(
       return { runId: prevRunId, interruptedAt: Date.now(), reason, newTrigger, state: {} };
     }
     const channelValues = (tuple.checkpoint?.channel_values as Record<string, unknown>) || {};
-    if (!checkpointBelongsTo(userId, tuple.userId, channelValues)) return null;
-    const stripped = stripNonSerializable(channelValues);
+    if (!checkpointBelongsTo(userId, tuple.userId)) return null;
+    const stripped = stripNonSerializable(stepUpdates(channelValues));
     return {
       runId: prevRunId,
       interruptedAt: Date.now(),
@@ -1070,21 +1072,10 @@ CRITICAL RULES:
   // `getRunPublisher(state)` etc. The registry attachment happens at the
   // `runControlRegistry.register()` site below.
   return {
-    // Top-level runId for ergonomic access by step executors / universalNode
-    // when resolving the run-control registry context. Mirrors the canonical
-    // `state.data.runId` path but saves the lookup hop. This is a primitive
-    // string so it survives MongoCheckpointer JSON round-trips.
+    // Read-only mirrors for prompts and templates. Authoritative subjects
+    // are bound to the invocation by withRunContext.
     runId,
-    // Top-level userId mirror — same rationale as runId. Some neuron paths
-    // need the user for tier-gated model access.
     userId: options.userId,
-    // Run-as-caller delegation: the CALLER's identity, set iff this run
-    // executes with executionIdentity:'caller'. Tools that resolve per-user
-    // resources (ssh_shell environments, environment secretRefs) key on this
-    // when present so a delegated run reaches the CALLER's machines and
-    // credentials — never the owner's. Deliberately a SEPARATE field from
-    // `userId`: neuron tier-gating and redToken metering must stay on the
-    // owner (docs/RUN-AS-CALLER-DELEGATION-SPEC.md).
     ...(options.connectionIdentityUserId
       ? { callerUserId: options.connectionIdentityUserId }
       : {}),
@@ -1147,13 +1138,12 @@ async function executeNonStreaming(
 ): Promise<RunResult> {
   const runId = publisher.id;
   try {
-    const conversationId = initialState.data.conversationId;
-    const threadId = initialState.data.options.threadId || runId;
+    const { conversationId, threadId } = requireRunIdentity({ publisher });
     const recursionLimit = resolveRecursionLimit(compiledGraph?.config);
     const invokeConfig = { 
       configurable: { 
         conversation_id: conversationId,
-        thread_id: threadId,
+        thread_id: threadId || runId,
         user_id: publisher.user,
       },
       recursionLimit,
@@ -1341,14 +1331,13 @@ async function executeStreaming(
   // to return arbitrary state-root fields (e.g. `systemPrompt`, `setupOutput`).
   let graphFinalState: Record<string, unknown> | null = null;
   try {
-    const conversationId = initialState.data.conversationId;
-    const threadId = initialState.data.options.threadId || runId;
+    const { conversationId, threadId } = requireRunIdentity({ publisher });
     const recursionLimit = resolveRecursionLimit(compiledGraph?.config);
     const streamConfig = { 
       version: 'v1' as const, 
       configurable: { 
         conversation_id: conversationId,
-        thread_id: threadId,
+        thread_id: threadId || runId,
         user_id: publisher.user,
       },
       recursionLimit,
@@ -1817,11 +1806,19 @@ export async function run(
   input: Record<string, unknown>,
   options: RunOptions,
 ): Promise<RunResult | StreamingRunResult> {
+  return outsideRun(() => startRun(red, input, { ...options, orgStamp: options.orgStamp && { ...options.orgStamp } }));
+}
+
+async function startRun(
+  red: Red, input: Record<string, unknown>, options: RunOptions,
+): Promise<RunResult | StreamingRunResult> {
   const { userId } = options;
   if (!userId) throw new Error('[run] userId is required');
 
   const runId = options.runId || generateRunId();
   const stream = options.stream ?? true;
+  const agentId = (options as any).agentId as string | undefined;
+  let identity: ReturnType<typeof createRunIdentity>;
 
   console.log(`[run] Starting run ${runId} for user ${userId}`);
 
@@ -1858,6 +1855,9 @@ export async function run(
     const loaded = await loadGraph(red, graphId, userId, { fallback: !options.automationRunId });
     compiledGraph = loaded.compiledGraph;
     actualGraphId = loaded.graphId;
+    identity = createRunIdentity({
+      ...options, runId, graphId: actualGraphId, agentId, accountTier: userSettings.accountTier,
+    });
     graphName = loaded.graphName;
     console.log(`[run] Using graph: ${actualGraphId} (${graphName})`);
   } catch (err) {
@@ -1871,8 +1871,7 @@ export async function run(
     throw new Error('[run] Redis client not available');
   }
 
-  const lockKey = options.conversationId || runId;
-  const agentId = (options as any).agentId as string | undefined;
+  const lockKey = identity.conversationId || runId;
   const runLock = new RunLock(redis);
   let lock;
   try {
@@ -2019,7 +2018,7 @@ export async function run(
     // when delegating, matching the caller-scoped connectionFetcher the worker
     // builds. Secrets/LLM/metering stay on `options.userId` (owner).
     runCtxConnectionManager = new ConnectionManager({
-      userId: options.connectionIdentityUserId ?? options.userId,
+      userId: identity.actor,
       fetchConnection: options.connectionFetcher.fetchConnection,
       fetchDefaultConnection: options.connectionFetcher.fetchDefaultConnection,
       refreshConnection: options.connectionFetcher.refreshConnection,
@@ -2030,7 +2029,7 @@ export async function run(
   // user connections.
   const runCtxMcpClient = createRunMcpClient(
     (toolName, args, meta, signal, scope, serverName) => red.callMcpTool(toolName, args, meta, signal, scope, serverName),
-    resolveRunMcpScope(options),
+    resolveRunMcpScope({ userId: identity.actor }),
     // Same account scope as callTool: lets neurons see each tool's schema.
     (toolName, scope, serverName) => red.mcpRegistry?.findTool?.(toolName, scope, serverName),
   );
@@ -2045,6 +2044,7 @@ export async function run(
     ? constrainProfile(normalizeProfile(options.capabilityProfileOverride) ?? { name: 'override', capabilities: [] }, declaredProfile)
     : declaredProfile;
   const runCtx = runControlRegistry.register(runId, WORKER_ID, {
+    identity,
     runPublisher: publisher,
     authorizedAttachmentIds: new Set(options.authorizedAttachmentIds ?? []),
     neuronRegistry: red.neuronRegistry,
@@ -2055,10 +2055,10 @@ export async function run(
     // redToken usage metering — process-singleton, fail-safe. Emits one usage
     // event per LLM call to the `usage:events` Redis stream (the worker's
     // consumer rates + posts to the ledger). Never blocks/breaks a run.
-    meteringClient: withOrgStamp(getOrCreateMeteringClient(red.redis), options.orgStamp),
-    privateDesktop: { userId: options.connectionIdentityUserId ?? userId, graphId: actualGraphId, agents: new Set() },
+    meteringClient: withOrgStamp(getOrCreateMeteringClient(red.redis), identity.orgStamp),
+    privateDesktop: { userId: identity.actor, graphId: actualGraphId, agents: new Set() },
     elements: options.conversationId ? {
-      userId: options.connectionIdentityUserId ?? userId,
+      userId: identity.actor,
       conversationId: options.conversationId,
       agentId,
       mode: options.elementsMode,
@@ -2164,7 +2164,7 @@ export async function run(
       try {
         console.log(`[run] ${new Date().toISOString()} Starting execution for run ${runId}`);
         return await executeWithRunProgressWatchdog(
-          () => withPrivateDesktopRun(runCtx, () => executeStreaming(red, compiledGraph, initialState, publisher, userSettings)),
+          () => withRunContext(runCtx, () => executeStreaming(red, compiledGraph, initialState, publisher, userSettings), initialState),
           {
             runId,
             publisher,
@@ -2181,7 +2181,7 @@ export async function run(
   } else {
     try {
       return await executeWithRunProgressWatchdog(
-        () => withPrivateDesktopRun(runCtx, () => executeNonStreaming(red, compiledGraph, initialState, publisher, userSettings)),
+        () => withRunContext(runCtx, () => executeNonStreaming(red, compiledGraph, initialState, publisher, userSettings), initialState),
         {
           runId,
           publisher,

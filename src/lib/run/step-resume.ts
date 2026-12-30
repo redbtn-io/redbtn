@@ -1,3 +1,4 @@
+import { runIdentity } from './identity';
 /**
  * Interrupt CONTINUATION for neuron steps.
  *
@@ -462,7 +463,7 @@ export class StepResumeTracker {
         redis = null;
       }
     }
-    const runId = (state?.runId || state?.data?.runId || null) as string | null;
+    const runId = runIdentity()?.runId ?? null;
     const tracker = new StepResumeTracker(
       redis,
       runId,
@@ -470,7 +471,7 @@ export class StepResumeTracker {
       kind,
       neuronId,
       previousRunIdFor(state, config),
-      getRunPublisher(state)?.user,
+      runIdentity()?.userId,
     );
     if (redis && tracker.userId && tracker.previousRunId && tracker.previousRunId !== runId) {
       try {

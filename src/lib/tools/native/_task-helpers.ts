@@ -1,3 +1,4 @@
+import { buildHeaders, runIdentity } from '../../run/identity';
 /**
  * Internal helpers shared by the task pack (ENVIRONMENT-HANDOFF.md §4.3).
  *
@@ -49,26 +50,16 @@ export type ScopeResolution =
 /**
  * Resolve a scope value to the Global State namespace it maps to.
  *
- * - scope='run'          → `agent-tasks:${runId}`
- *                          runId from `context.runId` first, then `state.runId`,
- *                          then `state.data.runId`.
- * - scope='conversation' → `agent-tasks:${conversationId}`
- *                          conversationId from `state.conversationId` first,
- *                          then `state.data.conversationId`, then
- *                          `state.options.conversationId`.
- *
+ * Both scopes come from the authenticated invocation.
  * Returns `{ ok: false }` when the requested scope ID isn't available.
  */
 export function resolveScopeNamespace(
   scope: TaskScope,
   context: NativeToolContext,
 ): ScopeResolution {
-  const state = (context?.state ?? {}) as AnyObject;
+  const identity = runIdentity(context);
   if (scope === 'run') {
-    const runId =
-      context?.runId ||
-      (state.runId as string | undefined) ||
-      (state.data?.runId as string | undefined);
+    const runId = identity?.runId;
     if (!runId || typeof runId !== 'string' || !runId.trim()) {
       return {
         ok: false,
@@ -85,10 +76,7 @@ export function resolveScopeNamespace(
   }
 
   // scope === 'conversation'
-  const conversationId =
-    (state.conversationId as string | undefined) ||
-    (state.data?.conversationId as string | undefined) ||
-    (state.options?.conversationId as string | undefined);
+  const conversationId = identity?.conversationId;
   if (!isUsableConversationId(conversationId)) {
     return {
       ok: false,
@@ -111,32 +99,7 @@ export function getBaseUrl(): string {
   return process.env.WEBAPP_URL || 'http://localhost:3000';
 }
 
-/**
- * Build auth + content headers for a webapp state-API call.
- *
- * Mirrors GlobalStateClient.getHeaders():
- *   - Bearer ${authToken} when context.state.authToken is set
- *   - X-User-Id when context.state.userId is set
- *   - X-Internal-Key when env INTERNAL_SERVICE_KEY is set
- */
-export function buildHeaders(context: NativeToolContext): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-
-  const state = (context?.state ?? {}) as AnyObject;
-  const authToken =
-    (state.authToken as string | undefined) ||
-    (state.data?.authToken as string | undefined);
-  const userId =
-    (state.userId as string | undefined) ||
-    (state.data?.userId as string | undefined);
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-
-  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-  if (userId) headers['X-User-Id'] = userId;
-  if (internalKey) headers['X-Internal-Key'] = internalKey;
-
-  return headers;
-}
+export { buildHeaders } from '../../run/identity';
 
 /**
  * Standard validation-error result shape used by every tool.

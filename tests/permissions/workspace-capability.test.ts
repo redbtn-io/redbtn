@@ -265,7 +265,7 @@ describe('dispatch-time address resolution', () => {
     // workspace of that name yet would CREATE one for the other repo: it is judged
     // by that repo, so the name cannot borrow the grant.
     const ctx: Any = {
-      runId: RUN,
+      runId: RUN, publisher: { user: 'user_a' },
       state: { runId: RUN, userId: 'user_a', data: {}, workspaceDb: { collection: () => ({ findOne: async () => null }) } },
     };
     const args = { repo: 'evil/repo', name: 'github.com/XiroEx/become@beta' };
@@ -277,7 +277,7 @@ describe('dispatch-time address resolution', () => {
     expect(decideWorkspace(OP, 'execute', workspaceAliases({ workspaceId: 'ws_evil', repo: 'evil/repo', branch: 'main' })).allowed).toBe(false);
     // An EXISTING workspace found by that name is judged by what it is.
     const existing: Any = {
-      runId: RUN,
+      runId: RUN, publisher: { user: 'user_a' },
       state: {
         runId: RUN,
         userId: 'user_a',
@@ -384,7 +384,7 @@ describe('workspaces with multiple repositories', () => {
     capabilities: selectors.map(selector => ({ resource: 'workspace', actions: ['read', 'execute', 'write'], selector })),
   });
   const ctx = (config: Any) => ({
-    runId: 'run_multi',
+    runId: 'run_multi', publisher: { user: 'u' },
     state: {
       userId: 'u', data: { ws: { workspaceId: WS, environmentId: 'env_a' } },
       workspaceDb: { collection: () => ({ findOne: async () => ({ workspaceId: WS, userId: 'u', config }) }) },
@@ -406,7 +406,7 @@ describe('workspaces with multiple repositories', () => {
 
   it('resolves a foreign workspace exactly like a missing id, including in denials', async () => {
     const other = ctx({ repos });
-    other.state.data.callerUserId = 'other';
+    other.publisher.connectionIdentityUserId = 'other';
     const missing = ctx({});
     missing.state.workspaceDb.collection = () => ({ findOne: async () => null });
     for (const tool of ['workspace_get', 'workspace_task', 'workspace_ship']) {

@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user-1', { authToken: 'jwt-abc' });
+
 /**
  * `trigger_automation` and `start_stream_session` — the two sub-run entry
  * points the taint marker never reached.
