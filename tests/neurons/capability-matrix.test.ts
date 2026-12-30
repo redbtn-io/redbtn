@@ -126,6 +126,12 @@ describe('resolveToolStrategy', () => {
       expect(resolveToolStrategy('google', 'gemini-3.0')).toBe('native');
     });
 
+    it('newer names without a version in front resolve to native', () => {
+      expect(resolveToolStrategy('google', 'gemini-helium')).toBe('native');
+      expect(resolveToolStrategy('google', 'gemini-4-neon')).toBe('native');
+      expect(resolveToolStrategy('google', 'gemini-pro')).toBe('none');
+    });
+
     it('older gemini-1.0 falls back to none', () => {
       expect(resolveToolStrategy('google', 'gemini-1.0-pro')).toBe('none');
     });
@@ -217,6 +223,12 @@ describe('resolveHostedToolSpec — (provider, model, capability) → wire spec'
       .toEqual({ codeExecution: {} });
     expect(resolveHostedToolSpec('google', 'gemini-2.0-pro', 'url_context'))
       .toEqual({ urlContext: {} });
+  });
+
+  it('google newer names keep the hosted tools, 1.0 has none', () => {
+    expect(resolveHostedToolSpec('google', 'gemini-helium', 'web_search')).toEqual({ googleSearch: {} });
+    expect(resolveHostedToolSpec('google', 'gemini-helium', 'code_execution')).toEqual({ codeExecution: {} });
+    expect(resolveHostedToolSpec('google', 'gemini-1.0-pro', 'web_search')).toBeNull();
   });
 
   it('google gemini-1.5 uses the legacy googleSearchRetrieval form', () => {
