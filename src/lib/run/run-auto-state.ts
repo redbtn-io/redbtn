@@ -1,3 +1,4 @@
+import { redisCall } from './database-wait';
 /**
  * Run Auto-State
  *
@@ -37,7 +38,7 @@ export async function readAutoState(
   redis: Redis,
   runId: string,
 ): Promise<Record<string, unknown>> {
-  const raw = await redis.hgetall(RunKeys.autoState(runId));
+  const raw = await redisCall(() => redis.hgetall(RunKeys.autoState(runId)));
   if (!raw) return {};
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(raw)) {
@@ -60,8 +61,8 @@ export async function writeAutoState(
 ): Promise<void> {
   const stored = JSON.stringify(value);
   const hashKey = RunKeys.autoState(runId);
-  await redis.hset(hashKey, path, stored);
-  await redis.expire(hashKey, RunConfig.STATE_TTL_SECONDS);
+  await redisCall(() => redis.hset(hashKey, path, stored));
+  await redisCall(() => redis.expire(hashKey, RunConfig.STATE_TTL_SECONDS));
 }
 
 /**
@@ -72,7 +73,7 @@ export async function deleteAutoState(
   redis: Redis,
   runId: string,
 ): Promise<void> {
-  await redis.del(RunKeys.autoState(runId));
+  await redisCall(() => redis.del(RunKeys.autoState(runId)));
 }
 
 /**

@@ -238,6 +238,8 @@ export interface ReleaseJobInput {
   checkoutKey: string;
   /** True on the teardown paths: nothing worth keeping was produced. */
   skipSnapshot: boolean;
+  /** Retain this checkout's volume for recovery without touching trunk. */
+  keepVolume?: boolean;
   /**
    * Keep the runner alive for the next checkout. Only a healthy release parks:
    * a checkout that died before it was handed out has no warm container to
@@ -311,7 +313,7 @@ export function buildReleaseJobData(input: ReleaseJobInput): Record<string, unkn
   // teardown release (`skipSnapshot`) adds no snapshot, so pruning on its way
   // past would delete history this release did nothing to earn.
   const retention = input.skipSnapshot ? null : usableRetention(input.snapshotRetention);
-  const removeVolume = input.mode === 'branch';
+  const removeVolume = input.mode === 'branch' && !input.keepVolume;
   return {
     action: 'snapshot',
     ...(input.repos?.length ? { repos: input.repos } : {}),
@@ -320,11 +322,10 @@ export function buildReleaseJobData(input: ReleaseJobInput): Record<string, unkn
     mode: input.mode,
     checkoutKey: input.checkoutKey,
     skipSnapshot: input.skipSnapshot,
-    // A branch checkout's volume is that checkout's own working copy and dies
-    // with it; trunk (exclusive) keeps it warm on the node for the next one.
+    // A failed branch may contain untracked files or local-only commits.
     removeVolume,
-    // Branch checkouts remove their volume on release and must never be parked.
-    ...(!removeVolume && input.park && input.park.idleSeconds > 0 ? { park: input.park } : {}),
+    // A retained branch must never be parked for adoption by trunk.
+    ...(input.mode !== 'branch' && input.park && input.park.idleSeconds > 0 ? { park: input.park } : {}),
     ...(input.delegatedFromUserId ? { delegatedFromUserId: input.delegatedFromUserId } : {}),
     ...(retention ? { snapshotRetention: retention } : {}),
   };
@@ -509,7 +510,7 @@ export class WorkspaceSession {
    * Snapshot and release. Idempotent: a second call is a no-op, so a `finally`
    * and an explicit release cannot double-release.
    */
-  async release(options: { skipSnapshot?: boolean; computeSeconds?: number } = {}): Promise<void> {
+  async release(options: { failed?: boolean; skipSnapshot?: boolean; computeSeconds?: number } = {}): Promise<void> {
     if (this.released) return;
     this.released = true;
     this.stopRenewing();
@@ -517,7 +518,7 @@ export class WorkspaceSession {
     const { workspace, checkout, nodeId } = this.acquired;
     const skipSnapshot = options.skipSnapshot ?? checkout.mode === 'branch';
     // Branch checkouts never update trunk snapshots and never park a runner:
-    // their per-run volume is removed on release so later runs start clean.
+    // a failed run keeps the volume on its node for recovery.
     const allowTrunkSnapshot = !skipSnapshot && checkout.mode !== 'branch';
     // Above zero the node keeps the runner alive instead of destroying it, and
     // the next checkout adopts it. The environment id travels with the request
@@ -542,7 +543,7 @@ export class WorkspaceSession {
     // Whether the release ran clean. The checkout is given back either way, but
     // the history entry says which, so a workspace whose snapshots keep failing
     // is visible on its own page instead of only in a worker log.
-    let outcome: 'released' | 'error' = 'released';
+    let outcome: 'released' | 'error' = options.failed ? 'error' : 'released';
 
     try {
       const result = await this.queue.runJob(
@@ -555,6 +556,7 @@ export class WorkspaceSession {
           mode: checkout.mode,
           checkoutKey: checkout.checkoutKey,
           skipSnapshot,
+          keepVolume: options.failed,
           ...(workspace.config?.snapshotRetention
             ? { snapshotRetention: workspace.config.snapshotRetention }
             : {}),
@@ -566,6 +568,9 @@ export class WorkspaceSession {
         SNAPSHOT_TIMEOUT_MS
       );
       volumeRemoved = result?.volumeRemoved === true;
+      if (options.failed && checkout.mode === 'branch' && !volumeRemoved) {
+        console.warn(`[WorkspaceSession] Retained checkout ${checkout.checkoutId} on ${nodeId}: ${checkout.volumeName}`);
+      }
       parked = checkout.mode !== 'branch' && result?.parked === true;
       parkedUntil = typeof result?.parkedUntil === 'number' ? new Date(result.parkedUntil) : null;
       retention = allowTrunkSnapshot ? usableRetentionOutcome(result?.retention) : null;

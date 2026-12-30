@@ -1,3 +1,4 @@
+import { DatabaseUnavailableError, mongo } from '../run/database-wait';
 /**
  * MongoDB Checkpointer for LangGraph
  *
@@ -224,9 +225,9 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
       const WritesModel = getWritesModel();
       let doc: any;
       if (checkpointId) {
-        doc = await CheckpointModel.findOne({ conversationId, threadId, checkpointNs, checkpointId }).lean();
+        doc = await mongo<any>(() => CheckpointModel.findOne({ conversationId, threadId, checkpointNs, checkpointId }).lean());
       } else {
-        doc = await CheckpointModel.findOne({ conversationId, threadId, checkpointNs }).sort({ checkpointId: -1 }).lean();
+        doc = await mongo<any>(() => CheckpointModel.findOne({ conversationId, threadId, checkpointNs }).sort({ checkpointId: -1 }).lean());
       }
       if (!doc) return undefined;
       const checkpointBytes = Buffer.from(doc.checkpoint, 'base64');
@@ -242,7 +243,7 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
         console.error(`[MongoCheckpointer] Refusing corrupted checkpoint for thread ${threadId} (checkpointId=${doc.checkpointId}): deserialized to ${typeof deserializedCheckpoint}. Falling back to emptyCheckpoint.`);
         return undefined;
       }
-      const writeDocs = await WritesModel.find({ conversationId, threadId, checkpointNs, checkpointId: doc.checkpointId }).lean();
+      const writeDocs = await mongo<any>(() => WritesModel.find({ conversationId, threadId, checkpointNs, checkpointId: doc.checkpointId }).lean());
       const pendingWrites = await Promise.all(
         writeDocs.map(async (w: any) => {
           const valueBytes = Buffer.from(w.value, 'base64');
@@ -261,6 +262,8 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
       }
       return tuple;
     } catch (error) {
+      // An empty checkpoint here could replay work from the beginning.
+      if (error instanceof DatabaseUnavailableError) throw error;
       console.error('[MongoCheckpointer] getTuple error:', error);
       return undefined;
     }
@@ -300,7 +303,7 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
           continue;
         }
         if (filter && !Object.entries(filter).every(([k, v]) => (deserializedMetadata as any)[k] === v)) continue;
-        const writeDocs = await WritesModel.find({ conversationId, threadId, checkpointNs: doc.checkpointNs, checkpointId: doc.checkpointId }).lean();
+        const writeDocs = await mongo<any>(() => WritesModel.find({ conversationId, threadId, checkpointNs: doc.checkpointNs, checkpointId: doc.checkpointId }).lean());
         const pendingWrites = await Promise.all(
           writeDocs.map(async (w: any) => {
             const valueBytes = Buffer.from(w.value, 'base64');
@@ -341,11 +344,11 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
       const metadataStr = Buffer.from(metadataBytes).toString('base64');
       const parentCheckpointId = config.configurable?.checkpoint_id ?? null;
       if (!oversized('put(checkpoint)', threadId, checkpointStr.length + metadataStr.length)) {
-        await CheckpointModel.findOneAndUpdate(
+        await mongo(() => CheckpointModel.findOneAndUpdate(
           { conversationId, threadId, checkpointNs, checkpointId: checkpoint.id },
           { $set: { conversationId, threadId, checkpointNs, checkpointId: checkpoint.id, parentCheckpointId, checkpoint: checkpointStr, metadata: metadataStr, createdAt: new Date() } },
           { upsert: true, new: true }
-        );
+        ));
       }
       return { configurable: { conversation_id: conversationId, thread_id: threadId, checkpoint_ns: checkpointNs, checkpoint_id: checkpoint.id } };
     } catch (error) {
@@ -376,11 +379,11 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
             const valueStr = Buffer.from(valueBytes).toString('base64');
             if (oversized(`putWrites(${channel})`, threadId, valueStr.length)) return;
             const resolvedIdx = WRITES_IDX_MAP[channel] ?? idx;
-            await WritesModel.findOneAndUpdate(
+            await mongo(() => WritesModel.findOneAndUpdate(
               { conversationId, threadId, checkpointNs, checkpointId, taskId, idx: resolvedIdx },
               { $setOnInsert: { conversationId, threadId, checkpointNs, checkpointId, taskId, idx: resolvedIdx, channel, value: valueStr, createdAt: new Date() } },
               { upsert: true }
-            );
+            ));
           } catch (error) {
             // A single pending write is independently best-effort. Containing
             // it here also lets sibling writes in the same checkpoint proceed.

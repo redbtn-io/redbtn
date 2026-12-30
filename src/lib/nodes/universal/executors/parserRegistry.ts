@@ -1,3 +1,4 @@
+import { mongo } from '../../../run/database-wait';
 import type { NodeConfig } from '../types';
 
 const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
@@ -47,15 +48,15 @@ class ParserRegistry {
         // Load from MongoDB
         try {
             const mongoose = require('mongoose');
-            if (mongoose.connection.readyState !== 1) return null;
+            if (!mongoose.connection.db) return null;
 
             const db = mongoose.connection.db;
             if (!db) return null;
 
-            const node = await db.collection('nodes').findOne({
+            const node = await mongo<any>(() => db.collection('nodes').findOne({
                 nodeId: parserId,
                 isParser: true,
-            });
+            }));
 
             if (!node) return null;
 

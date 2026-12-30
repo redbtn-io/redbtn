@@ -1,3 +1,4 @@
+import { mongo } from '../run/database-wait';
 /**
  * GraphRegistry
  *
@@ -101,7 +102,7 @@ export class GraphRegistry {
       console.log(`[GraphRegistry] Config cache hit: ${graphId}`);
       return cached;
     }
-    const doc = await Graph.findOne({
+    const doc = await mongo(() => Graph.findOne({
       graphId,
       // isPublic: a public graph is loadable by ANY user — this is what
       // makes ecosystem agents (cli-agent et al.) attachable to
@@ -110,7 +111,7 @@ export class GraphRegistry {
       // fell back to red-assistant, which looked like the wrong agent
       // answering rather than an access failure.
       $or: [{ userId }, { isPublic: true }, ...SYSTEM_OWNER_BRANCHES],
-    });
+    }));
     if (!doc) throw new GraphNotFoundError(`Graph '${graphId}' not found for user ${userId}`);
     const rawConfig = doc.toObject();
     const executionSource = rawConfig.published

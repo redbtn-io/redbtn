@@ -1,3 +1,4 @@
+import { waitForDatabase, redisCall } from './database-wait';
 import type { Redis } from 'ioredis';
 import { RunConfig, RunKeys, type RunState } from './types';
 import { classifyRunProgressStaleness } from './progress-contract';
@@ -81,7 +82,7 @@ export async function readRunProgress(
 ): Promise<RunProgressSnapshot> {
   const now = options.now ?? new Date();
   const staleAfterMs = options.staleAfterMs ?? RunConfig.RUN_PROGRESS_STALE_MS;
-  const rawState = await options.redis.get(RunKeys.state(options.runId));
+  const rawState = await redisCall(() => options.redis.get(RunKeys.state(options.runId)));
 
   if (!rawState) {
     return {
@@ -135,17 +136,17 @@ export async function touchRunProgress(
   const stateKey = RunKeys.state(options.runId);
   let redisUpdated = false;
 
-  const rawState = await options.redis.get(stateKey);
+  const rawState = await redisCall(() => options.redis.get(stateKey));
   if (rawState) {
     try {
       const state = JSON.parse(rawState) as RunState;
       state.lastProgressAt = lastProgressAt;
-      await options.redis.set(
+      await redisCall(() => options.redis.set(
         stateKey,
         JSON.stringify(state),
         'EX',
         options.stateTtlSeconds ?? RunConfig.STATE_TTL_SECONDS,
-      );
+      ));
       redisUpdated = true;
     } catch (error) {
       console.warn(`[run-progress] Failed to update Redis heartbeat for ${options.runId}:`, error);
@@ -160,10 +161,10 @@ export async function touchRunProgress(
 
     if (shouldWrite) {
       try {
-        const result = await options.automationRunsCollection.updateOne(
+        const result = await waitForDatabase('MongoDB', () => options.automationRunsCollection!.updateOne(
           { runId: options.automationRunId },
           { $set: { lastProgressAt: now } },
-        );
+        ));
         automationRunUpdated = (result.matchedCount ?? 0) > 0 || (result.modifiedCount ?? 0) > 0;
         if (automationRunUpdated) {
           automationRunHeartbeatWrites.set(options.automationRunId, now.getTime());
@@ -185,10 +186,10 @@ export async function touchRunProgress(
 
     if (shouldWrite) {
       try {
-        const result = await options.generationsCollection.updateOne(
+        const result = await waitForDatabase('MongoDB', () => options.generationsCollection!.updateOne(
           { runId: options.generationId },
           { $set: { lastProgressAt: now } },
-        );
+        ));
         generationUpdated = (result.matchedCount ?? 0) > 0 || (result.modifiedCount ?? 0) > 0;
         if (generationUpdated) {
           generationHeartbeatWrites.set(options.generationId, now.getTime());

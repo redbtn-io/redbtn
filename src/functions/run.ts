@@ -20,6 +20,7 @@ import { endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/priva
 import { runControlRegistry, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
 import { getOrCreateMeteringClient, withOrgStamp } from '../lib/run/meteringClient';
+import { type Database, withRunDatabases, DatabaseUnavailableError, redisCall } from '../lib/run/database-wait';
 import { resolveCapabilityProfile } from '../lib/permissions/resolve';
 import { normalizeProfile } from '../lib/permissions/enforce';
 import { constrainProfile } from '../lib/permissions/constrain';
@@ -352,6 +353,7 @@ async function loadUserSettings(userId: string) {
     console.warn(`[run] User ${userId} not found, using defaults`);
     return defaults;
   } catch (error) {
+    if (error instanceof DatabaseUnavailableError) throw error;
     console.error('[run] Error loading user settings:', error);
     return defaults;
   }
@@ -605,6 +607,7 @@ function startRunProgressWatchdog(args: {
   intervalMs?: number;
   /** Called right before the watchdog aborts the run for its own terminal error. */
   onTerminal?: () => void;
+  isWaiting?: () => boolean;
 }): { promise: Promise<never>; stop: () => void } {
   const intervalMs = args.intervalMs ?? getRunProgressWatchdogIntervalMs(args.idleTimeoutMs);
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -627,6 +630,8 @@ function startRunProgressWatchdog(args: {
 
     const check = async () => {
       if (stopped) return;
+      // A database pause is accounted for by its deadline and the wall clock.
+      if (args.isWaiting?.()) return schedule();
       const lastProgressAt = await getLastProgressAt(args.publisher);
       // stop() may have been called while the state read was in flight
       // (run settled / interrupted) — don't abort a run we no longer own.
@@ -764,16 +769,19 @@ function isRunSettled(publisher: RunPublisher): boolean {
 async function interruptRunFromWatchdog(
   publisher: RunPublisher,
   error: RunInterruptedError,
+  detached = false,
 ): Promise<RunResult> {
   const reason = error.reason;
   if (!isRunSettled(publisher)) {
     try {
-      await publisher.interrupt(reason);
+      const terminal = publisher.interrupt(reason);
+      if (detached) void terminal.catch(err => console.warn('[run] Deferred interrupt:', err));
+      else await terminal;
     } catch (publishErr) {
       console.error('[run:watchdog] publisher.interrupt() failed:', publishErr);
     }
   }
-  const state = await publisher.getState();
+  const state = publisher.getCachedState?.() ?? await publisher.getState();
   const cached = publisher.getCachedState?.();
   return {
     runId: publisher.id,
@@ -808,11 +816,16 @@ async function interruptRunFromWatchdog(
 
 async function failRunFromWatchdog(
   publisher: RunPublisher,
-  error: RunProgressWatchdogError | RunConfigTimeoutError,
+  error: RunProgressWatchdogError | RunConfigTimeoutError | DatabaseUnavailableError,
+  detached = false,
 ): Promise<RunResult> {
   const stack = error.stack;
   try {
-    if (!isRunSettled(publisher)) await publisher.fail(error.message, stack);
+    if (!isRunSettled(publisher)) {
+      const terminal = publisher.fail(error.message, stack);
+      if (detached) void terminal.catch(err => console.warn('[run] Deferred failure:', err));
+      else await terminal;
+    }
   } catch (publishErr) {
     console.error('[run:watchdog] publisher.fail() failed:', publishErr);
     try {
@@ -824,7 +837,7 @@ async function failRunFromWatchdog(
       );
     } catch { /* give up — we tried */ }
   }
-  const state = await publisher.getState();
+  const state = publisher.getCachedState?.() ?? await publisher.getState();
   return {
     runId: publisher.id,
     graphId: state?.graphId || '',
@@ -872,7 +885,9 @@ async function executeWithRunProgressWatchdog(
   // doesn't mistake a self-inflicted abort for an external interrupt.
   let terminalAbortInFlight = false;
   const onTerminal = () => { terminalAbortInFlight = true; };
-  const progressWatchdog = startRunProgressWatchdog({ ...args, onTerminal });
+  const waiting = new Map<Database, number>();
+  const isWaiting = () => [...waiting.values()].some(count => count > 0);
+  const progressWatchdog = startRunProgressWatchdog({ ...args, onTerminal, isWaiting });
   // Wall-clock timeout is always enforced (capped at platform ceiling).
   // Default 24h for unset, 7-day ceiling for explicit 0 / "unlimited". There is never a truly unbounded run.
   const configTimeout = args.configTimeoutMs > 0 ? startRunConfigTimeout({ ...args, onTerminal }) : null;
@@ -885,16 +900,27 @@ async function executeWithRunProgressWatchdog(
     isSuppressed: () => terminalAbortInFlight,
   });
   try {
-    const racers: Promise<RunResult>[] = [operation(), progressWatchdog.promise, abortWatch.promise];
+    let failDatabase!: (error: DatabaseUnavailableError) => void;
+    const databaseFailure = new Promise<never>((_, reject) => {
+      failDatabase = error => {
+        onTerminal();
+        reject(error);
+        abortRunForTerminalError(args.runId, args.abortController, error.message);
+      };
+    });
+    const execution = withRunDatabases({
+      runId: args.runId, signal: args.abortController.signal, fail: failDatabase, waiting,
+    }, operation);
+    const racers: Promise<RunResult>[] = [execution, progressWatchdog.promise, abortWatch.promise, databaseFailure];
     if (configTimeout) racers.push(configTimeout.promise);
     return await Promise.race(racers);
   } catch (err) {
-    if (err instanceof RunProgressWatchdogError || err instanceof RunConfigTimeoutError) {
-      return failRunFromWatchdog(args.publisher, err);
+    if (err instanceof RunProgressWatchdogError || err instanceof RunConfigTimeoutError || err instanceof DatabaseUnavailableError) {
+      return failRunFromWatchdog(args.publisher, err, isWaiting() || err instanceof DatabaseUnavailableError);
     }
     if (err instanceof RunInterruptedError) {
       console.warn(`[run] ${args.runId} interrupted while a step was still executing — settling without waiting for it`);
-      return interruptRunFromWatchdog(args.publisher, err);
+      return interruptRunFromWatchdog(args.publisher, err, isWaiting());
     }
     throw err;
   } finally {
@@ -1644,11 +1670,11 @@ async function subscribeForInterrupt(
   const channel = RunKeys.interrupt(runId);
   const ackChannel = RunKeys.interruptAck(runId);
   try {
-    await sub.subscribe(channel);
+    await redisCall(() => sub.subscribe(channel));
   } catch (err) {
     console.warn(`[run] subscribeForInterrupt(${runId}): subscribe failed:`, err);
-    try { await sub.quit(); } catch { /* ignore */ }
-    try { await ackPub.quit(); } catch { /* ignore */ }
+    sub.disconnect?.();
+    ackPub.disconnect?.();
     return { quit: async () => { /* noop */ } };
   }
   sub.on('message', async (_chan: string, raw: string) => {
@@ -2060,6 +2086,8 @@ export async function run(
     // (lib/run/contextLookup `getOverrideCeiling`).
     capabilityProfileIsOverride: options.capabilityProfileOverride ? true : undefined,
   });
+  // The run owns branch cleanup. Direct executor callers still release on step exit.
+  runCtx.branchReleases = new Set();
   // Local controller kept for legacy/fallback paths (anyone reading
   // `state._abortController` directly). Wired so the run-controller
   // aborting ALSO trips this one — no functional dependency, just defense.
@@ -2125,7 +2153,7 @@ export async function run(
     // we hold the token.
     try { lock.stopRenewal(); } catch { /* ignore */ }
     if (interruptSub) {
-      try { await interruptSub.quit(); } catch { /* ignore */ }
+      void interruptSub.quit().catch(() => {});
     }
     // Fire the run-level AbortController BEFORE unregistering. Indicator
     // loops + other long-running Promises spawned in parallel branches
@@ -2145,9 +2173,15 @@ export async function run(
     // messages. If we unregistered first, an interrupt arriving in the gap
     // would find no context and ack:false even though the run was healthy.
     await endPrivateDesktopAgents(runCtx);
+    const failed = publisher.getCachedState?.()?.status !== 'completed';
+    await Promise.all(Array.from(runCtx.branchReleases ?? [], release => release(failed)));
     runControlRegistry.unregister(runId);
-    await lock.release();
-    console.log(`[run] Released lock for conversation ${lockKey}`);
+    // A frozen Redis socket can still report 'ready'. Enqueue the token-
+    // guarded release, but never give an aborted run a second outage budget.
+    const release = lock.release()
+      .then(() => console.log(`[run] Released lock for conversation ${lockKey}`))
+      .catch(error => console.warn('[run] Could not release lock:', error));
+    if (!failed || !redis.status) await release;
   };
 
   if (stream) {

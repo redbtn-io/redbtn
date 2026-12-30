@@ -1,3 +1,4 @@
+import { redisCall } from './database-wait';
 /**
  * Run Shared State
  *
@@ -79,7 +80,7 @@ export async function readSharedState(
   redis: Redis,
   runId: string,
 ): Promise<Record<string, unknown>> {
-  const raw = await redis.hgetall(RunKeys.shared(runId));
+  const raw = await redisCall(() => redis.hgetall(RunKeys.shared(runId)));
   if (!raw) return {};
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(raw)) {
@@ -102,8 +103,8 @@ export async function writeSharedState(
 ): Promise<void> {
   const stored = JSON.stringify(value);
   const hashKey = RunKeys.shared(runId);
-  await redis.hset(hashKey, key, stored);
-  await redis.expire(hashKey, RunConfig.STATE_TTL_SECONDS);
+  await redisCall(() => redis.hset(hashKey, key, stored));
+  await redisCall(() => redis.expire(hashKey, RunConfig.STATE_TTL_SECONDS));
 }
 
 /**
@@ -116,7 +117,7 @@ export async function readSharedStateField(
   runId: string,
   key: string,
 ): Promise<unknown> {
-  const raw = await redis.hget(RunKeys.shared(runId), key);
+  const raw = await redisCall(() => redis.hget(RunKeys.shared(runId), key));
   return raw == null ? undefined : parseValue(raw);
 }
 
@@ -129,7 +130,7 @@ export async function deleteSharedState(
   redis: Redis,
   runId: string,
 ): Promise<void> {
-  await redis.del(RunKeys.shared(runId));
+  await redisCall(() => redis.del(RunKeys.shared(runId)));
 }
 
 /**

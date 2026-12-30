@@ -1,3 +1,4 @@
+import { DatabaseUnavailableError, mongo } from '../run/database-wait';
 /**
  * NeuronRegistry
  *
@@ -398,23 +399,23 @@ export class NeuronRegistry {
     const cacheKey = `${userId}:${neuronId}`;
     let config = this.configCache.get(cacheKey);
     if (config) return config;
-    let doc = await Neuron.findOne({
+    let doc = await mongo(() => Neuron.findOne({
       neuronId,
       $or: [{ userId }, { isPublic: true }, ...SYSTEM_OWNER_BRANCHES],
-    });
+    }));
     const aliasTarget = doc ? undefined : (await loadModelConfig()).aliases[neuronId];
     if (aliasTarget) {
-      doc = await Neuron.findOne({
+      doc = await mongo(() => Neuron.findOne({
         neuronId: aliasTarget,
         $or: [{ userId }, { isPublic: true }, ...SYSTEM_OWNER_BRANCHES],
-      });
+      }));
     }
     if (!doc && (neuronId === 'red-neuron' || neuronId === 'red-worker')) {
-      doc = await Neuron.findOne({
+      doc = await mongo(() => Neuron.findOne({
         isDefault: true,
         role: neuronId === 'red-worker' ? 'worker' : 'chat',
         $or: SYSTEM_OWNER_BRANCHES,
-      });
+      }));
     }
     if (!doc) throw new NeuronNotFoundError(`Neuron '${neuronId}' not found`);
 
@@ -476,7 +477,7 @@ export class NeuronRegistry {
       }
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const { repository: secretsRepo } = await import('@redbtn/redsecrets' as any);
-      const batch = await secretsRepo.resolve(
+      const batch = await mongo<any>(() => secretsRepo.resolve(
         db,
         {
           names: [name],
@@ -488,11 +489,13 @@ export class NeuronRegistry {
           userId,
         },
         'secrets',
-      );
+      ));
       const value = batch?.[name];
       return typeof value === 'string' && value.length > 0 ? value : undefined;
     } catch (err) {
-      // Don't throw — fall through. The neuron will end up using the
+      if (err instanceof DatabaseUnavailableError) throw err;
+      // An unresolved name can fall through to the configured credentials.
+      // The neuron will end up using the
       // platform env key (or inlined legacy apiKey if present), which
       // matches the documented graceful-degradation contract.
       console.warn(`[NeuronRegistry] Failed to resolve secret '${name}' for user '${userId}':`, err);

@@ -18,6 +18,7 @@ import { McpRegistry, type McpToolScope } from "./lib/mcp/registry";
 import { GraphRegistry } from "./lib/graphs/GraphRegistry";
 import { NeuronRegistry } from "./lib/neurons/NeuronRegistry";
 import { createLogger } from "./lib/utils/logger";
+import { logStorage } from './lib/run/log-storage';
 import { RedLog } from "@redbtn/redlog";
 import { OrphanReaper, type ReaperDb } from "./lib/run/orphan-reaper";
 import { runControlRegistry } from "./lib/run/RunControlRegistry";
@@ -440,13 +441,18 @@ export class Red {
     this.memory = new MemoryManager(config.redisUrl);
 
     // Initialize Redis connection
-    const redis = new (require('ioredis'))(config.redisUrl);
+    const redis = new (require('ioredis'))(config.redisUrl, {
+      connectTimeout: 5000,
+      maxRetriesPerRequest: 2,
+      retryStrategy: (attempt: number) => Math.min(attempt * 100, 2000),
+    });
     this.redis = redis;
 
     // Initialize RedLog for structured logging via @redbtn/redlog (used by RunPublisher)
     this.redlog = RedLog.create({
       redisUrl: config.redisUrl,
       mongoUri: config.databaseUrl,
+      ...logStorage(redis, config.databaseUrl),
       prefix: channelKey('redlog'),
       namespace: 'run',
       console: false,
@@ -645,6 +651,7 @@ export class Red {
       console.warn('[Red] Error disconnecting MCP clients:', error);
     }
 
+    await this.redlog?.shutdown?.();
     // Close Redis connection
     if (this.redis) {
       await this.redis.quit();

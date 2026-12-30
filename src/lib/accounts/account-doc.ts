@@ -1,3 +1,4 @@
+import { mongo } from '../run/database-wait';
 /**
  * The account document of a user: level, default models, default graph.
  *
@@ -37,7 +38,7 @@ export async function loadAccountDoc(
   if (!main) return null;
   const _id = new mongoose.Types.ObjectId(userId);
   for (const name of new Set([accountsDbName(env), main])) {
-    const doc = await connection.useDb(name, { useCache: true }).collection('users').findOne({ _id });
+    const doc = await mongo(() => connection.useDb(name, { useCache: true }).collection('users').findOne({ _id }));
     if (doc) return doc as Record<string, any>;
   }
   return null;

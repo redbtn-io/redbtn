@@ -1,3 +1,4 @@
+import { mongo } from '../run/database-wait';
 /**
  * Checkpoint blob offload.
  *
@@ -302,20 +303,20 @@ export class MongoBlobStore implements BlobStore {
     if (last !== undefined && now - last < TOUCH_INTERVAL_MS) return;
     const Model = getBlobModel();
     const total = Math.max(1, Math.ceil(data.length / CHUNK_BYTES));
-    const existing = await Model.countDocuments({ blobId: id });
+    const existing = await mongo<any>(() => Model.countDocuments({ blobId: id }));
     if (existing === total) {
-      await Model.updateMany({ blobId: id }, { $set: { createdAt: new Date() } });
+      await mongo(() => Model.updateMany({ blobId: id }, { $set: { createdAt: new Date() } }));
     } else {
       for (let i = 0; i < total; i++) {
         const chunk = data.subarray(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES);
-        await Model.updateOne(
+        await mongo(() => Model.updateOne(
           { _id: `${id}:${i}` },
           {
             $set: { createdAt: new Date() },
             $setOnInsert: { blobId: id, idx: i, total, bytes: data.length, data: chunk },
           },
           { upsert: true },
-        );
+        ));
       }
     }
     this.known.set(id, now);
@@ -327,7 +328,7 @@ export class MongoBlobStore implements BlobStore {
     const hit = this.cache.get(id);
     if (hit) return hit;
     const Model = getBlobModel();
-    const docs = await Model.find({ blobId: id }).sort({ idx: 1 }).lean();
+    const docs = await mongo<any>(() => Model.find({ blobId: id }).sort({ idx: 1 }).lean());
     if (!docs.length || docs.length !== docs[0].total) return null;
     const data = Buffer.concat(docs.map((d: any) => toBuffer(d.data)));
     this.cache.set(id, data);

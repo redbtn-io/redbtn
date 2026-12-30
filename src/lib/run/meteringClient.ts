@@ -1,3 +1,4 @@
+import { usageStream } from './redis-events';
 /**
  * Process-singleton redToken metering bundle.
  *
@@ -93,7 +94,7 @@ export function getOrCreateMeteringClient(redis: any): any {
       ResourceMeteringClient,
       USAGE_EVENTS_STREAM = 'usage:events',
     } = require('@redbtn/redtoken');
-    const publisher = new UsageEventPublisher(redis, { streamKey: channelKey(USAGE_EVENTS_STREAM) });
+    const publisher = new UsageEventPublisher(usageStream(redis), { streamKey: channelKey(USAGE_EVENTS_STREAM) });
     publisher.on?.('error', (err: unknown) => console.warn('[metering] publish error (non-fatal):', err));
     // A bundle of per-surface clients sharing one publisher. Executors reach the
     // surface they emit for: neuron (LLM), tool (native/MCP incl. scrape/search/

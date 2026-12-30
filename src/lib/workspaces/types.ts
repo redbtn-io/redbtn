@@ -105,7 +105,7 @@ export interface ICheckoutHistoryEntry {
   durationMs: number;
   /** Whether the release ran clean, or the snapshot failed and it released anyway. */
   outcome: 'released' | 'error';
-  /** The node deleted the working copy (branch checkouts always do). */
+  /** The node confirmed deletion of the working copy. */
   volumeRemoved?: boolean;
   /** The node kept the runner alive for the next checkout (hot tier). */
   parked?: boolean;

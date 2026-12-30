@@ -1,3 +1,4 @@
+import { mongo } from '../run/database-wait';
 /**
  * @file src/lib/memory.ts
  * @description Conversation memory management with MongoDB persistence and Redis caching.
@@ -71,7 +72,7 @@ export class MemoryManager {
 
   constructor(redisUrl: string) {
     this.redisUrl = redisUrl;
-    this.redis = new Redis(redisUrl);
+    this.redis = new Redis(redisUrl, { connectTimeout: 5000 });
   }
 
   /**
@@ -104,7 +105,6 @@ export class MemoryManager {
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const mongoose = require('mongoose');
-      if (mongoose.connection.readyState !== 1) return null;
       return mongoose.connection.db || null;
     } catch {
       return null;
@@ -257,7 +257,7 @@ export class MemoryManager {
       if (db) {
         const filter = this.buildConversationFilter(conversationId);
         try {
-          await db.collection('user_conversations').updateOne(
+          await mongo(() => db.collection('user_conversations').updateOne(
             { ...filter, 'messages.id': { $ne: message.id } },
             {
               $push: {
@@ -276,7 +276,7 @@ export class MemoryManager {
                 updatedAt: new Date(),
               },
             }
-          );
+          ));
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
           console.error('[Memory] Failed to save message to MongoDB:', msg);
@@ -340,10 +340,10 @@ export class MemoryManager {
 
       const filter = this.buildConversationFilter(conversationId);
       // $slice: -N returns the last N array elements (chronological tail)
-      const doc = await db.collection('user_conversations').findOne(
+      const doc = await mongo<any>(() => db.collection('user_conversations').findOne(
         filter,
         { projection: { messages: { $slice: -this.REDIS_MESSAGE_LIMIT } } },
-      );
+      ));
       const embedded: Array<Record<string, any>> = Array.isArray(doc?.messages) ? doc.messages : [];
 
       const dbMessages: ConversationMessage[] = embedded.map((m) => ({
@@ -400,7 +400,7 @@ export class MemoryManager {
     const db = this.getMongoDb();
     if (!db) return [];
     const filter = this.buildConversationFilter(conversationId);
-    const doc = await db.collection('user_conversations').findOne(filter);
+    const doc = await mongo<any>(() => db.collection('user_conversations').findOne(filter));
     const embedded: Array<Record<string, any>> = Array.isArray(doc?.messages) ? doc.messages : [];
 
     return embedded.map((m) => ({
@@ -505,7 +505,7 @@ export class MemoryManager {
       const db = this.getMongoDb();
       if (!db) return;
       const filter = this.buildConversationFilter(conversationId);
-      await db.collection('user_conversations').updateOne(
+      await mongo(() => db.collection('user_conversations').updateOne(
         filter,
         {
           $set: {
@@ -513,7 +513,7 @@ export class MemoryManager {
             updatedAt: new Date(),
           },
         },
-      );
+      ));
     } catch (err) {
       console.warn('[Memory] Failed to update metadata on user_conversations:',
         err instanceof Error ? err.message : String(err));

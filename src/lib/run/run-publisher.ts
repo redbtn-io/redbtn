@@ -1,3 +1,5 @@
+import { appendEvent, nextSequence } from './redis-events';
+import { redisCall, waitForDatabase } from './database-wait';
 /**
  * RunPublisher
  *
@@ -336,7 +338,7 @@ export class RunPublisher {
       if (!collection || !runId) return;
       writes.push((async () => {
         try {
-          await collection.updateOne(
+          await waitForDatabase('MongoDB', () => collection.updateOne(
             { runId, status: nonTerminalFilter },
             {
               $set: {
@@ -346,7 +348,7 @@ export class RunPublisher {
                 ...(includeError && error ? { error } : {}),
               },
             },
-          );
+          ), true);
         } catch (err) {
           // Do not turn a successfully-executed graph into run_error because a
           // mirror is temporarily unavailable. The awaited archive job and the
@@ -485,7 +487,7 @@ export class RunPublisher {
     });
     await this.saveState();
     if (isUsableConversationId(conversationId)) {
-      await this.redis.set(RunKeys.conversationRun(conversationId), this.runId, 'EX', this.stateTtl);
+      await redisCall(() => this.redis.set(RunKeys.conversationRun(conversationId), this.runId, 'EX', this.stateTtl));
       // Create ConversationPublisher for forwarding events to the chat UI
       try {
         this.convPublisher = createConversationPublisher({
@@ -1592,7 +1594,7 @@ export class RunPublisher {
   // ===========================================================================
 
   async getState(): Promise<RunState | null> {
-    const data = await this.redis.get(RunKeys.state(this.runId));
+    const data = await redisCall(() => this.redis.get(RunKeys.state(this.runId)));
     if (!data) return null;
     return JSON.parse(data);
   }
@@ -1646,14 +1648,18 @@ export class RunPublisher {
 
   private async saveState(): Promise<void> {
     if (!this.state) return;
-    await this.redis.set(RunKeys.state(this.runId), JSON.stringify(this.state), 'EX', this.stateTtl);
+    await redisCall(() => this.redis.set(RunKeys.state(this.runId), JSON.stringify(this.state), 'EX', this.stateTtl));
   }
 
   async publish(event: RunEvent): Promise<void> {
     const channel = RunKeys.stream(this.runId);
     const eventsKey = RunKeys.events(this.runId);
-    const pub = new StreamPublisher({ redis: this.redis, channel, eventsKey, ttl: this.stateTtl });
-    await pub.publish(event as any);
+    if (this.redis.options && typeof this.redis.eval === 'function') {
+      await appendEvent(this.redis, eventsKey, channel, JSON.stringify(event), this.stateTtl);
+    } else {
+      const pub = new StreamPublisher({ redis: this.redis, channel, eventsKey, ttl: this.stateTtl });
+      await pub.publish(event as any);
+    }
     if (isProgressEvent(event)) {
       const heartbeat = await touchRunProgress({
         redis: this.redis,
@@ -1717,11 +1723,7 @@ export class RunPublisher {
     if (process.env.ARCHIVE_QUEUE_DISABLED === 'true') return;
     try {
       const seqKey = `archive:seq:run:${this.runId}`;
-      const seq = await this.redis.incr(seqKey);
-      // Expire the seq counter after the run state TTL so it doesn't accumulate
-      if (seq === 1) {
-        await this.redis.expire(seqKey, this.stateTtl);
-      }
+      const seq = await nextSequence(this.redis, seqKey, this.stateTtl);
       // Strip base64 audio payload — archive metadata only by default
       let archiveEvent: Record<string, unknown> = event as unknown as Record<string, unknown>;
       if ((event as any).type === 'audio_chunk') {
@@ -1745,16 +1747,17 @@ export class RunPublisher {
       // Use module-level singleton Queue to avoid per-event connection churn (C-1).
       const prefix = bullmqPrefix();
       const queue = getArchiveQueue('run-archive', this.redis, prefix);
-      await queue.add('archive', jobData, {
+      const jobId = createRunArchiveJobId(this.runId, seq);
+      await waitForDatabase('Redis', () => queue.add('archive', jobData, {
         // BullMQ does not allow colons in jobIds — use underscore separator.
         // Timestamped so a restarted seq counter can't collide with a
         // retained completed job and be silently deduped.
-        jobId: createRunArchiveJobId(this.runId, seq),
+        jobId,
         removeOnComplete: { age: 3600, count: 500 },
         removeOnFail: { age: 86400 },
-      });
+      }), true);
     } catch (err) {
-      if (DEBUG) console.error('[RunPublisher] _enqueueArchive error:', err);
+      console.warn('[RunPublisher] _enqueueArchive error:', err);
     }
   }
 

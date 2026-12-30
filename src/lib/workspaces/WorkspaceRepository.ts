@@ -1,3 +1,4 @@
+import { mongo } from '../run/database-wait';
 import { normalizeRepos, repositoryFields, workspaceRepos } from './repositories';
 import type { WorkspaceRepo, WorkspaceRepoStatus } from './types';
 import { decideRepositoryChange, normalizePullRequestUrl } from '../permissions/workspace-grants';
@@ -174,7 +175,7 @@ export class WorkspaceRepository {
 
   /** Lookup by the (userId, name) unique key — how a repo's managed workspace is found. */
   async findByName(userId: string, name: string): Promise<IWorkspace | null> {
-    return (await this.collection.findOne({ userId, name } as Filter<IWorkspace>)) as IWorkspace | null;
+    return (await mongo(() => this.collection.findOne({ userId, name } as Filter<IWorkspace>))) as IWorkspace | null;
   }
 
   /**
@@ -240,13 +241,13 @@ export class WorkspaceRepository {
   }
 
   async getWorkspace(workspaceId: string): Promise<IWorkspace | null> {
-    return await this.collection.findOne({ workspaceId } as Filter<IWorkspace>);
+    return await mongo(() => this.collection.findOne({ workspaceId } as Filter<IWorkspace>));
   }
 
   /** Match the same principal used by findByName, including org:<id> runs. */
   async getWorkspaceForUser(workspaceId: string, userId: string | null): Promise<IWorkspace | null> {
     if (!userId) return null;
-    const workspace = await this.collection.findOne({ workspaceId, userId });
+    const workspace = await mongo(() => this.collection.findOne({ workspaceId, userId }));
     return workspace?.userId === userId ? workspace : null;
   }
 
@@ -446,10 +447,10 @@ export class WorkspaceRepository {
     const now = new Date();
     let until = pinnedUntil;
     if (!until) {
-      const doc = await this.collection.findOne(
+      const doc = await mongo(() => this.collection.findOne(
         { workspaceId } as Filter<IWorkspace>,
         { projection: { config: 1 }, maxTimeMS: 5000 }
-      );
+      ));
       until = new Date(now.getTime() + warmTtlSeconds(doc?.config) * 1000);
     }
     await this.collection.updateOne(
@@ -541,10 +542,10 @@ export class WorkspaceRepository {
     options: IReleaseOptions,
     snapshotId: string | null
   ): Promise<ICheckoutHistoryEntry | null> {
-    const doc = await this.collection.findOne(
+    const doc = await mongo(() => this.collection.findOne(
       { workspaceId, activeCheckouts: { $elemMatch: { checkoutId, runId } } } as Filter<IWorkspace>,
       { projection: { activeCheckouts: 1 }, maxTimeMS: 5000 }
-    );
+    ));
     const checkout = doc?.activeCheckouts?.find(
       (c) => c.checkoutId === checkoutId && c.runId === runId
     );

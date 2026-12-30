@@ -1,3 +1,4 @@
+import { redisCall } from './database-wait';
 /**
  * Run Lock
  *
@@ -96,7 +97,14 @@ export class RunLock {
     // on millisecond 0; default stays fail-fast.
     const deadline = Date.now() + waitMs;
     for (;;) {
-      const result = await this.redis.set(key, token, 'EX', ttl, 'NX');
+      // A lost SET reply can leave our own token in Redis. Recognize it
+      // on a retry, while treating every other holder as busy immediately.
+      let attempted = false;
+      const result = await redisCall(async () => {
+        if (attempted && await this.renew(conversationId, token, ttl, agentId)) return 'OK';
+        attempted = true;
+        return this.redis.set(key, token, 'EX', ttl, 'NX');
+      });
       if (result === 'OK') break;
       if (Date.now() >= deadline) return null;
       await sleep(Math.min(retryIntervalMs, Math.max(25, deadline - Date.now())));
@@ -109,20 +117,24 @@ export class RunLock {
 
     if (options?.autoRenew !== false) {
       const renewalInterval = options?.renewalIntervalMs ?? RunConfig.LOCK_RENEWAL_INTERVAL_MS;
+      let renewing = false;
       renewalTimer = setInterval(async () => {
+        if (renewing) return;
+        renewing = true;
         try {
-          const renewed = await this.renew(conversationId, token, ttl, agentId);
+          const renewed = await redisCall(() => this.renew(conversationId, token, ttl, agentId));
           if (!renewed) stopRenewal();
         } catch (error) {
           console.error('Lock renewal failed:', error);
-          stopRenewal();
+        } finally {
+          renewing = false;
         }
       }, renewalInterval);
     }
 
     const release = async () => {
       stopRenewal();
-      return this.release(conversationId, token, agentId);
+      return redisCall(() => this.release(conversationId, token, agentId));
     };
 
     return { token, conversationId, agentId, release, stopRenewal };

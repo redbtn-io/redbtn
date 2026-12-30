@@ -1,3 +1,4 @@
+import { mongo } from '../run/database-wait';
 /**
  * UniversalNodeRegistry
  *
@@ -48,7 +49,7 @@ export async function getUniversalNode(nodeId: string): Promise<any | null> {
 
   try {
     const Node = getNodeModel();
-    const doc = await Node.findOne({ nodeId }).lean();
+    const doc = await mongo<any>(() => Node.findOne({ nodeId }).lean());
     if (!doc) {
       console.warn(`[UniversalNodeRegistry] Node not found: ${nodeId}`);
       return null;
