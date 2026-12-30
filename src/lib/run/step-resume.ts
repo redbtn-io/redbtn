@@ -29,6 +29,7 @@
 import * as zlib from 'zlib';
 import { RunKeys } from './types';
 import { getRunPublisher } from './contextLookup';
+import { activeRunContext } from './private-desktops';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -99,6 +100,9 @@ export function previousRunIdFor(state: AnyObject, config: AnyObject): string | 
   if (config?.continueInterrupted === false) return undefined;
   const pr = state?.data?.previousRun ?? state?.previousRun;
   const id = pr?.runId;
+  // A run continues the one it was started for, no other a step may name.
+  const identity = activeRunContext()?.identity;
+  if (identity && id !== identity.previousRunId) return undefined;
   return typeof id === 'string' && id ? id : undefined;
 }
 

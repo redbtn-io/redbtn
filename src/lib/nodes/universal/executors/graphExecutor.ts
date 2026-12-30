@@ -197,7 +197,8 @@ export async function executeGraph(
         data: {},
     };
 
-    if (inputMapping && Object.keys(inputMapping).length > 0) {
+    const mapped = !!inputMapping && Object.keys(inputMapping).length > 0;
+    if (mapped) {
         // Apply explicit field mapping: subgraph field ← resolved parent path
         for (const [subKey, parentPath] of Object.entries(inputMapping)) {
             const value = resolveStatePath(parentPath, state);
@@ -253,10 +254,11 @@ export async function executeGraph(
         state.runId || state.data?.runId || state.data?.options?.runId;
     if (parentRunId) {
         subInput.data.runId = parentRunId;
-        subInput.data.options = {
-            ...(subInput.data.options || {}),
-            runId: parentRunId,
-        };
+        // A list or a text called `options` is the graph's own value, left whole.
+        const { options } = subInput.data;
+        if (!options || (typeof options === 'object' && !Array.isArray(options))) {
+            subInput.data.options = { ...options, runId: parentRunId };
+        }
     }
 
     // Tag this execution as a subgraph invocation so graph nodes and logs can
@@ -410,8 +412,11 @@ export async function executeGraph(
 
     let result: any;
     const t0 = Date.now();
+    // Without a profile of its own it keeps the one its data came with; mapped
+    // input carries none.
     const invoke = () => withPrivateDesktopScope(capabilityScopeId,
-        () => compiledGraph.graph.invoke(subInput, invokeConfig));
+        () => compiledGraph.graph.invoke(subInput, invokeConfig),
+        capabilityScopeId ?? (mapped ? undefined : subInput.data._capabilityScope));
 
     try {
         if (timeout && timeout > 0) {
