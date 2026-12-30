@@ -314,6 +314,20 @@ test('meta dispatch cannot discover or grant Elements to an unprofiled node', as
   expect((await call('list_available_tools', { filter: 'elements_' })).json().total).toBe(0);
 });
 
+test('search_tools and call_tool respect the actual Elements mode and hide nested inputs', async () => {
+  run().capabilityProfile.capabilities.push({ resource: 'tool', selector: '*', actions: ['execute', 'read'] });
+  const args = { name: 'elements_find', args: { q: 'note', scope: 'kinds' } };
+  const lookup = () => call('search_tools', { query: 'elements_find', source: 'native', namespace: 'elements' });
+  expect((await lookup()).json().results[0].name).toBe('elements_find');
+  expect((await call('call_tool', args)).failed).toBe(false);
+  expect(toolLogInput('call_tool', args)).toBeUndefined();
+  run().elements!.mode = 'off';
+  const count = hub.calls.length;
+  expect((await lookup()).json().results).toHaveLength(0);
+  expect((await call('call_tool', args)).failed).toBe(true);
+  expect(hub.calls.length).toBe(count);
+});
+
 test('the agent reads what to change, and never the hub address', async () => {
   const refuse = (message: string) => hub.fetch.mockResolvedValueOnce(Response.json({ error: { code: 'INVALID', message } }, { status: 400 }));
   const edit = () => call('elements_apply', { host: 'answer', base: 0, ops });
@@ -388,18 +402,4 @@ test('graph tool step retries keep the generated key and no request body goes to
   expect(hub.revisions.get('cn_thread1')).toBe(1);
   expect(run().runPublisher.toolStart.mock.calls[0][3].input).toBeUndefined();
   expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toContain('Hello');
-});
-
-test('search_tools and call_tool respect the actual Elements mode and hide nested inputs', async () => {
-  run().capabilityProfile.capabilities.push({ resource: 'tool', selector: '*', actions: ['execute', 'read'] });
-  const args = { name: 'elements_find', args: { q: 'note', scope: 'kinds' } };
-  const lookup = () => call('search_tools', { query: 'elements_find', source: 'native', namespace: 'elements' });
-  expect((await lookup()).json().results[0].name).toBe('elements_find');
-  expect((await call('call_tool', args)).failed).toBe(false);
-  expect(toolLogInput('call_tool', args)).toBeUndefined();
-  run().elements!.mode = 'off';
-  const count = hub.calls.length;
-  expect((await lookup()).json().results).toHaveLength(0);
-  expect((await call('call_tool', args)).failed).toBe(true);
-  expect(hub.calls.length).toBe(count);
 });
