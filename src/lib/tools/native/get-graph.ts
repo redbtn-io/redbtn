@@ -29,7 +29,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
-import { FULL_PARAM_SCHEMA, shortText, wantFullResponse } from './_compact-api';
+import { FULL, recordAnswer } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -102,56 +102,10 @@ export function shapeGraphForAgent(graph: AnyObject): AnyObject {
   return out;
 }
 
-function compactGraphSummary(graph: AnyObject): AnyObject {
-  const rawNodes = Array.isArray(graph?.nodes) ? (graph.nodes as AnyObject[]) : [];
-  const rawEdges = Array.isArray(graph?.edges) ? (graph.edges as AnyObject[]) : [];
-
-  const nodes = rawNodes.map((n) => {
-    const id = n?.id ?? n?.nodeId ?? n?.graphNodeId;
-    const name = shortText(n?.name ?? n?.label ?? n?.data?.label ?? n?.data?.name, 80);
-    const type = n?.type ?? n?.nodeType ?? n?.data?.nodeType;
-    const steps = Array.isArray(n?.config?.steps)
-      ? n.config.steps.length
-      : Array.isArray(n?.steps)
-        ? n.steps.length
-        : undefined;
-    return {
-      ...(id !== undefined ? { id } : {}),
-      ...(name ? { name } : {}),
-      ...(type ? { type } : {}),
-      ...(steps !== undefined ? { steps } : {}),
-    };
-  });
-
-  const edges = rawEdges.map((e) => {
-    const src = e?.source ?? e?.from ?? '?';
-    const dst = e?.target ?? e?.to ?? '?';
-    const cond = shortText(e?.label ?? (typeof e?.condition === 'string' ? e.condition : undefined), 40);
-    return cond ? `${src}->${dst} (${cond})` : `${src}->${dst}`;
-  });
-
-  const desc = shortText(graph?.description, 200);
-  const out: AnyObject = {
-    ...(graph?.graphId !== undefined ? { graphId: graph.graphId } : {}),
-    ...(graph?.name !== undefined ? { name: graph.name } : {}),
-    ...(desc ? { description: desc } : {}),
-    ...(graph?.inputSchema !== undefined ? { inputSchema: graph.inputSchema } : {}),
-    ...(graph?.runtime ? { runtime: graph.runtime } : {}),
-    ...(graph?.draft?.hasUnpublishedChanges === true ? { hasUnpublishedChanges: true } : {}),
-    ...(graph?.isOwned === true ? { isOwned: true } : {}),
-    ...(graph?.isSystem === true ? { isSystem: true } : {}),
-    nodeCount: rawNodes.length,
-    edgeCount: rawEdges.length,
-    nodes,
-    edges,
-  };
-  return out;
-}
-
 const getGraphTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'Fetch a compact runtime graph summary with `inputSchema`, node ids, and edges (pass `full: true` for full node configs and draft diffs).',
+    'Fetch the full definition of a single graph (nodes, edges, layout, input schema, metadata). Use to inspect a graph\'s shape and required inputs before invoking it via invoke_graph. nodes/edges are the RUNTIME config: exactly what automation and chat runs execute (the published version of a published graph). `runtime.source` says which; unpublished Studio edits, when any exist, appear separately under `draft` (hasUnpublishedChanges: true) and do NOT run until publish_graph.',
   server: 'graph',
   inputSchema: {
     type: 'object',
@@ -160,7 +114,7 @@ const getGraphTool: NativeToolDefinition = {
         type: 'string',
         description: 'The graphId of the graph to fetch.',
       },
-      full: FULL_PARAM_SCHEMA,
+      ...FULL,
     },
     required: ['graphId'],
   },
@@ -215,25 +169,7 @@ const getGraphTool: NativeToolDefinition = {
       // agents don't need to peel off the wrapper.
       const graph = shapeGraphForAgent((data?.graph ?? data) as AnyObject);
 
-      if (wantFullResponse(args, context)) {
-        return {
-          content: [
-            { type: 'text', text: JSON.stringify({ graph }) },
-          ],
-        };
-      }
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              graph: compactGraphSummary(graph),
-              note: 'Compact view (node configs and layout omitted); pass full: true for the full graph definition.',
-            }),
-          },
-        ],
-      };
+      return recordAnswer({ graph }, args, context);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       return {

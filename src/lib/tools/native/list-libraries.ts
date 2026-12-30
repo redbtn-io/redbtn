@@ -19,7 +19,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
-import { FULL_PARAM_SCHEMA, shortText, wantFullResponse } from './_compact-api';
+import { FULL, recordAnswer } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -27,7 +27,6 @@ type AnyObject = Record<string, any>;
 interface ListLibrariesArgs {
   search?: string;
   limit?: number;
-  offset?: number;
   full?: boolean;
 }
 
@@ -56,7 +55,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 const listLibrariesTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'List accessible knowledge libraries as compact summaries (use `search` to filter or `full: true` for full descriptions).',
+    'List Knowledge Libraries the caller can access (owned + shared). Returns id/name/description/documentCount for each. Use to discover libraries before reading or writing documents.',
   server: 'library',
   inputSchema: {
     type: 'object',
@@ -68,16 +67,11 @@ const listLibrariesTool: NativeToolDefinition = {
       },
       limit: {
         type: 'integer',
-        description: 'Maximum number of libraries to return (default 25 for models, 100 for fixed steps; max 200).',
+        description: 'Maximum number of libraries to return (default 100, max 200).',
         minimum: 1,
         maximum: 200,
       },
-      offset: {
-        type: 'integer',
-        description: 'Pagination offset (default 0).',
-        minimum: 0,
-      },
-      full: FULL_PARAM_SCHEMA,
+      ...FULL,
     },
     required: [],
   },
@@ -85,16 +79,10 @@ const listLibrariesTool: NativeToolDefinition = {
   async handler(rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
     const args = rawArgs as Partial<ListLibrariesArgs>;
     const search = typeof args.search === 'string' ? args.search.trim() : '';
-    const full = wantFullResponse(args, context);
-    const defaultLimit = full ? 100 : 25;
     const limit =
       args.limit !== undefined && Number.isFinite(Number(args.limit))
         ? Math.min(200, Math.max(1, Math.floor(Number(args.limit))))
-        : defaultLimit;
-    const offset =
-      args.offset !== undefined && Number.isFinite(Number(args.offset))
-        ? Math.max(0, Math.floor(Number(args.offset)))
-        : 0;
+        : 100;
 
     const baseUrl = getBaseUrl();
     // includeShared=true is the route default; pass explicitly for clarity.
@@ -145,44 +133,9 @@ const listLibrariesTool: NativeToolDefinition = {
         );
       }
 
-      const total = mapped.length;
-      mapped = mapped.slice(offset, offset + limit);
+      mapped = mapped.slice(0, limit);
 
-      if (full) {
-        return {
-          content: [
-            { type: 'text', text: JSON.stringify({ libraries: mapped }) },
-          ],
-        };
-      }
-
-      const compact = mapped.map((l) => {
-        const desc = shortText(l.description, 80);
-        return {
-          id: l.id,
-          name: l.name,
-          documentCount: l.documentCount,
-          ...(desc ? { description: desc } : {}),
-        };
-      });
-      const hasMore = offset + compact.length < total;
-      const nextOffset = hasMore ? offset + compact.length : undefined;
-
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              libraries: compact,
-              total,
-              ...(hasMore ? { truncated: true, nextOffset } : {}),
-              note: hasMore
-                ? `Compact view (${compact.length} of ${total}). Pass offset: ${nextOffset}, search, or full: true for more.`
-                : 'Compact view; pass full: true for full descriptions.',
-            }),
-          },
-        ],
-      };
+      return recordAnswer({ libraries: mapped }, args, context);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       return {

@@ -168,9 +168,11 @@ export interface NativeToolContext {
    * Distinct from `untrustedCaller`: a fixed graph `tool` step can carry
    * `untrustedCaller: true` (e.g. templated params or inside a model-invoked
    * sub-graph) for SSRF/credential safety, while its downstream graph nodes
-   * still rely on the full un-compacted tool response.
+   * still rely on the whole tool response.
    */
   caller?: 'model' | 'step';
+  /** Text of a result beyond this many characters never reaches the model, so a tool that can say less should. */
+  resultLimit?: number;
   /** Trusted hooks supplied by a live session, never read from model arguments. */
   meta?: {
     mintGatewayToken: () => string;

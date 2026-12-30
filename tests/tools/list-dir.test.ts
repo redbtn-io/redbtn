@@ -83,10 +83,9 @@ afterEach(() => {
 });
 
 describe('list_dir — schema', () => {
-  test('requires envId (path or paths validated at runtime)', () => {
-    expect(listDirTool.inputSchema.required).toEqual(['environmentId']);
+  test('requires envId + path', () => {
+    expect(listDirTool.inputSchema.required).toEqual(['environmentId', 'path']);
     expect(listDirTool.inputSchema.properties.path).toBeDefined();
-    expect(listDirTool.inputSchema.properties.paths).toBeDefined();
     expect(listDirTool.server).toBe('fs');
   });
 });
@@ -205,14 +204,12 @@ describe('list_dir — non-recursive', () => {
     }));
     fakeAcquire({ sftpReaddir: readdirMock({ '/repo': entries }) });
     const r = await listDirTool.handler(
-      { environmentId: 'env_test', path: '/repo' }, // default 100
+      { environmentId: 'env_test', path: '/repo' }, // default 500
       makeContext('user_a'),
     );
     const body = JSON.parse(r.content[0].text);
-    expect(body.entries.length).toBe(100);
+    expect(body.entries.length).toBe(500);
     expect(body.truncated).toBe(true);
-    expect(body.nextOffset).toBe(100);
-    expect(body.note).toContain('offset: 100');
   });
 });
 

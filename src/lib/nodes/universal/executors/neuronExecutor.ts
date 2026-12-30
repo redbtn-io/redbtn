@@ -47,6 +47,7 @@ import {
 import { elementsAccess, elementsAvailable, elementsPrompt, isElementsTool, toolLogInput, toolLogName } from '../../../tools/elements-access';
 import { resolveTools, toolRefKey, toBindToolsPayload, partitionToolRefs, type ResolvedTool } from '../../../tools/tool-resolver';
 import { coerceArgsToSchema } from '../../../tools/coerce-args';
+import { cutMiddle, LIMITS } from '../../../tools/shorten';
 import { runClaudeCodeStep } from './claudeCodeExecutor';
 import { runAgyCliStep } from './agyCliExecutor';
 import { runCopilotSdkStep } from './copilotSdkExecutor';
@@ -2906,8 +2907,8 @@ function safeStringify(value: unknown): string {
   }
 }
 
-/** Hard cap on the text form of a tool result fed back to the model. */
-const MAX_TOOL_TEXT = 8000;
+/** Text of a tool result for the model. Where it is too long the cut is marked, and its end is kept. */
+const toolText = (text: string): string => cutMiddle(text, LIMITS.loop);
 
 /**
  * Strip inline base64 image payloads out of a text blob so a multi-MB image
@@ -3014,7 +3015,7 @@ export function formatToolResultForModel(result: unknown): { text: string; image
       const text =
         textPieces.join('\n').trim() ||
         (images.length ? `[${images.length} image(s) returned — provided to you below]` : '(no content)');
-      return { text: text.slice(0, MAX_TOOL_TEXT), images };
+      return { text: toolText(text), images };
     }
 
     // Shape 2: UNWRAPPED tool result. tool-resolver.ts strips the MCP wrapper
@@ -3028,10 +3029,10 @@ export function formatToolResultForModel(result: unknown): { text: string; image
     // with heavy base64 fields removed.
     const cleaned = extractAndStripImages(obj, images);
     if (images.length > 0) {
-      return { text: stripInlineImageData(safeStringify(cleaned)).slice(0, MAX_TOOL_TEXT), images };
+      return { text: toolText(stripInlineImageData(safeStringify(cleaned))), images };
     }
   }
 
   const raw = typeof result === 'string' ? result : safeStringify(result);
-  return { text: stripInlineImageData(raw).slice(0, MAX_TOOL_TEXT), images };
+  return { text: toolText(stripInlineImageData(raw)), images };
 }

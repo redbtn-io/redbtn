@@ -33,7 +33,7 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { redactSensitive } from '../../utils/redact-sensitive';
-import { FULL_PARAM_SCHEMA, shortError, shortText, wantFullResponse } from './_compact-api';
+import { FULL, recordAnswer } from '../shorten';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -53,7 +53,6 @@ interface GetStreamSessionArgs {
    * Alias for fields.
    */
   projection?: string[] | string;
-  /** Return full session document instead of compact summary. */
   full?: boolean;
 }
 
@@ -65,98 +64,6 @@ function parseFieldList(val: unknown): string[] | null {
     return val.split(',').map((x) => x.trim()).filter(Boolean);
   }
   return null;
-}
-
-const SESSION_SCALAR_KEYS = new Set([
-  'sessionId',
-  'streamId',
-  'status',
-  'mode',
-  'provider',
-  'title',
-  'conversationId',
-  'startedAt',
-  'endedAt',
-  'createdAt',
-  'updatedAt',
-  'durationMs',
-  'endReason',
-]);
-
-function compactStreamSession(raw: AnyObject): { session: AnyObject; omittedFields: string[] } {
-  const s = redactSensitive(raw) as AnyObject;
-  const compact: AnyObject = {};
-  const omittedFields: string[] = [];
-
-  for (const key of SESSION_SCALAR_KEYS) {
-    if (s[key] !== undefined && s[key] !== null && s[key] !== '') {
-      compact[key] = typeof s[key] === 'string' && key === 'endReason' ? shortText(s[key], 160) : s[key];
-    }
-  }
-  if (s.error !== undefined && s.error !== null) {
-    compact.error = shortError(s.error, 400);
-  }
-  if (Array.isArray(s.runIds)) {
-    compact.runCount = s.runIds.length;
-    if (s.runIds.length > 0) {
-      compact.recentRunIds = s.runIds.slice(-5);
-    }
-    if (s.runIds.length > 5) omittedFields.push('runIds');
-  }
-  if (Array.isArray(s.logs)) {
-    compact.logCount = s.logs.length;
-    const errorLogs = s.logs
-      .filter((l: AnyObject) => /error|warn|fatal/i.test(String(l?.level ?? l?.type ?? '')))
-      .slice(-3)
-      .map((l: AnyObject) =>
-        typeof l === 'string'
-          ? shortText(l, 160)
-          : {
-              ...(l?.timestamp ?? l?.time ? { timestamp: l.timestamp ?? l.time } : {}),
-              ...(l?.level ? { level: l.level } : {}),
-              message: shortText(l?.message ?? l?.msg ?? JSON.stringify(l), 160),
-            },
-      );
-    if (errorLogs.length > 0) compact.recentErrorLogs = errorLogs;
-    if (s.logs.length > 0) omittedFields.push('logs');
-  }
-  for (const [arrKey, countKey] of [
-    ['events', 'eventCount'],
-    ['transcript', 'transcriptCount'],
-    ['messages', 'messageCount'],
-    ['participants', 'participantCount'],
-  ] as const) {
-    if (Array.isArray(s[arrKey])) {
-      compact[countKey] = s[arrKey].length;
-      if (s[arrKey].length > 0) omittedFields.push(arrKey);
-    }
-  }
-
-  const handled = new Set([
-    ...SESSION_SCALAR_KEYS,
-    'error',
-    'runIds',
-    'logs',
-    'events',
-    'transcript',
-    'messages',
-    'participants',
-  ]);
-  for (const [k, v] of Object.entries(s)) {
-    if (handled.has(k) || v === undefined || v === null) continue;
-    try {
-      const serialized = JSON.stringify(v);
-      if (serialized && serialized.length <= 240) {
-        compact[k] = v;
-      } else {
-        omittedFields.push(k);
-      }
-    } catch {
-      omittedFields.push(k);
-    }
-  }
-
-  return { session: compact, omittedFields };
 }
 
 function applyProjection(doc: AnyObject, fields: string[]): AnyObject {
@@ -294,7 +201,7 @@ async function findSessionByWalk(
 const getStreamSessionTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'Fetch a compact state summary for one stream session (pass `streamId` to skip discovery, and `fields` or `full: true` for logs/events).',
+    'Fetch the full doc for a single live stream session (status, timing, runIds, logs, error, end reason, etc.). Use to inspect what state a session is in before deciding whether to end it, or after invoking start_stream_session to verify warm-up succeeded.',
   server: 'stream',
   inputSchema: {
     type: 'object',
@@ -320,7 +227,7 @@ const getStreamSessionTool: NativeToolDefinition = {
         description:
           'Alias for fields. Optional list of field names or dot-separated paths to include.',
       },
-      full: FULL_PARAM_SCHEMA,
+      ...FULL,
     },
     required: ['sessionId'],
   },
@@ -379,45 +286,9 @@ const getStreamSessionTool: NativeToolDefinition = {
 
       const requestedFields =
         parseFieldList(args.fields) ?? parseFieldList(args.projection);
-      const full = wantFullResponse(args, context);
+      const shown = requestedFields && requestedFields.length > 0 ? applyProjection(session, requestedFields) : session;
 
-      if (requestedFields && requestedFields.length > 0) {
-        const sessionResult = redactSensitive(applyProjection(session, requestedFields));
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({ session: sessionResult }),
-            },
-          ],
-        };
-      }
-
-      if (full) {
-        const sessionResult = redactSensitive(session);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({ session: sessionResult }),
-            },
-          ],
-        };
-      }
-
-      const { session: compact, omittedFields } = compactStreamSession(session);
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              session: compact,
-              ...(omittedFields.length > 0 ? { omittedFields } : {}),
-              note: 'Compact view; pass full: true or fields: [...] for omitted fields.',
-            }),
-          },
-        ],
-      };
+      return recordAnswer({ session: redactSensitive(shown) }, args, context);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       return {
