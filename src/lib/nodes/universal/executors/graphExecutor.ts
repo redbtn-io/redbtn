@@ -254,10 +254,11 @@ export async function executeGraph(
         state.runId || state.data?.runId || state.data?.options?.runId;
     if (parentRunId) {
         subInput.data.runId = parentRunId;
-        subInput.data.options = {
-            ...(subInput.data.options || {}),
-            runId: parentRunId,
-        };
+        // A list or a text called `options` is the graph's own value, left whole.
+        const { options } = subInput.data;
+        if (!options || (typeof options === 'object' && !Array.isArray(options))) {
+            subInput.data.options = { ...options, runId: parentRunId };
+        }
     }
 
     // Tag this execution as a subgraph invocation so graph nodes and logs can

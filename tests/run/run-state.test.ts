@@ -147,4 +147,23 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
       expect(await told('data.x', step(), { conversationId: 'conv-own' }, red())).toEqual(['conv-own']);
     });
   });
+
+  describe('a field called options', () => {
+    const own = { userId: 'customer-42', format: 'csv' };
+    it('keeps what the graph put there, in the run and in a subgraph it is mapped to', async () => {
+      const seen = watch();
+      await engine.run([
+        graph('top', [[set('data.mine', own)], [subgraph('part', { inputMapping: { options: 'state.data.mine' } })], [set('data.options', ['a'])], [tool('look')], [set('data.runId', 'card-7')], [tool('look')]]),
+        graph('part', [[tool('look')], [set('data.runId', 'card-7')], [tool('look')]]),
+      ]);
+      expect(seen.map(({ state }) => state.data.options)).toEqual([expect.objectContaining(own), expect.objectContaining(own), ['a'], ['a']]);
+    });
+
+    it.each([[['fast', 'json']], ['verbose']])('is left whole in a subgraph: %j', async (value) => {
+      const seen = watch();
+      await engine.run([graph('top', [[set('data.mine', value)], [subgraph('part', { inputMapping: { options: 'state.data.mine' } })]]), graph('part', [[tool('look')]])]);
+      expect(seen[0].state.data.options).toEqual(value);
+      expect(seen[0].runId).toBe(seen[0].state.data.runId);
+    });
+  });
 });
