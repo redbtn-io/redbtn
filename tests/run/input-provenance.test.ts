@@ -35,6 +35,25 @@ afterEach(() => {
 });
 
 describe('stored and runtime run inputs', () => {
+  it('drops use before resolving chat, graph, mapping and stored defaults or runtime payloads', async () => {
+    models.Conversation = { findById: () => ({ lean: async () => ({
+      userId: 'owner', graphInputs: { use: ['old'], other: 'chat' },
+    }) }) };
+    (mongoose.connection as any).db = { collection: () => ({
+      findOne: async () => ({ userId: 'owner', inputSchema: [{ key: 'use', default: ref }] }),
+    }) };
+    models.Automation = { findOne: () => ({ lean: async () => ({
+      automationId: 'a', userId: 'owner', inputMapping: { use: secret },
+    }) }) };
+    for (const extra of [{}, { storedInput: { use: ref } }, { automationId: 'a' }, { runtimeInput: { use: ['pc'] } }]) {
+      const { input } = await enrichInput({ ...base, graphId: 'run-agent', conversationId: '1234567890abcdef12345678', ...extra });
+      expect(input).not.toHaveProperty('use');
+      expect(input.other).toBe('chat');
+    }
+    expect(resolve).not.toHaveBeenCalled();
+    expect(getValue).not.toHaveBeenCalled();
+  });
+
   it.each(['chat', 'webhook', 'cron', 'subgraph'] as const)('keeps %s runtime text literal without lookups', async type => {
     const input = {
       message: secret, task: 'before ' + ref, body: ref, title: secret, formField: ref,

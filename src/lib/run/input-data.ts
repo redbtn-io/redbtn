@@ -8,6 +8,6 @@ import { cleanValue } from './state-updates';
 export function inputData(input: Record<string, unknown> = {}): Record<string, unknown> {
   if (!input || typeof input !== 'object') return {};
   return Object.fromEntries(Object.entries(cleanValue(input)).filter(([key]) =>
-    !['__proto__', '_configOverrides', '_secrets', '_state', '_automation', '_trigger', '_invokeGraphDepth'].includes(key),
+    !['use', '__proto__', '_configOverrides', '_secrets', '_state', '_automation', '_trigger', '_invokeGraphDepth'].includes(key),
   ));
 }

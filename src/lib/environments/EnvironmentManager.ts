@@ -42,11 +42,8 @@
  * @module lib/environments/EnvironmentManager
  */
 
-<<<<<<< HEAD
 import { loanConnector } from './loan-connector';
-=======
 import { createHash } from 'node:crypto';
->>>>>>> origin/pr711
 import { EnvironmentSession, type SshClientFactory, type OnExecCompleteHandler } from './EnvironmentSession';
 import { DesktopAgentSession } from './DesktopAgentSession';
 import { BrowserSession } from './BrowserSession';
@@ -198,7 +195,8 @@ export class EnvironmentManager {
     if (binding) {
       binding.signal.throwIfAborted();
       const { target } = binding;
-      if (target.environmentId !== id || target.userId !== userId ||
+      if (target.environmentId !== env.environmentId || target.userId !== userId ||
+          target.installId !== env.installId || target.kind !== env.kind ||
           (target.kind !== 'desktop-agent' && target.kind !== 'cli')) {
         throw new Error('Invalid lent machine.');
       }

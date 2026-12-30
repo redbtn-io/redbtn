@@ -26,12 +26,8 @@ import { getNativeRegistry } from '../../../tools/native-registry';
 import { randomUUID } from 'node:crypto';
 import { endPrivateDesktopAgents } from '../../../run/private-desktops';
 import { runControlRegistry } from '../../../run/RunControlRegistry';
-<<<<<<< HEAD
-import { getRunPublisher, getNeuronRegistry, getMcpClient, getGraphRegistry, getMeteringClient, getCapabilityProfile, getCapabilityScopeKey } from '../../../run/contextLookup';
 import { environmentLoans } from '../../../permissions/environment-loans';
-=======
 import { resolveRunId, getRunPublisher, getNeuronRegistry, getMcpClient, getGraphRegistry, getMeteringClient, getCapabilityProfile, getCapabilityScopeKey } from '../../../run/contextLookup';
->>>>>>> origin/pr711
 import { decideWorkspace, workspaceGroups, addDerivedGrant, recordWorkspaceCheckout, revokeCheckoutGrants, repoSlug, listShippedPullRequests } from '../../../permissions/workspace-grants';
 import { listSavedLibraryFiles } from '../../../tools/native/library-upload';
 import { CapabilityDeniedError } from '../../../permissions/types';
@@ -536,7 +532,7 @@ async function attachRunArtifacts(state: any, partial: Partial<any>): Promise<Pa
     state.data?.ws?.repos?.length > 1, resolveRunUserId(),
   );
   const savedFiles = listSavedLibraryFiles(runId);
-  const usage = environmentLoans(state)?.report();
+  const usage = environmentLoans()?.report();
   if (usage) partial = { ...partial, 'data._environmentUsage': usage };
   if (shippedPrs.length === 0 && savedFiles.length === 0) return partial;
   const out: Record<string, any> = { ...partial };
@@ -570,7 +566,7 @@ export async function executeNeuron(rawConfig: NeuronStepConfig, state: any): Pr
   // retries and the fallback neuron — reads `config.tools`, so they all get
   // the same merged list from the same moment of run state.
   let merged = await applyToolsFrom(rawConfig, state);
-  const loans = environmentLoans(state);
+  const loans = environmentLoans();
   if (loans && rawConfig.outputField === 'data.agentOutput') {
     merged = {
       ...merged,
@@ -2567,33 +2563,8 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       }
 
       const resolved = resolvedTools.find((t) => t.name === toolName);
-<<<<<<< HEAD
-      const toolId = generateToolId(toolName, iteration);
-
-      // Auto-inject environment context from node parameters so the LLM
-      // does not need to supply environmentId / workingDir explicitly.
-      // Only injects when: (1) the parameter is set on the node/graph,
-      // (2) the tool schema declares that property, and (3) the LLM did
-      // not already provide a value (LLM-supplied values always win).
-      if (resolved) {
-        const stateParams = (state as any)?.parameters;
-        const stateData = (state as any)?.data;
-        const schemaProps = (resolved.inputSchema as any)?.properties as Record<string, unknown> | undefined;
-        // Auto-inject environmentId: check state.parameters first, then state.data
-        const envId = stateParams?.environmentId || stateData?.environmentId;
-        const named = environmentLoans(state)?.tools.includes(toolName);
-        if (!named && envId && schemaProps?.environmentId && !parsedArgs.environmentId) {
-          parsedArgs.environmentId = envId;
-        }
-        const workDir = stateParams?.workingDir || stateData?.workingDir;
-        if ((!named || parsedArgs.environmentId === envId) && workDir && schemaProps?.workingDir && !parsedArgs.workingDir) {
-          parsedArgs.workingDir = workDir;
-        }
-      }
-=======
       const displayName = resolved?.source === 'native' ? toolLogName(toolName, parsedArgs) : toolName;
       const toolId = generateToolId(displayName, iteration);
->>>>>>> origin/pr711
 
       // Schema-aware argument coercion. Some models emit a structured field as
       // a STRING (e.g. config: "{\"x\":1}" instead of config: {x:1}); parse it
@@ -2631,7 +2602,9 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         if (target && typeof target === 'object' && !Array.isArray(target)) {
           const props = (schema as Record<string, any> | undefined)?.properties;
           const inputs = target as Record<string, unknown>;
+          const named = environmentLoans()?.tools.includes(displayName);
           for (const key of ['environmentId', 'workingDir']) {
+            if (named && (key === 'environmentId' || inputs.environmentId !== state.data?.environmentId)) continue;
             const value = state?.parameters?.[key] || state?.data?.[key];
             if (value && props?.[key] && !inputs[key]) inputs[key] = value;
           }

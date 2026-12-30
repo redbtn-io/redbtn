@@ -82,15 +82,21 @@ export function createRunIdentity(s: SubjectInput): RunIdentity {
 
 interface Invocation {
   run: RunControlContext;
+  loans?: RunControlContext['environmentLoans'];
   identity?: RunIdentity;
   owner: RunControlContext['privateDesktop'];
   scope?: string;
+  scopeSignal?: AbortSignal;
   initial?: Record<string, any>;
 }
 
 // Bind the actual registration, not just its name. Async children of a completed
 // invocation must never borrow a subsequent registration with the same id.
 const invocation = new AsyncLocalStorage<Invocation>();
+// Tool callbacks can run without a registered graph (e.g. voice).
+const toolPass = new AsyncLocalStorage<boolean>();
+export const withToolPass = <T>(execute: () => T) => toolPass.run(true, execute);
+export const indirectStart = () => !!(currentInvocation() || toolPass.getStore() || standalone.getStore());
 export const currentInvocation = () => invocation.getStore();
 
 /** New runs, including detached children, own their complete lifecycle. */
@@ -100,12 +106,15 @@ export function outsideRun<T>(execute: () => T): T {
 
 export function withRunContext<T>(run: RunControlContext, execute: () => T, initial?: Invocation['initial']): T {
   const identity = registeredIdentity(run);
-  return invocation.run({ run, identity, owner: run.privateDesktop, initial }, execute);
+  return invocation.run({ run, loans: run.environmentLoans, identity, owner: run.privateDesktop, initial }, execute);
 }
 
-export function withGraphScope<T>(scope: string | undefined, execute: () => T, initial?: Invocation['initial']): T {
+export function withGraphScope<T>(scope: string | undefined, execute: () => T, initial?: Invocation['initial'],
+  signal?: AbortSignal): T {
   const active = currentInvocation();
-  if (active) return invocation.run({ ...active, scope: scope ?? active.scope, initial: initial ?? active.initial }, execute);
+  if (active) return invocation.run({ ...active,
+    scopeSignal: active.scopeSignal && signal ? AbortSignal.any([active.scopeSignal, signal]) : signal ?? active.scopeSignal,
+    scope: scope ?? active.scope, initial: initial ?? active.initial }, execute);
   const bound = standalone.getStore();
   return bound && scope ? standalone.run({ ...bound, scope }, execute) : execute();
 }

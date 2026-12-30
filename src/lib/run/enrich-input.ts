@@ -902,6 +902,7 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
   }
 
   for (const [key, value] of Object.entries(graphInputs)) {
+    if (key === 'use') continue;
     if (hasPlaceholder(value) && !(Object.prototype.hasOwnProperty.call(config, key) ||
         Object.prototype.hasOwnProperty.call(runtime, key))) throw new Error(missingSettings);
   }
