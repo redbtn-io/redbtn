@@ -15,6 +15,7 @@ import type { ConnectionStepConfig } from './types';
 import type { GraphStepConfig } from './types';
 import { resolveValue, renderTemplate } from './templateRenderer';
 import { runControlRegistry } from '../../run/RunControlRegistry';
+import { pinRunIdentity } from '../../run/pin-identity';
 import { executeNeuron } from './executors/neuronExecutor';
 import { executeTool } from './executors/toolExecutor';
 import { executeTransform } from './executors/transformExecutor';
@@ -49,6 +50,7 @@ export async function executeStep(
   state: any,
   parameters: Record<string, any> = {},
 ): Promise<Partial<any>> {
+    state = pinRunIdentity(state);
     console.log(`[StepExecutor] ====== EXECUTING STEP: ${step.type} ======`);
     console.log(`[StepExecutor] Step config keys:`, Object.keys(step.config || {}));
     // Check optional condition

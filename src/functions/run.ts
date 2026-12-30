@@ -2042,6 +2042,12 @@ export async function run(
     // consumer rates + posts to the ledger). Never blocks/breaks a run.
     meteringClient: withOrgStamp(getOrCreateMeteringClient(red.redis), options.orgStamp),
     privateDesktop: { userId: options.connectionIdentityUserId ?? userId, graphId: actualGraphId, agents: new Set() },
+    identity: Object.freeze({
+      userId,
+      callerUserId: options.connectionIdentityUserId || undefined,
+      secretsIdentity: options.connectionIdentityUserId ? options.secretsIdentity ?? 'caller' : undefined,
+      accountTier: userSettings.accountTier,
+    }),
     elements: options.conversationId ? {
       userId: options.connectionIdentityUserId ?? userId,
       conversationId: options.conversationId,

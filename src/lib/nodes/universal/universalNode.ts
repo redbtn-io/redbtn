@@ -21,6 +21,7 @@ import { executeStep } from './stepExecutor';
 import { getNodeSystemPrefix } from '../../utils/node-helpers';
 import { runControlRegistry } from '../../run/RunControlRegistry';
 import { getRunPublisher, getMeteringClient } from '../../run/contextLookup';
+import { pinRunIdentity } from '../../run/pin-identity';
 import { stripWorkspaceBinding } from '../../workspaces/workspace-binding';
 import type { NodeConfig } from './types';
 import { PARALLEL_BRANCH_FAILURE_KEY } from '../../run/run-shared-state';
@@ -154,6 +155,7 @@ function createNodeEventPublisher(state: any): {
  * @returns Partial state with updates from all executed steps
  */
 export const universalNode = async (state: any): Promise<Partial<any>> => {
+    state = pinRunIdentity(state);
     // External-interrupt check at the top of every node invocation.
     // MongoCheckpointer has already persisted state at the prior node's exit,
     // so throwing here gives a clean checkpoint boundary for resume.

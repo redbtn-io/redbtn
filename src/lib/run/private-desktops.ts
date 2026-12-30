@@ -42,6 +42,11 @@ export function withPrivateDesktopScope<T>(scope: string | undefined, execute: (
   return current && scope ? activeRun.run({ ...current, scope }, execute) : execute();
 }
 
+/** The run this code executes for, whatever its state says. Undefined outside a run. */
+export function activeRunContext(): RunControlContext | undefined {
+  return activeRun.getStore()?.run;
+}
+
 function isCurrent(run: RunControlContext): boolean {
   const active = activeRun.getStore();
   return active?.run === run && active.owner === run.privateDesktop && runControlRegistry.get(run.runId) === run;
