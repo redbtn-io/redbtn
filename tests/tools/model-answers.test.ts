@@ -195,7 +195,9 @@ describe('run_command for a model', () => {
 });
 
 describe('ssh_tail', () => {
-  const start = async (command: string) => (await step(sshRunAsync, { command })).jobId as string;
+  const jobs: string[] = [];
+  const start = async (command: string) => jobs[jobs.push((await step(sshRunAsync, { command })).jobId) - 1];
+  afterAll(() => { for (const job of jobs) for (const part of ['out', 'err', 'exit']) rmSync(`/tmp/${job}_${part}`, { force: true }); });
   const ended = async (jobId: string) => { for (let i = 0; i < 100 && !existsSync(`/tmp/${jobId}_exit`); i++) await new Promise((r) => setTimeout(r, 50)); await new Promise((r) => setTimeout(r, 50)); };
   beforeEach(() => __setRedisClientForTests(hashRedis()));
 
