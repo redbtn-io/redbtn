@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tools, partsGuide, type ToolName } from '@redbtn/elements/agent';
+import { worked } from './elements-examples';
 import { fits, fittingKinds, fields, validId, credentialLike } from '@redbtn/elements';
 import { redactSensitive } from '../../utils/redact-sensitive';
 import { getBaseUrl } from '../state-records-http';
@@ -214,7 +215,7 @@ function client(access: ElementsAccess, signal: AbortSignal | null) {
       case 'kind': {
         const { catalog } = await request('elements/catalog');
         if (!Object.prototype.hasOwnProperty.call(catalog, id)) throw new Advice('Find a supported kind before trying again.');
-        const example = { v: 1, kind: id, title: 'Title', data: { ref: 'source' } };
+        const example = worked(id) ?? { v: 1, kind: id, title: 'Title', data: { ref: 'source' } };
         return { id, shapes: catalog[id], example, ...(id === 'compose' && { partsGuide }) };
       }
       case 'element':
@@ -245,7 +246,7 @@ function client(access: ElementsAccess, signal: AbortSignal | null) {
           ? Object.fromEntries(Object.entries(row).filter(([k]) => args.fields.includes(k))) : row);
         return { ...info, source: { ...s, value }, cursor: end < rows.length ? String(end) : undefined };
       }
-      default: throw new Advice('Choose a supported Elements read target.');
+      default: throw new Advice('Set what to kind, source, page, saved, host, element or render.');
     }
   }
 
