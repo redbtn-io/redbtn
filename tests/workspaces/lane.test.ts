@@ -60,6 +60,36 @@ describe('lane activity', () => {
     lane.close();
   });
 
+  it('sees a busy child without output, tolerates a lost sample and forwards output once', async () => {
+    const lane = new Lane('busy');
+    const samples: number[] = [];
+    const chunks: string[] = [];
+    let launches = 0;
+    let dropped = false;
+    try {
+      const result = await laneCommand(lane, {
+        exec: async command => {
+          if (command.includes('nohup setsid')) launches++;
+          if (command.startsWith('awk') && !dropped) {
+            dropped = true;
+            throw new Error('missing reply');
+          }
+          const { stdout, stderr } = await promisify(exec)(command, { shell: '/bin/bash' });
+          if (command.startsWith('awk')) samples.push(Number(stdout.split(/\s/)[0]));
+          return { stdout, stderr, exitCode: 0, durationMs: 0, truncated: false };
+        },
+      }, "node -e 'const until = Date.now()+1400; while (Date.now()<until) {}'; echo done", {
+        onChunk: chunk => chunks.push(chunk.chunk),
+      });
+      expect(launches).toBe(1);
+      expect(samples.some(value => value > 0)).toBe(true);
+      expect(result.stdout).toBe('done\n');
+      expect(chunks.join('')).toBe(result.stdout);
+    } finally {
+      lane.close();
+    }
+  });
+
   it('runs and samples an actual Linux command', async () => {
     const lane = new Lane('linux');
     const result = await laneCommand(lane, {

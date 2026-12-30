@@ -12,14 +12,23 @@ const quote = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'";
 export function sampleCommand(pid: number, prefix: string): string {
   if (!Number.isSafeInteger(pid) || pid <= 1 || !/^\/tmp\/[a-zA-Z0-9_-]+(?:\/job)?$/.test(prefix)) throw new Error('Invalid job');
   return `awk -v root=${pid} '
-    { id=$1; sub(/^.*\\) /,""); parent[id]=$2; cpu[id]=$12+$13+$14+$15 }
-    END {
+    BEGIN {
+      # Processes may disappear between glob expansion and open. An
+      # unreadable unrelated stat file must not terminate the sample.
+      for (i=1; i<ARGC; i++) {
+        file=ARGV[i]
+        if ((getline < file)>0) {
+          id=$1; sub(/^.*\\) /,""); parent[id]=$2; cpu[id]=$12+$13+$14+$15
+        }
+        close(file)
+      }
       for (id in cpu) {
         p=id
         while (p && p!=root && p in parent && p!=parent[p]) p=parent[p]
         if (p==root) total+=cpu[id]
       }
       print (root in cpu ? total+0 : -1)
+      exit
     }' /proc/[0-9]*/stat 2>/dev/null
     stat -c %s ${prefix}_out ${prefix}_err
     if test -f ${prefix}_exit; then cat ${prefix}_exit; fi`;
@@ -29,7 +38,8 @@ export function observeCommand(lane: Lane) {
   let ticks = 0, out = 0, err = 0;
   return (sample: string) => {
     const [cpu, stdout, stderr, exit] = sample.trim().split(/\s+/).map(Number);
-    if (![cpu, stdout, stderr].every(Number.isFinite)) throw new Error('Missing command status');
+    if (![cpu, stdout, stderr].every(Number.isSafeInteger) || stdout < 0 || stderr < 0 ||
+        (exit !== undefined && !Number.isSafeInteger(exit))) throw new Error('Missing command status');
     if (cpu > ticks || stdout > out || stderr > err) lane.activity();
     ticks = cpu;
     out = stdout;
@@ -72,6 +82,8 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
   if (reply.exitCode !== 0 || !Number.isSafeInteger(pid) || pid <= 1) throw new Error('Failed to start lane command');
   const observe = observeCommand(lane);
   let finished = false;
+  let seq = 0;
+  const sent = { stdout: 0, stderr: 0 };
   try {
     let delay = 100;
     for (;;) {
@@ -79,15 +91,46 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
       if (remaining <= 0) throw new Error('Command exceeded requested timeout');
       await sleep(Math.min(delay, remaining), undefined, { signal: options.abortSignal });
       delay = Math.min(5_000, delay * 2);
-      const status = await session.exec(sampleCommand(pid, prefix), { timeout: 15_000 });
-      const sample = observe(status.stdout);
+      // Retrying a read is safe. Retrying the launch could execute a write twice.
+      let sample: ReturnType<typeof observe>;
+      try {
+        const status = await session.exec(sampleCommand(pid, prefix), { timeout: 15_000, abortSignal: options.abortSignal });
+        sample = observe(status.stdout);
+      } catch {
+        options.abortSignal?.throwIfAborted();
+        continue;
+      }
       if (sample.exit === undefined) {
         if (sample.cpu < 0) throw new Error('Lane command disappeared');
+        if (options.onChunk) {
+          for (const stream of ['stdout', 'stderr'] as const) {
+            const bytes = sample[stream];
+            if (bytes <= sent[stream]) continue;
+            const count = Math.min(EXEC_MAX_OUTPUT_BYTES, bytes - sent[stream]);
+            const file = prefix + (stream === 'stdout' ? '_out' : '_err');
+            const chunk = await session.exec(
+              `tail -c +${bytes - count + 1} ${file} | head -c ${count}`,
+              { timeout: 15_000, abortSignal: options.abortSignal },
+            ).catch(() => null);
+            if (chunk?.exitCode === 0 && chunk.stdout) {
+              options.onChunk({ stream, chunk: chunk.stdout, seq: seq++ });
+              sent[stream] = bytes;
+            }
+          }
+        }
         continue;
       }
       finished = true;
       const result = await session.exec(`tail -c ${EXEC_MAX_OUTPUT_BYTES} ${dir}/job_out; tail -c ${EXEC_MAX_OUTPUT_BYTES} ${dir}/job_err >&2`, { timeout: 30_000 });
       if (result.exitCode !== 0) throw new Error('Failed to read lane command output');
+      for (const stream of ['stdout', 'stderr'] as const) {
+        const remaining = sample[stream] - sent[stream];
+        if (remaining > 0 && options.onChunk) {
+          const data = Buffer.from(result[stream]);
+          const chunk = data.subarray(Math.max(0, data.length - remaining)).toString();
+          if (chunk) options.onChunk({ stream, chunk, seq: seq++ });
+        }
+      }
       return { ...result, exitCode: sample.exit, durationMs: Date.now() - start,
         truncated: result.truncated || Math.max(sample.stdout, sample.stderr) > EXEC_MAX_OUTPUT_BYTES };
     }
