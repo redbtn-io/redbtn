@@ -1,3 +1,4 @@
+import { requireRunIdentity, runIdentity } from '../../run/identity';
 /**
  * Universal Node Orchestrator
  *
@@ -20,7 +21,7 @@
 import { executeStep } from './stepExecutor';
 import { getNodeSystemPrefix } from '../../utils/node-helpers';
 import { runControlRegistry } from '../../run/RunControlRegistry';
-import { getRunPublisher, getMeteringClient } from '../../run/contextLookup';
+import { resolveRunId, getRunPublisher, getMeteringClient } from '../../run/contextLookup';
 import { stripWorkspaceBinding } from '../../workspaces/workspace-binding';
 import type { NodeConfig } from './types';
 import { PARALLEL_BRANCH_FAILURE_KEY } from '../../run/run-shared-state';
@@ -61,11 +62,7 @@ export class RunInterruptedError extends Error {
  * this as "no external interrupt support" and proceed normally.
  */
 function getRunSignal(state: any): AbortSignal | undefined {
-    // Resolve the runId from the canonical paths used across the codebase.
-    // (run.ts seeds this on `state.data.runId` and on `state.runId` for
-    // ergonomic access. Either is authoritative; we check both because the
-    // shape varies depending on where in the pipeline the lookup happens.)
-    const runId = state?.runId || state?.data?.runId;
+    const runId = resolveRunId(state);
     const ctx = runControlRegistry.get(runId);
     if (ctx) return ctx.controller.signal;
     return state?._abortController?.signal;
@@ -81,7 +78,7 @@ function getRunSignal(state: any): AbortSignal | undefined {
  * why this is critical (state-stashed signals don't survive checkpoints).
  */
 export function checkAbort(state: any): void {
-    const runId = state?.runId || state?.data?.runId;
+    const runId = resolveRunId(state);
     if (runId && runControlRegistry.isGracefulStopRequested(runId)) {
         const reason = runControlRegistry.get(runId)?.gracefulStopReason || 'steered';
         throw new RunInterruptedError(reason);
@@ -367,7 +364,7 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
         // Update RunControlRegistry diagnostics so the interrupt ACK
         // payload reflects what was running when the interrupt landed.
         // Best-effort — the registry handles unknown runIds gracefully.
-        const _runId = state?.runId || state?.data?.runId;
+        const _runId = resolveRunId(state);
         if (_runId) {
             runControlRegistry.setCurrentStep(_runId, graphNodeId, {
                 type: step.type,
@@ -578,17 +575,17 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
     try {
         const resource = getMeteringClient(state)?.resource;
         if (resource) {
-            const _runId = state?.runId || state?.data?.runId || 'unknown';
+            const _runId = resolveRunId(state) || 'unknown';
             resource.recordCompute({
                 runId: _runId,
-                accountId: state?.userId || state?.data?.userId || 'anonymous',
+                accountId: requireRunIdentity().userId,
                 nodeId: graphNodeId,
                 nodeType: (nodeConfig as any).type || nodeConfig.nodeId || 'universal',
                 units: 1,
                 durationMs: Date.now() - nodeStartMs,
                 loopIteration: typeof state?.loopIteration === 'number' ? state.loopIteration : undefined,
-                conversationId: state?.data?.conversationId || state?.conversationId,
-                graphId: state?.graphId || state?.data?.graphId || state?.data?.options?.graphId,
+                conversationId: runIdentity()?.conversationId,
+                graphId: runIdentity()?.graphId,
                 // Per-execution key (node start time) so graph cycles re-running the
                 // same node don't dedupe to one charge; replay of the same stream
                 // entry keeps this key, so exactly-once on redelivery still holds.
@@ -676,6 +673,7 @@ function deepMergeObjects(target: any, source: any, depth = 0, seen = new WeakSe
     const result: Record<string, any> = { ...target };
 
     for (const key of Object.keys(source)) {
+        if (['__proto__', 'constructor', 'prototype'].includes(key)) continue;
         const sourceValue = source[key];
         const targetValue = result[key];
 

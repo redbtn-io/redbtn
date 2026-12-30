@@ -33,7 +33,7 @@ function makeCtx(opts: { runId?: string | null; publisher?: unknown } = {}): Nat
   // exercise the no-runId branch.
   const runId = 'runId' in opts ? (opts.runId as string | null) : 'run-1';
   return {
-    publisher: (opts.publisher ?? null) as unknown as Record<string, unknown> | null,
+    publisher: (opts.publisher ?? { user: 'owner' }) as unknown as Record<string, unknown> | null,
     state: {},
     runId,
     abortSignal: null,
@@ -172,7 +172,7 @@ describe('read_component_events — fallback path (no WEBAPP_URL)', () => {
     ]);
     const result = await readComponentEventsTool.handler(
       {},
-      makeCtx({ publisher: { redis, id: 'run-1' } }),
+      makeCtx({ publisher: { redis, id: 'run-1', user: 'owner' } }),
     );
     expect(result.isError).not.toBe(true);
     const payload = JSON.parse(result.content[0].text);
@@ -181,7 +181,7 @@ describe('read_component_events — fallback path (no WEBAPP_URL)', () => {
     // Drained — second call sees empty.
     const again = await readComponentEventsTool.handler(
       {},
-      makeCtx({ publisher: { redis, id: 'run-1' } }),
+      makeCtx({ publisher: { redis, id: 'run-1', user: 'owner' } }),
     );
     expect(JSON.parse(again.content[0].text).events).toEqual([]);
   });
@@ -192,7 +192,7 @@ describe('read_component_events — fallback path (no WEBAPP_URL)', () => {
     controller.abort('test-cancel');
     const result = await readComponentEventsTool.handler(
       {},
-      makeCtxWithAbortSignal(controller.signal, { publisher: { redis, id: 'run-1' } }),
+      makeCtxWithAbortSignal(controller.signal, { publisher: { redis, id: 'run-1', user: 'owner' } }),
     );
     expect(result.isError).toBe(true);
     expect(JSON.parse(result.content[0].text)).toMatchObject({ code: 'ABORTED' });
@@ -203,7 +203,7 @@ describe('read_component_events — fallback path (no WEBAPP_URL)', () => {
     const redis = makeRedis([{ componentId: 'cmp_p', payload: {}, timestamp: 'now' }]);
     const result = await readComponentEventsTool.handler(
       { peek: true },
-      makeCtx({ publisher: { redis, id: 'run-1' } }),
+      makeCtx({ publisher: { redis, id: 'run-1', user: 'owner' } }),
     );
     const payload = JSON.parse(result.content[0].text);
     expect(payload.events).toHaveLength(1);

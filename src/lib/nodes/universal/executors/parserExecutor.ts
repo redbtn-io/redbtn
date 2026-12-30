@@ -1,3 +1,4 @@
+import { stepUpdates } from '../../../run/state-updates';
 /**
  * ParserExecutor -- processes streaming chunks through parser node steps.
  *
@@ -1159,7 +1160,7 @@ export class ParserExecutor {
                     const { executeConditional } = require('./conditionalExecutor');
                     const result = executeConditional(step.config, state);
                     if (result && typeof result === 'object') {
-                        Object.assign(state, result);
+                        Object.assign(state, stepUpdates(result));
                     }
                 } else if (step.type === 'tool' && this._executeTool) {
                     // Check condition if present
@@ -1211,7 +1212,8 @@ export class ParserExecutor {
                                 }
                                 cur[keys[keys.length - 1]] = val;
                             };
-                            setPath(this._parserState, outputField, extracted);
+                            const updates = stepUpdates({ [outputField]: extracted });
+                            if (Object.prototype.hasOwnProperty.call(updates, outputField)) setPath(this._parserState, outputField, updates[outputField]);
                             console.log(`[ParserExecutor] tool step ${toolName} → ${outputField}: ${JSON.stringify(extracted).substring(0, 200)}`);
                         } catch (err: any) {
                             console.warn(`[ParserExecutor] Tool step "${toolName}" failed:`, err.message);

@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user');
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const setValue = vi.fn().mockResolvedValue(true);

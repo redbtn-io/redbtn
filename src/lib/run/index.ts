@@ -195,3 +195,5 @@ export {
   type AdmissionDecision,
   type TryAcquireOptions,
 } from './automation-concurrency';
+
+export { withRunPublisher, createRunIdentity } from './identity';

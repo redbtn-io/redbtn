@@ -177,6 +177,8 @@ export class StreamEventPublisher {
     this.userId = options.userId;
   }
 
+  get user(): string | undefined { return this.userId; }
+
   // ── Lifecycle ──────────────────────────────────────────────────────────────
 
   /** Signal that a new session is starting and which provider is connecting. */

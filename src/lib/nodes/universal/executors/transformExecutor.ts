@@ -1,3 +1,5 @@
+import { stepUpdates } from '../../../run/state-updates';
+import { globalStateOptions } from '../../../run/identity';
 /**
  * Transform Step Executor
  *
@@ -51,10 +53,7 @@ export async function executeTransform(config: TransformStepConfig, state: any):
         if (atomicCounter && (config.operation === 'increment' || config.operation === 'decrement')) {
             const amount = resolveStepAmount(config, state);
             const delta = config.operation === 'increment' ? amount : -amount;
-            const client = getGlobalStateClient({
-                userId: state.data?.userId || state.userId,
-                workflowId: state.data?.graphId || state.graphId,
-            });
+            const client = getGlobalStateClient(globalStateOptions());
             const res = await client.increment(atomicCounter.namespace, atomicCounter.key, delta, {
                 initial: 0,
                 onNonNumber: 'reset',
@@ -88,10 +87,7 @@ export async function executeTransform(config: TransformStepConfig, state: any):
                 if (DEBUG)
                     console.log(`[TransformExecutor] Auto-detected global state read: ${namespace}.${key}`);
                 // Pass userId for authentication
-                const client = getGlobalStateClient({
-                    userId: state.data?.userId || state.userId,
-                    workflowId: state.data?.graphId || state.graphId,
-                });
+                const client = getGlobalStateClient(globalStateOptions());
                 inputData = await client.getValue(namespace, key);
             } else {
                 // Get input data from state (handles nested paths)
@@ -208,10 +204,7 @@ export async function executeTransform(config: TransformStepConfig, state: any):
             if (DEBUG)
                 console.log(`[TransformExecutor] Auto-detected global state: ${namespace}.${key}`);
             // Route to global state storage - pass userId for authentication
-            const client = getGlobalStateClient({
-                userId: state.data?.userId || state.userId,
-                workflowId: state.data?.graphId || state.graphId,
-            });
+            const client = getGlobalStateClient(globalStateOptions());
             const success = await client.setValue(namespace, key, result, {
                 description: config.description,
                 ttlSeconds: config.ttlSeconds,
@@ -235,6 +228,9 @@ export async function executeTransform(config: TransformStepConfig, state: any):
         // Skipped when outputField already starts with `shared.` /
         // `globalState.` — those have explicit storage layers handled
         // above and dual-writing would just thrash Redis.
+        const updates = stepUpdates(config.outputField ? { [config.outputField]: result }
+            : result && typeof result === 'object' && !Array.isArray(result) ? result : { result });
+        if (config.outputField && !Object.prototype.hasOwnProperty.call(updates, config.outputField)) return {};
         const autoPublisher = getRunPublisher(state);
         if (
             config.outputField &&
@@ -244,29 +240,14 @@ export async function executeTransform(config: TransformStepConfig, state: any):
             !config.outputField.startsWith('globalState.')
         ) {
             try {
-                await autoPublisher.setAutoStateField(config.outputField, result);
+                await autoPublisher.setAutoStateField(config.outputField, updates[config.outputField]);
                 if (DEBUG) console.log(`[TransformExecutor] Auto-mirrored ${config.outputField} → autoState`);
             } catch (err) {
                 console.warn(`[TransformExecutor] Auto-mirror failed for ${config.outputField}:`, err);
             }
         }
 
-        // Return output field.
-        // If an outputField is provided, keep the existing behavior and return
-        // a single-field partial state. If no outputField is provided and the
-        // result is an object, return that object directly so a single transform
-        // step can set multiple fields (useful for initializing/incrementing
-        // multiple state keys in one step). Otherwise, fall back to wrapping
-        // the primitive result into a `result` field.
-        if (config.outputField) {
-            return { [config.outputField]: result };
-        }
-        if (result && typeof result === 'object' && !Array.isArray(result)) {
-            // Return object directly as partial state
-            return result;
-        }
-        // Fallback for primitives when no outputField specified
-        return { result };
+        return updates;
     } catch (error) {
         throw new Error(`Transform step failed: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -853,10 +834,7 @@ async function executeSetGlobalOperation(config: TransformStepConfig, inputData:
         console.warn(`[SetGlobalOperation] No value to set for ${namespace}.${key}`);
         return { _globalStateSet: false };
     }
-    const client = getGlobalStateClient({
-        userId: state.data?.userId || state.userId,
-        workflowId: state.data?.graphId || state.graphId,
-    });
+    const client = getGlobalStateClient(globalStateOptions());
     const success = await client.setValue(namespace, key, valueToSet, {
         description: config.description,
         ttlSeconds: config.ttlSeconds,
@@ -898,10 +876,7 @@ async function executeGetGlobalOperation(config: TransformStepConfig, state: any
     // Resolve templates in namespace and key (type-preserving)
     const namespace = resolveValue(config.namespace, state);
     const key = resolveValue(config.key, state);
-    const client = getGlobalStateClient({
-        userId: state.data?.userId || state.userId,
-        workflowId: state.data?.graphId || state.graphId,
-    });
+    const client = getGlobalStateClient(globalStateOptions());
     const value = await client.getValue(namespace, key);
     if (DEBUG)
         console.log(`[GetGlobalOperation] Got ${namespace}.${key}`);

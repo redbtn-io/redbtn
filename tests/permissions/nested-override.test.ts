@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user-1');
+
 /**
  * A run handed its grant (`RunOptions.capabilityProfileOverride`) keeps it in
  * every graph it reaches.

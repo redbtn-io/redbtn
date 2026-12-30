@@ -1,3 +1,4 @@
+import { withRunPublisher } from '../../src/lib/run/identity';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { executeTool } from '../../src/lib/nodes/universal/executors/toolExecutor';
 import { getNativeRegistry } from '../../src/lib/tools/native-registry';
@@ -199,7 +200,7 @@ describe('native tool idle watchdog integration', () => {
       }),
     );
 
-    const promise = executeTool(
+    const promise = withRunPublisher({ ...runPublisher, user: 'user', id: 'run-streaming' }, () => executeTool(
       {
         toolName,
         parameters: {},
@@ -207,7 +208,7 @@ describe('native tool idle watchdog integration', () => {
         idleTimeoutMs: 100,
       },
       { runId: 'run-streaming', runPublisher },
-    );
+    ));
 
     await vi.advanceTimersByTimeAsync(450);
     await expect(promise).resolves.toEqual({ result: { count: 5 } });

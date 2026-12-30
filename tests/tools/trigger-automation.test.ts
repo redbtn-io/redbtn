@@ -18,7 +18,7 @@ import triggerAutomationTool from '../../src/lib/tools/native/trigger-automation
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: { userId: 'user-1' },
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -174,7 +174,7 @@ describe('trigger_automation — wait:false (default)', () => {
 
     await triggerAutomationTool.handler(
       { automationId: 'auto_h' },
-      makeMockContext({ state: { authToken: 'tok-123', userId: 'user-7' } }),
+      makeMockContext({ publisher: { authToken: 'tok-123', user: 'user-7' } }),
     );
 
     expect(capturedHeaders['Authorization']).toBe('Bearer tok-123');

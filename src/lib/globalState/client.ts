@@ -1,3 +1,4 @@
+import { serviceHeaders } from '../run/identity';
 /**
  * Global State Client for AI Library
  *
@@ -26,11 +27,7 @@ export class GlobalStateClient {
   }
 
   private getHeaders(): Record<string, string> {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (this.authToken) headers['Authorization'] = `Bearer ${this.authToken}`;
-    if (this.userId) headers['X-User-Id'] = this.userId;
-    if (this.internalKey) headers['X-Internal-Key'] = this.internalKey;
-    return headers;
+    return serviceHeaders(this.userId ?? '', 'application/json', this.authToken, this.internalKey);
   }
 
   async getValue(namespace: string, key: string): Promise<any> {

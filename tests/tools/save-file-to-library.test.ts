@@ -54,7 +54,7 @@ const parse = (r: Any) => JSON.parse(r.content[0].text);
 
 function makeCtx(overrides: Partial<Any> = {}): Any {
   return {
-    publisher: null,
+    publisher: { user: 'user_1', authToken: 'tok_1' },
     runId: 'run_save_file_1',
     nodeId: 'node_1',
     toolId: 'tool_1',
@@ -513,7 +513,7 @@ describe('save_file_to_library — dual capability & platform pin at dispatch', 
     addDerivedGrant('run_save_file_gate', 'run', { resource: 'exec', actions: ['execute'], selector: 'env_ws' });
 
     const callCtx: Any = {
-      publisher: null,
+      publisher: { user: 'user_1', authToken: 'tok_1' },
       runId: 'run_save_file_gate',
       nodeId: 'n',
       toolId: 't',

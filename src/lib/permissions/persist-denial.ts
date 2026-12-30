@@ -1,3 +1,4 @@
+import { buildHeaders, runIdentity } from '../run/identity';
 /**
  * Denial persistence — fire-and-forget POST to the webapp.
  *
@@ -61,38 +62,22 @@ export function buildAuthHeaders(context: NativeToolContext): {
   headers: Record<string, string>;
   canAuth: boolean;
 } {
-  const state = context?.state as Record<string, any> | undefined;
-  const authToken =
-    (state?.authToken as string | undefined) || (state?.data?.authToken as string | undefined);
-  const userId =
-    (state?.userId as string | undefined) || (state?.data?.userId as string | undefined);
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-  if (userId) headers['X-User-Id'] = userId;
-  if (internalKey) headers['X-Internal-Key'] = internalKey;
-
-  // The webapp accepts either a Bearer credential or a service principal
-  // (X-Internal-Key + X-User-Id). Anything less can't authenticate → skip.
-  const canAuth = !!authToken || (!!internalKey && !!userId);
-  return { headers, canAuth };
+  const identity = runIdentity(context);
+  if (!identity) return { headers: {}, canAuth: false };
+  return { headers: buildHeaders(context), canAuth: !!(identity.authToken || process.env.INTERNAL_SERVICE_KEY) };
 }
 
-/**
- * Pull a run-identity field from the tool context, following the same
- * resolution chain the universal-node tool executor uses:
- *   `state.<field>` → `state.data.<field>` → `state.data.options.<field>`.
- */
 export function resolveField(context: NativeToolContext, field: string): string | undefined {
-  const state = context?.state as Record<string, any> | undefined;
-  const v =
-    state?.[field] ??
-    state?.data?.[field] ??
-    state?.data?.options?.[field] ??
-    state?.options?.[field] ??
-    (field === 'runId' ? context?.runId : undefined);
-  return typeof v === 'string' && v ? v : undefined;
+  const identity = runIdentity(context);
+  if (!identity) return;
+  switch (field) {
+    case 'userId': return identity.userId;
+    case 'callerUserId': return identity.connectionIdentityUserId;
+    case 'conversationId': return identity.conversationId;
+    case 'graphId': return identity.graphId;
+    case 'runId': return identity.runId;
+    case 'agentId': return identity.agentId;
+  }
 }
 
 /**

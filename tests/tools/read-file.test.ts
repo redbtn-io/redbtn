@@ -35,7 +35,7 @@ interface FakeSession {
 
 function makeContext(userId: string, overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: userId },
     state: { userId },
     runId: 'test-run',
     nodeId: 'test-node',
@@ -187,7 +187,8 @@ describe('read_file — happy path', () => {
     expect(body.content).toBe('');
   });
 
-  test('uses state.data.userId fallback when state.userId missing', async () => {
+  test('refuses state.data.userId when publisher is missing', async () => {
+    vi.mocked(loadAndResolveEnvironment).mockClear();
     fakeAcquire({ sftpRead: vi.fn().mockResolvedValue(Buffer.from('hi', 'utf8')) });
     const r = await readFileTool.handler(
       { environmentId: 'env_test', path: '/x' },
@@ -200,8 +201,8 @@ describe('read_file — happy path', () => {
         abortSignal: null,
       },
     );
-    expect(r.isError).toBeUndefined();
-    expect(loadAndResolveEnvironment).toHaveBeenCalledWith('env_test', 'user_a');
+    expect(r.isError).toBe(true);
+    expect(loadAndResolveEnvironment).not.toHaveBeenCalled();
   });
 });
 

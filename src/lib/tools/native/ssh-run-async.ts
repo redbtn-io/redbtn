@@ -1,3 +1,4 @@
+import { resolveRunUserIdOrEmpty } from '../../run/identity';
 /**
  * ssh_run_async — Native System Tool (Env Phase D — process pack)
  *
@@ -70,7 +71,7 @@
  * # Errors surface as tool errors (isError:true)
  *
  *   - Bad input (missing environmentId/command, wrong types) → VALIDATION
- *   - userId missing in graph state → MISSING_USER
+ *   - userId missing in the run context → MISSING_USER
  *   - Environment lookup / access / secret resolution failures pass through
  *     with their original code (ENV_NOT_FOUND, ENV_ACCESS_DENIED, ...)
  *   - Manager.acquire failure → ACQUIRE_FAILED
@@ -164,17 +165,6 @@ function validationError(message: string, code = 'VALIDATION'): NativeMcpResult 
     ],
     isError: true,
   };
-}
-
-/**
- * Resolve userId from the graph state root, falling back to nested data
- * (mirrors the helper used by ssh-shell/ssh-copy).
- */
-function resolveUserId(context: NativeToolContext): string {
-  const state = (context?.state ?? {}) as AnyObject;
-  // Delegated caller identity first (run-as-caller): SSH session ownership
-  // must follow the identity whose environment/credentials opened it.
-  return String(state.callerUserId || state?.data?.callerUserId || state.userId || state?.data?.userId || '');
 }
 
 /**
@@ -297,10 +287,10 @@ const sshRunAsync: NativeToolDefinition = {
       return validationError('env must be an object when provided');
     }
 
-    const userId = resolveUserId(context);
+    const userId = resolveRunUserIdOrEmpty(context);
     if (!userId) {
       return validationError(
-        'ssh_run_async requires a userId in graph state — got empty. This usually means the tool was invoked outside a run context.',
+        'ssh_run_async requires a userId in the run context — got empty. This usually means the tool was invoked outside a run context.',
         'MISSING_USER',
       );
     }

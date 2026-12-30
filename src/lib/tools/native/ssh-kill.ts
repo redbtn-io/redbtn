@@ -1,3 +1,4 @@
+import { resolveRunUserIdOrEmpty } from '../../run/identity';
 /**
  * ssh_kill — Native System Tool (Env Phase D — process pack)
  *
@@ -76,13 +77,6 @@ function validationError(message: string, code = 'VALIDATION'): NativeMcpResult 
   };
 }
 
-function resolveUserId(context: NativeToolContext): string {
-  const state = (context?.state ?? {}) as AnyObject;
-  // Delegated caller identity first (run-as-caller): SSH session ownership
-  // must follow the identity whose environment/credentials opened it.
-  return String(state.callerUserId || state?.data?.callerUserId || state.userId || state?.data?.userId || '');
-}
-
 const sshKill: NativeToolDefinition = {
   description:
     'Send a signal to a job started by ssh_run_async. Default signal TERM (graceful); use KILL for forced shutdown. Idempotent — succeeds even when the process has already exited. Updates the job status in the per-environment Redis index to `killed`.',
@@ -135,10 +129,10 @@ const sshKill: NativeToolDefinition = {
       signal = normalized as AllowedSignal;
     }
 
-    const userId = resolveUserId(context);
+    const userId = resolveRunUserIdOrEmpty(context);
     if (!userId) {
       return validationError(
-        'ssh_kill requires a userId in graph state — got empty.',
+        'ssh_kill requires a userId in the run context — got empty.',
         'MISSING_USER',
       );
     }

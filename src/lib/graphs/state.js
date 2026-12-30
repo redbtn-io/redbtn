@@ -69,6 +69,7 @@ function deepMergeData(target, source) {
     }
     const result = Object.assign({}, target);
     for (const key of Object.keys(source)) {
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
         // For messages: REPLACE rather than concat to prevent duplication
         // Messages are built fresh by context node, not incrementally added
         if (key === 'messages' && Array.isArray(source[key])) {

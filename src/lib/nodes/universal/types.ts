@@ -65,6 +65,8 @@ export interface ErrorHandlingConfig {
  * - Supports nested paths: {{state.user.name}}
  */
 export interface NeuronStepConfig {
+    /** Workspace requested for this step only. Always checked against the acting principal and grants. */
+    workspaceId?: string;
     /** Which neuron (model) to use. If not specified, uses defaultNeuronId from state */
     neuronId?: string;
     /**

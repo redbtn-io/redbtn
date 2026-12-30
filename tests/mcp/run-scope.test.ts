@@ -1,3 +1,4 @@
+import { withRunPublisher } from '../../src/lib/run/identity';
 /**
  * Run-scoped MCP client: the neuron tool loop reaches MCP through the run
  * context's `mcpClient`, bound to the account the run EXECUTES AS. Exercises
@@ -50,10 +51,11 @@ describe('run-scoped MCP client', () => {
 
   async function call(state: Record<string, unknown>, toolName: string, bearer?: string) {
     const [tool] = await resolveTools([{ name: toolName, source: 'mcp' } as any], state);
-    return tool.invoke({}, {
+    const { scope } = state.mcpClient as ReturnType<typeof createRunMcpClient>;
+    return withRunPublisher({ user: scope.userId }, () => tool.invoke({}, {
       state, runId: 'r', toolId: 't', abortSignal: null,
       credentials: bearer ? { type: 'bearer', headers: { Authorization: bearer } } : undefined,
-    });
+    }));
   }
 
   it('scopes to the executing user (the delegated caller when present)', () => {

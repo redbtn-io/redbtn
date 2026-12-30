@@ -1,3 +1,7 @@
+import { withRunPublisher } from '../../src/lib/run/identity';
+import { useRun } from '../setup/run';
+useRun('user-cap');
+
 /**
  * The workspace producer under a capability profile (engine 0.0.296).
  *
@@ -130,6 +134,20 @@ describe('workspace producer + derived grants', () => {
     ).toThrow(CapabilityDeniedError);
   });
 
+  it('binds a templated workspace to just the requesting neuron step', async () => {
+    const state = makeState();
+    delete state.data.workspaceId;
+    state.data.selection = { id: 'ws_cap' };
+    runControlRegistry.register(RUN, 'test', { capabilityProfile: {
+      name: 'op', capabilities: [{ resource: 'workspace', actions: ['execute'], selector: 'ws_cap' }],
+    } });
+    await executeNeuron({ ...step, workspaceId: '{{state.data.selection.id}}' }, state);
+    expect(h.acquired).toBe(1);
+    expect(h.released).toBe(1);
+    expect(state.data.workspaceId).toBeUndefined();
+    expect(state.data.environmentId).toBeUndefined();
+  });
+
   it('no workspace grant: refused before any container is acquired', async () => {
     const profile: CapabilityProfile = { name: 'op', capabilities: [{ resource: 'workspace', actions: ['execute'], selector: 'ws_other' }] };
     runControlRegistry.register(RUN, 'test', { capabilityProfile: profile });
@@ -244,14 +262,15 @@ it('leaves a graph-owned data.prUrl alone after shipping a single repository', a
 
 it.each([false, true])('refuses a foreign workspace before spawn or join (held %s)', async held => {
   const state = makeState();
-  state.data.callerUserId = 'another-user';
+  state.data.callerUserId = 'user-cap';
   const doc = await state.workspaceDb.collection().findOne();
   if (held) doc.activeCheckouts.push({ runId: RUN, environmentId: 'env_ws_checkout', leaseExpiresAt: Date.now() + 60000 });
   state.workspaceDb.collection = () => ({ findOne: async () => doc });
   runControlRegistry.register(RUN, 'test', { capabilityProfile: {
     name: 'repo', capabilities: [{ resource: 'workspace', actions: ['execute'], selector: 'acme/app' }],
   } });
-  await expect(executeNeuron(step, state)).rejects.toThrow(/not found/i);
+  await expect(withRunPublisher({ user: 'user-cap', connectionIdentityUserId: 'another-user' },
+    () => executeNeuron(step, state))).rejects.toThrow(/not found/i);
   expect(h.acquired).toBe(0);
   expect(h.inStep).toEqual([]);
 });
@@ -261,7 +280,7 @@ it('retains access for an org run acting as its workspace principal', async () =
   state.userId = 'org:team';
   const doc = await state.workspaceDb.collection().findOne();
   state.workspaceDb.collection = () => ({ findOne: async () => ({ ...doc, userId: 'org:team' }) });
-  await executeNeuron(step, state);
+  await withRunPublisher({ user: 'org:team' }, () => executeNeuron(step, state));
   expect(h.acquired).toBe(1);
 });
 

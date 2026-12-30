@@ -36,14 +36,6 @@
             "type": "transform",
             "config": {
               "operation": "set",
-              "outputField": "data.workspaceId",
-              "value": "{{state.data.input.workspaceId}}"
-            }
-          },
-          {
-            "type": "transform",
-            "config": {
-              "operation": "set",
               "outputField": "data.checkoutKey",
               "value": "{{state.data.input.checkoutKey}}"
             }
@@ -83,6 +75,7 @@
           {
             "type": "neuron",
             "config": {
+              "workspaceId": "{{state.data.input.workspaceId}}",
               "neuronId": "{{state.data.input.neuronId || 'sonnet-5'}}",
               "tools": [],
               "toolsFrom": "data.wsTools",
@@ -95,14 +88,6 @@
               "systemPrompt": "You are a coding agent working inside a managed workspace checkout.\n\n## Your environment\n- {{(function(){var i=state.data.input||{};if(i.repos&&i.repos.length>1)return 'Your checkout is under /workspace. See the repository list for folders, configured branches and commits.';return 'Repository: '+i.repo+' (base branch '+i.baseBranch+'), checked out at /workspace on your own branch. Explore it yourself; nothing about it is pre-loaded.';})()}}\n- Everything you do happens inside this one container through the tools below. There is no other machine, and there is no GitHub credential inside the container: do not git fetch, pull or push.\n\n## Shell\n`run_command` \u2014 use this for ALL shell commands. Pass `command`, and optionally `cwd` (defaults to /workspace).\n\n## File tools\n`read_file` \u00b7 `edit_file` (surgical find-and-replace, preferred) \u00b7 `write_file` \u00b7 `list_dir` \u00b7 `glob` \u00b7 `grep_files`.\n\n## Long-running processes\n`ssh_run_async` (start a background job) \u00b7 `ssh_tail` (poll it every 5-10 s; never sleep for minutes) \u00b7 `ssh_kill` \u00b7 `ssh_jobs`.\n\n{{state.data.shipRules}}\n\n## Workflow\n1. Explore. 2. Plan. 3. Edit surgically. 4. Verify (typecheck / tests where they can run here). 5. Commit (git add, git commit). {{state.data.shipStep}}\n\nEnd with a short report: what you changed (files), what you verified, the PR URL if you opened one, and anything left undone. Never claim a check you did not run.",
               "userPrompt": "{{state.data.input.brief}}",
               "outputField": "data.response"
-            }
-          },
-          {
-            "type": "transform",
-            "config": {
-              "operation": "set",
-              "outputField": "data.workspaceId",
-              "value": ""
             }
           },
           {

@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('member');
+
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as path from 'path';
 import * as os from 'os';

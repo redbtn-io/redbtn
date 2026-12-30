@@ -8,7 +8,7 @@ import createNeuronTool from '../../src/lib/tools/native/create-neuron';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',

@@ -11,7 +11,7 @@ import type { AgentTask } from '../../src/lib/tools/native/_task-helpers';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'run-test-' + Date.now(),
     nodeId: 'test-node',
@@ -154,7 +154,7 @@ describe('task_get — happy path', () => {
 
     const ctx = makeMockContext({
       runId: 'r1',
-      state: { conversationId: 'conv-99' } as any,
+      publisher: { user: 'user-1', conversationId: 'conv-99' },
     });
     await taskGetTool.handler(
       { taskId: 'task_aaa', scope: 'conversation' },

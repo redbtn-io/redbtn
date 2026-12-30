@@ -15,7 +15,7 @@ import taskCreateTool from '../../src/lib/tools/native/task-create';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'run_test_' + Date.now(),
     nodeId: 'test-node',
@@ -207,7 +207,7 @@ describe('task_create — happy path', () => {
     expect(data.value.tasks[0].parentTaskId).toBe('task_PARENTID');
   });
 
-  test('scope=conversation uses conversationId from state', async () => {
+  test('scope=conversation uses conversationId from publisher', async () => {
     let observedNs: string | undefined;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const u = typeof input === 'string' ? input : (input as URL).toString();
@@ -223,7 +223,7 @@ describe('task_create — happy path', () => {
 
     const ctx = makeMockContext({
       runId: 'run-aaa',
-      state: { conversationId: 'conv-bbb' } as any,
+      publisher: { user: 'user-1', conversationId: 'conv-bbb' },
     });
     const r = await taskCreateTool.handler(
       { subject: 'In conv', scope: 'conversation' },
@@ -272,14 +272,14 @@ describe('task_create — happy path', () => {
 
     const ctx = makeMockContext({
       runId: 'run-default',
-      state: { conversationId: 'conv-default' } as any,
+      publisher: { user: 'user-1', conversationId: 'conv-default' },
     });
     const r = await taskCreateTool.handler({ subject: 'Default' }, ctx);
     expect(r.isError).toBeFalsy();
     expect(observedNs).toBe('agent-tasks:run-default');
   });
 
-  test('reads runId from state.runId fallback', async () => {
+  test('refuses a runId supplied only by state', async () => {
     let observedNs: string | undefined;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const u = typeof input === 'string' ? input : (input as URL).toString();
@@ -298,8 +298,8 @@ describe('task_create — happy path', () => {
       state: { runId: 'state-run-id' } as any,
     });
     const r = await taskCreateTool.handler({ subject: 'Fallback' }, ctx);
-    expect(r.isError).toBeFalsy();
-    expect(observedNs).toBe('agent-tasks:state-run-id');
+    expect(r.isError).toBe(true);
+    expect(observedNs).toBeUndefined();
   });
 });
 

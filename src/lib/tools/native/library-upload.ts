@@ -1,3 +1,4 @@
+import { buildHeaders } from '../../run/identity';
 /**
  * Shared multipart upload plumbing for `upload_to_library` and
  * `save_file_to_library`, plus the size limits and per-run saved-file ledger.
@@ -26,22 +27,7 @@ export function getLibraryBaseUrl(): string {
 }
 
 export function buildLibraryUploadHeaders(context: NativeToolContext): Record<string, string> {
-  // Multipart fetch — do NOT set Content-Type, fetch generates the boundary.
-  const headers: Record<string, string> = {};
-
-  const authToken =
-    (context?.state?.authToken as string | undefined) ||
-    (context?.state?.data?.authToken as string | undefined);
-  const userId =
-    (context?.state?.userId as string | undefined) ||
-    (context?.state?.data?.userId as string | undefined);
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-
-  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-  if (userId) headers['X-User-Id'] = userId;
-  if (internalKey) headers['X-Internal-Key'] = internalKey;
-
-  return headers;
+  return buildHeaders(context, null);
 }
 
 /** Platform-pinned environment id from run state (never model-chosen). */

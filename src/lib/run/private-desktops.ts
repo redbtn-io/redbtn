@@ -1,4 +1,4 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
+import { currentInvocation, resolveRunUserId, serviceHeaders, withGraphScope, withRunContext } from './identity';
 import { createHmac, randomUUID } from 'node:crypto';
 import type { NativeToolContext } from '../tools/native-registry';
 import { resolveWebappBase } from '../permissions/persist-denial';
@@ -26,24 +26,11 @@ interface Caller {
   run?: RunControlContext;
 }
 
-// State is checkpointed and writable by graph steps. Correlate its run ID
-// with the *actual* invocation, including concurrent steps and nested runs.
-// A stale task cannot inherit a later registration with the same ID.
-const activeRun = new AsyncLocalStorage<{ run: RunControlContext; owner: RunControlContext['privateDesktop']; scope?: string }>();
-
-export function withPrivateDesktopRun<T>(run: RunControlContext, execute: () => T): T {
-  return activeRun.run({ run, owner: run.privateDesktop }, execute);
-}
-
-// Only graphExecutor can enter a trusted subgraph scope. A model-written
-// state field cannot borrow another invocation's grant or drop a restriction.
-export function withPrivateDesktopScope<T>(scope: string | undefined, execute: () => T): T {
-  const current = activeRun.getStore();
-  return current && scope ? activeRun.run({ ...current, scope }, execute) : execute();
-}
+export const withPrivateDesktopRun = withRunContext;
+export const withPrivateDesktopScope = withGraphScope;
 
 function isCurrent(run: RunControlContext): boolean {
-  const active = activeRun.getStore();
+  const active = currentInvocation();
   return active?.run === run && active.owner === run.privateDesktop && runControlRegistry.get(run.runId) === run;
 }
 
@@ -60,14 +47,15 @@ export function privateDesktopContext(context: NativeToolContext): NativeToolCon
   if (stream) {
     // dispatchNativeTool stamps the session on the context, outside the state
     // the model can influence. No ordinary graph or token-only call qualifies.
-    if (activeRun.getStore() || runId !== null || state.runId || state.data?.runId || context.privateDesktopAgentId ||
-        !valid(state.userId) || !valid(stream.streamId) || !valid(stream.sessionId) || !valid(stream.agentId) ||
+    const userId = resolveRunUserId(context);
+    if (currentInvocation() || runId !== null || state.runId || state.data?.runId || context.privateDesktopAgentId ||
+        !valid(userId) || !valid(stream.streamId) || !valid(stream.sessionId) || !valid(stream.agentId) ||
         stream.streamId !== state.streamId || stream.sessionId !== state.sessionId) return null;
     const { streamId, sessionId, agentId } = stream;
-    caller = { userId: state.userId, identity: { kind: 'stream', streamId, sessionId, agentId } };
+    caller = { userId, identity: { kind: 'stream', streamId, sessionId, agentId } };
   } else {
     if (!valid(runId) || [state.runId, state.data?.runId].some(id => id != null && id !== runId)) return null;
-    const scope = activeRun.getStore()?.scope;
+    const scope = currentInvocation()?.scope;
     if (scope !== state.data?._capabilityScope || (scope && getCapabilityScopeKey(state) !== scope)) return null;
     const run = runControlRegistry.get(runId);
     const owner = run?.privateDesktop;
@@ -77,7 +65,8 @@ export function privateDesktopContext(context: NativeToolContext): NativeToolCon
     caller = { userId: owner.userId, identity: { kind: 'run', runId, graphId: owner.graphId, agentId }, run };
   }
   const clean: NativeToolContext = {
-    publisher: null,
+    publisher: { user: caller.userId, agentId: caller.identity.agentId,
+      graphId: caller.identity.kind === 'run' ? caller.identity.graphId : undefined },
     nodeId: context.nodeId,
     toolId: context.toolId,
     runId,
@@ -111,7 +100,7 @@ async function post(caller: Caller, op: DesktopOperation, request?: object, sign
   const response = await fetch(new URL('/api/internal/private-desktops/agent', base), {
     method: 'POST',
     headers: {
-      'Content-Type': 'application/json', 'X-User-Id': caller.userId, 'X-Internal-Key': key,
+      ...serviceHeaders(caller.userId, 'application/json', undefined, key),
       'X-Private-Desktop-Timestamp': timestamp,
       'X-Private-Desktop-Nonce': nonce,
       'X-Private-Desktop-Signature': signature,

@@ -1,17 +1,12 @@
+import { currentInvocation } from './identity';
 /**
  * Run-context lookup helpers.
  *
  * Read run-scoped infrastructure objects (RunPublisher, NeuronRegistry,
  * MCP client, etc.) without putting them in LangGraph state. Each helper
- * resolves in the same order:
- *
- *   1. Look up the registry by `state.runId` (or `state.data.runId`).
- *   2. Fall back to `state.<field>` for direct callers / unit tests that
- *      hand-build a state object and never registered a run.
- *
- * The registry lives in this worker process, so the objects survive any
- * checkpoint round-trip — only the primitive `runId` flows through
- * checkpoints, and the registry rehydrates everything else from runId.
+ * looks up the live invocation. Legacy infrastructure outside a bound
+ * graph may also be supplied directly by the dispatcher. Authentication
+ * always goes through run/identity.
  *
  * See `RunControlRegistry.ts` for the rationale on why this pattern exists
  * (it's the same shape `_abortController` already uses via `getRunSignal`).
@@ -20,8 +15,10 @@ import { runControlRegistry } from './RunControlRegistry';
 import { withDerivedGrants, RUN_SCOPE } from '../permissions/workspace-grants';
 import type { CapabilityProfile } from '../permissions/types';
 
-function resolveRunId(state: any): string | undefined {
-  return state?.runId || state?.data?.runId;
+export function resolveRunId(state: any): string | undefined {
+  const active = currentInvocation();
+  if (active && runControlRegistry.get(active.run.runId) !== active.run) throw new Error('Run is no longer active');
+  return active?.run.runId ?? (state?.runId || state?.data?.runId);
 }
 
 export function getRunPublisher(state: any): any | undefined {
@@ -88,27 +85,20 @@ export function getMeteringClient(state: any): any | undefined {
  * cannot be tampered with by anything that mutates LangGraph state.
  */
 export function getCapabilityProfile(state: any): any | undefined {
-  // Subgraph-scoped override: a TRUSTED subgraph (system, or owned by the run's
-  // user) that declares its OWN `capabilities` runs under that profile for the
-  // duration of its invocation. graphExecutor registers it keyed by a unique
-  // per-invocation scopeId and stamps that id into the subgraph's
-  // `state.data._capabilityScope`. We resolve it here FIRST so the subgraph's
-  // nodes are enforced against the subgraph's profile, not the parent's — while
-  // still surviving checkpoints (only the primitive scopeId flows through state)
-  // and staying tamper-resistant (state carries the lookup KEY, never the
-  // profile itself; an unknown/cleared scope falls back to the parent profile).
-  //
+  // Live invocations carry the scope in async context. A graph cannot
+  // select a different scope by writing to its checkpoint or its data.
   // Either way the profile comes back with the grants DERIVED for that scope
   // during the run appended (permissions/workspace-grants.ts: a checkout of an
   // allowed workspace adds exec:execute@<its environment>). An unprofiled run
   // stays unprofiled.
   const runId = resolveRunId(state);
-  const scope = state?.data?._capabilityScope;
+  const active = currentInvocation();
+  const scope = active ? active.scope : state?.data?._capabilityScope;
   if (typeof scope === 'string' && subgraphProfiles.has(scope)) {
     return withDerivedGrants(subgraphProfiles.get(scope), runId, scope);
   }
   const ctx = runControlRegistry.get(runId);
-  return withDerivedGrants(ctx?.capabilityProfile ?? state?.capabilityProfile, runId, RUN_SCOPE);
+  return withDerivedGrants(ctx ? ctx.capabilityProfile : state?.capabilityProfile, runId, RUN_SCOPE);
 }
 
 /**
@@ -125,7 +115,8 @@ export function getCapabilityProfile(state: any): any | undefined {
 export function getOverrideCeiling(state: any): CapabilityProfile | null {
   const ctx = runControlRegistry.get(resolveRunId(state));
   if (!ctx?.capabilityProfileIsOverride) return null;
-  const scope = state?.data?._capabilityScope;
+  const active = currentInvocation();
+  const scope = active ? active.scope : state?.data?._capabilityScope;
   if (typeof scope === 'string' && subgraphProfiles.has(scope)) return subgraphProfiles.get(scope);
   return ctx.capabilityProfile ?? { name: 'override', capabilities: [] };
 }
@@ -137,7 +128,8 @@ export function getOverrideCeiling(state: any): CapabilityProfile | null {
  * jailed subgraph never widens the parent run (and vice versa).
  */
 export function getCapabilityScopeKey(state: any): string {
-  const scope = state?.data?._capabilityScope;
+  const active = currentInvocation();
+  const scope = active ? active.scope : state?.data?._capabilityScope;
   return typeof scope === 'string' && subgraphProfiles.has(scope) ? scope : RUN_SCOPE;
 }
 

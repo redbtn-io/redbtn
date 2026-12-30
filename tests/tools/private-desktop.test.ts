@@ -29,7 +29,7 @@ function call(args: Record<string, unknown>, ctx = context) {
   return ctx.privateDesktopStream ? execute() : withPrivateDesktopRun(run, execute);
 }
 const stream = (sessionId = 'session'): NativeToolContext => ({
-  ...context, runId: null, privateDesktopAgentId: undefined,
+  ...context, publisher: { user: 'owner' }, runId: null, privateDesktopAgentId: undefined,
   state: { userId: 'owner', capabilityProfile: profile, streamId: 'stream', sessionId },
   privateDesktopStream: { streamId: 'stream', sessionId, agentId: 'voice' },
 });
@@ -178,7 +178,7 @@ describe('private desktop identity and lifecycle', () => {
     const invalid = [
       { ...s, privateDesktopStream: undefined }, { ...s, runId: 'run' }, { ...s, privateDesktopAgentId: 'other' },
       { ...s, state: { ...s.state, sessionId: 'other' } }, { ...s, state: { ...s.state, streamId: 'other' } },
-      { ...s, state: { ...s.state, userId: '' } }, { ...s, state: { ...s.state, data: { runId: 'run' } } },
+      { ...s, publisher: null }, { ...s, state: { ...s.state, data: { runId: 'run' } } },
       { ...context, privateDesktopAgentId: undefined, nodeId: null }, { ...context, runId: null },
       { ...context, state: { runId: 'other' } }, { ...context, state: { data: { runId: 'other' } } },
       { ...context, abortSignal: AbortSignal.abort() },

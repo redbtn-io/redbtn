@@ -41,7 +41,7 @@ import { readWorkspaceTaskState } from '../workspaces/workspace-task-contract';
 type AnyObject = Record<string, any>;
 
 function runIdOf(context: NativeToolContext | undefined): string | null {
-  const id = context?.runId || context?.state?.runId || context?.state?.data?.runId;
+  const id = context?.runId;
   return typeof id === 'string' && id ? id : null;
 }
 

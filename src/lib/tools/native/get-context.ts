@@ -216,7 +216,7 @@ const getContext: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: 'No userId available in graph state — cannot perform access check',
+            text: 'No userId available in the run context — cannot perform access check',
           },
         ],
         isError: true,

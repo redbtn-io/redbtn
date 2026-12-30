@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user');
+
 /**
  * neuronExecutor — Anthropic prompt caching, end to end through the executor.
  *

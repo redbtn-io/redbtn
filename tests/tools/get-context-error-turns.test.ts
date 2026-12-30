@@ -58,7 +58,7 @@ import getContextTool from '../../src/lib/tools/native/get-context';
 
 function ctx(): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'owner' },
     state: { userId: 'owner' },
     runId: 'run-x',
     nodeId: 'context',

@@ -1,3 +1,4 @@
+import { withRunContext } from '../../src/lib/run/identity';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { tools, buildGuidance } from '@redbtn/elements/agent';
 import { ApplyRequestSchema, catalog, complete, literalSource, validateDoc } from '@redbtn/elements/core';
@@ -120,6 +121,7 @@ beforeEach(() => {
   runControlRegistry.register(runId, 'worker', {
     elements: { ...turn }, capabilityProfile: profile('canvas'),
     runPublisher: {
+      user: 'owner', connectionIdentityUserId: turn.userId, conversationId: turn.conversationId,
       messageForTool: (id: string) => id === 'tool1' ? 'message-s2' : 'message-s3',
       toolStart: vi.fn(), toolProgress: vi.fn(), toolComplete: vi.fn(), toolError: vi.fn(), chunk: vi.fn(), log: vi.fn(), replaceOutputContent: vi.fn(),
     },
@@ -283,12 +285,14 @@ test('no grant, a forged state profile, off or a missing principal cannot reach 
   expect(hub.calls).toHaveLength(1);
 });
 
-test('bearer runs do not send a service key or retry as a different principal', async () => {
+test('state bearer cannot replace a trusted service identity', async () => {
   const result = await call('elements_find', { q: '' }, { state: { ...state, authToken: 'test-bearer' } });
-  expect(result.failed).toBe(true);
-  expect(hub.calls).toHaveLength(1);
-  expect(hub.calls[0].headers.has('authorization')).toBe(true);
-  expect(hub.calls[0].headers.has('x-internal-key')).toBe(false);
+  expect(result.failed).toBe(false);
+  expect(hub.calls.length).toBeGreaterThan(0);
+  for (const { headers } of hub.calls) {
+    expect(headers.has('authorization')).toBe(false);
+    expect(headers.has('x-internal-key')).toBe(true);
+  }
 });
 
 test('off, errors, secret fields, the hub address and large answers are safe for model and logs', async () => {
@@ -309,7 +313,7 @@ test('off, errors, secret fields, the hub address and large answers are safe for
   expect(big.text + JSON.stringify(logs)).not.toMatch(/hidden|hub\.internal|test-service/);
 });
 
-test('guidance is added once at client width, with 390 fallback, and omitted without a grant or when off', async () => {
+test('guidance is added once at client width, with 390 fallback, and omitted without a grant or when off', () => withRunContext(run(), async () => {
   const step = { userPrompt: 'hi', systemPrompt: 'Original', tools: names, outputField: 'data.out' };
   const prepared = await prepareElements(step, step, state);
   expect(prepared.systemPrompt).toBe('Original\n\n' + buildGuidance(390));
@@ -326,7 +330,7 @@ test('guidance is added once at client width, with 390 fallback, and omitted wit
   expect((await prepareElements(step, { ...step, tools: ['elements_find'] }, state)).tools).toEqual(['elements_find']);
   hub.off = true;
   expect(await prepareElements(step, step, state)).toMatchObject(empty);
-});
+}));
 
 test('meta dispatch cannot discover or grant Elements to an unprofiled node', async () => {
   run().capabilityProfile = undefined;
@@ -391,10 +395,10 @@ test('a real neuron step binds attachment tools, dispatches apply and omits inpu
     getConfig: async () => ({ id: 'api', neuronId: 'api', provider: 'openai', model: 'model-api' }),
     getModel: async () => ({ bindTools }), callNeuron,
   };
-  const out = await executeNeuron({
+  const out = await withRunContext(run(), () => executeNeuron({
     neuronId: 'api', userPrompt: 'hi', outputField: 'data.out', stream: false, toolsFrom: 'data.tools',
     toolStrategy: 'native', tools: [],
-  }, { ...state, data: { runId, tools: names } });
+  }, { ...state, data: { runId, tools: names } }));
   expect(out['data.out']).toBe('Done');
   expect(bindTools.mock.calls[0][0].map((t: Data) => t.name)).toEqual(names);
   expect(JSON.stringify(callNeuron.mock.calls[0][2])).toContain('390px');
@@ -409,10 +413,10 @@ test('graph tool step retries keep the generated key and no request body goes to
     await deliver(url, init);
     throw new Error('Response lost after commit');
   });
-  await executeTool({
+  await withRunContext(run(), () => executeTool({
     toolName: 'elements_apply', parameters: { host: 'answer', base: 0, ops }, outputField: 'data.result',
     retryOnError: true, maxRetries: 1, retryDelayMs: 1,
-  }, state);
+  }, state));
   expect(hub.calls).toHaveLength(2);
   expect(hub.calls[0].body.key === hub.calls[1].body.key).toBe(true);
   expect(hub.journal.size).toBe(1);

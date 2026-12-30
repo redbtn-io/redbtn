@@ -89,7 +89,7 @@ describe('PR 6: Autonomous Workspace Agent Graph & Scratchpad Sanitization', () 
         },
       };
 
-      const initNodeStep = JSON.parse(fs.readFileSync(graphPath, 'utf8')).nodes[0].config.steps[1];
+      const initNodeStep = JSON.parse(fs.readFileSync(graphPath, 'utf8')).nodes[0].config.steps.find((s: any) => s.config.outputField === 'data.workspaceNamespace');
       const template = initNodeStep.config.value;
 
       const namespace = renderTemplate(template, state);
@@ -108,7 +108,7 @@ describe('PR 6: Autonomous Workspace Agent Graph & Scratchpad Sanitization', () 
         },
       };
 
-      const promptStep = JSON.parse(fs.readFileSync(graphPath, 'utf8')).nodes[0].config.steps[5];
+      const promptStep = JSON.parse(fs.readFileSync(graphPath, 'utf8')).nodes[0].config.steps[4];
       const template = promptStep.config.value;
 
       const prompt = renderTemplate(template, state);
@@ -129,7 +129,7 @@ describe('PR 6: Autonomous Workspace Agent Graph & Scratchpad Sanitization', () 
         },
       };
 
-      const promptStep = JSON.parse(fs.readFileSync(graphPath, 'utf8')).nodes[0].config.steps[5];
+      const promptStep = JSON.parse(fs.readFileSync(graphPath, 'utf8')).nodes[0].config.steps[4];
       const template = promptStep.config.value;
 
       const prompt = renderTemplate(template, state);

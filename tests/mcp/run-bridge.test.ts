@@ -447,7 +447,7 @@ beforeEach(() => {
   delete process.env.PERMISSIONS_SHADOW;
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true }) as Response));
 
-  runControlRegistry.register(RUN_ID, 'test-worker', { capabilityProfile: execProfile as any });
+  runControlRegistry.register(RUN_ID, 'test-worker', { runPublisher: { user: 'u-test', authToken: 'test-token' }, capabilityProfile: execProfile as any });
 });
 
 afterEach(async () => {
@@ -705,7 +705,7 @@ describe('CLI neuron tool parity', () => {
       ],
     };
     runControlRegistry.unregister(RUN_ID);
-    runControlRegistry.register(RUN_ID, 'test-worker', { capabilityProfile: computerProfile as any });
+    runControlRegistry.register(RUN_ID, 'test-worker', { runPublisher: { user: 'u-test', authToken: 'test-token' }, capabilityProfile: computerProfile as any });
 
     const tools: RunBridgeToolRef[] = [
       { name: 'desktop_screenshot', description: 'capture screen', inputSchema: { type: 'object', properties: {} }, source: 'native' },

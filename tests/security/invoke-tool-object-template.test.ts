@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user-1', { authToken: 'jwt-abc' });
+
 /**
  * The object-template hole: `invoke_tool` + a leaf template that renders to an
  * OBJECT.

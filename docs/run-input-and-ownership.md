@@ -78,6 +78,29 @@ and `tool-resolver.ts`. Keep graph-step configuration separate. The native
 re-expands arguments. `workspace-task.ts` builds a fixed child input.
 Keep model-origin restrictions and delegated identities intact.
 
+## Dispatch outside a graph
+
+The engine binds the server-provided run options for the lifetime of a
+graph. Tools use the owner for data and model access and the selected
+connection principal for connections, environments and workspaces. Keep
+the secret selection and organization stamp alongside those subjects.
+
+For direct native calls from the hub, streams or scheduled jobs, pass the
+authenticated publisher as NativeToolContext.publisher. Its user property
+identifies the owner. A dispatcher that suppresses progress can supply the
+registered run ID on the context. For standalone executors and asynchronous
+callbacks, use withRunPublisher(publisher, execute) from the package entry
+point. Supply any verified delegation, organization and conversation fields
+on that publisher. Never construct it from tool arguments or graph data.
+Calls that require an account fail without a trusted source.
+
+Run fields in prompts are read-only mirrors. The engine logs and drops
+writes to reserved fields, including inside an entire data update. To
+select a workspace dynamically, set the neuron step's workspaceId to a
+template referencing the selection result. Refresh installed copies of
+run-agent, workspace-task and autonomous-workspace-agent from the bundled
+definitions when upgrading.
+
 ## Run reservation and continuation
 
 * Replace the web app's local initial state write with the package export
@@ -112,8 +135,9 @@ keep their values literally and emit an aggregate warning for placeholders.
 Look for the `[enrich-input]` warning mentioning `storedInput`. No values
 are printed. Unverified raw overrides and hub image reads are omitted.
 Refresh saved jobs from their sources. Old step transcripts without owner
-stamps are ignored. Direct log queries omit rows without owner scope. Legacy checkpoints with consistent engine identity
-can still resume. A run interrupted before its first checkpoint needs live
+stamps are ignored. Direct log queries omit rows without owner scope. Legacy checkpoints
+without an owner column require a matching owner in the server's runEvents
+record for that thread. A run interrupted before its first checkpoint needs live
 owner-matched Redis state for step continuation.
 
 | Engine path | Legitimate behavior checked |
@@ -128,7 +152,7 @@ owner-matched Redis state for step continuation.
 Connection and provider IDs are rendered from graph configuration in
 `connectionExecutor.ts` and `toolExecutor.ts`. `ConnectionManager` checks
 the selected identity. Environment and workspace selection in
-`neuronExecutor.ts` uses node parameters or graph data. An ordinary input
+`neuronExecutor.ts` uses step configuration, node parameters or a verified checkout. An ordinary input
 field is nested under `state.data.input`. File and library tools require
 explicit invocation and retain their permission and identity checks.
 No generic resolver scans these input IDs. A graph that deliberately maps

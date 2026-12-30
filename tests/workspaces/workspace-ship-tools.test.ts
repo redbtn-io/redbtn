@@ -38,7 +38,7 @@ afterAll(async () => {
 });
 
 const parse = (r: any) => JSON.parse(r.content[0].text);
-const ctx = (state: any) => ({ state, publisher: null, runId: 'run-1', nodeId: 'n', toolId: 't', abortSignal: null }) as any;
+const ctx = (state: any) => ({ state, publisher: { user: state.userId ?? state.data?.userId, accountTier: state.data?.accountTier }, runId: 'run-1', nodeId: 'n', toolId: 't', abortSignal: null }) as any;
 
 function fakeQueue() {
   const calls: Array<{ queueName: string; jobName: string; data: any; timeoutMs: number }> = [];

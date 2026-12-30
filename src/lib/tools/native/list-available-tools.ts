@@ -197,7 +197,7 @@ const listAvailableToolsTool: NativeToolDefinition = {
     try {
       const all: NativeToolInfo[] = getNativeRegistry().listTools();
 
-      const elements = await elementsAvailable(elementsAccess(context?.state ?? {}, false));
+      const elements = await elementsAvailable(elementsAccess(context?.state ?? {}, false, null, [], context));
       const filtered = all.filter((t) => {
         if (!elements && isElementsTool(t.name)) return false;
         // Drop the meta tools — agents don't need to introspect them

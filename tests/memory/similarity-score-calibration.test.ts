@@ -5,7 +5,7 @@ import type { NativeToolContext } from '../../src/lib/tools/native-registry';
 
 function makeContext(): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1', authToken: 'jwt-test' },
     state: { userId: 'user-1', authToken: 'jwt-test' },
     runId: 'run-1',
     nodeId: 'node-1',

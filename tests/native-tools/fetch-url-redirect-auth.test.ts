@@ -3,7 +3,7 @@ import fetchUrlTool from '../../src/lib/tools/native/fetch-url';
 
 function context(): any {
   return {
-    publisher: null,
+    publisher: { user: 'run-user', authToken: 'run-token' },
     state: { authToken: 'run-token', userId: 'run-user' },
     runId: 'run-redirect-auth',
     nodeId: 'node-redirect-auth',

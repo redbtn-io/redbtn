@@ -1,3 +1,4 @@
+import { requireRunIdentity } from '../../../run/identity';
 /**
  * Connection Step Executor
  *
@@ -54,6 +55,7 @@ async function executeConnectionInternal(config: ConnectionStepConfig, state: an
     }
 
     // Get ConnectionManager from run-context registry (with state fallback for tests)
+    requireRunIdentity();
     const connectionManager = getConnectionManager(state);
     if (!connectionManager) {
         throw new Error('ConnectionManager not available in run context. Connections feature may not be enabled.');

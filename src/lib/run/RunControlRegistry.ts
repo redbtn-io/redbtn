@@ -169,6 +169,7 @@ export interface RunControlContext {
    * checkpoints, and read-sites use the `getX(state)` helpers in
    * `contextLookup.ts` which fall back to `state.X` for direct/test callers.
    */
+  readonly identity?: import('./identity').RunIdentity;
   runPublisher?: any;
   authorizedAttachmentIds?: ReadonlySet<string>;
   neuronRegistry?: any;
@@ -301,6 +302,7 @@ export class RunControlRegistry {
     workerId: string,
     infra?: Partial<Pick<
       RunControlContext,
+      | 'identity'
       | 'runPublisher'
       | 'authorizedAttachmentIds'
       | 'neuronRegistry'
@@ -320,6 +322,7 @@ export class RunControlRegistry {
   ): RunControlContext {
     const existing = this.contexts.get(runId);
     if (existing) {
+      if (existing.identity && infra?.identity) throw new Error('Run already active');
       if (infra) Object.assign(existing, infra);
       return existing;
     }

@@ -1,3 +1,4 @@
+import { buildRedrunHeaders } from '../../run/identity';
 /**
  * redrun_delete_env — Native Tool
  *
@@ -26,15 +27,6 @@ interface RedrunDeleteEnvArgs {
 
 function getRedrunBaseUrl(): string {
   return (process.env.REDRUN_API_URL || '').replace(/\/$/, '');
-}
-
-function buildRedrunHeaders(): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const apiKey = process.env.REDRUN_API_KEY;
-  const userId = process.env.REDRUN_USER_ID;
-  if (apiKey) headers['x-api-key'] = apiKey;
-  if (userId) headers['x-user-id'] = userId;
-  return headers;
 }
 
 const redrunDeleteEnvTool: NativeToolDefinition = {
@@ -98,7 +90,7 @@ const redrunDeleteEnvTool: NativeToolDefinition = {
     try {
       const response = await fetch(`${baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}`, {
         method: 'PATCH',
-        headers: buildRedrunHeaders(),
+        headers: buildRedrunHeaders(_context),
         body: JSON.stringify(body),
       });
 

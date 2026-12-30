@@ -1,3 +1,4 @@
+import { buildHeaders } from '../../run/identity';
 /**
  * SSH Copy — Native System Tool
  *
@@ -35,7 +36,7 @@ import { enforceToolCapability } from '../../permissions/enforce';
 import { readAllowlistedSshKey } from './ssh-key-path';
 import { safeFetch } from '../../net/ssrf-guard';
 import { callerIsTrusted } from './_outbound-url';
-import { resolveRunUserId, resolveRunUserIdOrEmpty } from './_run-identity';
+import { resolveRunUserIdOrEmpty } from './_run-identity';
 
 // Test seam — mirrors ssh_shell's factory so the inline SSH path can be
 // exercised with a mock client (no real network) in unit tests.
@@ -100,24 +101,7 @@ function getBaseUrl(): string {
 }
 
 function buildLibraryAccessHeaders(context: NativeToolContext): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const authToken =
-    (context?.state?.authToken as string | undefined) ||
-    (context?.state?.data?.authToken as string | undefined);
-  // The DELEGATED caller first, then the run owner — the same rule the rest of
-  // this tool now uses. On a delegated run the library read must be access
-  // checked as the person the run acts FOR: with an owner-resolved header and a
-  // caller-resolved environment (below), a caller could trigger a delegated
-  // automation that copies the OWNER's private documents onto the CALLER's own
-  // host. Undelegated runs carry no callerUserId and are unchanged.
-  const userId = resolveRunUserId(context);
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-
-  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-  if (userId) headers['X-User-Id'] = userId;
-  if (internalKey) headers['X-Internal-Key'] = internalKey;
-
-  return headers;
+  return buildHeaders(context, 'application/json', true);
 }
 
 async function verifyLibraryReadAccess(libraryId: string | undefined, context: NativeToolContext): Promise<void> {
@@ -687,7 +671,7 @@ async function executeViaEnvironment(args: ExecuteViaEnvironmentArgs): Promise<N
         type: 'text',
         text: JSON.stringify({
           success: false,
-          error: `ssh_copy with environmentId requires a userId in graph state — got empty.`,
+          error: `ssh_copy with environmentId requires a userId in the run context — got empty.`,
         }),
       }],
       isError: true,

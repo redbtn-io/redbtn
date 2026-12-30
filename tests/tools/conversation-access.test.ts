@@ -101,14 +101,23 @@ describe('conversation-memory tools — access control', () => {
     test('rejects a caller that does not own or participate in the conversation', async () => {
       const r = await storeMessageTool.handler(
         { conversationId: OWNED_CONVERSATION_ID, role: 'user', content: 'hi' },
-        makeMockContext({ state: { userId: 'attacker' } }),
+        makeMockContext({ publisher: { user: 'attacker' } }),
       );
 
       expect(r.isError).toBe(true);
       const body = JSON.parse(r.content[0].text);
       expect(body.success).toBe(false);
-      expect(body.error).toMatch(/Forbidden/);
+      expect(body.error).toMatch(/not found/);
       expect(memoryManagerMocks.addMessage).not.toHaveBeenCalled();
+    });
+
+    test('private and missing conversations are indistinguishable', async () => {
+      const read = () => getContextTool.handler({ conversationId: OWNED_CONVERSATION_ID },
+        makeMockContext({ publisher: { user: 'other' } }));
+      const denied = await read();
+      expect(denied.isError).toBe(true);
+      setConversation(null);
+      expect(await read()).toEqual(denied);
     });
 
     test('prefers trusted publisher identity over spoofable state.userId', async () => {
@@ -122,7 +131,7 @@ describe('conversation-memory tools — access control', () => {
 
       expect(r.isError).toBe(true);
       const body = JSON.parse(r.content[0].text);
-      expect(body.error).toMatch(/Forbidden/);
+      expect(body.error).toMatch(/not found/);
       expect(memoryManagerMocks.addMessage).not.toHaveBeenCalled();
     });
 
@@ -135,7 +144,7 @@ describe('conversation-memory tools — access control', () => {
 
       const r = await storeMessageTool.handler(
         { conversationId: OWNED_CONVERSATION_ID, role: 'user', content: 'hi' },
-        makeMockContext({ state: { userId: 'viewer-user' } }),
+        makeMockContext({ publisher: { user: 'viewer-user' } }),
       );
 
       expect(r.isError).toBe(true);
@@ -145,7 +154,7 @@ describe('conversation-memory tools — access control', () => {
     test('allows the conversation owner to store a message', async () => {
       const r = await storeMessageTool.handler(
         { conversationId: OWNED_CONVERSATION_ID, role: 'user', content: 'hi' },
-        makeMockContext({ state: { userId: 'convo-owner' } }),
+        makeMockContext({ publisher: { user: 'convo-owner' } }),
       );
 
       expect(r.isError).toBeFalsy();
@@ -165,7 +174,7 @@ describe('conversation-memory tools — access control', () => {
 
       const r = await storeMessageTool.handler(
         { conversationId: OWNED_CONVERSATION_ID, role: 'user', content: 'hi' },
-        makeMockContext({ state: { userId: 'member-user' } }),
+        makeMockContext({ publisher: { user: 'member-user' } }),
       );
 
       expect(r.isError).toBeFalsy();
@@ -177,11 +186,11 @@ describe('conversation-memory tools — access control', () => {
     test('rejects a caller that does not own or participate in the conversation', async () => {
       const r = await getContextTool.handler(
         { conversationId: OWNED_CONVERSATION_ID },
-        makeMockContext({ state: { userId: 'attacker' } }),
+        makeMockContext({ publisher: { user: 'attacker' } }),
       );
 
       expect(r.isError).toBe(true);
-      expect(r.content[0].text).toMatch(/Forbidden/);
+      expect(r.content[0].text).toMatch(/not found/);
       expect(memoryManagerMocks.getContextForConversation).not.toHaveBeenCalled();
     });
 
@@ -194,7 +203,7 @@ describe('conversation-memory tools — access control', () => {
 
       const r = await getContextTool.handler(
         { conversationId: OWNED_CONVERSATION_ID },
-        makeMockContext({ state: { userId: 'viewer-user' } }),
+        makeMockContext({ publisher: { user: 'viewer-user' } }),
       );
 
       expect(r.isError).toBeFalsy();
@@ -206,7 +215,7 @@ describe('conversation-memory tools — access control', () => {
 
       const r = await getContextTool.handler(
         { conversationId: OWNED_CONVERSATION_ID },
-        makeMockContext({ state: { userId: 'anyone' } }),
+        makeMockContext({ publisher: { user: 'anyone' } }),
       );
 
       expect(r.isError).toBe(true);

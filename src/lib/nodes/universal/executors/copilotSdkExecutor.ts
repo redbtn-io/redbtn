@@ -1,3 +1,4 @@
+import { runIdentity } from '../../../run/identity';
 /**
  * GitHub Copilot SDK subscription-backed neuron.
  *
@@ -514,7 +515,7 @@ export interface RunCopilotSdkStepOptions {
 export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Promise<Record<string, unknown>> {
   const { config, state, neuronCfg, neuronId, callRunId, abortSignal, emitUsage } = options;
   const stepId = config.outputField;
-  const runId = callRunId || state?.runId || state?.data?.runId || 'norun';
+  const runId = runIdentity()?.runId || callRunId || 'norun';
   const publisher: AnyObject | undefined = getRunPublisher(state);
   const publishChunk = typeof publisher?.chunk === 'function' ? publisher.chunk.bind(publisher) as (text: string) => Promise<unknown> : undefined;
   if (neuronCfg?.secretName !== 'COPILOT_GITHUB_TOKEN') {

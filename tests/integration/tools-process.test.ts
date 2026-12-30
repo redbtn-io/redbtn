@@ -161,7 +161,7 @@ class MockSession {
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-int', authToken: 'tok-int' },
     state: { userId: 'user-int' },
     runId: 'integration-' + Date.now(),
     nodeId: 'integration-node',

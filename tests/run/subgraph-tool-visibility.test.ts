@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user-1', { id: 'parent-run-1' });
+
 import { runStateEval } from '../setup/run-state-redis';
 /**
  * Subgraph Tool Visibility Tests

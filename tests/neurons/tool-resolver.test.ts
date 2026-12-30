@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('u1');
+
 /**
  * @file Tool Resolver Tests
  * @description Verify resolveTools handles native, MCP-stub, and graph refs.
