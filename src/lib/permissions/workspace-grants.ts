@@ -112,9 +112,19 @@ export function workspaceAliases(id: WorkspaceIdentity): string[] {
 }
 
 /** Each group requires a match. The id covers every group, including scratch. */
-export function workspaceGroups(workspaceId: string, repos: WorkspaceRepo[]): string[][] {
-  if (!repos.length) return [[workspaceId]];
-  return repos.map(({ url, branch }) => workspaceAliases({ workspaceId, repo: url, branch }));
+export function workspaceGroups(
+  workspaceId: string, repos: WorkspaceRepo[], ...held: (WorkspaceRepo[] | undefined)[]
+): string[][] {
+  const groups = new Map<string, string[]>();
+  for (const list of [repos, ...held]) {
+    if (!Array.isArray(list)) continue;
+    if (!list.length) groups.set(workspaceId, [workspaceId]);
+    for (const { url, branch } of list) {
+      const aliases = workspaceAliases({ workspaceId, repo: url, branch });
+      groups.set(aliases[1] ?? workspaceId, aliases);
+    }
+  }
+  return [...groups.values()];
 }
 
 /** A workspace id alone cannot authorize bringing new code into the workspace. */
@@ -164,9 +174,15 @@ export function decideWorkspace(
   identities: string[] | string[][],
 ): CapabilityDecision {
   if (isGrouped(identities)) {
-    for (const group of identities) {
-      const decision = decideWorkspace(profile, action, group);
-      if (!decision.allowed) return decision;
+    const missing = identities.filter(group => !decideWorkspace(profile, action, group).allowed);
+    if (missing.length) {
+      // Include one canonical repo@base per uncovered group in the audit event.
+      const addresses = missing.map(group => group.find(alias => alias.startsWith('github.com/')) ?? group[0]);
+      return {
+        allowed: false, resource: 'workspace', action, address: addresses.join(', '),
+        reason: `Permission denied: agent profile '${profile.name}' does not allow ${action} on workspace ` +
+          `${identities[0][0]}. Missing access to: ${addresses.join(', ')}.`,
+      };
     }
     return { allowed: true, resource: 'workspace', action, address: identities[0][0] };
   }

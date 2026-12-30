@@ -1,6 +1,6 @@
 import { normalizeRepos, repositoryFields, workspaceRepos } from './repositories';
 import type { WorkspaceRepo, WorkspaceRepoStatus } from './types';
-import { decideRepositoryChange } from '../permissions/workspace-grants';
+import { decideRepositoryChange, normalizePullRequestUrl } from '../permissions/workspace-grants';
 import type { CapabilityProfile } from '../permissions/types';
 import type { Db, Collection, Filter } from 'mongodb';
 import { randomBytes } from 'node:crypto';
@@ -135,7 +135,7 @@ export class WorkspaceRepository {
     // branch names. Keep those in their original shape, outside the strict list.
     const repos = workspaceRepos(input.config);
     const fields = input.config?.repos === undefined && repos.length
-      ? { gitRepoUrl: repos[0].url, gitBranch: repos[0].branch }
+      ? { gitRepoUrl: input.config?.gitRepoUrl?.trim(), gitBranch: repos[0].branch }
       : { ...repositoryFields(repos), ...(!repos.length ? { gitBranch: input.config?.gitBranch || 'main' } : {}) };
     const doc: IWorkspace = {
       workspaceId,
@@ -243,6 +243,13 @@ export class WorkspaceRepository {
     return await this.collection.findOne({ workspaceId } as Filter<IWorkspace>);
   }
 
+  /** Match the same principal used by findByName, including org:<id> runs. */
+  async getWorkspaceForUser(workspaceId: string, userId: string | null): Promise<IWorkspace | null> {
+    if (!userId) return null;
+    const workspace = await this.collection.findOne({ workspaceId, userId });
+    return workspace?.userId === userId ? workspace : null;
+  }
+
   async checkoutWorkspace(
     options: ICheckoutOptions
   ): Promise<{ workspace: IWorkspace; checkout: IWorkspaceCheckout }> {
@@ -257,7 +264,7 @@ export class WorkspaceRepository {
     } = options;
 
     const existing = await this.getWorkspace(workspaceId);
-    if (!existing) {
+    if (!existing || (options.userId !== undefined && existing.userId !== options.userId)) {
       throw new WorkspaceNotFoundError(workspaceId);
     }
 
@@ -293,6 +300,7 @@ export class WorkspaceRepository {
     // checkouts: an expired lease holds nothing.
     const filter: Record<string, any> = {
       workspaceId,
+      ...(options.userId !== undefined ? { userId: options.userId } : {}),
       activeCheckouts: {
         $not: { $elemMatch: { checkoutKey, leaseExpiresAt: { $gt: now } } },
       },
@@ -399,25 +407,29 @@ export class WorkspaceRepository {
     checkoutId: string,
     pr: { prUrl?: string | null; mergedSha?: string | null }
   ): Promise<boolean> {
-    const set: Record<string, any> = {};
-    if (typeof pr.prUrl === 'string' && pr.prUrl) set['activeCheckouts.$[elem].pr.url'] = pr.prUrl;
-    if (typeof pr.mergedSha === 'string' && pr.mergedSha) {
-      set['activeCheckouts.$[elem].pr.mergedSha'] = pr.mergedSha;
+    if (!pr.prUrl) return false;
+    if (pr.mergedSha) {
+      // Merging is not shipping. Only annotate the PR this checkout actually
+      // opened, atomically, even if a newer push races the merge.
+      const url = normalizePullRequestUrl(pr.prUrl);
+      if (!url) return false;
+      const match = new RegExp('^' + url.replace(/\./g, '\\.') + '(?:[/?#]|$)', 'i');
+      const result = await this.collection.updateOne(
+        { workspaceId, activeCheckouts: { $elemMatch: { checkoutId, 'pr.url': match } } },
+        { $set: { 'activeCheckouts.$.pr.mergedSha': pr.mergedSha, updatedAt: new Date() } },
+      );
+      return result.matchedCount > 0;
     }
-    if (Object.keys(set).length === 0) return false;
-    set.updatedAt = new Date();
-
-    const clearOldMerge = pr.prUrl && !pr.mergedSha;
     const res = await this.collection.updateOne(
-      { workspaceId, activeCheckouts: { $elemMatch: { checkoutId } } } as Filter<IWorkspace>,
+      { workspaceId, activeCheckouts: { $elemMatch: { checkoutId } } },
       {
-        $set: set,
-        ...(pr.prUrl ? { $addToSet: { 'activeCheckouts.$[elem].prUrls': pr.prUrl } } : {}),
-        ...(clearOldMerge ? { $unset: { 'activeCheckouts.$[changed].pr.mergedSha': '' } as const } : {}),
+        $set: { 'activeCheckouts.$[elem].pr.url': pr.prUrl, updatedAt: new Date() },
+        $addToSet: { 'activeCheckouts.$[elem].prUrls': pr.prUrl },
+        $unset: { 'activeCheckouts.$[changed].pr.mergedSha': '' },
       },
       { arrayFilters: [
         { 'elem.checkoutId': checkoutId },
-        ...(clearOldMerge ? [{ 'changed.checkoutId': checkoutId, 'changed.pr.url': { $ne: pr.prUrl } }] : []),
+        { 'changed.checkoutId': checkoutId, 'changed.pr.url': { $ne: pr.prUrl } },
       ] }
     );
     return res.matchedCount > 0;

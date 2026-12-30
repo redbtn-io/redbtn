@@ -146,7 +146,7 @@ const tool: NativeToolDefinition = {
         if (check.status === 'bind') {
           // Recheck after lookup, including when a concurrent create won.
           const profile = getCapabilityProfile(context.state);
-          if (profile) {
+          if (profile && process.env.PERMISSIONS_SHADOW !== 'true') {
             const decision = decideRepositoryChange(profile, ws.workspaceId, [], [{ url: repo.url, branch, path: '' }]);
             if (!decision.allowed) return toolError(decision.reason ?? 'Cannot bind repository', 'FORBIDDEN');
           }

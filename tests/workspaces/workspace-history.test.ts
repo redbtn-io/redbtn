@@ -201,11 +201,16 @@ describe.skipIf(!available)('checkout history', () => {
     expect(shipped.prUrl).toBe(PUSHED_PR);
     expect(calls[0].queueName).toBe(workspaceNodeQueue(NODE));
 
-    const merged = parse(await merge.handler({ prUrl: PUSHED_PR, timeoutMs: 5000 }, ctx(state)));
+    await merge.handler({ prUrl: 'https://github.com/other/project/pull/42' }, ctx(state));
+    const before = (await repo.getWorkspace(ws.workspaceId))!.activeCheckouts[0];
+    expect(before.pr).toEqual({ url: PUSHED_PR });
+    expect(before.prUrls).toEqual([PUSHED_PR]);
+    const merged = parse(await merge.handler({ prUrl: PUSHED_PR.toLowerCase() + '/files', timeoutMs: 5000 }, ctx(state)));
     expect(merged.merged).toBe(true);
 
     // Parked on the LIVE checkout first — that is what the release copies.
     const live = await db!.collection('agentWorkspaces').findOne({ workspaceId: ws.workspaceId });
+    expect(live?.activeCheckouts?.[0]?.prUrls).toEqual([PUSHED_PR]);
     expect(live?.activeCheckouts?.[0]?.pr).toEqual({ url: PUSHED_PR, mergedSha: MERGED_SHA });
 
     await repo.releaseWorkspace({

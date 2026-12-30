@@ -54,8 +54,8 @@ const tool: NativeToolDefinition = {
     const db = resolveWorkspaceDb(context);
     if (!db) return toolError('workspace database unavailable', 'UNAVAILABLE');
     try {
-      const ws: AnyObject | null = await new WorkspaceRepository(db as any).getWorkspace(workspaceId);
-      if (!ws || ws.userId !== userId) return toolError(`workspace ${workspaceId} not found`, 'NOT_FOUND');
+      const ws: AnyObject | null = await new WorkspaceRepository(db as any).getWorkspaceForUser(workspaceId, userId);
+      if (!ws) return toolError(`workspace ${workspaceId} not found`, 'NOT_FOUND');
       const repos = workspaceRepos(ws.config);
       // The list may have changed since dispatch resolved the address.
       const profile = getCapabilityProfile(context.state);

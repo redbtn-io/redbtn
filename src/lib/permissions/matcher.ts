@@ -126,8 +126,8 @@ export function buildDenialReason(
     allowedSelectors.length > 0
       ? `Allowed ${resource} ${action} selectors: ${allowedSelectors.join(', ')}.`
       : `This agent has no ${resource} ${action} grants. To allow it, add ` +
-        `{"resource":"${resource}","actions":["${action}"],"selector":"*"} ` +
-        `(or a narrower selector) to the graph's capabilities profile.`;
+        `${JSON.stringify({ resource, actions: [action], selector: '<specific address>' })} ` +
+        `to the graph's capabilities profile, scoped to the intended resource.`;
 
   return (
     `Permission denied: agent profile '${profile.name}' does not allow ` +

@@ -55,3 +55,14 @@ describe('workspace repository contract', () => {
     expect(repositoryPrompt([{ ...statuses[1], path: '' }])).toContain('Files may be old.');
   });
 });
+
+it('keeps an unreported singleton update unknown after a retry', () => {
+  const repos = normalizeRepos([app]);
+  const first = checkoutRepos(repos, { commit: 'abcdef' });
+  expect(repositoryPrompt(checkoutRepos(repos, { repos: first }))).toBe('');
+});
+
+it('opens old SSH remotes on any host', () => {
+  const gitRepoUrl = 'ssh://git@gitlab.example.com/team/app.git';
+  expect(workspaceRepos({ gitRepoUrl })[0].url).toBe(gitRepoUrl);
+});

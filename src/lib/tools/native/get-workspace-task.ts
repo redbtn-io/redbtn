@@ -18,7 +18,7 @@
  * anything else reads as not found.
  */
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
-import { toolOk, toolError, resolveWorkspaceDb } from './workspace-common';
+import { toolOk, toolError, resolveRunUserId, resolveWorkspaceDb } from './workspace-common';
 import { WORKSPACE_TASK_GRAPH_ID, readWorkspaceTaskState } from '../../workspaces/workspace-task-contract';
 import { runPullRequests } from '../../workspaces/workspace-pull-requests';
 import { isRunProgressStale } from '../../run/progress-heartbeat';
@@ -77,6 +77,7 @@ const tool: NativeToolDefinition = {
     const owner: string = (typeof state.userId === 'string' && state.userId) || str(state.data?.userId);
     if (!owner) return toolError('the run has no userId', 'NO_USER');
 
+    const caller = resolveRunUserId(context);
     const rs = await readWorkspaceTaskState(context, runId);
     if (rs) {
       if (rs.graphId !== WORKSPACE_TASK_GRAPH_ID || rs.userId !== owner) {
@@ -85,11 +86,12 @@ const tool: NativeToolDefinition = {
       const workspaceId = str(rs.input?.workspaceId) || null;
       const reported = rs.output?.data?.prUrls;
       const tools = prsFromTools(rs.tools);
-      const { prUrls, prUrl, multiple } = await runPullRequests(
+      const { prUrls, prUrl, multiple, visible } = await runPullRequests(
         workspaceId ? resolveWorkspaceDb(context) : null, runId, workspaceId,
         [...(Array.isArray(reported) ? reported.filter(url => typeof url === 'string') : []), ...tools],
-        rs.input?.repos?.length > 1,
+        rs.input?.repos?.length > 1, caller,
       );
+      if (!visible) return toolError(`workspace task ${runId} not found`, 'NOT_FOUND');
       const content = typeof rs.output?.content === 'string' ? rs.output.content : '';
       let status: string;
       switch (rs.status) {
@@ -138,7 +140,8 @@ const tool: NativeToolDefinition = {
       if (doc.graphId !== WORKSPACE_TASK_GRAPH_ID || doc.userId !== owner) {
         return toolError(`workspace task ${runId} not found`, 'NOT_FOUND');
       }
-      const { prUrls, prUrl, multiple } = await runPullRequests(db, runId);
+      const { prUrls, prUrl, multiple, visible } = await runPullRequests(db, runId, null, [], false, caller);
+      if (!visible && caller !== owner) return toolError(`workspace task ${runId} not found`, 'NOT_FOUND');
       const status =
         doc.status === 'completed' ? (prUrl ? 'shipped' : 'completed')
           : doc.status === 'error' || doc.status === 'failed' ? 'failed'

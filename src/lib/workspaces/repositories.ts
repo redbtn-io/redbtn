@@ -24,12 +24,26 @@ export function sameRepository(expected: string, actual: string): boolean {
 export const REPOSITORY_RENAMED =
   'The repository name no longer matches. If it was renamed on GitHub, update the workspace and its grants, then retry.';
 
+// Legacy remotes can include URL userinfo (even just a token as the
+// username). Only the worker needs it. Preserve the conventional SSH user.
+export function stripRepoCredentials(text: string): string {
+  return text
+    .replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)([^\s/"'<>]*@)/gi,
+      (match, scheme, user) => scheme.toLowerCase() === 'ssh://' && user === 'git@' ? match : scheme)
+    .replace(/([?&](?:access_token|private_token|token|password)=)[^&\s"'<>#]*/gi, '$1[redacted]');
+}
+
 /** Only absent lists use the pre-repos document shape. An explicit [] wins. */
 export function workspaceRepos(config?: Partial<IWorkspaceConfig> | null): WorkspaceRepo[] {
   if (config?.repos !== undefined) return normalizeRepos(config.repos);
   const url = config?.gitRepoUrl?.trim();
-  if (url && /:\/\/[^/]*@/.test(url) && !/^ssh:\/\/git@github\.com\//i.test(url)) throw new Error('Workspace URLs cannot contain credentials');
-  return url ? [{ url, branch: config?.gitBranch?.trim() || 'main', path: '' }] : [];
+  return url ? [{ url: stripRepoCredentials(url), branch: config?.gitBranch?.trim() || 'main', path: '' }] : [];
+}
+
+/** Only use when building a clone or push job, never in state or tool results. */
+export function workerRemote(config: IWorkspaceConfig, repo: WorkspaceRepo): WorkspaceRepo {
+  const url = config.repos === undefined && config.gitRepoUrl?.trim();
+  return url ? { ...repo, url } : repo;
 }
 
 export function normalizeRepos(input: Array<Omit<WorkspaceRepo, 'path'> & { path?: string }>): WorkspaceRepo[] {
@@ -74,11 +88,17 @@ export function repositoryFields(repos: WorkspaceRepo[]) {
 }
 
 export function selectRepo(repos: WorkspaceRepo[], selector: string): WorkspaceRepo | undefined {
-  if (!selector) return repos.length === 1 ? repos[0] : undefined;
-  return repos.find(r => {
-    const match = GITHUB_URL.exec(r.url);
-    return r.path === selector || (match && (match[1] + '/' + match[2]).toLowerCase() === selector.toLowerCase());
-  });
+  if (repos.length === 1) return repos[0];
+  const key = selector.trim().toLowerCase();
+  if (!key) return undefined;
+  const folder = repos.find(r => r.path.toLowerCase() === key);
+  if (folder) return folder;
+  // Strip only a suffix after the repository, never the SSH user separator.
+  const remote = key.replace(/^github\.com\//, '');
+  const sshPrefix = /^(?:ssh:\/\/)?git@/.exec(remote)?.[0] ?? '';
+  const suffix = remote.indexOf('@', sshPrefix.length);
+  const slug = githubSlug(suffix < 0 ? remote : remote.slice(0, suffix));
+  return slug ? repos.find(r => githubSlug(r.url)?.toLowerCase() === slug) : undefined;
 }
 
 // The installation belongs only to a worker job. Never enrich the
@@ -93,14 +113,15 @@ export function jobRepo(
 export function checkoutRepos(repos: WorkspaceRepo[], spawn: { repos?: WorkspaceRepoStatus[]; commit?: string }): WorkspaceRepoStatus[] {
   return repos.map(repo => {
     const status = Array.isArray(spawn.repos) ? spawn.repos.find(r => r?.path === repo.path) : undefined;
-    if (status?.url && !sameRepository(repo.url, status.url)) {
+    if (status?.url && !sameRepository(stripRepoCredentials(repo.url), stripRepoCredentials(status.url))) {
       throw new Error(REPOSITORY_RENAMED);
     }
     const commit = status?.commit ?? (repos.length === 1 ? spawn.commit : undefined);
     return {
-      ...repo, commit: typeof commit === 'string' ? commit : '',
-      updated: status?.updated === true,
-      ...(typeof status?.note === 'string' && status.note ? { note: status.note } :
+      url: stripRepoCredentials(repo.url), path: repo.path, branch: repo.branch,
+      commit: typeof commit === 'string' ? stripRepoCredentials(commit) : '',
+      ...(typeof status?.updated === 'boolean' ? { updated: status.updated } : {}),
+      ...(typeof status?.note === 'string' && status.note ? { note: stripRepoCredentials(status.note) } :
         status?.updated === false ? { note: 'This repository was left as it was.' } :
         !status && repos.length > 1 ? { note: 'The worker did not confirm this checkout. Verify the files before use.' } : {}),
     };
@@ -114,5 +135,5 @@ export function repositoryPrompt(repos: WorkspaceRepoStatus[]): string {
     return '- ' + r.url + ' in ' + folder + ' (branch ' + r.branch + ', commit ' + (r.commit || 'unknown') + ')' +
       (r.note ? ' — ' + r.note : '');
   });
-  return ['## Workspace repositories', ...rows].join('\n');
+  return stripRepoCredentials(['## Workspace repositories', ...rows].join('\n'));
 }

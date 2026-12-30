@@ -122,6 +122,63 @@ describe('workspace_ship with multiple repositories', () => {
   ];
   const args = { title: 'update', branch: 'task/update' };
 
+  it('refuses a foreign checkout even under a workspace grant', async () => {
+    runControlRegistry.register(RUN, 'w', { capabilityProfile: writeOn('ws_b') });
+    const { ctx, calls } = harness();
+    ctx.state.data.callerUserId = 'another-user';
+    expect(parse(await ship.handler(args, ctx)).code).toBe('NOT_FOUND');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('keeps the legacy push remote private even on worker errors', async () => {
+    const gitRepoUrl = 'https://private-value@github.com/Acme/app.git';
+    const { ctx, calls } = harness({ gitRepoUrl });
+    expect(parse(await ship.handler(args, ctx)).ok).toBe(true);
+    expect(calls[0].data.gitRepoUrl).toBe(gitRepoUrl);
+    ctx.state.workspaceQueue.runJob = async () => { throw new Error('Failed to push ' + gitRepoUrl); };
+    const error = parse(await ship.handler(args, ctx)).error;
+    expect(error).toContain('Failed to push');
+    expect(error).not.toContain('private-value');
+  });
+
+  it('ignores repo and mergeOrder on a singleton', async () => {
+    const { ctx, calls } = harness();
+    for (const extra of [{ repo: 'app' }, { mergeOrder: [] }, { repo: 'ignored', mergeOrder: ['nope'] }]) {
+      expect(parse(await ship.handler({ ...args, ...extra }, ctx)).ok).toBe(true);
+    }
+    expect(calls).toHaveLength(3);
+  });
+
+  it('uses the edited singleton base when the original and current grants allow it', async () => {
+    const { ctx, calls } = harness();
+    runControlRegistry.register(RUN, 'w', { capabilityProfile: writeOn('ws_b') });
+    ctx.state.data.ws.repos = [{ url: WS_DOC.config.gitRepoUrl, branch: 'old', path: '' }];
+    expect(parse(await ship.handler(args, ctx)).ok).toBe(true);
+    expect(calls[0].data.base).toBe('beta');
+  });
+
+  it('accepts engine spellings in both selectors and merge order', async () => {
+    const { ctx, calls } = harness({ repos });
+    for (const repo of ['SERVER', 'tools/api.git', 'https://github.com/Tools/api.git',
+      'git@github.com:tools/api.git', 'ssh://git@github.com/tools/API', 'ssh://git@github.com/Tools/api.git@feature/x@y', 'github.com/tools/api@main', 'Tools/API@main']) {
+      const result = parse(await ship.handler({ ...args, repo, mergeOrder: ['WEB', repo] }, ctx));
+      expect(result.ok, repo).toBe(true);
+      expect(calls.at(-1).data.repoPath).toBe('server');
+    }
+    expect(parse(await ship.handler({ ...args, repo: 'server', mergeOrder: [] }, ctx)).ok).toBe(true);
+    expect(parse(await ship.handler({ ...args, repo: 'unknown' }, ctx)).code).toBe('NO_REPO');
+  });
+
+  it('asks for repo without suggesting a wildcard when probing lacks command access', async () => {
+    runControlRegistry.register(RUN, 'w', { capabilityProfile: writeOn('ws_b') });
+    const { ctx, calls } = harness({ repos });
+    const result = parse(await ship.handler(args, ctx));
+    expect(result.error).toMatch(/Specify repo/);
+    expect(result.error).not.toContain('*');
+    expect(probe).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+  });
+
   it.each(['server', undefined])('rejects partial access before probing or pushing %s', async repo => {
     const profile = writeOn('tools/api');
     profile.capabilities.push({ resource: 'exec', actions: ['execute'], selector: 'env_b' });
@@ -130,6 +187,16 @@ describe('workspace_ship with multiple repositories', () => {
     expect(parse(await ship.handler({ ...args, repo }, ctx)).code).toBe('FORBIDDEN');
     expect(calls).toHaveLength(0);
     expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('rechecks removed repositories before shipping in a narrower scope', async () => {
+    const { ctx, calls } = harness({ repos });
+    ctx.state.data.ws.repos = [...repos, { path: 'secret', url: 'https://github.com/team/secret', branch: 'main' }];
+    runControlRegistry.register(RUN, 'w', { capabilityProfile: writeOn('acme/app', 'tools/api') });
+    const result = parse(await ship.handler({ ...args, repo: 'server' }, ctx));
+    expect(result.code).toBe('FORBIDDEN');
+    expect(result.error).toContain('team/secret');
+    expect(calls).toEqual([]);
   });
 
   it('refuses a renamed PR and never grants the workspace permission to merge it', async () => {

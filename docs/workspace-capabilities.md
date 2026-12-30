@@ -25,6 +25,13 @@ grant every one you need:
 
 ## 2. Selectors
 
+The workspace must belong to the run's effective user, including the verified
+caller on a delegated run. Organization runs use the organization principal
+(`org:<id>`). A repository grant alone cannot confer another user's checkout or
+GitHub installation. Workspace lookups treat foreign ids like missing ids.
+When a step joins or ships from a checkout, its grants must cover both the
+repositories held by the checkout and the current configuration.
+
 A grant on the workspace id covers the workspace. Otherwise the profile must
 cover **every configured repository** for the requested action. Separate grants
 can combine. For example, `acme/web@beta` and `tools/api` together cover a workspace
@@ -88,13 +95,25 @@ releases the checkout**. File and command tools (`run_command`, `read_file`, `wr
 denied (exec is fail-closed). Grants are never derived from an `environmentId` that run
 state merely claims. Derived state is per worker process and per run.
 
-With multiple repositories, pass `repo` as a folder or `owner/name` to
-`workspace_ship`. If omitted, the tool checks every folder and can proceed only
+With multiple repositories, `workspace_ship` accepts a folder, `owner/name`,
+`github.com/owner/name@branch`, or a GitHub HTTPS or SSH remote for `repo` and
+each entry of `mergeOrder`. Matching ignores case and an optional `.git`.
+Only `base` changes the pull request target. For a single repository the
+tool ignores both `repo` and `mergeOrder`.
+
+Without `repo`, checking multiple folders requires command access to this
+checkout. Otherwise the tool asks for a repository. It can select one only
 when exactly one has changes since checkout. The starting commit takes precedence
 over the remote tracking branch in a kept working copy. It checks write permission for the whole workspace
 before inspecting any folder or pushing. Call once per repository and pass the same `mergeOrder` array of
 repository names on each call to include the set and merge order in every PR.
-A merge uses the shipped repository's identities and base.
+A merge uses the shipped repository's identities and base. It can annotate
+the matching ship with a merge SHA but never adds a shipped URL.
+
+Legacy single-remote configurations can include SSH users or HTTPS credentials.
+The raw remote goes to the clone and push worker. The engine strips credentials
+from repository metadata, tool results and prompts. New repository lists still
+require credential-free GitHub HTTPS URLs.
 
 Changing the repository list clears the parked runner reference. Shipping refuses
 a folder that no longer matches the checkout. An explicit rename from the hub,

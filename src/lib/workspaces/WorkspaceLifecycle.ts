@@ -1,4 +1,4 @@
-import { checkoutRepos, jobRepo, REPOSITORY_RENAMED, repositoryFields, workspaceRepos } from './repositories';
+import { checkoutRepos, jobRepo, REPOSITORY_RENAMED, repositoryFields, stripRepoCredentials, workerRemote, workspaceRepos } from './repositories';
 import type { WorkspaceRepo, WorkspaceRepoStatus } from './types';
 /**
  * The workspace PRODUCER.
@@ -407,6 +407,7 @@ export function mongoEnvironmentLookup(db: Db): EnvironmentLookup {
 }
 
 export interface AcquireOptions {
+  userId?: string;
   /** Recheck the actual document after waiting for a slot, before spawning. */
   authorize?: (workspace: IWorkspace) => void;
   workspaceId: string;
@@ -749,6 +750,7 @@ export async function acquireWorkspace(
     () =>
       repo.checkoutWorkspace({
         workspaceId: options.workspaceId,
+        userId: options.userId,
         runId: options.runId,
         workerId: options.workerId,
         checkoutKey: options.checkoutKey,
@@ -787,7 +789,7 @@ export async function acquireWorkspace(
     const jobRepos = await Promise.all(repos.map(async repo => {
       const installation = await resolveGithubInstallation(workspace.userId, repo.url);
       if (installation.code === 'repository_renamed') throw new WorkspaceSpawnError(REPOSITORY_RENAMED);
-      return jobRepo(repo, installation.installationId);
+      return jobRepo(workerRemote(workspace.config, repo), installation.installationId);
     }));
     const spawnData = {
       action: 'spawn',
@@ -823,7 +825,11 @@ export async function acquireWorkspace(
           ? { ...data, spawnTimeoutMs: timeoutMs }
           : { ...data, deadlineAt: Date.now() + timeoutMs - NODE_GIVES_UP_EARLY_MS },
         timeoutMs
-      );
+      ).catch((err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        const safe = stripRepoCredentials(message);
+        throw safe === message ? err : new WorkspaceSpawnError(safe);
+      });
     // A pin is a preference for a warm copy, not a requirement: a per-key
     // checkout can always start from a fresh clone somewhere else. The trunk
     // cannot be assumed to, and an explicit nodeId is the caller's decision.
@@ -848,7 +854,7 @@ export async function acquireWorkspace(
       // The spawn itself failed: the worker already destroyed whatever it had
       // started, and without a node id there is nowhere to send a teardown.
       throw new WorkspaceSpawnError(
-        `Workspace spawn for ${workspace.workspaceId} returned no node (${JSON.stringify(spawn)})`
+        `Workspace spawn for ${workspace.workspaceId} returned no node (${stripRepoCredentials(JSON.stringify(spawn) ?? 'unknown')})`
       );
     }
 

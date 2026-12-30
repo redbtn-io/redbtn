@@ -12,16 +12,18 @@ export async function runPullRequests(
   workspaceId?: string | null,
   reported: string[] = [],
   multiple = false,
+  userId?: string | null,
 ) {
   let workspace: IWorkspace | null = null;
-  if (db) {
+  if (db && userId) {
     try {
       workspace = await db.collection<IWorkspace>('agentWorkspaces').findOne(
-        workspaceId ? { workspaceId } : {
-          $or: [{ 'activeCheckouts.runId': runId }, { 'checkoutHistory.runId': runId }],
+        workspaceId ? { workspaceId, userId } : {
+          userId, $or: [{ 'activeCheckouts.runId': runId }, { 'checkoutHistory.runId': runId }],
         },
-        { projection: { 'config.repos': 1, activeCheckouts: 1, checkoutHistory: 1 }, maxTimeMS: 5000 },
+        { projection: { userId: 1, 'config.repos': 1, activeCheckouts: 1, checkoutHistory: 1 }, maxTimeMS: 5000 },
       );
+      if (workspace?.userId !== userId) workspace = null;
     } catch {
       // A reporting failure must not turn a successful ship into a failed step.
     }
@@ -30,6 +32,9 @@ export async function runPullRequests(
   let latest: string | undefined;
   for (const checkout of [...(workspace?.checkoutHistory ?? []), ...(workspace?.activeCheckouts ?? [])]) {
     if (checkout.runId !== runId) continue;
+    // Old history entries have no repo list. Distinct repositories on
+    // one checkout still establish that it was a multi-repo workspace.
+    multiple ||= new Set((checkout.prUrls ?? []).map(repoSlugFromPullRequestUrl).filter(Boolean)).size > 1;
     for (const url of checkout.prUrls ?? []) {
       if (typeof url !== 'string' || !url) continue;
       latest = url;
@@ -40,15 +45,12 @@ export async function runPullRequests(
       urls.add(latest);
     }
   }
-  const storedCount = urls.size;
-  for (const url of reported) {
-    if (!storedCount || !urls.has(url)) latest = url;
-    urls.add(url);
-  }
-  const prUrls = [...urls];
-  // Old task inputs lack a list, and a workspace can be edited after release.
-  multiple ||= (workspace?.config?.repos?.length ?? 0) > 1 ||
-    new Set(prUrls.map(repoSlugFromPullRequestUrl).filter(Boolean)).size > 1;
+  multiple ||= (workspace?.config?.repos?.length ?? 0) > 1;
+  // A retry can report just the tail of a multi-repo checkout. Otherwise
+  // prefer the run's ship order across workspaces, then fill any gaps.
+  const retry = multiple && [...urls].some(url => !reported.includes(url));
+  const prUrls = [...new Set(retry ? [...urls, ...reported] : [...reported, ...urls])];
+  for (const url of reported) if (!urls.has(url)) latest = url;
   const prUrl = multiple ? prUrls[0] : latest ?? prUrls[prUrls.length - 1];
-  return { prUrls, prUrl, multiple };
+  return { prUrls, prUrl, multiple, visible: !!workspace };
 }

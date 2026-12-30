@@ -152,7 +152,7 @@ export interface WorkspaceRepo {
 
 export interface WorkspaceRepoStatus extends WorkspaceRepo {
   commit: string;
-  updated: boolean;
+  updated?: boolean;
   note?: string;
 }
 
@@ -312,6 +312,8 @@ export interface IWorkspace {
 }
 
 export interface ICheckoutOptions {
+  /** When a run opens a workspace, also pin its verified principal in the atomic checkout. */
+  userId?: string;
   workspaceId: string;
   runId: string;
   workerId: string;

@@ -30,7 +30,7 @@ vi.mock('../../src/lib/workspaces/WorkspaceLifecycle.js', async (orig) => {
         environmentId: 'env_ws_checkout',
         acquired: {
           repos: h.repos,
-          workspace: { workspaceId: 'ws_cap', name: 'github.com/Acme/app@beta', config: { gitRepoUrl: 'https://github.com/Acme/app.git', gitBranch: 'beta' } },
+          workspace: { workspaceId: 'ws_cap', userId: 'user-cap', name: 'github.com/Acme/app@beta', config: { gitRepoUrl: 'https://github.com/Acme/app.git', gitBranch: 'beta' } },
           checkout: { checkoutId: 'chk_cap', runId: 'run-cap', mode: 'branch', checkoutKey: 'card-1', branch: 'task/card-1' },
           environmentId: 'env_ws_checkout',
           nodeId: '10.100.0.5',
@@ -95,7 +95,7 @@ function makeState(): any {
     workspaceDb: {
       collection: () => ({
         findOne: async () => ({
-          workspaceId: 'ws_cap',
+          workspaceId: 'ws_cap', userId: 'user-cap',
           name: 'github.com/Acme/app@beta',
           activeCheckouts: [],
           config: { gitRepoUrl: 'https://github.com/Acme/app.git', gitBranch: 'beta' },
@@ -167,7 +167,7 @@ it('cannot derive exec from one repository in a multi-repository workspace', asy
   } });
   const state = makeState();
   state.workspaceDb.collection = () => ({ findOne: async () => ({
-    workspaceId: 'ws_cap', activeCheckouts: [],
+    workspaceId: 'ws_cap', userId: 'user-cap', activeCheckouts: [],
     config: { gitRepoUrl: 'https://github.com/acme/app', repos: [
       { url: 'https://github.com/acme/app', branch: 'beta', path: 'app' },
       { url: 'https://github.com/tools/api', branch: 'main', path: 'api' },
@@ -216,7 +216,7 @@ it('combines stored and current PRs when a new worker resumes the checkout', asy
   const state = makeState();
   const prUrls = ['https://github.com/acme/app/pull/9', 'https://github.com/tools/api/pull/12'];
   const doc = {
-    workspaceId: 'ws_cap', config: { repos: pair },
+    workspaceId: 'ws_cap', userId: 'user-cap', config: { repos: pair },
     activeCheckouts: [{ runId: RUN, checkoutId: 'chk_cap', environmentId: 'env_ws_checkout',
       leaseExpiresAt: new Date(Date.now() + 60000), repos: pair, prUrls: [prUrls[0]] }],
   };
@@ -240,4 +240,81 @@ it('leaves a graph-owned data.prUrl alone after shipping a single repository', a
   expect(result['data._shippedPrs']).toEqual([url]);
   expect(result).not.toHaveProperty('data.prUrl');
   expect(result).not.toHaveProperty('data.prUrls');
+});
+
+it.each([false, true])('refuses a foreign workspace before spawn or join (held %s)', async held => {
+  const state = makeState();
+  state.data.callerUserId = 'another-user';
+  const doc = await state.workspaceDb.collection().findOne();
+  if (held) doc.activeCheckouts.push({ runId: RUN, environmentId: 'env_ws_checkout', leaseExpiresAt: Date.now() + 60000 });
+  state.workspaceDb.collection = () => ({ findOne: async () => doc });
+  runControlRegistry.register(RUN, 'test', { capabilityProfile: {
+    name: 'repo', capabilities: [{ resource: 'workspace', actions: ['execute'], selector: 'acme/app' }],
+  } });
+  await expect(executeNeuron(step, state)).rejects.toThrow(/not found/i);
+  expect(h.acquired).toBe(0);
+  expect(h.inStep).toEqual([]);
+});
+
+it('retains access for an org run acting as its workspace principal', async () => {
+  const state = makeState();
+  state.userId = 'org:team';
+  const doc = await state.workspaceDb.collection().findOne();
+  state.workspaceDb.collection = () => ({ findOne: async () => ({ ...doc, userId: 'org:team' }) });
+  await executeNeuron(step, state);
+  expect(h.acquired).toBe(1);
+});
+
+it('checks the actual held list before deriving exec for a narrower subgraph', async () => {
+  const { setSubgraphProfile, clearSubgraphProfile } = await import('../../src/lib/run/contextLookup');
+  const state = makeState();
+  const secret = { ...pair[0], path: 'secret', url: 'https://github.com/private/secret' };
+  const mine = { runId: RUN, checkoutId: 'chk_cap', environmentId: 'env_ws_checkout',
+    leaseExpiresAt: Date.now() + 60000, repos: [...pair, secret] };
+  state.workspaceDb.collection = () => ({ findOne: async () => ({
+    workspaceId: 'ws_cap', userId: state.userId, config: { repos: pair }, activeCheckouts: [mine],
+  }) });
+  runControlRegistry.register(RUN, 'test');
+  state.data._capabilityScope = 'child';
+  setSubgraphProfile('child', { name: 'narrow', capabilities: ['acme/app', 'tools/api'].map(selector => ({
+    selector, resource: 'workspace', actions: ['execute'],
+  })) });
+  try {
+    await expect(executeNeuron(step, state)).rejects.toThrow(/private\/secret/);
+    expect(() => enforceToolCapability(getCapabilityProfile(state), 'run_command', { environmentId: mine.environmentId }))
+      .toThrow(CapabilityDeniedError);
+  } finally {
+    clearSubgraphProfile('child');
+  }
+});
+
+it('preserves all carried system text blocks in the multi-repository prompt', async () => {
+  const state = makeState();
+  h.repos = pair;
+  state.messages = [{ role: 'system', content: [
+    { type: 'text', text: 'You are the coder.' }, { type: 'text', text: 'NEVER push to main.' },
+  ] }, { role: 'user', content: 'hello' }];
+  state.neuronRegistry.getConfig.mockResolvedValue({ provider: 'openai', model: 'example' });
+  state.neuronRegistry.callNeuron.mockResolvedValue([{ content: 'ok' }]);
+  await executeNeuron({ ...step, userPrompt: '{{state.messages}}' }, state);
+  const prompt = state.neuronRegistry.callNeuron.mock.calls[0][2][0].content;
+  expect(prompt).toMatch(/You are the coder\.[\s\S]*NEVER push to main\.[\s\S]*## Workspace repositories/);
+  expect(prompt).not.toContain('[object Object]');
+});
+
+it('keeps ship order across two singleton workspaces without setting data.prUrl', async () => {
+  const { recordShippedPullRequest } = await import('../../src/lib/permissions/workspace-grants');
+  runControlRegistry.register(RUN, 'test');
+  const state = makeState();
+  const first = 'https://github.com/tools/api/pull/12';
+  const second = 'https://github.com/acme/app/pull/9';
+  const doc = await state.workspaceDb.collection().findOne();
+  doc.checkoutHistory = [{ runId: RUN, prUrls: [second] }];
+  state.workspaceDb.collection = () => ({ findOne: async () => doc });
+  recordShippedPullRequest(RUN, first, { workspaceId: 'ws_other', aliases: [], repo: 'tools/api' });
+  recordShippedPullRequest(RUN, second, { workspaceId: 'ws_cap', aliases: [], repo: 'acme/app' });
+  const result = await executeNeuron(step, state);
+  expect(result['data._shippedPrs']).toEqual([first, second]);
+  expect(result['data.prUrl']).toBeUndefined();
+  expect(result['data.prUrls']).toBeUndefined();
 });
