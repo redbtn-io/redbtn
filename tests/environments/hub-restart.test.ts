@@ -310,6 +310,43 @@ describe('a new command while the hub is away', () => {
     expect(connector.runs).toEqual(['ls']);
   });
 
+  it('cancels without publishing if two hubs are still subscribed', async () => {
+    const session = start({ ls: { ms: 100 } });
+    const other = new RedisClient(redis);
+    await other.subscribe('desktop:cmd:user_1:cli-abc');
+    const stop = new AbortController();
+    const seen = watch(session.exec('ls', { abortSignal: stop.signal }));
+    await pass(1_500);
+    stop.abort();
+    other.disconnect();
+    await pass(2 * MIN);
+    expect(seen.error).toMatchObject({ code: 'command_cancelled' });
+    expect(redis.published).toHaveLength(0);
+    expect(connector.runs).toEqual([]);
+    expect(redis.clients.size).toBe(1); // only the hub remains
+  });
+
+  it('never retries an ambiguous dispatch, even when Redis lost the acknowledgement', async () => {
+    const session = start({ ls: { ms: 100 } });
+    const original = RedisClient.prototype.eval;
+    const dispatch = vi.spyOn(RedisClient.prototype, 'eval').mockImplementationOnce(async function (
+      this: RedisClient, ...args
+    ) {
+      await original.apply(this, args);
+      throw new Error('connection lost');
+    });
+    try {
+      const seen = watch(session.exec('ls'));
+      await pass(2 * MIN);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(seen.error?.message).toMatch(/may have run/);
+      expect(connector.runs).toEqual(['ls']);
+      expect(redis.clients.size).toBe(1);
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
   it('the time it waits does not count against its own limit', async () => {
     const session = start({ slow: { ms: 50_000, parts: ['a'] } });
     replaceHub(40_000, { forgets: false });

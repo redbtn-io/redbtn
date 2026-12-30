@@ -523,7 +523,6 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
     const result = await new Promise<AnyObject>((resolve) => {
       let settled = false;
       let timer: NodeJS.Timeout | null = null;
-      let retryTimer: NodeJS.Timeout | null = null;
       // Per request, since n starts over on the next command. Replays can
       // arrive out of order, so a high-water mark would discard unseen parts.
       const seenParts = new Set<number>();
@@ -531,7 +530,6 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
-        if (retryTimer) clearTimeout(retryTimer);
         if (abortListener && args.abortSignal) {
           args.abortSignal.removeEventListener('abort', abortListener);
         }
@@ -585,47 +583,64 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
         result: { exitCode: 130, failed: true },
       };
 
-      const startTimeout = (): void => {
+      const giveUp = async (): Promise<void> => {
+        const wait = await args.keepWaiting?.();
         if (settled) return;
-        if (timer) clearTimeout(timer);
-        const giveUp = async (): Promise<void> => {
-          const wait = await args.keepWaiting?.();
-          if (settled) return;
-          if (wait) {
-            timer = setTimeout(giveUp, WAIT_STEP_MS);
-            return;
-          }
-          finish({
-            ok: false,
-            error: { code: 'desktop_failed', message: `No desktop responded within ${timeoutMs}ms (is redAgent running?)` },
-          });
-        };
-        timer = setTimeout(giveUp, timeoutMs);
-      };
-
-      let delivered = true; // until a PUBLISH says otherwise
-      const deliver = async (): Promise<void> => {
-        if (settled) return;
-        const giveUpAt = Date.now() + (args.deliveryWaitMs ?? 0);
-        const request = { kind: args.kind, id, ...(args.payload || {}) };
-        if (!args.deliveryWaitMs) {
-          await send(request);
+        if (wait) {
+          timer = setTimeout(giveUp, WAIT_STEP_MS);
           return;
         }
+        finish({
+          ok: false,
+          error: { code: 'desktop_failed', message: `No desktop responded within ${timeoutMs}ms (is redAgent running?)` },
+        });
+      };
+
+      let delivered = false;
+      const transportError = (err: unknown): void => {
+        const m = err instanceof Error ? err.message : String(err);
+        const warning = delivered && args.deliveryWaitMs ? `. The ${args.kind} request may have run` : '';
+        finish({ ok: false, error: { code: 'desktop_failed', message: `transport error: ${m}${warning}` } });
+      };
+
+      // Bound subscription setup too. One timer belongs either to the wait
+      // for a subscriber or to the reply, never to both.
+      timer = setTimeout(giveUp, timeoutMs);
+      const channels = args.onChunk ? [replyChannel, streamChannel] : [replyChannel];
+      sub.subscribe(...channels).then(() => {
+        if (settled) return;
+        if (args.abortSignal?.aborted) return finish(cancelled);
+        if (args.abortSignal) {
+          abortListener = () => {
+            if (!delivered) return finish(cancelled);
+            void send({ kind: 'exec_cancel', id }).catch(() => undefined);
+          };
+          args.abortSignal.addEventListener('abort', abortListener, { once: true });
+        }
+        args.onOpen?.({
+          isDelivered: () => delivered,
+          send: (kind) => send({ kind, id }),
+          close: () => finish({ ok: false, error: { code: 'desktop_failed', message: 'No longer waited for' } }),
+        });
+        if (settled) return;
+        const request = { kind: args.kind, id, ...(args.payload || {}) };
+        if (!args.deliveryWaitMs) {
+          delivered = true;
+          return send(request);
+        }
+
         const message = JSON.stringify(request);
-        const dispatch = async () => {
-          delivered = true; // the outcome is uncertain until Redis answers
-          delivered = (await pub.eval(PUBLISH_TO_ONE_HUB, 0, cmdChannel, message)) !== 0;
-        };
-        await dispatch();
-        if (settled || delivered) return;
-        if (timer) clearTimeout(timer); // nothing runs yet, so there is no answer to be late
-        while (!delivered) {
-          await new Promise<void>((r) => { retryTimer = setTimeout(r, WAIT_STEP_MS); });
+        const deadline = Date.now() + args.deliveryWaitMs;
+        const dispatch = async (): Promise<void> => {
           if (settled) return;
-          // Never delivered, so there is nothing to cancel on the far side.
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(giveUp, timeoutMs);
+          delivered = true; // uncertain until Redis answers
+          const sent = await pub.eval(PUBLISH_TO_ONE_HUB, 0, cmdChannel, message);
+          if (settled || sent !== 0) return;
+          delivered = false;
           if (args.abortSignal?.aborted) return finish(cancelled);
-          if (Date.now() >= giveUpAt) {
+          if (Date.now() >= deadline) {
             return finish({
               ok: false,
               error: {
@@ -634,39 +649,11 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
               },
             });
           }
-          await dispatch();
-          if (settled) return;
-        }
-        startTimeout(); // the far side starts its own clock only now
-      };
-
-      const channels = args.onChunk ? [replyChannel, streamChannel] : [replyChannel];
-      sub
-        .subscribe(...channels)
-        .then(() => {
-          if (settled) return;
-          if (args.abortSignal) {
-            if (args.abortSignal.aborted) {
-              void send({ kind: 'exec_cancel', id }).catch(() => undefined);
-              finish(cancelled);
-              return;
-            } else {
-              abortListener = () => void send({ kind: 'exec_cancel', id }).catch(() => undefined);
-              args.abortSignal.addEventListener('abort', abortListener, { once: true });
-            }
-          }
-          args.onOpen?.({
-            isDelivered: () => delivered,
-            send: (kind) => send({ kind, id }),
-            close: () => finish({ ok: false, error: { code: 'desktop_failed', message: 'No longer waited for' } }),
-          });
-          return deliver();
-        })
-        .catch((err: unknown) => {
-          const m = err instanceof Error ? err.message : String(err);
-          finish({ ok: false, error: { code: 'desktop_failed', message: `transport error: ${m}` } });
-        });
-      startTimeout();
+          clearTimeout(timer);
+          timer = setTimeout(() => dispatch().catch(transportError), WAIT_STEP_MS);
+        };
+        return dispatch();
+      }).catch(transportError);
     });
     return result;
   } catch (err: unknown) {
@@ -676,13 +663,10 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
     if (abortListener && args.abortSignal) {
       args.abortSignal.removeEventListener('abort', abortListener);
     }
-    if (sub) {
-      try { await sub.unsubscribe(); } catch { /* ignore */ }
-      try { await sub.quit(); } catch { /* ignore */ }
-    }
-    if (pub) {
-      try { await pub.quit(); } catch { /* ignore */ }
-    }
+    // These are dedicated connections. Never queue an unsubscribe or quit
+    // behind a stalled Redis operation after the relay has already settled.
+    sub?.disconnect?.();
+    pub?.disconnect?.();
   }
 }
 
