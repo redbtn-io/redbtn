@@ -52,13 +52,27 @@ describe('stored and runtime run inputs', () => {
     expect(JSON.stringify(vi.mocked(console.warn).mock.calls)).not.toContain('KEY');
   });
 
-  it('ignores the merged copy during the transition and refuses ambiguous old merged jobs', async () => {
+  it('logs each old source once without logging its payload or logging split jobs', async () => {
+    for (const platform of ['test-form', 'test-form', 'test-event']) {
+      const trigger = { type: 'webhook' as const, source: { platform } };
+      await enrichInput({ ...base, trigger, runtimeInput: {} });
+      await enrichInput({ ...base, trigger, input: { message: 'private' }, runtimeInput: undefined });
+    }
+    expect(vi.mocked(console.warn).mock.calls).toEqual([
+      ['[run] Legacy merged input from', 'graph/webhook/test-form'],
+      ['[run] Legacy merged input from', 'graph/webhook/test-event'],
+    ]);
+  });
+
+  it('ignores the merged copy during the transition and accepts old merged jobs', async () => {
     const job = { ...base, input: { task: secret, text: 'merged', _configOverrides: { n: {} } },
       storedInput: { task: secret }, runtimeInput: { text: ref } };
     expect((await enrichInput(job)).input).toMatchObject({ task: 'value', text: ref });
     resolve.mockClear();
-    await expect(enrichInput({ ...job, runtimeInput: undefined })).rejects.toThrow(/missing saved settings/);
-    expect(resolve).not.toHaveBeenCalled();
+    expect((await enrichInput({ ...job, runtimeInput: undefined })).input).toMatchObject({
+      task: 'value', text: 'merged', _configOverrides: { n: {} },
+    });
+    expect(resolve).toHaveBeenCalledTimes(1);
     expect(getValue).not.toHaveBeenCalled();
   });
 
@@ -73,10 +87,13 @@ describe('stored and runtime run inputs', () => {
     expect(resolve).not.toHaveBeenCalled();
   });
 
-  it('refuses unsupported saved references and missing values before execution', async () => {
+  it('refuses invalid references and missing secrets but expands missing state as empty', async () => {
     await expect(enrichInput({ ...base, storedInput: { key: 'prefix ' + secret } })).rejects.toThrow(/invalid reference/);
     getValue.mockResolvedValue(undefined);
-    await expect(enrichInput({ ...base, storedInput: { key: ref } })).rejects.toThrow(/unavailable/);
+    expect((await enrichInput({ ...base, storedInput: { key: ref, inline: 'a' + ref + 'b' } })).input)
+      .toMatchObject({ key: '', inline: 'ab' });
+    resolve.mockResolvedValue({});
+    await expect(enrichInput({ ...base, storedInput: { key: secret } })).rejects.toThrow(/secret.*unavailable/);
   });
 
   it('resolves state placeholders as text while leaving the state map typed', async () => {
@@ -157,7 +174,7 @@ describe('stored and runtime run inputs', () => {
       userId: id, graphInputs: { prompt: secret, name: ref }, configOverrides: { model: { temperature: 0.6 } },
     }) }) };
     const job = { ...base, userId: String(id), conversationId: String(id) };
-    await expect(enrichInput({ ...job, storedInput: { prompt: secret } })).rejects.toThrow(/missing saved settings/);
+    expect((await enrichInput({ ...job, storedInput: { prompt: secret } })).input.name).toBe(ref);
     const result = await enrichInput({ ...job, storedInput: { prompt: secret, name: 'saved' } });
     expect(result.input).toMatchObject({ prompt: 'value', name: 'saved', _configOverrides: { model: { temperature: 0.6 } } });
     expect(getValue).not.toHaveBeenCalled();
@@ -199,6 +216,27 @@ describe('stored and runtime run inputs', () => {
     await expect(enrichInput(options)).resolves.toMatchObject({ secretsInjected: 0 });
     await expect(enrichInput({ ...options, storedInput: { key: secret } })).rejects.toBeInstanceOf(SecretsDelegationError);
     expect(resolve.mock.calls[0][1]).toMatchObject({ scopeId: 'caller', userId: 'caller' });
+  });
+
+  it('runtime values cannot clear the model flag', async () => {
+    const { input } = await enrichInput({ ...base, storedInput: { _modelDrivenArgs: true },
+      runtimeInput: { _modelDrivenArgs: false } });
+    expect(input._modelDrivenArgs).toBe(true);
+  });
+
+  it.each([
+    ['other', undefined, undefined], ['other', [], undefined],
+    ['owner', [], undefined], ['owner', undefined, { KEY: 'value' }],
+  ] as const)('selects child secrets for %s with list %j', async (userId, secretNames, expected) => {
+    const invoke = vi.fn(async (s: any) => s);
+    const input = { _secrets: { KEY: 'value' }, _state: { k: 1 }, _automation: { automationId: 'a' } };
+    const state = { data: { input }, _graphRegistry: { getGraph: async () => ({ config: { userId }, graph: { invoke } }) } };
+    await executeGraph({ graphId: 'g', outputField: 'out', inputMapping: { input: 'state.data.input' },
+      secretNames: secretNames && [...secretNames] }, state);
+    const child = invoke.mock.calls[0][0].data.input;
+    expect(child._secrets).toEqual(expected);
+    expect(child._state).toEqual(input._state);
+    expect(child._automation).toEqual(input._automation);
   });
 
   it('retains graph configuration and the requested secret subset across a child call', async () => {

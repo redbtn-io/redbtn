@@ -1884,7 +1884,7 @@ async function startRun(
   const stream = options.stream ?? true;
   const agentId = (options as any).agentId as string | undefined;
   let identity: ReturnType<typeof createRunIdentity>;
-  let attachmentIds: Set<string>;
+  let attachmentIds: Set<string> | undefined;
 
   console.log(`[run] Starting run ${runId} for user ${userId}`);
 
@@ -1928,7 +1928,7 @@ async function startRun(
          !options.authorizedAttachmentIds.every(id => typeof id === 'string' && id.trim()))) {
       throw new TypeError('authorizedAttachmentIds must be an array of attachment IDs');
     }
-    attachmentIds = new Set(options.authorizedAttachmentIds);
+    attachmentIds = options.authorizedAttachmentIds && new Set(options.authorizedAttachmentIds);
     userSettings = await loadUserSettings(userId);
     const graphId = options.graphId || userSettings.defaultGraphId;
     const loaded = await loadGraph(red, graphId, userId, { fallback: !options.automationRunId });
@@ -1936,6 +1936,7 @@ async function startRun(
     actualGraphId = loaded.graphId;
     identity = createRunIdentity({
       ...options, runId, graphId: actualGraphId, agentId, accountTier: userSettings.accountTier,
+      modelDriven: input?._modelDrivenArgs === true,
     });
     graphName = loaded.graphName;
     console.log(`[run] Using graph: ${actualGraphId} (${graphName})`);

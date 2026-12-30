@@ -1,4 +1,4 @@
-import { currentInvocation, withoutStateIdentity } from '../../../run/identity';
+import { currentInvocation, withoutStateIdentity, serverIdentity, withServerIdentity, runIdentity } from '../../../run/identity';
 import { markStateModelDriven } from '../../../tools/caller-trust';
 import { ReservedFieldError, stepUpdates } from '../../../run/state-updates';
 /**
@@ -176,7 +176,17 @@ export class ParserExecutor {
     private _secrets: Record<string, string> = {};
 
     /** Inject context into the parser state (e.g. channelId, triggerType, runPublisher). */
+    // Capture only what the server gave us before any parser step executed.
+    private serverParent?: ReturnType<typeof serverIdentity>;
+    private sessionProfile?: unknown;
+
     setContext(ctx: Record<string, any>): void {
+        const parent = ctx._parentState ?? ctx;
+        const identity = serverIdentity(parent);
+        if (identity) {
+            this.serverParent = identity;
+            this.sessionProfile = parent.capabilityProfile;
+        }
         if (ctx.runPublisher !== undefined) {
             this._runPublisher = ctx.runPublisher;
         }
@@ -333,7 +343,7 @@ export class ParserExecutor {
                     } else if (output.type === 'pubsub') {
                         await this._flushPubsubOutput(output, flushPs, flushCtx);
                     } else if (output.type === 'subgraph') {
-                        await this._flushSubgraphOutput(output, flushPs, flushCtx);
+                        await withoutStateIdentity(() => this._flushSubgraphOutput(output, flushPs, flushCtx));
                     } else if (output.type === 'websocket') {
                         console.log(`[ParserExecutor] WebSocket output "${output.id || 'websocket'}" not yet implemented`);
                     }
@@ -386,7 +396,7 @@ export class ParserExecutor {
             } else if (output.type === 'pubsub') {
                 await this._flushPubsubOutput(output, ps, ctx);
             } else if (output.type === 'subgraph') {
-                await this._flushSubgraphOutput(output, ps, ctx);
+                await withoutStateIdentity(() => this._flushSubgraphOutput(output, ps, ctx));
             } else if (output.type === 'websocket') {
                 console.log(`[ParserExecutor] WebSocket output "${output.id || 'websocket'}" not yet implemented`);
             }
@@ -814,9 +824,11 @@ export class ParserExecutor {
         console.log(`[ParserExecutor] subgraph output "${label}": dispatching tool "${toolName}" → graph "${resolvedGraphId}"${output.fireAndForget ? ' (fire-and-forget)' : ''}`);
 
         // Build the common execution helper (shared by both sync and async paths)
-        // The state handed to it was written by parser steps.
+        // Standalone voice dispatch supplies its server-built parent. In a run the binding always wins.
         const { executeGraph } = await import('./graphExecutor');
-        const execute = () => withoutStateIdentity(() => executeGraph(stepConfig, fakeState, runtimeOverrides));
+        const invoke = () => executeGraph(stepConfig, fakeState, runtimeOverrides);
+        const execute = () => this.serverParent && !currentInvocation() && !runIdentity()
+            ? withServerIdentity(this.serverParent, invoke, this.sessionProfile) : invoke();
         const stepConfig = {
             graphId: resolvedGraphId,
             outputField: '_subgraphOutput',

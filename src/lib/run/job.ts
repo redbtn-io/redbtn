@@ -3,6 +3,7 @@ import type { RunOptions } from '../../functions/run';
 import { createRunIdentity } from './identity';
 import { initializeRunState, RunStateConflictError, type RunOwner } from './run-state';
 import { publishRunError } from './run-publisher';
+import { isNewJob } from './input-data';
 import { enrichInput } from './enrich-input';
 import type { TriggeredRun } from './trigger-types';
 
@@ -19,6 +20,7 @@ export async function prepareRunJob(redis: Redis, job: Omit<RunJob, 'input'> & {
 }): Promise<RunJob> {
   const { userId, connectionIdentityUserId } = createRunIdentity(job);
   const input = { ...job.storedInput, ...job.runtimeInput };
+  if (job.storedInput?._modelDrivenArgs === true) input._modelDrivenArgs = true;
   const payload = { ...job, userId, connectionIdentityUserId, input };
   const result = await initializeRunState(redis, { ...payload, graphName: job.graphName ?? job.graphId });
   if (result.status === 'conflict') throw new RunStateConflictError();
@@ -31,14 +33,16 @@ export async function prepareWorkerRun(redis: Redis, job: RunJob) {
     const { runId, graphId, userId, connectionIdentityUserId, connectionOrgId, secretsIdentity,
       secretsOrgId, orgStamp, runsAsIdentityId, conversationId, threadId, messageId, automationRunId,
       resumeFromRunId, authorizedAttachmentIds, stream } = job;
-    if (!runId || !userId || !graphId || !job.trigger?.type) {
+    const strict = isNewJob(job);
+    if (!runId || !userId || (strict && (!graphId || !job.trigger?.type))) {
       throw new Error('This job is missing its run, owner, graph or trigger. Please recreate the job and try again.');
     }
     const options: RunOptions = { runId, graphId, userId, connectionIdentityUserId, connectionOrgId, secretsIdentity,
       secretsOrgId, orgStamp, runsAsIdentityId, conversationId, threadId, messageId, automationRunId,
-      resumeFromRunId, authorizedAttachmentIds, stream };
+      resumeFromRunId, authorizedAttachmentIds: strict ? authorizedAttachmentIds ?? [] : undefined, stream };
     createRunIdentity(options);
     const enriched = await enrichInput({ ...job, secretsIdentityUserId: connectionIdentityUserId });
+    options.graphId = enriched.graphId || graphId;
     return { input: enriched.input, options, timeoutMs: job.timeoutMs ?? enriched.timeoutMs };
   } catch (err) {
     if (job.runId) await publishRunError(redis, job.runId,

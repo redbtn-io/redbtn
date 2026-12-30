@@ -19,6 +19,7 @@ interface Subjects {
   runId?: string;
   agentId?: string;
   accountTier?: number;
+  modelDriven?: boolean;
   authToken?: string;
   /** Verified bearer for the connection principal, separate from owner authentication. */
   gatewayToken?: string;
@@ -69,14 +70,14 @@ export function createRunIdentity(s: SubjectInput): RunIdentity {
     (typeof s.connectionIdentityUserId === 'string' && !s.connectionIdentityUserId.trim())
     ? undefined : subjectId(s.connectionIdentityUserId, 'connectionIdentityUserId');
   const { connectionOrgId, secretsOrgId, secretsIdentity,
-    runsAsIdentityId, conversationId, threadId, messageId, generationId, graphId, runId, agentId, accountTier, authToken,
+    runsAsIdentityId, conversationId, threadId, messageId, generationId, graphId, runId, agentId, accountTier, modelDriven, authToken,
     gatewayToken, sessionId, streamId, previousRunId } = s;
   const actor = connectionIdentityUserId ?? (connectionOrgId ? 'org:' + connectionOrgId : userId);
   if (connectionOrgId && (!valid(connectionOrgId) || actor !== 'org:' + connectionOrgId)) {
     throw new Error('Invalid run identity field connectionOrgId or connectionIdentityUserId');
   }
   return Object.freeze({ userId, actor, connectionIdentityUserId, connectionOrgId, secretsOrgId,
-    secretsIdentity, runsAsIdentityId, conversationId, threadId, messageId, generationId, graphId, runId, agentId, accountTier, authToken,
+    secretsIdentity, runsAsIdentityId, conversationId, threadId, messageId, generationId, graphId, runId, agentId, accountTier, modelDriven, authToken,
     gatewayToken, sessionId, streamId, previousRunId, orgStamp: s.orgStamp && Object.freeze({ ...s.orgStamp }) });
 }
 
@@ -105,9 +106,12 @@ export function withRunContext<T>(run: RunControlContext, execute: () => T, init
 
 export function withGraphScope<T>(scope: string | undefined, execute: () => T, initial?: Invocation['initial']): T {
   const active = currentInvocation();
-  if (active) return invocation.run({ ...active, scope: scope ?? active.scope, initial: initial ?? active.initial }, execute);
   const bound = standalone.getStore();
-  return bound && scope ? standalone.run({ ...bound, scope }, execute) : execute();
+  const parent = (active ?? bound)?.identity;
+  const identity = parent && (initial?._modelDrivenArgs || initial?.data?.input?._modelDrivenArgs)
+    ? Object.freeze({ ...parent, modelDriven: true }) : parent;
+  if (active) return invocation.run({ ...active, identity, scope: scope ?? active.scope, initial: initial ?? active.initial }, execute);
+  return bound ? standalone.run({ ...bound, identity, scope: scope ?? bound.scope }, execute) : execute();
 }
 
 /** Profile scope of the graph executing here, in a run or in a session without one. */
@@ -136,8 +140,9 @@ export function withDispatcher<T>(context: RunIdentityContext, execute: () => T)
     return withRunContext(run, execute);
   }
   if (!publisher?.user) {
-    const server = stateOnlyIdentity(context);
-    return server ? standalone.run({ identity: server, publisher: { user: server.userId } }, execute) : execute();
+    if (run) return withRunContext(run, execute);
+    const server = serverIdentity(context?.state);
+    return server ? withServerIdentity(server, execute, context?.state?.capabilityProfile) : execute();
   }
   const identity = publisherIdentity(publisher, context.runId ?? undefined);
   return standalone.run({ identity, publisher }, execute);
@@ -184,19 +189,14 @@ export function runIdentity(context?: RunIdentityContext | null): RunIdentity | 
   // can supply the same authenticated publisher without registering a graph.
   const publisher = run?.runPublisher ?? context?.publisher;
   if (publisher?.user) return publisherIdentity(publisher, run?.runId ?? context?.runId ?? undefined);
-  if (!active && !run && context) return stateOnlyIdentity(context);
+  if (!active && !run && context) return serverIdentity(context.state);
 }
 
-// Direct server calls have no dispatcher envelope. Never retry this path
-// from a graph (even after unregister), a socket, or a native tool context.
-function stateOnlyIdentity(context: RunIdentityContext): RunIdentity | undefined {
-  if (!context?.state || Object.keys(context).some(k => k !== 'state')) return;
-  return serverIdentity(context.state);
-}
-
+// Legacy dispatchers supply server-built state, with or without a progress envelope.
+// serverIdentity excludes active and expired invocations.
 export function serverIdentity(state: any): RunIdentity | undefined {
   if (currentInvocation() || standalone.getStore()) return;
-  const userId = state?.userId ?? state?.data?.userId ?? state?.data?.options?.userId;
+  const userId = state?.data?.userId || state?.userId || state?.data?.options?.userId;
   if (!userId) return;
   const runId = state.runId ?? state.data?.runId;
   if (runId && runControlRegistry.get(runId)) return;
@@ -204,7 +204,8 @@ export function serverIdentity(state: any): RunIdentity | undefined {
     connectionIdentityUserId: state.connectionIdentityUserId ?? state.callerUserId ?? state.data?.callerUserId,
     graphId: state.graphId ?? state.data?.graphId,
     conversationId: state.conversationId ?? state.data?.conversationId,
-    messageId: state.messageId, generationId: state.generationId, authToken: state.authToken });
+    sessionId: state.sessionId, streamId: state.streamId, accountTier: state.accountTier ?? state.data?.accountTier,
+    messageId: state.messageId, generationId: state.generationId, authToken: state.authToken ?? state.data?.authToken });
 }
 
 /** For state that only graph steps wrote: it never supplies an identity.
@@ -213,8 +214,9 @@ export function withoutStateIdentity<T>(execute: () => T): T {
   return currentInvocation() || standalone.getStore() ? execute() : standalone.run({}, execute);
 }
 
-export function withServerIdentity<T>(identity: RunIdentity, execute: () => T): T {
-  return standalone.run({ identity, publisher: { user: identity.userId, id: identity.runId } }, execute);
+export function withServerIdentity<T>(identity: RunIdentity, execute: () => T, capabilityProfile?: unknown): T {
+  const publisher = { user: identity.userId, id: identity.runId, sessionId: identity.sessionId, capabilityProfile };
+  return standalone.run({ identity, publisher }, execute);
 }
 
 export function requireRunIdentity(context?: RunIdentityContext | null): RunIdentity {

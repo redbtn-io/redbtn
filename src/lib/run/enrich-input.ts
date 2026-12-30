@@ -16,7 +16,7 @@ import { createRunIdentity } from './identity';
  *   7. Injecting _trigger with the canonical Trigger descriptor
  *
  * Both the graph processor and the automation processor can call this helper.
- * Placeholder resolution is limited to surviving stored configuration.
+ * Split jobs resolve placeholders only in surviving stored configuration.
  * See docs/run-input-and-ownership.md for the job and rollout contract.
  *
  * Phase 1 of the Unified Run/Trigger architecture.
@@ -25,7 +25,8 @@ import { createRunIdentity } from './identity';
  * @module lib/run/enrich-input
  */
 
-import { inputData } from './input-data';
+import { cleanValue } from './state-updates';
+import { inputData, isNewJob } from './input-data';
 import type { TriggeredRun, EnrichedInput, EnrichmentResult, Trigger } from './trigger-types';
 import type { RawAutomationConcurrency } from './automation-concurrency';
 import { isUsableConversationId } from '../conversation/conversation-id';
@@ -79,7 +80,6 @@ interface GraphDoc extends Record<string, unknown> {
 // Secret-placeholder regex constants (mirrors automation processor)
 // =============================================================================
 
-const missingSettings = 'This job is missing saved settings. Please recreate it from the original chat or schedule and try again.';
 const hasPlaceholder = (value: unknown) => typeof value === 'string' && /\{\{(?:secret|state):[^}]+\}\}/.test(value);
 const PLACEHOLDER_RE = /^\{\{secret:([^}]+)\}\}$/;
 const STATE_INLINE_RE = /\{\{state:([^.}]+)\.([^}]+)\}\}/g;
@@ -162,7 +162,7 @@ function replaceStateRefs(
     const replaced = v.replace(STATE_INLINE_RE, (_match, ns, key) => {
       const refKey = `${ns}.${key}`;
       const val = resolved[refKey];
-      if (val === undefined) return _match; // leave unresolved refs intact
+      if (val === undefined) return '';
       return typeof val === 'string' ? val : JSON.stringify(val);
     });
     if (replaced !== v) out[k] = replaced;
@@ -249,6 +249,7 @@ async function loadConversationEnrichment(
   conversationId: string | undefined,
   userId: string,
   graphId: string | undefined,
+  strict: boolean,
 ): Promise<{
   graphInputs: Record<string, unknown>;
   schemaDefaults: Record<string, unknown>;
@@ -260,6 +261,7 @@ async function loadConversationEnrichment(
   const configOverrides: Record<string, unknown> = Object.create(null);
 
   let trustedSchema = false;
+  if (!strict && !isUsableConversationId(conversationId)) return { graphInputs, schemaDefaults, configOverrides, trustedSchema };
   try {
     const mongoose = (await import('mongoose')).default;
     const MongooseObjectId = mongoose.Types.ObjectId;
@@ -269,10 +271,10 @@ async function loadConversationEnrichment(
       const conv = await ConvModel.findById(new MongooseObjectId(conversationId)).lean() as ConversationDoc | null;
       const member = (conv?.userId != null && String(conv.userId) === userId) ||
         conv?.participants?.some(p => !p?.deletedAt && String(p?.userId) === userId);
-      if (member && conv?.graphInputs && typeof conv.graphInputs === 'object') {
+      if ((!strict || member) && conv?.graphInputs && typeof conv.graphInputs === 'object') {
         Object.assign(graphInputs, conv.graphInputs);
       }
-      if (conv?.userId != null && String(conv.userId) === userId && conv.configOverrides && typeof conv.configOverrides === 'object') {
+      if ((!strict || (conv?.userId != null && String(conv.userId) === userId)) && conv?.configOverrides && typeof conv.configOverrides === 'object') {
         Object.assign(configOverrides, conv.configOverrides);
       }
     }
@@ -752,7 +754,7 @@ async function resolveStateRefs(
           resolvedState[refKey] = value;
           console.log(`[enrich-input] Resolved state ref {{state:${refKey}}} for run ${runId}`);
         } else {
-          console.warn(`[enrich-input] State ref {{state:${refKey}}} not found or expired — leaving unresolved`);
+          console.warn(`[enrich-input] State ref {{state:${refKey}}} not found or expired`);
         }
       } catch (err) {
         console.warn(`[enrich-input] Failed to resolve state ref {{state:${refKey}}}:`, err);
@@ -760,11 +762,6 @@ async function resolveStateRefs(
     }
   } catch (err) {
     console.error(`[enrich-input] Failed to access global state model for run ${runId}:`, err);
-    return { resolvedState, enriched: input };
-  }
-
-  if (Object.keys(resolvedState).length === 0) {
-    return { resolvedState, enriched: input };
   }
 
   const enriched = replaceStateRefs(input, resolvedState);
@@ -843,12 +840,9 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
     });
 
   let { graphId } = options;
-  const split = options.runtimeInput !== undefined;
-  if (!split && (options.storedInput || options.input?._configOverrides ||
-      Object.values(options.input ?? {}).some(hasPlaceholder))) throw new Error(missingSettings);
-  const runtime = inputData(split ? options.runtimeInput : options.input);
-  const stored = split ? options.storedInput ?? {} : {};
-  const orgUserId = userId.startsWith('org:') ? userId.slice(4) : undefined;
+  const strict = isNewJob(options);
+  const stored = strict ? options.storedInput ?? {} : {};
+  const orgUserId = strict && userId.startsWith('org:') ? userId.slice(4) : undefined;
   if (orgUserId && explicitOrg && explicitOrg !== orgUserId) {
     throw new Error('[enrich-input] Organization does not match the execution identity');
   }
@@ -858,7 +852,7 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
   let automationDoc: AutomationDoc | null = null;
   if (automationId) {
     automationDoc = await loadAutomationDoc(automationId);
-    if (automationDoc) {
+    if (strict && automationDoc) {
       const owned = automationDoc.ownerKind === 'org'
         ? !!secretsOrgId && String(automationDoc.orgId) === secretsOrgId
         : automationDoc.userId != null && String(automationDoc.userId) === userId;
@@ -874,36 +868,28 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
 
   // ── Step 2: Load conversation graphInputs + schema defaults + configOverrides ─
   const { graphInputs, schemaDefaults, trustedSchema, configOverrides: conversationConfigOverrides } =
-    await loadConversationEnrichment(conversationId, userId, graphId);
+    await loadConversationEnrichment(conversationId, userId, graphId, strict);
 
-  // A conversation owner may share a chat with other writers. Only the
-  // producer can attest individual settings via storedInput. A graph's owner
-  // is authoritative for its own schema defaults, even outside a conversation.
-  const schema = inputData(schemaDefaults);
-  const config = {
-    ...(trustedSchema ? schema : {}),
-    ...inputData(automationDoc?.inputMapping),
-    ...inputData(stored),
-  };
-  for (const key of Object.keys(runtime)) delete config[key];
-  // A secret must occupy the whole setting. Only state references can
-  // appear inline. Inspect the original text, never a substituted value.
-  for (const value of Object.values(config)) {
-    if (typeof value === 'string' && !PLACEHOLDER_RE.test(value) &&
-        hasPlaceholder(value.replace(STATE_INLINE_RE, ''))) {
-      throw new Error('A saved setting contains an invalid reference. Use a secret on its own or a state reference with a namespace and key.');
+  let config: Record<string, unknown>;
+  let literal: Record<string, unknown> = {};
+  if (strict) {
+    const runtime = inputData(options.runtimeInput);
+    const schema = inputData(schemaDefaults);
+    config = { ...(trustedSchema ? schema : {}), ...inputData(automationDoc?.inputMapping), ...inputData(stored) };
+    for (const key of Object.keys(runtime)) delete config[key];
+    for (const value of Object.values(config)) {
+      if (typeof value === 'string' && !PLACEHOLDER_RE.test(value) && hasPlaceholder(value.replace(STATE_INLINE_RE, ''))) {
+        throw new Error('A saved setting contains an invalid reference. Use a secret on its own or a state reference with a namespace and key.');
+      }
     }
-  }
-  const literal = { ...(trustedSchema ? {} : schema), ...inputData(graphInputs), ...runtime };
-  for (const key of Object.keys(config)) delete literal[key];
-  if (Object.values(literal).some(value => typeof value === 'string' &&
-      (PLACEHOLDER_RE.test(value) || /\{\{state:[^.}]+\.[^}]+\}\}/.test(value)))) {
-    console.warn('[enrich-input] Leaving placeholders in unverified input literal. Pass storedInput and runtimeInput separately.');
-  }
-
-  for (const [key, value] of Object.entries(graphInputs)) {
-    if (hasPlaceholder(value) && !(Object.prototype.hasOwnProperty.call(config, key) ||
-        Object.prototype.hasOwnProperty.call(runtime, key))) throw new Error(missingSettings);
+    literal = { ...(trustedSchema ? {} : schema), ...inputData(graphInputs), ...runtime };
+    for (const key of Object.keys(config)) delete literal[key];
+    if (Object.values(literal).some(hasPlaceholder)) {
+      console.warn('[enrich-input] Leaving placeholders in unverified input literal. Pass storedInput and runtimeInput separately.');
+    }
+  } else {
+    // Alpha receives the already merged bag, including any producer overrides.
+    config = cleanValue({ ...schemaDefaults, ...graphInputs, ...automationDoc?.inputMapping, ...options.input });
   }
 
   // ── Step 4: Resolve secrets ─────────────────────────────────────────────────
@@ -921,22 +907,22 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
       secretsIdentity,
       secretsOrgId ? { orgId: secretsOrgId } : undefined,
     );
-  // State references are read from the original configuration, never
-  // from the result of secret resolution (or vice versa).
-  const { resolvedState, enriched: afterState } =
-    await resolveStateRefs(config, userId, runId);
-  if (detectSecretPlaceholders(config).some(name => !Object.prototype.hasOwnProperty.call(resolvedSecrets, name)) ||
-      [...detectStateRefs(config).keys()].some(name => !Object.prototype.hasOwnProperty.call(resolvedState, name))) {
-    throw new Error('A saved secret or state value is unavailable. Please check the job settings and try again.');
-  }
+  // Alpha scans the result of secret resolution. Split jobs scan only the original setting.
+  const { resolvedState, enriched: afterState } = await resolveStateRefs(strict ? config : afterSecrets, userId, runId);
   const enriched: EnrichedInput = { ...literal, ...afterState };
-  for (const [key, value] of Object.entries(config)) {
-    if (typeof value === 'string' && PLACEHOLDER_RE.test(value)) enriched[key] = afterSecrets[key];
+  if (strict) {
+    const required = [...detectSecretPlaceholders(config), ...(automationDoc?.secretNames ?? []), ...graphReferencedSecretNames];
+    if (required.some(name => !Object.prototype.hasOwnProperty.call(resolvedSecrets, name))) {
+      throw new Error('A secret named in the saved settings is unavailable. Check the secret name and access.');
+    }
+    for (const [key, value] of Object.entries(config)) {
+      if (typeof value === 'string' && PLACEHOLDER_RE.test(value)) enriched[key] = afterSecrets[key];
+    }
   }
 
   // _secrets — only inject when at least one was resolved
   if (Object.keys(resolvedSecrets).length > 0) {
-    enriched._secrets = resolvedSecrets;
+    enriched._secrets = cleanValue({ ...resolvedSecrets });
   }
 
   // _state — only inject when at least one was resolved
@@ -957,7 +943,7 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
     Object.assign(configOverrides, stored._configOverrides);
   }
   if (Object.keys(configOverrides).length > 0) {
-    enriched._configOverrides = configOverrides;
+    enriched._configOverrides = cleanValue({ ...configOverrides });
   }
 
   // _automation — metadata for graph nodes that need to know they're in an automation

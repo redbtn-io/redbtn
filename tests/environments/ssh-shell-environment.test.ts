@@ -192,7 +192,7 @@ describe('ssh_shell — environmentId mode', () => {
     expect(loadAndResolveEnvironment).not.toHaveBeenCalled();
   });
 
-  it('refuses to resolve an environment from state.data.userId alone', async () => {
+  it('resolves an environment from standalone server state', async () => {
     const env = buildEnv({ environmentId: 'env_pool', userId: 'user_a' });
     vi.mocked(loadAndResolveEnvironment).mockResolvedValue({ env, sshKey: 'k' });
 
@@ -208,8 +208,8 @@ describe('ssh_shell — environmentId mode', () => {
         abortSignal: null,
       } as never,
     );
-    expect(result.isError).toBe(true);
-    expect(loadAndResolveEnvironment).not.toHaveBeenCalled();
+    expect(result.isError).toBeFalsy();
+    expect(loadAndResolveEnvironment).toHaveBeenCalledWith('env_pool', 'user_a');
   });
 
   it('forwards stream chunks to context.onChunk during environment execution', async () => {

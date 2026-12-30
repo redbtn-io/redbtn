@@ -64,7 +64,7 @@ export async function resolveImageAttachments(
       out.push(a);
       continue;
     }
-    if (!opts.userId || !opts.authorizedAttachmentIds?.has(id)) {
+    if (!opts.userId || (opts.authorizedAttachmentIds && !opts.authorizedAttachmentIds.has(id))) {
       console.warn('[NeuronExecutor] Hub image omitted without server attachment authorization');
       continue;
     }

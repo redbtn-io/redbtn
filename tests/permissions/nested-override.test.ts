@@ -19,7 +19,7 @@ import {
   setSubgraphProfile,
   clearSubgraphProfile,
 } from '../../src/lib/run/contextLookup';
-import { withGraphScope } from '../../src/lib/run/identity';
+import { withGraphScope, withRunPublisher } from '../../src/lib/run/identity';
 import { executeGraph } from '../../src/lib/nodes/universal/executors/graphExecutor';
 import { intersectProfiles } from '../../src/lib/permissions/constrain';
 
@@ -49,6 +49,18 @@ afterEach(() => {
 });
 
 describe('getOverrideCeiling', () => {
+  it('passes a voice profile and its narrower child grant to nested invocations', () => {
+    withRunPublisher({ user: 'owner', sessionId: 'voice', capabilityProfile: grant }, () => {
+      expect(getOverrideCeiling({ capabilityProfile: wideSubgraph })).toEqual(grant);
+      setSubgraphProfile('voice-child', { name: 'child', capabilities: [] });
+      try {
+        withGraphScope('voice-child', () => expect(getOverrideCeiling({})?.capabilities).toEqual([]));
+      } finally {
+        clearSubgraphProfile('voice-child');
+      }
+    });
+  });
+
   it('is null for a run whose profile is its graph declaration', () => {
     registerRun('r-declared', grant, false);
     expect(getOverrideCeiling({ runId: 'r-declared', data: { runId: 'r-declared' } })).toBeNull();

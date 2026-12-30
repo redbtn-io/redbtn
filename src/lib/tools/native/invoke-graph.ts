@@ -369,7 +369,7 @@ const invokeGraphTool: NativeToolDefinition = {
 
     const parent = currentInvocation()?.run ?? (parentRunId ? runControlRegistry.get(parentRunId) : undefined);
     const attachments = parent?.authorizedAttachmentIds;
-    const authorizedAttachmentIds = attachments ? [...attachments] : [];
+    const authorizedAttachmentIds = attachments ? [...attachments] : undefined;
     const enrichedInput: Record<string, unknown> = {
       ...inputData(childInput),
       ...(!childIsModelDriven && childInput._configOverrides

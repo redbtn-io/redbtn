@@ -300,7 +300,7 @@ export function renderParameters(parameters: Record<string, any>, state: any): R
  */
 export function getNestedProperty(obj: any, path: string): any {
     return path.split('.').reduce((current, key) => {
-        return current != null && Object.prototype.hasOwnProperty.call(current, key) ? current[key] : undefined;
+        return current != null && !['__proto__', 'constructor', 'prototype'].includes(key) ? current[key] : undefined;
     }, obj);
 }
 
@@ -400,7 +400,7 @@ export function resolveValue(value: any, state: any, options: ResolveValueOption
             const parameters = /\bparameters\b/.test(expression)
                 ? expressionParameters(state?.parameters ?? {}, state)
                 : state?.parameters ?? {};
-            return evaluateExpression(expression, { state, parameters });
+            return evaluateExpression(expression, { state: parameters === state?.parameters ? state : { ...state, parameters }, parameters });
         } catch (error) {
             console.error('[TemplateRenderer] resolveValue: failed to evaluate expression:', expression, error);
             if (options.throwOnError) {

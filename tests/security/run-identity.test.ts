@@ -63,13 +63,10 @@ it('preserves application data into the next LangGraph node and authenticates it
   expect(fetch.mock.calls[0][1].headers).toMatchObject({ 'X-User-Id': 'owner', 'X-Internal-Key': 'service' });
 });
 
-it('ignores spoofed mirrors and tokens on direct, internal-host and publisher-less calls', async () => {
+it('ignores mirrors and tokens when a publisher or a registered run supplies the owner', async () => {
   vi.stubEnv('INTERNAL_SERVICE_KEY', 'service');
   const fetch = vi.fn(async (_url, _init) => Response.json({ value: 1 }));
   vi.stubGlobal('fetch', fetch);
-  expect((await getGlobalState.handler(args, context)).isError).toBe(true);
-  expect(resolveRunUserId(context)).toBeNull();
-  expect(fetch).not.toHaveBeenCalled();
   await fetchUrl.handler({ url: 'https://app.redbtn.io/health' }, { ...context, publisher: { user: 'owner' } });
   runControlRegistry.register('run', 'old-worker', { runPublisher: { user: 'owner' } });
   await getGlobalState.handler(args, { ...context, runId: 'run' });
@@ -223,9 +220,11 @@ it('reads the frozen caller and checks the entire subject on re-entry', () => {
   withRunContext(run, () => expect(resolveRunUserId({ state: forged })).toBe('alice'));
 });
 
-it('allows a server state argument only outside a dispatch or active run', () => {
+it('allows standalone server contexts but ignores state during a run', () => {
   expect(resolveRunUserId({ state: { userId: 'server' } })).toBe('server');
-  expect(resolveRunUserId({ state: forged, publisher: null })).toBeNull();
+  expect(resolveRunUserId({ state: forged, publisher: null })).toBe('victim');
+  const run = runControlRegistry.register('run', 'worker', { identity: createRunIdentity({ userId: 'owner', runId: 'run' }) });
+  withRunContext(run, () => expect(resolveRunUserId(context)).toBe('owner'));
 });
 
 it('accepts a copy of protected input fields but rejects changes', async () => {

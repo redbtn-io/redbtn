@@ -1,6 +1,9 @@
 import { prepareRunJob, prepareWorkerRun } from '../../src/lib/run/job';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { channelKey } from '../../src/lib/channel';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import { RunLock } from '../../src/lib/run/run-lock';
 import { randomUUID } from 'node:crypto';
 import Redis from 'ioredis';
 import mongoose from 'mongoose';
@@ -11,7 +14,7 @@ import { checkpointScope } from '../../src/lib/run/run-state';
 import { RunPublisher } from '../../src/lib/run/run-publisher';
 import { RunKeys } from '../../src/lib/run/types';
 import { markRunTerminal } from '../../src/lib/run/orphan-reaper';
-import { saveStepResume, loadStepResume } from '../../src/lib/run/step-resume';
+import { saveStepResume, loadStepResume, deleteStepResume } from '../../src/lib/run/step-resume';
 
 const socket = process.env.TEST_REDIS_SOCKET;
 const url = process.env.TEST_REDIS_URL;
@@ -51,6 +54,8 @@ describe.runIf((socket || url) && uri)('worker with Redis and MongoDB', () => {
     await expect(run(red, {}, { ...opts, authorizedAttachmentIds: {} as any })).rejects.toThrow(/authorizedAttachmentIds/);
     expect(await redis.exists(lock)).toBe(0);
     expect(await redis.llen(RunKeys.events(id))).toBeGreaterThan(0);
+    // Separate the earlier malformed submission's events from this delivery.
+    await redis.del(RunKeys.events(id));
     let finish!: () => void;
     const gate = new Promise<void>(resolve => { finish = resolve; });
     const entered = new Promise<void>(resolve => {
@@ -159,7 +164,126 @@ describe.runIf((socket || url) && uri)('worker with Redis and MongoDB', () => {
     }
   });
 
-  it('round trips split jobs and releases a refused legacy chat', async () => {
+  it('keeps events and a live nonce-locked run intact on duplicate delivery', async () => {
+    const prior = randomUUID();
+    const publisher = new RunPublisher({ redis, runId: prior, ...caller });
+    const held = await new RunLock(redis).acquire(conversationId);
+    const events = RunKeys.events(prior);
+    try {
+      await redis.rpush(events, 'previous');
+      await publisher.init('g', 'Graph', {}, conversationId);
+      await publisher.graphStart(1, 'start');
+      expect(await redis.lindex(events, 0)).toBe('previous');
+      await redis.del(RunKeys.owner(prior));
+      const state = await redis.get(RunKeys.state(prior));
+      await expect(run(red, {}, { ...opts, runId: prior })).rejects.toThrow(/active run/);
+      expect(await redis.get(RunKeys.state(prior))).toEqual(state);
+      expect(await redis.get(RunKeys.conversationRun(conversationId))).toBe(prior);
+      expect(await redis.lrange(events, 0, -1)).not.toContainEqual(expect.stringContaining('run_error'));
+    } finally {
+      await held?.release();
+      await redis.del(events, RunKeys.conversationRun(conversationId), RunKeys.state(prior), RunKeys.owner(prior));
+    }
+  });
+
+  it.runIf(process.env.REDBTN_ALPHA_DIR)('both lock implementations respect and renew the other version’s token', async () => {
+    const alpha = createRequire(resolve(process.env.REDBTN_ALPHA_DIR!, 'dist/lib/index.js'));
+    const old = new (alpha('./run/run-lock').RunLock)(redis);
+    const current = new RunLock(redis);
+    for (const [writer, reader] of [[old, current], [current, old]]) {
+      const chat = randomUUID();
+      const held = await writer.acquire(chat, { runId: id, autoRenew: false });
+      try {
+        expect(await reader.acquire(chat, { autoRenew: false })).toBeNull();
+        expect(await reader.release(chat, 'wrong-token')).toBe(false);
+        expect(await reader.renew(chat, held.token, 60)).toBe(true);
+        expect(await redis.get(RunKeys.lock(chat))).toBe(held.token);
+      } finally {
+        await held.release();
+      }
+    }
+  });
+
+  it('Studio can still save, read, list and delete a thread without a user id', async () => {
+    const thread = randomUUID();
+    const saver = new MongoCheckpointer();
+    const cfg = { configurable: { conversation_id: conversationId, thread_id: thread } };
+    const saved = await saver.put(cfg, { id: '1', v: 1, ts: new Date().toISOString(), channel_versions: {},
+      versions_seen: {}, channel_values: { data: { a: 1 } }, pending_sends: [] }, {});
+    await saver.putWrites(saved, [['data', 2]], 'task');
+    expect((await saver.getTuple(cfg)).pendingWrites).toHaveLength(1);
+    expect((await saver.list(cfg).next()).done).toBe(false);
+    await saver.deleteThread(thread, conversationId);
+    expect(await saver.getTuple(cfg)).toBeUndefined();
+    expect(await mongoose.connection.db!.collection('graphcheckpointwrites').countDocuments({ threadId: thread })).toBe(0);
+  });
+
+  it.runIf(process.env.REDBTN_ALPHA_DIR)('reads the newest checkpoint and pending writes across a rollback', async () => {
+    const alpha = createRequire(resolve(process.env.REDBTN_ALPHA_DIR!, 'dist/lib/index.js'));
+    const current = new MongoCheckpointer();
+    const old = new (alpha('./graphs/MongoCheckpointer').MongoCheckpointer)();
+    const thread = randomUUID();
+    const chat = new mongoose.Types.ObjectId();
+    const db = mongoose.connection.db!;
+    await db.collection('user_conversations').insertOne({ _id: chat, userId: 'owner' });
+    const cfg = { configurable: { thread_id: thread, conversation_id: String(chat), user_id: 'owner' } };
+    const put = (saver: any, id: string, n: number) => saver.put(cfg, {
+      id, v: 1, ts: new Date().toISOString(), channel_versions: {}, versions_seen: {},
+      channel_values: { data: { n } }, pending_sends: [],
+    }, { step: n }, {});
+    const first = await put(current, '0001', 1);
+    await current.putWrites(first, [['data', 1]], 'task');
+    expect((await old.getTuple(cfg)).pendingWrites).toHaveLength(1);
+    const second = await put(old, '0002', 2);
+    await old.putWrites(second, [['data', 2]], 'task2');
+    await current.putWrites({ configurable: { ...second.configurable, user_id: 'owner' } }, [['data', 3]], 'task3');
+    expect((await current.getTuple(cfg)).pendingWrites).toHaveLength(2);
+    expect((await loadPreviousRunSnapshot(thread, 'owner', redis, String(chat), {}))?.state.data.n).toBe(2);
+    expect(await loadPreviousRunSnapshot(thread, 'other', redis, String(chat), {})).toBeNull();
+    await put(current, '0002', 3);
+    expect((await old.getTuple(cfg)).metadata.step).toBe(3);
+    expect((await current.getTuple(cfg)).pendingWrites).toHaveLength(2);
+    await put(old, '0003', 4);
+    await current.deleteThread(thread, String(chat), 'other');
+    expect((await current.getTuple(cfg)).metadata.step).toBe(4);
+    await current.deleteThread(thread, String(chat), 'owner');
+    expect(await old.getTuple(cfg)).toBeUndefined();
+    expect(await db.collection('graphcheckpointwrites').countDocuments({ threadId: thread })).toBe(0);
+  });
+
+  it.runIf(process.env.REDBTN_ALPHA_DIR)('continues alpha and current parent and child steps in either direction', async () => {
+    const old = createRequire(resolve(process.env.REDBTN_ALPHA_DIR!, 'dist/lib/index.js'))('./run/step-resume');
+    const prior = randomUUID();
+    const record = { v: 1 as const, kind: 'cli' as const, updatedAt: 1, status: 'interrupted' as const };
+    try {
+      await redis.set(RunKeys.state(prior), JSON.stringify({ runId: prior, userId: 'owner' }));
+      for (const stepKey of ['n#1', 'child/n#1']) {
+        await old.saveStepResume(redis, prior, { ...record, stepKey: 'n#1', sessionId: 'alpha' });
+        expect((await loadStepResume(redis, prior, stepKey, 'owner'))?.sessionId).toBe('alpha');
+        expect(await loadStepResume(redis, prior, stepKey, 'other')).toBeNull();
+        await saveStepResume(redis, prior, { ...record, stepKey, userId: 'owner', sessionId: 'current' });
+        expect((await old.loadStepResume(redis, prior, 'n#1')).sessionId).toBe('current');
+        await old.deleteStepResume(redis, prior, 'n#1');
+        expect(await loadStepResume(redis, prior, stepKey, 'owner')).toBeNull();
+      }
+      // A child can reuse its parent's node ID and index. Alpha can see
+      // the latest transcript. Each current step consumes only its own.
+      for (const stepKey of ['n#1', 'child/n#1']) {
+        await saveStepResume(redis, prior, { ...record, stepKey, userId: 'owner', sessionId: stepKey });
+      }
+      expect((await old.loadStepResume(redis, prior, 'n#1')).sessionId).toBe('child/n#1');
+      expect((await loadStepResume(redis, prior, 'n#1', 'owner'))?.sessionId).toBe('n#1');
+      await deleteStepResume(redis, prior, 'n#1', 'owner');
+      expect(await loadStepResume(redis, prior, 'n#1', 'owner')).toBeNull();
+      expect((await loadStepResume(redis, prior, 'child/n#1', 'owner'))?.sessionId).toBe('child/n#1');
+      await deleteStepResume(redis, prior, 'child/n#1', 'owner');
+      expect(await old.loadStepResume(redis, prior, 'n#1')).toBeNull();
+    } finally {
+      await redis.del(RunKeys.state(prior), RunKeys.stepResume(prior));
+    }
+  });
+
+  it('round trips split and merged jobs without releasing the chat', async () => {
     const runId = randomUUID();
     const pointer = RunKeys.conversationRun(conversationId);
     const job = await prepareRunJob(redis, { ...opts, runId, trigger: { type: 'chat' },
@@ -169,7 +293,12 @@ describe.runIf((socket || url) && uri)('worker with Redis and MongoDB', () => {
       expect(ready.options).toMatchObject(caller);
       expect(ready.input).toMatchObject({ _configOverrides: { model: 'chosen' }, message: 'hello' });
       await redis.set(pointer, runId);
-      await expect(prepareWorkerRun(redis, { ...job, runtimeInput: undefined })).rejects.toThrow(/missing saved settings/);
+      expect(ready.options.authorizedAttachmentIds).toEqual([]);
+      const merged = await prepareWorkerRun(redis, { ...job, runtimeInput: undefined, authorizedAttachmentIds: ['current'] });
+      expect(merged.input).toEqual(ready.input);
+      expect(merged.options.authorizedAttachmentIds).toBeUndefined();
+      expect(await redis.get(pointer)).toBe(runId);
+      await expect(prepareWorkerRun(redis, { ...job, storedInput: { bad: '{{state:x}}' } })).rejects.toThrow(/invalid reference/);
       expect(await redis.exists(pointer)).toBe(0);
       expect(JSON.parse((await redis.get(RunKeys.state(runId)))!).status).toBe('error');
       expect(await redis.llen(RunKeys.events(runId))).toBe(2);

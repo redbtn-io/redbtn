@@ -166,6 +166,37 @@ describe.skipIf(!ready && !process.env.CI)('graph data and the subjects of a run
     return { ...result, runId };
   }
 
+  it('keeps the model flag across a direct input mutation and the next node', async () => {
+    probes.mutate = context => { context.state.data.input._modelDrivenArgs = false; };
+    probes.check = context => context.untrustedCaller;
+    define('g', { one: [probe('mutate')], two: [probe('check', 'data.checked')] });
+    const result = await start('g', {}, { _modelDrivenArgs: true });
+    expect(result.data.checked).toBe(true);
+  });
+
+  it('streams to the explicit standalone chat and closes each Redis connection', async () => {
+    const { executeTool } = load('lib/nodes/universal/executors/toolExecutor.js');
+    const { ConversationKeys } = load('lib/conversation/types.js');
+    const chat = newId('stream');
+    const clients = async () => (await redis.client('list')).trim().split('\n').length;
+    const before = await clients();
+    for (let i = 0; i < 20; i++) {
+      await executeTool({ toolName: 'now', parameters: {}, outputField: 'data.now', streamToConversation: chat },
+        { userId: owner, conversationId: 'unused', data: {} });
+    }
+    const events = await redis.lrange(ConversationKeys.events(chat), 0, -1);
+    expect(events.filter((event: string) => JSON.parse(event).type === 'message_start')).toHaveLength(20);
+    expect(await clients()).toBeLessThanOrEqual(before + 1);
+  });
+
+  it('keeps input and engine fields across VM spreads of data and input', async () => {
+    probes.check = context => context.state.data.input._trigger.type;
+    define('g', { one: [set('data', '{{({ ...state.data, extra: 1 })}}')],
+      two: [set('data.input', '{{({ ...state.data.input, next: 2 })}}'), probe('check', 'data.kind')] });
+    const result = await start('g', {}, { task: 'hello', _trigger: { type: 'chat' } });
+    expect(result.data).toMatchObject({ extra: 1, kind: 'chat', input: { task: 'hello', next: 2 } });
+  });
+
   const subjects = (context: Any) => ({
     actor: ids.resolveRunUserId(context), owner: ids.resolveRunOwnerUserId(context), runId: context.runId,
   });
@@ -278,9 +309,9 @@ describe.skipIf(!ready && !process.env.CI)('graph data and the subjects of a run
   it('3. a parser outside any run never takes subjects from what its steps stored', async () => {
     const { ParserExecutor } = load('lib/nodes/universal/executors/parserExecutor.js');
     define('child', { one: [set('data.x', 1)] });
-    const feed = async () => {
+    const feed = async (userId?: string) => {
       const parser = new ParserExecutor({ steps: parserSteps.filter((_, i) => i !== 2) }, parserConfig);
-      parser.setContext({ _graphRegistry: red.graphRegistry });
+      parser.setContext({ _graphRegistry: red.graphRegistry, userId });
       await parser.processChunk('line\n');
       const reader = new ParserExecutor({ steps: parserSteps.slice(0, 3) }, { ...parserConfig, outputs: [] });
       await reader.processChunk('line\n');
@@ -291,6 +322,10 @@ describe.skipIf(!ready && !process.env.CI)('graph data and the subjects of a run
     // A session that names its account keeps working.
     await ids.withRunPublisher({ user: owner }, feed);
     expect(requests.map(r => r.headers.get('X-User-Id'))).toEqual([owner]);
+    expect(graphReads).toEqual([['child', owner]]);
+    // The session manager can also supply a server context without ALS.
+    graphReads.length = 0;
+    await feed(owner);
     expect(graphReads).toEqual([['child', owner]]);
   });
 

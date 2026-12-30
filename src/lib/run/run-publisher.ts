@@ -505,7 +505,7 @@ export class RunPublisher {
       graphName,
       input: resolvedInput,
       conversationId,
-    }, this.stateTtl);
+    }, this.stateTtl, false);
     if (initial.status === 'conflict') throw new RunStateConflictError();
     this.retry = initial.status === 'retry';
     this.state = initial.state;

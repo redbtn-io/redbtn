@@ -1,6 +1,6 @@
 import { serverIdentity, withServerIdentity, requireRunIdentity, withGraphScope } from '../../../run/identity';
 import { checkpointScope } from '../../../run/run-state';
-import { applicationFields, executorUpdates, stepUpdates } from '../../../run/state-updates';
+import { applicationFields, executorUpdates, plainRecord, stepUpdates } from '../../../run/state-updates';
 /**
  * Graph Step Executor
  *
@@ -58,7 +58,7 @@ export interface GraphStepConfig {
     /**
      * Secret names to resolve and forward to the subgraph.
      * Resolved secrets are injected as `state.data.input._secrets` in the subgraph.
-     * Falls back to forwarding parent state's `_secrets` when the list is empty.
+     * Only trusted graphs inherit all secrets when omitted. An empty list selects none.
      */
     secretNames?: string[];
     /** Error handling for this step (propagates to parent error handler by default) */
@@ -135,7 +135,7 @@ export async function executeGraph(
     runtimeOverrides?: GraphExecutorRuntimeOverrides,
 ): Promise<Partial<any>> {
     const server = serverIdentity(state);
-    if (server) return withServerIdentity(server, () => executeGraph(config, state, runtimeOverrides));
+    if (server) return withServerIdentity(server, () => executeGraph(config, state, runtimeOverrides), state.capabilityProfile);
     const { graphId, inputMapping, outputField, timeout } = config;
 
     // Validate required config
@@ -172,15 +172,13 @@ export async function executeGraph(
     // Resolve a human-readable subgraph name for the visibility tag. getConfig
     // is LRU-cached in GraphRegistry, so this is cheap. Best-effort — fall back
     // to the graphId when the registry doesn't expose getConfig (e.g. in tests).
-    let subgraphName = graphId;
+    let subConfig = compiledGraph.config;
     try {
-        if (typeof graphRegistry.getConfig === 'function') {
-            const cfg = await graphRegistry.getConfig(graphId, userId);
-            subgraphName = cfg?.name || cfg?.graphName || graphId;
-        }
+        subConfig ??= await graphRegistry.getConfig?.(graphId, userId);
     } catch {
-        // ignore — name is cosmetic, graphId is a fine fallback
+        // No authenticated metadata: inherit the parent profile and no implicit secrets.
     }
+    const subgraphName = subConfig?.name || subConfig?.graphName || graphId;
 
     // Build the subgraph's initial state.
     // Infrastructure (neuronRegistry, mcpClient, memory, runPublisher,
@@ -258,11 +256,10 @@ export async function executeGraph(
     // Carry the parent run's runId forward so child runs are traceable.
     // Do not mutate the parent's input or treat mapped data as parameters.
     const selected = subInput.data.input;
-    const inputBag = selected === undefined || (selected !== null && typeof selected === 'object' &&
-        [Object.prototype, null].includes(Object.getPrototypeOf(selected)));
+    const inputBag = selected === undefined || plainRecord(selected);
     if (inputBag) {
         subInput.data.input = {
-            ...(mapped ? inputData(selected) : selected),
+            ...(wholeInput ? selected : inputData(selected)),
             ...inputData(runtimeOverrides?.input),
         };
         // Rebuild from the selected subset below, even if no name resolves.
@@ -312,48 +309,17 @@ export async function executeGraph(
         console.log(`[GraphExecutor] Injecting configOverrides for '${graphId}': ${Object.keys(mergedConfigOverrides).join(', ')}`);
     }
 
-    // -----------------------------------------------------------------------
-    // secretNames — resolve secrets and forward to subgraph.
-    // If secretNames is provided and non-empty, we resolve each named secret
-    // from parent state's _secrets map (already resolved by the time it reaches
-    // a node) and forward only the requested subset.
-    // If secretNames is absent or empty, forward the parent's entire _secrets
-    // blob so the subgraph can access the same secrets the parent has.
-    // -----------------------------------------------------------------------
-    const parentSecrets: Record<string, any> = state.data?.input?._secrets || state._secrets || {};
-    if (config.secretNames && config.secretNames.length > 0) {
-        const subset: Record<string, any> = {};
-        for (const name of config.secretNames) {
-            if (parentSecrets[name] !== undefined) {
-                subset[name] = parentSecrets[name];
-            } else {
-                console.warn(`[GraphExecutor] Secret '${name}' not found in parent state for subgraph '${graphId}'`);
-            }
-        }
-        if (inputBag && Object.keys(subset).length > 0) {
-            subInput.data.input = subInput.data.input || {};
-            subInput.data.input._secrets = subset;
-        }
-    } else if (inputBag && Object.keys(parentSecrets).length > 0) {
-        // Forward full parent secrets when no explicit list
-        subInput.data.input = subInput.data.input || {};
-        subInput.data.input._secrets = parentSecrets;
-    }
+    const trusted = subConfig?.isSystem === true ||
+        (subConfig?.userId != null && String(subConfig.userId) === userId);
+    const parentSecrets = state.data?.input?._secrets ?? state._secrets ?? {};
+    const names = config.secretNames ?? (trusted ? Object.keys(parentSecrets) : []);
+    const secrets = Object.fromEntries(Object.entries(parentSecrets).filter(([name]) => names.includes(name)));
+    if (inputBag && Object.keys(secrets).length) subInput.data.input._secrets = secrets;
 
     // Use a unique ephemeral thread_id so the subgraph checkpointer doesn't
     // collide with the parent run's checkpoint. Doubles as the capability
     // scopeId below (unique per invocation → concurrency-safe).
     const threadId = `subgraph_${graphId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-
-    let subConfig: any;
-    try {
-        subConfig = (compiledGraph as any)?.config
-            || (typeof graphRegistry.getConfig === 'function'
-                ? await graphRegistry.getConfig(graphId, userId)
-                : undefined);
-    } catch {
-        // Fall back to undefined subConfig
-    }
 
     const subRecursionLimit = resolveRecursionLimit(subConfig);
     const invokeConfig = {
@@ -387,9 +353,6 @@ export async function executeGraph(
             ? intersectProfiles(declaredSubProfile, ceiling)
             : declaredSubProfile;
         if (subProfile && subConfig) {
-            const trusted =
-                subConfig.isSystem === true
-                || (subConfig.userId != null && String(subConfig.userId) === String(userId));
             if (trusted) {
                 capabilityScopeId = threadId;
                 setSubgraphProfile(capabilityScopeId, subProfile);

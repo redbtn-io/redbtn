@@ -78,10 +78,12 @@ async function request(token: string, target: string, params: object, signal: Ab
   // parse that second layer, where an escaped character can hide an echo.
   if (JSON.stringify(body.result).includes(token)) throw new Error('Unsafe gateway response.');
   if (Array.isArray(body.result.content)) {
-    const text = body.result.content
+    const text: string = body.result.content
       .filter((part: { type: string }) => part.type === 'text')
       .map((part: { text: string }) => part.text).join('\n');
     if (text.includes('\\')) {
+      const plain = text.replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+      if (plain.includes(token)) throw new Error('Unsafe gateway response.');
       let decoded: unknown;
       try { decoded = JSON.parse(text); } catch { /* Plain text stays as sent. */ }
       if (decoded !== undefined && JSON.stringify(decoded).includes(token)) throw new Error('Unsafe gateway response.');
