@@ -314,6 +314,14 @@ export interface NeuronStepConfig {
      */
     maxToolIterations?: number;
     /**
+     * With `stream: true` and tools attached, show the answer while the model
+     * writes it. Without this the whole answer appears at once when it is done.
+     * Text that comes just before a tool call is only shown once it is longer
+     * than a short remark. Ignored together with `completion`, where a text
+     * can still turn out not to be the answer.
+     */
+    streamToolTurns?: boolean;
+    /**
      * Opt-in completion check for the native tool-use loop. When set, a
      * no-tool-call turn is only final when its text matches `requireMatch`;
      * otherwise the engine nudges the model (as a `user` turn) and continues
