@@ -9,6 +9,7 @@
  * is required downstream.
  */
 
+import { callTool, searchTools } from './all/meta';
 import { registerElements } from './native/elements';
 import { getCapabilityProfile } from '../run/contextLookup';
 import { enforceToolCapability, isFailClosedResource } from '../permissions/enforce';
@@ -153,6 +154,13 @@ export interface NativeToolContext {
    * `REDRUN_URL`, `STT_URL`, ...) is deliberately not on it.
    */
   untrustedCaller?: boolean;
+  /** Trusted hooks supplied by a live session, never read from model arguments. */
+  meta?: {
+    mintGatewayToken: () => string;
+    allow: (source: 'native' | 'gateway', namespace: string, name: string) => boolean;
+    prepareNative: (name: string, args: AnyObject) => Promise<AnyObject>;
+  };
+  listComputers?: () => Promise<Array<{ environmentId: string; name: string; online: boolean }>>;
   /** Callback for real-time chunk interception (used by stream parsers) */
   onChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void;
   /**
@@ -651,6 +659,8 @@ export function getNativeRegistry(): NativeToolRegistry {
  */
 function registerBuiltinTools(registry: NativeToolRegistry): void {
   registerElements(registry);
+  registry.register('search_tools', searchTools);
+  registry.register('call_tool', callTool);
   try {
     // SSH Shell — requires ssh2 package
     // eslint-disable-next-line @typescript-eslint/no-require-imports

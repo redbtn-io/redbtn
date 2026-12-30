@@ -508,6 +508,8 @@ export const DATA_TOOL_RULES: Record<string, DataToolRule> = {
   delete_node: { resource: 'node', action: 'delete', extract: nodeId },
 
   // ── Meta tools ("tool tools") ─────────────────────────────────────────────
+  search_tools: { resource: 'tool', action: 'read', extract: () => ({ addresses: ['search_tools'] }) },
+  call_tool: { resource: 'tool', action: 'execute', extract: () => ({ addresses: ['call_tool'] }) },
   invoke_tool: { resource: 'tool', action: 'execute', extract: toolNameAddress },
 
   // ── Automations ───────────────────────────────────────────────────────────
