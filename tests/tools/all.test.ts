@@ -51,6 +51,24 @@ describe('everyday requests', () => {
   ])('%s', (query, expected) => {
     expect(rank(fixture, query).slice(0, 3).map(t => t.name)).toContain(expected);
   });
+
+  it.each([
+    ['calendar', 'gcal_events_list'],
+    ['my next meeting', 'gcal_events_list'],
+    ['what is on my agenda tomorrow', 'gcal_events_list'],
+    ['schedule a meeting', 'gcal_events_insert'],
+    ['create a calendar event', 'gcal_events_insert'],
+    ['get calendar event by id', 'gcal_events_get'],
+  ])('puts the right calendar operation first for "%s"', (query, expected) => {
+    expect(rank(fixture, query)[0].name).toBe(expected);
+  });
+
+  it('ignores question words that would return unrelated tools', () => {
+    const unrelated = { ...fixture[0], source: 'native' as const, name: 'desktop_type', namespace: 'system', description: 'Type what is shown.' };
+    for (const query of ['what is on my agenda', "what's on my agenda"]) {
+      expect(rank([...fixture, unrelated], query)).toEqual(rank(fixture, 'agenda'));
+    }
+  });
 });
 
 const text = (result: NativeMcpResult) => result.content[0].type === 'text' ? result.content[0].text : '';

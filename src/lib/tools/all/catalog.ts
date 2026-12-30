@@ -83,7 +83,9 @@ export async function catalog(context: NativeToolContext, source?: string, names
   };
 }
 
-const noise = new Set('a an the to of for in on my and or with by from tool tools me please can you i'.split(' '));
+const noise = new Set(
+  'a an the to of for in on my and or with by from tool tools me please can you i what is are s'.split(' '),
+);
 function words(text: string) {
   return [...new Set(text.toLowerCase().split(/[^a-z0-9]+/).filter(w => w && !noise.has(w)).map(w =>
     w.length > 4 && w.endsWith('ies') ? w.slice(0, -3) + 'y' :
@@ -94,7 +96,7 @@ function words(text: string) {
 // Terms people say in place of the API name.
 const synonyms = new Map([
   ['text', ['sms', 'messaging']], ['sms', ['messaging']], ['email', ['gmail', 'mail']],
-  ['mail', ['gmail', 'email']], ['calendar', ['gcal']], ['meeting', ['event']],
+  ['mail', ['gmail', 'email']], ['calendar', ['gcal']], ['meeting', ['event']], ['agenda', ['calendar']],
   ['schedule', ['calendar', 'insert']], ['deploy', ['redeploy', 'lifecycle']], ['redeploy', ['lifecycle']],
   ['message', ['messaging', 'chat']], ['dm', ['message']], ['post', ['send']],
   ['computer', ['desktop']], ['screen', ['screenshot']], ['phone', ['call']],
@@ -104,6 +106,7 @@ const synonyms = new Map([
 
 export function rank(tools: Tool[], query: string) {
   const terms = words(query.slice(0, 300)).slice(0, 24);
+  const calendar = terms.some(term => ['calendar', 'agenda', 'meeting'].includes(term));
   return tools.map(tool => {
     if (tool.name.toLowerCase() === query.toLowerCase()) return { tool, score: Infinity };
     const name = words(tool.name);
@@ -120,6 +123,12 @@ export function rank(tools: Tool[], query: string) {
     }
     if (score && terms.includes('text') && tool.namespace === 'twilio/messaging' && name.includes('send')) score += 12;
     if (score && terms.includes('message') && name.includes('send')) score += 2;
+    // A calendar or meeting lookup usually starts without an event id.
+    // Prefer listing events to fetching one by id. An explicit action
+    // such as get, insert or delete still outweighs this preference.
+    if (score && calendar && area.includes('calendar') && name.includes('event')) {
+      if (name.includes(terms.includes('schedule') ? 'insert' : 'list')) score += 10;
+    }
     return { tool, score };
   }).filter(hit => hit.score > 0).sort((a, b) => b.score - a.score ||
     a.tool.name.length - b.tool.name.length || a.tool.name.localeCompare(b.tool.name)).map(hit => hit.tool);
