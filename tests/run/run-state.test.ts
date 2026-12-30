@@ -70,4 +70,27 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
       expect(reads()).toBe(1);
     });
   });
+
+  describe('the run a step continues', () => {
+    const neuron: Step = { type: 'neuron', config: { neuronId: 'm', userPrompt: 'go', outputField: 'data.response', tools: ['now'], toolStrategy: 'native' } };
+    const record = JSON.stringify({ v: 1, stepKey: 'n2#0', kind: 'api', status: 'interrupted', updatedAt: 1, messages: [{ role: 'user', content: 'EARLIER' }] });
+
+    it.each<[string, Step, object, boolean]>([
+      ['is the one it was started for', set('data.x', 1), { resumeFromRunId: 'earlier' }, true],
+      ['is no other a step names', set('data.previousRun', { runId: 'earlier' }), {}, false],
+      ['is no other when it continues one', set('data.previousRun.runId', 'earlier'), { resumeFromRunId: 'own' }, false],
+    ])('%s', async (_name, first, options, continued) => {
+      const redis = memoryRedis();
+      await redis.hset('run:step-resume:earlier', 'n2#0', record);
+      const prompts: string[] = [];
+      const neuronRegistry = {
+        getModel: async () => ({ bindTools: () => ({}) }), getConfig: async () => ({ model: 'm', provider: 'openai' }),
+        callNeuron: async (_id: string, _user: string, messages: any[]) => { prompts.push(JSON.stringify(messages.map((m) => m.content))); return { content: 'done', tool_calls: [] }; },
+      };
+      const result = await engine.run([graph('top', [[first], [neuron]])], options, { message: 'hi' }, { redis, neuronRegistry });
+      expect(result.status).toBe('completed');
+      expect(prompts.join().includes('EARLIER')).toBe(continued);
+      expect(redis.hashes.get('run:step-resume:earlier').size).toBe(continued ? 0 : 1);
+    });
+  });
 });

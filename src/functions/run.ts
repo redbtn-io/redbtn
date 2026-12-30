@@ -2047,6 +2047,7 @@ export async function run(
       callerUserId: options.connectionIdentityUserId || undefined,
       secretsIdentity: options.connectionIdentityUserId ? options.secretsIdentity ?? 'caller' : undefined,
       accountTier: userSettings.accountTier,
+      previousRunId: options.resumeFromRunId,
     }),
     elements: options.conversationId ? {
       userId: options.connectionIdentityUserId ?? userId,
