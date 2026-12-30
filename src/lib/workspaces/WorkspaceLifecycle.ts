@@ -785,6 +785,7 @@ export async function acquireWorkspace(
     installId: checkout.installId,
     userId: workspace.userId,
     ttlSeconds: Math.ceil(leaseDurationMs / 1000) * 4,
+    lane: !!options.rescueOnRelease,
   });
 
   // Set the moment the spawn job RESOLVES, and from then on a container is
