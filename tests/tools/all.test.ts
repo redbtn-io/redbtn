@@ -308,6 +308,7 @@ it.each(['echo', 'escaped echo', 'redirect', 'throw'])('keeps credentials privat
   const result = await call(ctx, { name: 'gmail_messages_send', args: {} });
   expect(result.isError).toBe(true);
   expect(fetcher).toHaveBeenCalledTimes(before + 1);
+  expect(text(result)).toBe('Gateway unavailable. Outcome unknown. Check before retrying.');
   expect(JSON.stringify([result, logs.map(l => l.mock.calls)])).not.toContain(token);
 });
 
@@ -645,6 +646,61 @@ describe('host gateway signer', () => {
       expect(signer).not.toHaveBeenCalled();
       expect(fetcher).not.toHaveBeenCalled();
     }, reason === 'delegated' ? 'caller' : undefined, grants);
+  });
+
+  it('signs a chat with no caller using only the registered identity and host hook', async () => {
+    const fetcher = fakeGateway([fixture[0]]);
+    const forged = vi.fn();
+    const marker = 'owner.chat.fixture';
+    signer.mockResolvedValue(marker);
+    await inRun(async ctx => {
+      const pinnedRun = ctx.runId;
+      const injected = { userId: 'other', runId: 'other', mintGatewayToken: forged };
+      Object.assign(ctx.state, injected);
+      ctx.state.data.input = injected;
+      const result = await call(ctx, { name: fixture[0].name, args: {}, ...injected });
+      expect(parse(result)).toEqual({ ok: true });
+      expect(signer).toHaveBeenCalledWith(expect.objectContaining({ userId: 'owner', runId: pinnedRun }));
+      expect(forged).not.toHaveBeenCalled();
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      expect(fetcher.mock.calls.every(([, init]) =>
+        new Headers(init.headers).get('authorization') === 'Bearer ' + marker)).toBe(true);
+      expect(JSON.stringify([ctx.state, result]).includes(marker)).toBe(false);
+    });
+  });
+
+  it.each(['cancelled', 'replaced'])('drops a late session if the run was %s during sign-in', async reason => {
+    const fetcher = fakeGateway();
+    await inRun(async ctx => {
+      signer.mockImplementationOnce(async ({ runId }) => {
+        if (reason === 'cancelled') runControlRegistry.get(runId)!.controller.abort();
+        else {
+          runControlRegistry.unregister(runId);
+          runControlRegistry.register(runId, 'new-worker', { identity: { userId: 'owner' } });
+        }
+        return 'late.session.fixture';
+      });
+      const result = parse(await search(ctx, { source: 'gateway' }));
+      expect(signer).toHaveBeenCalledTimes(1);
+      expect(result).toEqual({ areas: {}, unavailable: 'Gateway unavailable. Native tools still work.' });
+      expect(fetcher).not.toHaveBeenCalled();
+    });
+  });
+
+  it('reports sign-in failure after discovery without implying that a call was sent', async () => {
+    const marker = 'renewal.failure.fixture';
+    const fetcher = fakeGateway([fixture[0]]);
+    signer.mockResolvedValueOnce(marker).mockRejectedValueOnce(new Error(marker));
+    await inRun(async ctx => {
+      const result = await call(ctx, { name: fixture[0].name, args: {} });
+      expect(result.isError).toBe(true);
+      expect(text(result)).toBe('Gateway unavailable. Native tools still work.');
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(fetcher.mock.calls.some(([, init]) =>
+        JSON.parse(String(init.body)).params.name === 'call_tool')).toBe(false);
+      expect(parse(await call(ctx, { name: 'demo', args: { to: 'ok' } }))).toEqual({ ok: true });
+      expect(signer).toHaveBeenCalledTimes(2);
+    });
   });
 
   it('keeps an explicit caller bearer in a delegated run', async () => {

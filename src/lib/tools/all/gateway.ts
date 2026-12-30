@@ -120,7 +120,8 @@ async function request(token: string, target: string, params: object, signal: Ab
   return body.result;
 }
 
-const unavailable: Catalog = { tools: [], unavailable: 'Gateway unavailable. Native tools still work.' };
+const unavailableMessage = 'Gateway unavailable. Native tools still work.';
+const unavailable: Catalog = { tools: [], unavailable: unavailableMessage };
 
 async function load(token: string): Promise<Catalog> {
   // /all tools/list only includes pins. Its search caps hits at 25, without
@@ -191,8 +192,12 @@ export async function gatewayCatalog(context: NativeToolContext): Promise<Catalo
 }
 
 export async function callGateway(context: NativeToolContext, tool: Tool, args: object): Promise<NativeMcpResult> {
+  // A session can expire between discovery and dispatch. No action has
+  // reached the gateway if renewal fails.
+  const token = await bearer(context).catch(() => undefined);
+  if (!token) return { isError: true, content: [{ type: 'text', text: unavailableMessage }] };
   try {
-    const result = await rpc(await bearer(context), 'all', {
+    const result = await rpc(token, 'all', {
       name: 'call_tool', arguments: { name: tool.name, namespace: tool.namespace, arguments: args },
     }, 120_000, context.abortSignal);
     if (!Array.isArray(result.content)) throw new Error('Invalid response.');
