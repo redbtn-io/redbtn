@@ -1,3 +1,7 @@
+import { normalizeRepos, repositoryFields, workspaceRepos } from './repositories';
+import type { WorkspaceRepo, WorkspaceRepoStatus } from './types';
+import { decideRepositoryChange } from '../permissions/workspace-grants';
+import type { CapabilityProfile } from '../permissions/types';
 import type { Db, Collection, Filter } from 'mongodb';
 import { randomBytes } from 'node:crypto';
 import {
@@ -139,8 +143,7 @@ export class WorkspaceRepository {
         cpuLimit: input.config?.cpuLimit || '2.0',
         memLimit: input.config?.memLimit || '4096m',
         defaultCwd: '/workspace',
-        gitRepoUrl: input.config?.gitRepoUrl,
-        gitBranch: input.config?.gitBranch || 'main',
+        ...repositoryFields(normalizeRepos(workspaceRepos(input.config))),
         warmTtlSeconds: tiered.warmTtlSeconds,
         hotIdleSeconds: tiered.hotIdleSeconds,
         snapshotRetention: tiered.snapshotRetention,
@@ -176,14 +179,17 @@ export class WorkspaceRepository {
    */
   async bindRepositoryIfUnused(
     workspaceId: string,
-    gitRepoUrl: string,
-    gitBranch: string
+    url: string,
+    branch: string
   ): Promise<IWorkspace | null> {
     const now = new Date();
     const filter: Record<string, any> = {
       workspaceId,
       $and: [
-        { $or: [{ 'config.gitRepoUrl': null }, { 'config.gitRepoUrl': /^\s*$/ }] },
+        { $or: [
+          { 'config.repos': { $size: 0 } },
+          { 'config.repos': { $exists: false }, $or: [{ 'config.gitRepoUrl': null }, { 'config.gitRepoUrl': /^\s*$/ }] },
+        ] },
         { $or: [{ currentSnapshotId: null }, { currentSnapshotId: /^\s*$/ }] },
         { 'activeCheckouts.0': { $exists: false } },
       ],
@@ -192,8 +198,9 @@ export class WorkspaceRepository {
       filter as Filter<IWorkspace>,
       {
         $set: {
-          'config.gitRepoUrl': gitRepoUrl,
-          'config.gitBranch': gitBranch,
+          'config.repos': normalizeRepos([{ url, branch, path: '' }]),
+          'config.gitRepoUrl': url,
+          'config.gitBranch': branch,
           updatedAt: now,
         },
         $inc: { version: 1 },
@@ -201,6 +208,28 @@ export class WorkspaceRepository {
       { returnDocument: 'after' }
     );
     return (doc as IWorkspace | null) ?? null;
+  }
+
+  /** Change only the configuration. redRun reconciles files at the next open. */
+  async updateRepositories(
+    workspaceId: string, userId: string, input: WorkspaceRepo[], profile: CapabilityProfile,
+  ): Promise<IWorkspace | null> {
+    const current = await this.getWorkspace(workspaceId);
+    if (!current || current.userId !== userId) return null;
+    const repos = normalizeRepos(input);
+    const decision = decideRepositoryChange(profile, workspaceId, workspaceRepos(current.config), repos);
+    if (!decision.allowed) throw new Error(decision.reason);
+    const fields = repositoryFields(repos);
+    // A concurrent edit or checkout invalidates the list we authorized.
+    return this.collection.findOneAndUpdate(
+      { workspaceId, userId, version: current.version, 'activeCheckouts.0': { $exists: false } },
+      {
+        $set: { ...Object.fromEntries(Object.entries(fields).map(([key, value]) => ['config.' + key, value])), updatedAt: new Date() },
+        ...(repos.length === 1 ? {} : { $unset: { 'config.gitRepoUrl': '', 'config.gitBranch': '' } as const }),
+        $inc: { version: 1 },
+      },
+      { returnDocument: 'after' },
+    );
   }
 
   async getWorkspace(workspaceId: string): Promise<IWorkspace | null> {
@@ -314,7 +343,7 @@ export class WorkspaceRepository {
     workspaceId: string,
     checkoutId: string,
     runId: string,
-    runtime: { environmentId: string; nodeId: string; containerName?: string; volumeName?: string; installId?: string }
+    runtime: { environmentId: string; nodeId: string; containerName?: string; volumeName?: string; installId?: string; repos?: WorkspaceRepoStatus[] }
   ): Promise<void> {
     const now = new Date();
     const set: Record<string, any> = {
@@ -322,6 +351,7 @@ export class WorkspaceRepository {
       'activeCheckouts.$[elem].nodeId': runtime.nodeId,
       updatedAt: now,
     };
+    if (runtime.repos) set['activeCheckouts.$[elem].repos'] = runtime.repos;
     if (runtime.containerName) set['activeCheckouts.$[elem].containerName'] = runtime.containerName;
     if (runtime.volumeName) set['activeCheckouts.$[elem].volumeName'] = runtime.volumeName;
     // An ADOPTED checkout inherits the parked runner's install id: the
@@ -372,7 +402,7 @@ export class WorkspaceRepository {
 
     const res = await this.collection.updateOne(
       { workspaceId, activeCheckouts: { $elemMatch: { checkoutId } } } as Filter<IWorkspace>,
-      { $set: set },
+      { $set: set, ...(pr.prUrl ? { $addToSet: { 'activeCheckouts.$[elem].prUrls': pr.prUrl } } : {}) },
       { arrayFilters: [{ 'elem.checkoutId': checkoutId }] }
     );
     return res.matchedCount > 0;
@@ -508,6 +538,7 @@ export class WorkspaceRepository {
       ...(options.volumeRemoved === true ? { volumeRemoved: true } : {}),
       ...(options.parked === true ? { parked: true } : {}),
       ...(snapshotId ? { snapshotId } : {}),
+      ...(checkout.prUrls?.length ? { prUrls: checkout.prUrls } : {}),
       ...(checkout.pr?.url ? { pr: { ...checkout.pr } } : {}),
     };
   }

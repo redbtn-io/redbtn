@@ -733,3 +733,20 @@ describe('run-agent.graph.json — truthful failures', () => {
     expect(r.state.data.response).toBe('');
   });
 });
+
+it('opens a named multi-repository workspace in branch mode and reports PRs in ship order', async () => {
+  const repos = [
+    { url: 'https://github.com/a/app', branch: 'dev', path: 'app' },
+    { url: 'https://github.com/b/api', branch: 'main', path: 'api' },
+  ];
+  const prUrls = ['https://github.com/b/api/pull/2', 'https://github.com/a/app/pull/8'];
+  const result = await simulateRunAgent({
+    input: { where: 'workspace:team', task: 'Update both', openPullRequest: 'yes' },
+    workspaceByName: () => ({ workspaceId: 'ws_team', name: 'team', repos }),
+    agent: () => ({ output: 'Done', shippedPrs: prUrls }),
+  });
+  expect(result.neuronCalls[0].workspaceMode).toBe('branch');
+  expect(result.neuronCalls[0].tools).toContain('workspace_ship');
+  expect(result.neuronCalls[0].systemPrompt).toContain('mergeOrder');
+  expect(result.state.data.outcome).toMatchObject({ prUrls, prUrl: prUrls[0] });
+});

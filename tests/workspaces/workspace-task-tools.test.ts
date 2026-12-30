@@ -251,3 +251,37 @@ describe('get_workspace_task', () => {
     expect(body(await getWorkspaceTask.handler({ runId: 'x; drop' }, ctx())).code).toBe('VALIDATION');
   });
 });
+
+
+it('exposes all repositories, delegates only authorized pushes and preserves every PR URL', async () => {
+  const repos = [
+    { url: 'https://github.com/a/app', path: 'web', branch: 'beta' },
+    { url: 'https://github.com/b/api', path: 'server', branch: 'main' },
+  ];
+  const c = ctx();
+  c.state.workspaceDb.collection = () => ({ findOne: async () => ({ ...WS_DOC, config: { repos } }) });
+  runControlRegistry.register(RUN, 'w', { capabilityProfile: {
+    name: 'partial', capabilities: [
+      { resource: 'workspace', actions: ['read', 'execute'], selector: 'a/app' },
+      { resource: 'workspace', actions: ['read', 'execute', 'write'], selector: 'b/api' },
+    ],
+  } });
+  expect(body(await workspaceGet.handler({ workspaceId: 'ws_1' }, c))).toMatchObject({ repos, repo: null, baseBranch: null });
+  const res = await workspaceTask.handler({ workspaceId: 'ws_1', brief: 'Update both', ship: true }, c);
+  expect(body(res).status).toBe('queued');
+  const { input, options } = h.runCalls[0];
+  expect(input).toMatchObject({ repos, base: null, shipRepos: ['b/api'] });
+  expect(options.capabilityProfileOverride.capabilities).toEqual([
+    { resource: 'workspace', actions: ['read', 'execute'], selector: 'a/app@beta' },
+    { resource: 'workspace', actions: ['read', 'execute', 'write'], selector: 'b/api@main' },
+  ]);
+
+  const prUrls = ['https://github.com/b/api/pull/7', 'https://github.com/a/app/pull/19'];
+  const status = await getWorkspaceTask.handler({ runId: 'run_multi' }, ctx({
+    'run:run_multi': {
+      graphId: WORKSPACE_TASK_GRAPH_ID, userId: OWNER, status: 'completed', input,
+      tools: [...prUrls, prUrls[0]].map(prUrl => ({ toolName: 'workspace_ship', result: { prUrl } })),
+    },
+  }));
+  expect(body(status)).toMatchObject({ status: 'shipped', prUrls, prUrl: prUrls[0] });
+});

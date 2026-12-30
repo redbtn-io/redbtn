@@ -220,6 +220,18 @@ describe.skipIf(!available)('checkout history', () => {
     expect(entries[0].pr).toEqual({ url: PUSHED_PR, mergedSha: MERGED_SHA });
   });
 
+  it('keeps all shipped URLs in checkout history in first-ship order', async () => {
+    const { workspaceId } = await mkWorkspace();
+    const runId = 'run-prs';
+    const { checkout } = await repo.checkoutWorkspace({ workspaceId, runId, workerId: 'w1' });
+    const prUrls = ['https://github.com/a/app/pull/1', 'https://github.com/b/api/pull/2'];
+    for (const prUrl of [...prUrls, prUrls[0]]) {
+      await repo.noteCheckoutShip(workspaceId, checkout.checkoutId, { prUrl });
+    }
+    await repo.releaseWorkspace({ workspaceId, checkoutId: checkout.checkoutId, runId });
+    expect((await history(workspaceId))[0].prUrls).toEqual(prUrls);
+  });
+
   it('leaves `pr` off a checkout that never shipped', async () => {
     const ws = await mkWorkspace();
     const { checkout } = await repo.checkoutWorkspace({

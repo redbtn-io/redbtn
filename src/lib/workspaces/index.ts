@@ -1,4 +1,5 @@
 export * from './types.js';
+export * from './repositories.js';
 export * from './tiers.js';
 export * from './WorkspaceRepository.js';
 export * from './workspace-token.js';

@@ -1,9 +1,8 @@
 # Workspace capabilities (engine 0.0.296-alpha; PR-base rule 0.0.297-alpha)
 
-Managed agent workspaces (`ws_…`, one GitHub repository at one base branch, e.g.
-`ws_0DA2G6LbYX3t` = `github.com/XiroEx/become@beta`) are a capability resource of their
-own. An operator can be granted ONE workspace — look at it, start work in it, ship from
-it, merge into it — without `exec:*`.
+A managed workspace (`ws_…`) can hold zero to ten GitHub repositories. Each has
+its own configured branch. Operators can grant access to a workspace without
+granting `exec:*`.
 
 Code: `src/lib/permissions/workspace-grants.ts` (identities, decisions, derived grants),
 `workspace-address.ts` (dispatch-time addressing), `tool-map.ts` (rules),
@@ -26,9 +25,17 @@ grant every one you need:
 
 ## 2. Selectors
 
-A workspace answers to ALL of its identities; a grant matches when its selector matches
-ANY of them. Every identity comes from the workspace's id and its CONFIGURED repository
-and base branch. Repo forms are case-insensitive; `ws_` ids are exact.
+A grant on the workspace id covers the workspace. Otherwise the profile must
+cover **every configured repository** for the requested action. Separate grants
+can combine. For example, `acme/web@beta` and `tools/api` together cover a workspace
+containing `acme/web@beta` and `tools/api@main`. Neither grant suffices alone. A
+scratch workspace has only its id. Repository identities match case-insensitively
+and workspace ids match exactly.
+
+Changing the list requires execute access to the current workspace and a
+repository grant for each addition, including a change of base branch. The same
+rule applies when `workspace_for_repo` binds an unused scratch workspace. That
+tool refuses an existing workspace with multiple repositories.
 
 | identity | example |
 |---|---|
@@ -52,7 +59,7 @@ Selector syntax is the usual one: exact, `p*` (prefix), `p/*` (prefix jail), `*`
 | `workspace_for_repo {repo, branch?, name?}` | the workspace it finds (judged by its id and its REAL repo/branch, whatever `name` says); if none exists yet, the repo/branch it would be created with: `github.com/<o>/<r>@<branch>`, `github.com/<o>/<r>`, `<o>/<r>`, `<o>/<r>@<branch>` |
 | `workspace_by_name {name}` | the workspace it finds (judged by its `ws_` id and its REAL configured repo/branch, never by `name`); if none exists yet, unscoped (needs `workspace:execute@*` or `exec:execute@*`) |
 | checkout (producer) | the workspace doc (id + configured repo forms) |
-| `workspace_task {workspaceId, …}` | the workspace; `ship:true` also needs `write` on it |
+| `workspace_task {workspaceId, …}` | the workspace. With `ship:true`, the child can ship only repositories for which the parent has `write` |
 | `workspace_ship` | the workspace whose checkout THIS RUN holds in the bridge-pinned `environmentId` — recorded by the producer, or verified in Mongo (`activeCheckouts.$elemMatch {environmentId, runId}`). If `state.data.ws.workspaceId` names a different workspace, or no such checkout exists, the call is unscoped (needs `workspace:write@*`) |
 | `save_file_to_library {path, libraryId, title?}` | dual check: `exec:execute` on the platform-pinned `environmentId` (never model-chosen; satisfied inside a checkout by §4's derived grant) **and** `knowledge:write` on `libraryId`. Only regular files inside the workspace directory (after remote `..` and symlink resolution) up to 25 MB by default |
 | `workspace_merge {prUrl}` | `github.com/<o>/<r>` + `<o>/<r>` of the PR; if THIS run shipped the PR, also `<o>/<r>@<PR base>`, and — only when the PR targets the workspace's own base — the workspace's identities. So `workspace:control@ws_x` merges what the run shipped into ws_x's base; any other PR needs a repo-level selector |
@@ -61,7 +68,7 @@ Selector syntax is the usual one: exact, `p*` (prefix), `p/*` (prefix jail), `*`
 ## 3b. Pull requests into another base branch (0.0.297)
 
 A write grant on the workspace (its ws_ id, or the bare repo) lets a run open pull
-requests into the workspace's own base branch (`config.gitBranch`, default `main`) only.
+requests into the selected repository's configured base branch only.
 A PR into ANY other branch, via `workspace_ship {base}` or `workspace_task {ship:true, base}`,
 also needs a write grant naming that base: `<o>/<r>@<base>` or `github.com/<o>/<r>@<base>`
 (or a wildcard / prefix selector covering it). Otherwise the call fails `FORBIDDEN` before
@@ -81,6 +88,13 @@ releases the checkout**. File and command tools (`run_command`, `read_file`, `wr
 denied (exec is fail-closed). Grants are never derived from an `environmentId` that run
 state merely claims. Derived state is per worker process and per run.
 
+With multiple repositories, pass `repo` as a folder or `owner/name` to
+`workspace_ship`. If omitted, the tool checks every folder and can proceed only
+when exactly one has changes. It checks write permission for that repository
+before pushing. Call once per repository and pass the same `mergeOrder` array of
+repository names on each call to include the set and merge order in every PR.
+A merge uses the shipped repository's identities and base.
+
 ## 5. `workspace_task` / `get_workspace_task`
 
 `workspace_task {workspaceId, brief, ship?, base?, neuronId?}` starts a child run of the
@@ -91,8 +105,9 @@ system graph `workspace-task` (`ops/workspace-task/`, seeded with `seed.mjs`) an
   (`connectionIdentityUserId` / `secretsIdentity`), so the workspace, its GitHub
   installation and the checkout are the caller's.
 - Profile: ENGINE-DERIVED, never broader than the parent —
-  `workspace:read+execute@<workspaceId>` (+ `write` when `ship`, + `write@<o>/<r>@<base>` when
-  shipping into a non-default base the parent may target, §3b), constrained by the worker
+  id grants cover that workspace and repository grants stay scoped to the
+  configured repository and branch. Shipping adds write grants only for authorized
+  targets (§3b). The worker profile is constrained by the worker
   graph's declared ceiling (`workspace:read/execute/write@*`). No `control`, no
   state/knowledge/exec grants; exec comes only from §4 on its own checkout. The override is
   a `run()` option only in-process engine code can set (`RunOptions.capabilityProfileOverride`).
@@ -108,7 +123,7 @@ system graph `workspace-task` (`ops/workspace-task/`, seeded with `seed.mjs`) an
   `parent_state_incomplete` and only worked from graph tool steps.
 
 `get_workspace_task {runId}` → `queued | working | shipped | completed | failed |
-interrupted | unknown`, `prUrl`, `summary` (tail of the worker's report), timestamps.
+interrupted | unknown`, `prUrls` in ship order, `prUrl` for the first PR, `summary` (tail of the worker's report), timestamps.
 `interrupted` = the run was interrupted, or made no progress for 15 minutes (none since it
 started, or since its last heartbeat: a killed worker): start the task again. Only
 `workspace-task` runs of the same owner are visible.

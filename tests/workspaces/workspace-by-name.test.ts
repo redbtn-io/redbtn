@@ -220,7 +220,7 @@ describe('workspace_by_name — creation, reuse, race & delegation', () => {
       workspaceId: 'ws_winner1234',
       name: 'shared-notes',
       gitRepoUrl: null,
-      gitBranch: 'main',
+      gitBranch: null,
       created: false,
     });
   });

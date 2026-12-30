@@ -26,7 +26,7 @@ import { randomUUID } from 'node:crypto';
 import { endPrivateDesktopAgents } from '../../../run/private-desktops';
 import { runControlRegistry } from '../../../run/RunControlRegistry';
 import { getRunPublisher, getNeuronRegistry, getMcpClient, getGraphRegistry, getMeteringClient, getCapabilityProfile, getCapabilityScopeKey } from '../../../run/contextLookup';
-import { decideWorkspace, workspaceAliases, addDerivedGrant, recordWorkspaceCheckout, revokeCheckoutGrants, repoSlug, listShippedPullRequests } from '../../../permissions/workspace-grants';
+import { decideWorkspace, workspaceGroups, addDerivedGrant, recordWorkspaceCheckout, revokeCheckoutGrants, repoSlug, listShippedPullRequests } from '../../../permissions/workspace-grants';
 import { listSavedLibraryFiles } from '../../../tools/native/library-upload';
 import { CapabilityDeniedError } from '../../../permissions/types';
 import { HumanMessage } from '@langchain/core/messages';
@@ -71,6 +71,7 @@ import {
   derivePromptCacheKey,
   promptCacheKeyInvokeOptions,
 } from '../../../neurons/prompt-cache';
+import { workspaceRepos, repositoryPrompt, checkoutRepos } from '../../../workspaces/repositories';
 import { WorkspaceRepository } from '../../../workspaces/WorkspaceRepository';
 import { acquireWorkspace, WorkspaceSession } from '../../../workspaces/WorkspaceLifecycle';
 import {
@@ -316,6 +317,10 @@ export async function resolveWorkspaceEnvironment(state: any): Promise<string | 
             state.data.environmentId = checkout.environmentId;
             state.data.workspaceId = workspaceId;
             state.data.checkoutId = checkout.checkoutId;
+            state.data.ws = {
+              ...checkout, workspaceId,
+              repos: checkoutRepos(workspaceRepos(ws.config), checkout),
+            };
             state.data.workingDir = state.data.workingDir || ws.config?.defaultCwd || '/workspace';
             if (state.parameters) {
               state.parameters.environmentId = checkout.environmentId;
@@ -425,13 +430,9 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
   // An unprofiled run is unchanged: the checkout proceeds and exec stays
   // fail-closed for it, exactly as before.
   const profile = getCapabilityProfile(state);
-  if (profile) {
-    const aliases = workspaceAliases({
-      workspaceId,
-      repo: existing?.config?.gitRepoUrl,
-      branch: existing?.config?.gitBranch,
-    });
-    const decision = decideWorkspace(profile, 'execute', aliases);
+  const authorize = (workspace: any) => {
+    if (!profile) return;
+    const decision = decideWorkspace(profile, 'execute', workspaceGroups(workspaceId, workspaceRepos(workspace?.config)));
     if (!decision.allowed) {
       throw new CapabilityDeniedError({
         resource: 'workspace',
@@ -441,7 +442,8 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
         message: decision.reason ?? `Permission denied: workspace ${workspaceId} may not be checked out by this agent.`,
       });
     }
-  }
+  };
+  authorize(existing);
 
   // An active checkout for this run already exists (a retry, or a sibling step
   // in the same run) — bind to it rather than spawning a second container.
@@ -462,6 +464,7 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
 
   const delegatedFrom = delegatedFromUserId(state);
   const session = await acquireWorkspace(db, {
+    authorize,
     workspaceId,
     runId,
     workerId: process.env.HOSTNAME || process.env.WORKER_NODE_IP || 'engine',
@@ -489,6 +492,7 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
     mode: session.acquired.checkout.mode,
     checkoutKey: session.acquired.checkout.checkoutKey,
     branch: session.acquired.checkout.branch,
+    repos: session.acquired.repos ?? checkoutRepos(workspaceRepos(session.acquired.workspace.config), session.acquired.checkout),
   };
   setWorkspaceWorkingDir(state, session.acquired.workspace.config?.defaultCwd || '/workspace');
   if (state.parameters) {
@@ -524,19 +528,18 @@ function deriveCheckoutGrants(
   if (!profile || !checkout.environmentId) return;
   const scopeKey = getCapabilityScopeKey(state);
   const ws = checkout.workspace;
-  const aliases = workspaceAliases({
-    workspaceId: checkout.workspaceId,
-    repo: ws?.config?.gitRepoUrl,
-    branch: ws?.config?.gitBranch,
-  });
+  const repos = workspaceRepos(ws?.config);
+  const single = repos.length === 1 ? repos[0] : undefined;
+  const aliases = single ? workspaceGroups(checkout.workspaceId, repos)[0] : [checkout.workspaceId];
   addDerivedGrant(runId, scopeKey, { resource: 'exec', actions: ['execute'], selector: checkout.environmentId });
   recordWorkspaceCheckout(runId, {
     workspaceId: checkout.workspaceId,
     environmentId: checkout.environmentId,
     checkoutId: checkout.checkoutId,
     aliases,
-    repo: repoSlug(ws?.config?.gitRepoUrl),
-    baseBranch: typeof ws?.config?.gitBranch === 'string' ? ws.config.gitBranch : null,
+    repos,
+    repo: repoSlug(single?.url),
+    baseBranch: single?.branch ?? null,
     scopeKey,
   });
   console.log(
@@ -575,6 +578,8 @@ function attachRunArtifacts(state: any, partial: Partial<any>): Partial<any> {
   const out: Record<string, any> = { ...partial };
   if (shippedPrs.length > 0) {
     out['data._shippedPrs'] = shippedPrs;
+    out['data.prUrls'] = shippedPrs;
+    out['data.prUrl'] = shippedPrs[0];
     if (state?.data && typeof state.data === 'object') state.data._shippedPrs = shippedPrs;
   }
   if (savedFiles.length > 0) {
@@ -949,6 +954,12 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     // are initialised.
     workspaceSession = await acquireWorkspaceForStep(state);
     await resolveWorkspaceEnvironment(state);
+    const repos = state.data?.ws?.repos;
+    if (Array.isArray(repos) && repos.length) {
+      // Insert as a template value so a worker note cannot introduce template expressions.
+      state.data.ws.repositoryPrompt = repositoryPrompt(repos);
+      config = { ...config, systemPrompt: [config.systemPrompt, '{{state.data.ws.repositoryPrompt}}'].filter(Boolean).join('\n\n') };
+    }
 
     // Get neuron registry from run-context registry (with state fallback for tests)
     const neuronRegistry = getNeuronRegistry(state);

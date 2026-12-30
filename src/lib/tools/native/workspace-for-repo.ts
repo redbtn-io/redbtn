@@ -1,7 +1,9 @@
+import { decideRepositoryChange } from '../../permissions/workspace-grants';
+import { getCapabilityProfile } from '../../run/contextLookup';
 /**
  * workspace_for_repo — find or create the managed workspace for a repository.
  *
- * A managed workspace is one repository at one base branch; its name is the
+ * This tool addresses only one repository at one base branch; its name is the
  * deterministic `github.com/<owner>/<repo>@<branch>` under the run's user, so
  * every dispatch for that repository lands in the same workspace and the
  * trunk working copy is retained between runs. Returns the workspaceId the
@@ -15,6 +17,7 @@
  * docs/RUN-AS-CALLER-DELEGATION-SPEC.md asks for.
  */
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
+import { workspaceRepos } from '../../workspaces/repositories';
 import { WorkspaceRepository } from '../../workspaces/WorkspaceRepository';
 import type { IWorkspace } from '../../workspaces/types';
 import {
@@ -57,11 +60,12 @@ function checkExistingWorkspace(
   repo: NormalizedRepo,
   branch: string,
 ): { status: 'match' } | { status: 'bind' } | { status: 'mismatch'; result: NativeMcpResult } {
-  const rawExistingUrl =
-    typeof ws.config?.gitRepoUrl === 'string' ? ws.config.gitRepoUrl.trim() : '';
-  if (rawExistingUrl) {
-    const existingBranch =
-      (typeof ws.config?.gitBranch === 'string' && ws.config.gitBranch.trim()) || 'main';
+  const repos = workspaceRepos(ws.config);
+  if (repos.length > 1) {
+    return { status: 'mismatch', result: mismatchError(name, 'contains several repositories', repo, branch) };
+  }
+  if (repos.length === 1) {
+    const { url: rawExistingUrl, branch: existingBranch } = repos[0];
     const existingRepo = normalizeGithubRepo(rawExistingUrl);
     if (existingRepo && sameRepo(existingRepo, repo) && existingBranch === branch) {
       return { status: 'match' };
@@ -123,7 +127,7 @@ const tool: NativeToolDefinition = {
             userId,
             name,
             description: `Managed workspace for ${repo.owner}/${repo.repo} (${branch})`,
-            config: { gitRepoUrl: repo.url, gitBranch: branch },
+            config: { repos: [{ url: repo.url, branch, path: '' }] },
             // The OWNER's tier, even when `userId` above is a delegated caller:
             // storage is metered, and metering stays on the owner.
             accountTier: resolveRunAccountTier(context),
@@ -140,6 +144,12 @@ const tool: NativeToolDefinition = {
         const check = checkExistingWorkspace(ws, name, repo, branch);
         if (check.status === 'mismatch') return check.result;
         if (check.status === 'bind') {
+          // Recheck after lookup, including when a concurrent create won.
+          const profile = getCapabilityProfile(context.state);
+          if (profile) {
+            const decision = decideRepositoryChange(profile, ws.workspaceId, [], [{ url: repo.url, branch, path: '' }]);
+            if (!decision.allowed) return toolError(decision.reason ?? 'Cannot bind repository', 'FORBIDDEN');
+          }
           const bound = await repository.bindRepositoryIfUnused(ws.workspaceId, repo.url, branch);
           if (bound) {
             ws = bound;
@@ -161,11 +171,12 @@ const tool: NativeToolDefinition = {
           }
         }
       }
+      const [single] = workspaceRepos(ws.config);
       return toolOk({
         workspaceId: ws.workspaceId,
         name: ws.name || name,
-        gitRepoUrl: ws.config?.gitRepoUrl || repo.url,
-        gitBranch: ws.config?.gitBranch || branch,
+        gitRepoUrl: single.url,
+        gitBranch: single.branch,
         created,
       });
     } catch (err: unknown) {

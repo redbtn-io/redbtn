@@ -150,7 +150,7 @@ export function normalizeGithubRepo(input: unknown): { owner: string; repo: stri
   return { owner, repo, url: `https://github.com/${owner}/${repo}.git` };
 }
 
-export const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$/;
+export { BRANCH_RE } from '../../workspaces/repositories';
 
 /**
  * The App installation to put on a GitHub-facing job — or the error to return.

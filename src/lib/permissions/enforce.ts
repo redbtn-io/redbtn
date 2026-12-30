@@ -112,11 +112,9 @@ function enforceSingleCheck(
 
   const target = resolveTarget();
 
-  // Workspace tools: one workspace, several identities (ws_ id and its
-  // configured owner/repo forms) — allowed when ANY identity matches a grant, and
-  // `exec:execute@*` remains the legacy superset. See workspace-grants.ts.
+  // Workspace ids cover all groups. Repository grants must cover each group.
   if (resource === 'workspace') {
-    const aliases = target.anyOf ?? target.addresses;
+    const aliases = target.workspaceGroups ?? target.anyOf ?? target.addresses;
     const decision = decideWorkspace(profile, action, target.unscoped && aliases.length === 0 ? [] : aliases);
     if (!decision.allowed) {
       throw new CapabilityDeniedError({

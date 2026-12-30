@@ -1,3 +1,5 @@
+import { checkoutRepos, repositoryFields, workspaceRepos } from './repositories';
+import type { WorkspaceRepo, WorkspaceRepoStatus } from './types';
 /**
  * The workspace PRODUCER.
  *
@@ -229,6 +231,7 @@ export const bullLifecycleQueue: LifecycleQueue = {
  * shape lives here and both go through `buildReleaseJobData`.
  */
 export interface ReleaseJobInput {
+  repos?: WorkspaceRepo[];
   workspaceId: string;
   checkoutId: string;
   mode: CheckoutMode;
@@ -311,6 +314,7 @@ export function buildReleaseJobData(input: ReleaseJobInput): Record<string, unkn
   const removeVolume = input.mode === 'branch';
   return {
     action: 'snapshot',
+    ...(input.repos?.length ? { repos: input.repos } : {}),
     workspaceId: input.workspaceId,
     checkoutId: input.checkoutId,
     mode: input.mode,
@@ -328,6 +332,7 @@ export function buildReleaseJobData(input: ReleaseJobInput): Record<string, unkn
 
 /** A container the spawn job brought up, addressed the way its node expects. */
 interface SpawnedContainer {
+  repos: WorkspaceRepo[];
   nodeId: string;
   workspaceId: string;
   checkoutId: string;
@@ -364,6 +369,7 @@ async function teardownOrphanedSpawn(
       workspaceNodeQueue(spawned.nodeId),
       'snapshot',
       buildReleaseJobData({
+        repos: spawned.repos,
         workspaceId: spawned.workspaceId,
         checkoutId: spawned.checkoutId,
         mode: spawned.mode,
@@ -401,6 +407,8 @@ export function mongoEnvironmentLookup(db: Db): EnvironmentLookup {
 }
 
 export interface AcquireOptions {
+  /** Recheck the actual document after waiting for a slot, before spawning. */
+  authorize?: (workspace: IWorkspace) => void;
   workspaceId: string;
   runId: string;
   workerId: string;
@@ -442,6 +450,7 @@ export interface AcquireOptions {
 }
 
 export interface AcquiredWorkspace {
+  repos?: WorkspaceRepoStatus[];
   workspace: IWorkspace;
   checkout: IWorkspaceCheckout;
   /** The environmentId the gateway assigned. NOT the one minted at checkout. */
@@ -540,6 +549,7 @@ export class WorkspaceSession {
         'snapshot',
         buildReleaseJobData({
           workspaceId: workspace.workspaceId,
+          repos: workspaceRepos(workspace.config),
           checkoutId: checkout.checkoutId,
           mode: checkout.mode,
           checkoutKey: checkout.checkoutKey,
@@ -767,25 +777,18 @@ export async function acquireWorkspace(
   let preferParked = false;
 
   try {
+    options.authorize?.(workspace);
+    const repos = workspaceRepos(workspace.config);
     const spawnQueue = await resolveSpawnQueue(queue, workspace, options.nodeId, now());
     // A parked runner only counts for exclusive trunk checkouts on the node
     // holding it. Branch checkouts start clean and never adopt a parked runner.
     const parked = checkout.mode === 'exclusive' ? activeParkedCheckout(workspace, now()) : null;
     preferParked = !!parked && spawnQueue === workspaceNodeQueue(parked.nodeId);
-    // Which App installation may clone this repository FOR THIS OWNER. A
-    // branch-mode checkout starts from a fresh clone, so this is the job that
-    // needs a token at all; the hub answers per-user, and a null — nothing
-    // linked yet, or a hub that could not answer — leaves the worker on the
-    // path it has always used (the owner's own secrets, then the allowlisted
-    // platform fallback) and a public repository still clones anonymously.
-    // Never fatal: a spawn is not a push.
-    // NOTE `workspace.userId` — not the run's owner. A delegated run's
-    // workspace was created under the CALLER by `workspace_for_repo`, so this
-    // asks the hub for the CALLER's installation and the spawn clones with the
-    // caller's grant (docs/RUN-AS-CALLER-DELEGATION-SPEC.md).
-    const githubInstallationId = workspace.config?.gitRepoUrl
-      ? (await resolveGithubInstallation(workspace.userId, workspace.config.gitRepoUrl)).installationId
-      : null;
+    // Keep the list portable across redRun releases. Installation ids travel
+    // alongside it, keyed by checkout folder. Only redRun mints credentials.
+    const installations = await Promise.all(repos.map(async ({ url, path }) =>
+      [path, (await resolveGithubInstallation(workspace.userId, url)).installationId] as const,
+    ));
     const spawnData = {
       action: 'spawn',
       workspaceId: workspace.workspaceId,
@@ -796,12 +799,12 @@ export async function acquireWorkspace(
       checkoutKey: checkout.checkoutKey,
       branch: checkout.branch,
       apiUrl: options.apiUrl ?? process.env.WEBAPP_PUBLIC_URL ?? 'https://app.redbtn.io',
-      gitRepoUrl: workspace.config?.gitRepoUrl,
-      gitBranch: workspace.config?.gitBranch,
+      ...repositoryFields(repos),
       // The workspace's own user: the caller on a delegated run, and the
       // only identity the worker resolves credentials against.
       ownerUserId: workspace.userId,
-      githubInstallationId,
+      githubInstallationId: repos.length === 1 ? installations[0][1] : null,
+      ...(repos.length > 1 ? { githubInstallationIds: Object.fromEntries(installations) } : {}),
       // Audit only (see AcquireOptions.delegatedFromUserId).
       ...(options.delegatedFromUserId ? { delegatedFromUserId: options.delegatedFromUserId } : {}),
       ...(preferParked ? { preferParked: true } : {}),
@@ -852,6 +855,7 @@ export async function acquireWorkspace(
     // The container is up. Everything below this line runs with something
     // real on a node, so every exit from here has to go through the teardown.
     spawned = {
+      repos,
       nodeId: spawn.nodeId as string,
       workspaceId: workspace.workspaceId,
       checkoutId: checkout.checkoutId,
@@ -912,7 +916,9 @@ export async function acquireWorkspace(
       );
     }
 
+    const statuses = checkoutRepos(repos, spawn);
     await repo.bindCheckoutRuntime(workspace.workspaceId, checkout.checkoutId, checkout.runId, {
+      repos: statuses,
       environmentId,
       nodeId: spawn.nodeId,
       containerName: spawn.containerName,
@@ -926,7 +932,8 @@ export async function acquireWorkspace(
 
     const acquired: AcquiredWorkspace = {
       workspace,
-      checkout: { ...checkout, environmentId, installId },
+      repos: statuses,
+      checkout: { ...checkout, environmentId, installId, repos: statuses },
       environmentId,
       nodeId: spawn.nodeId,
       containerName: spawn.containerName,

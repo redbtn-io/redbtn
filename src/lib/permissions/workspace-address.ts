@@ -30,8 +30,11 @@ import { getDataToolRule, type ExtractedAddress } from './tool-map';
 import {
   findShippedPullRequest,
   findWorkspaceCheckoutByEnv,
-  workspaceAliases,
+  workspaceGroups,
+  repositoryChangeGroups,
 } from './workspace-grants';
+import { selectRepo, workspaceRepos } from '../workspaces/repositories';
+import type { WorkspaceRepo } from '../workspaces/types';
 import { WorkspaceRepository } from '../workspaces/WorkspaceRepository';
 import { resolveWorkspaceDb, resolveRunUserId, normalizeGithubRepo } from '../tools/native/workspace-common';
 import { readWorkspaceTaskState } from '../workspaces/workspace-task-contract';
@@ -45,6 +48,20 @@ function runIdOf(context: NativeToolContext | undefined): string | null {
 
 function str(v: unknown): string {
   return typeof v === 'string' ? v.trim() : '';
+}
+
+function groupedAddress(groups: string[][]): ExtractedAddress {
+  const addresses = [groups[0][0]];
+  return groups.length === 1 ? { addresses, anyOf: groups[0] } : { addresses, workspaceGroups: groups };
+}
+
+function shipAddress(workspaceId: string, repos: WorkspaceRepo[], selector: string): ExtractedAddress {
+  const target = selectRepo(repos, selector);
+  if (target) return groupedAddress(workspaceGroups(workspaceId, [target]));
+  if (selector) return { addresses: [], unscoped: true };
+  // Auto-selection happens inside the checkout. Admit candidates here, then
+  // recheck the single resolved target in the handler before pushing anything.
+  return { addresses: [workspaceId], anyOf: [...new Set(workspaceGroups(workspaceId, repos).flat())] };
 }
 
 async function forRepo(base: ExtractedAddress, args: AnyObject, context: NativeToolContext): Promise<ExtractedAddress> {
@@ -63,16 +80,15 @@ async function forRepo(base: ExtractedAddress, args: AnyObject, context: NativeT
         // An existing workspace is the target: judge it by what it IS (its
         // configured repo and branch), not by what the call claims — a name
         // override must not borrow another repository's workspace.
-        const aliases = workspaceAliases({
-          workspaceId: ws.workspaceId,
-          repo: ws.config?.gitRepoUrl,
-          branch: ws.config?.gitBranch,
-        });
-        return { addresses: [aliases[0]], anyOf: aliases };
+        const repos = workspaceRepos(ws.config);
+        if (!repos.length && parsed) {
+          return groupedAddress(repositoryChangeGroups(ws.workspaceId, repos, [{ url: parsed.url, branch, path: '' }]));
+        }
+        return groupedAddress(workspaceGroups(ws.workspaceId, repos));
       }
     }
   } catch {
-    /* lookup failure: judge the call by the workspace it would create */
+    return { addresses: [], unscoped: true };
   }
   // A NEW workspace is judged by the repo and branch it will be created
   // with — never by `args.name`, a free-form label (see WorkspaceIdentity).
@@ -89,12 +105,7 @@ async function forByName(args: AnyObject, context: NativeToolContext): Promise<E
     if (userId && db) {
       const ws = await new WorkspaceRepository(db as any).findByName(userId, name);
       if (ws?.workspaceId) {
-        const aliases = workspaceAliases({
-          workspaceId: ws.workspaceId,
-          repo: ws.config?.gitRepoUrl,
-          branch: ws.config?.gitBranch,
-        });
-        return { addresses: [aliases[0]], anyOf: aliases };
+        return groupedAddress(workspaceGroups(ws.workspaceId, workspaceRepos(ws.config)));
       }
     }
   } catch {
@@ -118,6 +129,7 @@ async function forShip(args: AnyObject, context: NativeToolContext): Promise<Ext
     if (stateWs?.workspaceId && stateWs.workspaceId !== recorded.workspaceId) {
       return { addresses: [], unscoped: true };
     }
+    if (recorded.repos) return shipAddress(recorded.workspaceId, recorded.repos, str(args.repo));
     return { addresses: [recorded.aliases[0]], anyOf: recorded.aliases };
   }
 
@@ -134,12 +146,7 @@ async function forShip(args: AnyObject, context: NativeToolContext): Promise<Ext
         );
       if (doc?.workspaceId) {
         if (stateWs?.workspaceId && stateWs.workspaceId !== doc.workspaceId) return { addresses: [], unscoped: true };
-        const aliases = workspaceAliases({
-          workspaceId: doc.workspaceId,
-          repo: doc.config?.gitRepoUrl,
-          branch: doc.config?.gitBranch,
-        });
-        return { addresses: [aliases[0]], anyOf: aliases };
+        return shipAddress(doc.workspaceId, workspaceRepos(doc.config), str(args.repo));
       }
     }
   } catch {
@@ -173,12 +180,7 @@ async function forWorkspaceId(base: ExtractedAddress, context: NativeToolContext
     if (db) {
       const ws = await new WorkspaceRepository(db as any).getWorkspace(workspaceId);
       if (ws?.workspaceId === workspaceId) {
-        const aliases = workspaceAliases({
-          workspaceId,
-          repo: ws.config?.gitRepoUrl,
-          branch: ws.config?.gitBranch,
-        });
-        return { addresses: [workspaceId], anyOf: aliases };
+        return groupedAddress(workspaceGroups(workspaceId, workspaceRepos(ws.config)));
       }
     }
   } catch {

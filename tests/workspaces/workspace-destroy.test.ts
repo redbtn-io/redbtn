@@ -205,6 +205,19 @@ describe('destroyWorkspace', () => {
     }
   });
 
+  it('gives cleanup the complete folder list, including repositories after the first', async () => {
+    const repos = [
+      { url: 'https://github.com/a/app', branch: 'main', path: 'web' },
+      { url: 'https://github.com/b/api', branch: 'dev', path: 'api' },
+    ];
+    const { db } = fakeDb(workspaceDoc({
+      nodeId: '10.100.0.5', config: { ...workspaceDoc().config, repos },
+    }));
+    const { queue, enqueued } = fakeQueue();
+    await destroyWorkspace(db, 'ws_abc123', {}, { queue, now });
+    expect(enqueued[0].data.repos).toEqual(repos);
+  });
+
   it('asks exactly one node to purge the snapshots', async () => {
     const { db } = fakeDb(
       workspaceDoc({

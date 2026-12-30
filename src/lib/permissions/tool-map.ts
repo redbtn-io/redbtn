@@ -49,6 +49,8 @@ export interface ExtractedAddress {
    * display address for errors.
    */
   anyOf?: string[];
+  /** Workspace access requires a matching alias in every group. */
+  workspaceGroups?: string[][];
   /**
    * True when the tool COULD touch resources but no specific address was
    * supplied (e.g. `search_all_libraries` with no `libraryIds`, or a list-all

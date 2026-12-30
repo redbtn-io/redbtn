@@ -16,6 +16,7 @@ vi.mock('../../src/lib/tools/native/workspace-common', async (orig) => {
   return { ...m, resolveJobInstallation: vi.fn(async () => ({ githubInstallationId: 42 })), noteShippedPullRequest: vi.fn(async () => {}) };
 });
 
+import { findShippedPullRequest } from '../../src/lib/permissions/workspace-grants';
 import ship from '../../src/lib/tools/native/workspace-ship';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import type { CapabilityProfile } from '../../src/lib/permissions/types';
@@ -31,17 +32,25 @@ const WS_DOC = {
   config: { gitRepoUrl: 'https://github.com/Acme/app.git', gitBranch: 'beta' },
 };
 
-function harness() {
+const probe = vi.hoisted(() => vi.fn());
+vi.mock('../../src/lib/environments/loadAndResolveEnvironment', () => ({
+  loadAndResolveEnvironment: async () => ({ env: {}, sshKey: '' }),
+}));
+vi.mock('../../src/lib/environments/EnvironmentManager', () => ({
+  environmentManager: { acquire: async () => ({ exec: probe }) },
+}));
+
+function harness(config: Any = WS_DOC.config) {
   const calls: Any[] = [];
   const state: Any = {
     runId: RUN,
     userId: 'user_b',
     data: { userId: 'user_b', ws: { workspaceId: 'ws_b', checkoutId: 'chk_b', environmentId: 'env_b', nodeId: '10.100.0.5', mode: 'branch', checkoutKey: 'k' } },
-    workspaceDb: { collection: () => ({ findOne: async () => WS_DOC, updateOne: async () => ({}) }) },
+    workspaceDb: { collection: () => ({ findOne: async () => ({ ...WS_DOC, config }), updateOne: async () => ({}) }) },
     workspaceQueue: {
       async runJob(queueName: string, jobName: string, data: Any) {
         calls.push({ queueName, jobName, data });
-        return { ok: true, prUrl: 'https://github.com/Acme/app/pull/3', prNumber: 3, branch: data.branch, created: true };
+        return { ok: true, prUrl: data.repoPath === 'server' ? 'https://github.com/Tools/api/pull/4' : 'https://github.com/Acme/app/pull/3', prNumber: 3, branch: data.branch, created: true };
       },
     },
   };
@@ -64,7 +73,10 @@ describe('workspace_ship PR base', () => {
       const { ctx, calls } = harness();
       const out = parse(await ship.handler({ branch: 'task/x', title: 't', ...args }, ctx));
       expect(out.prUrl).toBe('https://github.com/Acme/app/pull/3');
-      expect(calls[0].data.base).toBe('beta');
+      expect(calls[0].data).toMatchObject({
+        base: 'beta', repoPath: '', gitBranch: 'beta', gitRepoUrl: WS_DOC.config.gitRepoUrl,
+        repos: [{ url: WS_DOC.config.gitRepoUrl, branch: 'beta', path: '' }],
+      });
     }
   });
 
@@ -91,5 +103,53 @@ describe('workspace_ship PR base', () => {
     expect(parse(await ship.handler({ branch: 'task/x', title: 't', base: 'main' }, ctx)).prUrl).toBeDefined();
     expect(calls[0].data.base).toBe('main');
     expect(parse(await ship.handler({ branch: 'task/x', title: 't', base: 'bad base' }, ctx)).code).toBe('VALIDATION');
+  });
+});
+
+describe('workspace_ship with multiple repositories', () => {
+  const repos = [
+    { url: 'https://github.com/Acme/app', path: 'web', branch: 'beta' },
+    { url: 'https://github.com/Tools/api', path: 'server', branch: 'main' },
+  ];
+  const args = { title: 'update', branch: 'task/update' };
+
+  it('checks write and alternate base on the selected repository and passes its path and merge order', async () => {
+    runControlRegistry.register(RUN, 'w', { capabilityProfile: writeOn('tools/api@main', 'acme/app@release') });
+    const { ctx, calls } = harness({ repos });
+    expect(parse(await ship.handler({ ...args, repo: 'web' }, ctx)).code).toBe('FORBIDDEN');
+    expect(parse(await ship.handler({ ...args, repo: 'server', base: 'release' }, ctx)).code).toBe('FORBIDDEN');
+    expect(calls).toHaveLength(0);
+    for (const repo of ['server', 'Tools/API']) {
+      await ship.handler({ ...args, repo, mergeOrder: ['server', 'acme/app'] }, ctx);
+    }
+    const shipped = findShippedPullRequest(RUN, 'https://github.com/Tools/api/pull/4');
+    expect(shipped?.aliases).toContain('tools/api@main');
+    expect(shipped?.aliases).not.toContain('acme/app');
+    expect(calls).toHaveLength(2);
+    for (const { data } of calls) {
+      expect(data).toMatchObject({ repoPath: 'server', repos, base: 'main', githubInstallationId: 42 });
+      expect(data.body).toContain('1. tools/api (this PR)\n2. acme/app');
+      expect(data).not.toHaveProperty('gitRepoUrl');
+      expect(data).not.toHaveProperty('gitBranch');
+    }
+  });
+
+  it('scans both folders, refuses ambiguous and unauthorized targets, and ships only the unique allowed change', async () => {
+    const profile = writeOn('tools/api');
+    profile.capabilities.push({ resource: 'exec', actions: ['execute'], selector: 'env_b' });
+    runControlRegistry.register(RUN, 'w', { capabilityProfile: profile });
+    const { ctx, calls } = harness({ repos });
+    for (const [a, b, code] of [
+      ['clean', 'clean', 'REPO_REQUIRED'], ['changed', 'changed', 'REPO_REQUIRED'],
+      ['changed', 'clean', 'FORBIDDEN'], ['clean', 'changed', undefined],
+    ]) {
+      probe.mockResolvedValueOnce({ exitCode: 0, stdout: a }).mockResolvedValueOnce({ exitCode: 0, stdout: b });
+      const result = parse(await ship.handler(args, ctx));
+      expect(result.code).toBe(code);
+      if (a === b) expect(result.error).toContain(a === 'clean' ? 'none' : 'acme/app, tools/api');
+    }
+    expect(probe.mock.calls.map(c => c[1].cwd)).toEqual(Array(4).fill(['/workspace/web', '/workspace/server']).flat());
+    expect(calls).toHaveLength(1);
+    expect(calls[0].data.repoPath).toBe('server');
   });
 });

@@ -14,6 +14,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const h = vi.hoisted(() => ({
   acquired: 0,
+  repos: [] as any[],
+  prompt: '',
   released: 0,
   inStep: [] as Array<{ allowed: boolean; other: boolean }>,
 }));
@@ -27,6 +29,7 @@ vi.mock('../../src/lib/workspaces/WorkspaceLifecycle.js', async (orig) => {
       return {
         environmentId: 'env_ws_checkout',
         acquired: {
+          repos: h.repos,
           workspace: { workspaceId: 'ws_cap', name: 'github.com/Acme/app@beta', config: { gitRepoUrl: 'https://github.com/Acme/app.git', gitBranch: 'beta' } },
           checkout: { checkoutId: 'chk_cap', runId: 'run-cap', mode: 'branch', checkoutKey: 'card-1', branch: 'task/card-1' },
           environmentId: 'env_ws_checkout',
@@ -63,6 +66,7 @@ vi.mock('../../src/lib/nodes/universal/executors/claudeCodeExecutor.js', async (
           return false;
         }
       };
+      h.prompt = args.state.data.ws.repositoryPrompt ?? '';
       h.inStep.push({ allowed: tryEnv('env_ws_checkout'), other: tryEnv('env_somewhere_else') });
       return { 'data.result': 'done' };
     }),
@@ -105,6 +109,7 @@ const step: any = { neuronId: 'opus-5', outputField: 'data.result', userPrompt: 
 
 beforeEach(() => {
   h.acquired = 0;
+  h.repos = [];
   h.released = 0;
   h.inStep = [];
 });
@@ -170,4 +175,17 @@ it('cannot derive exec from one repository in a multi-repository workspace', asy
   }) });
   await expect(executeNeuron(step, state)).rejects.toThrow(/does not allow execute/);
   expect(h.acquired).toBe(0);
+});
+
+it('supplies the repository locations, commits and stale checkout note to the agent', async () => {
+  runControlRegistry.register(RUN, 'test', { capabilityProfile: {
+    name: 'all', capabilities: [{ resource: 'workspace', actions: ['execute'], selector: 'ws_cap' }],
+  } });
+  h.repos = [
+    { url: 'https://github.com/acme/app', branch: 'beta', path: 'web', commit: 'abcdef', updated: true },
+    { url: 'https://github.com/tools/api', branch: 'main', path: 'api', commit: '123456', updated: false, note: 'Fetch failed. Files may be old.' },
+  ];
+  await executeNeuron(step, makeState());
+  expect(h.prompt).toContain('/workspace/web (branch beta, commit abcdef)');
+  expect(h.prompt).toContain('/workspace/api (branch main, commit 123456) — Fetch failed. Files may be old.');
 });

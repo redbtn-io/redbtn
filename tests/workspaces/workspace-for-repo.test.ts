@@ -46,6 +46,18 @@ const ctx = (state: Any): Any => ({
 });
 
 describe('workspace_for_repo matching and concurrency', () => {
+  it.skipIf(!mongoAvailable)('never returns or binds a multi-repository workspace under the requested name', async () => {
+    const repo = new WorkspaceRepository(db!);
+    const repos = [
+      { url: 'https://github.com/a/app', branch: 'main', path: 'app' },
+      { url: 'https://github.com/b/api', branch: 'main', path: 'api' },
+    ];
+    const ws = await repo.createWorkspace({ userId: 'u', name: 'github.com/a/app@main', config: { repos } });
+    const result = await forRepo.handler({ repo: 'a/app' }, ctx({ userId: 'u', workspaceDb: db }));
+    expect(parse(result).code).toBe('MISMATCH');
+    expect((await repo.getWorkspace(ws.workspaceId))?.config.repos).toEqual(repos);
+  });
+
   it.skipIf(!mongoAvailable)(
     'reuses an existing workspace when repo matches ignoring case and branch matches',
     async () => {
@@ -118,7 +130,9 @@ describe('workspace_for_repo matching and concurrency', () => {
       });
 
       // Non-GitHub git URL is also refused as a mismatch.
-      await repo.createWorkspace({
+      // Seed an old record directly. New writes reject non-GitHub URLs.
+      await db!.collection('agentWorkspaces').insertOne({
+        workspaceId: 'ws_legacy_gitlab',
         userId: 'user-mismatch',
         name: 'gitlab-ws',
         config: { gitRepoUrl: 'https://gitlab.com/acme/tool.git', gitBranch: 'main' },
@@ -230,7 +244,7 @@ describe('workspace_for_repo matching and concurrency', () => {
       expect(parse(snapRes).code).toBe('MISMATCH');
       expect(parse(snapRes).error).toContain("The workspace 'used-snap'");
       expect(parse(snapRes).error).toContain('redbtn-io/rednote (main)');
-      expect((await repo.getWorkspace(withSnap.workspaceId))?.config.gitRepoUrl).toBeNull();
+      expect((await repo.getWorkspace(withSnap.workspaceId))?.config.gitRepoUrl).toBeUndefined();
 
       // Case 2: has an active checkout.
       const withCheckout = await repo.createWorkspace({
@@ -252,7 +266,7 @@ describe('workspace_for_repo matching and concurrency', () => {
       expect(parse(chkRes).code).toBe('MISMATCH');
       expect(parse(chkRes).error).toContain("The workspace 'used-checkout'");
       expect(parse(chkRes).error).toContain('redbtn-io/rednote (main)');
-      expect((await repo.getWorkspace(withCheckout.workspaceId))?.config.gitRepoUrl).toBeNull();
+      expect((await repo.getWorkspace(withCheckout.workspaceId))?.config.gitRepoUrl).toBeUndefined();
     },
   );
 
