@@ -1,4 +1,5 @@
 /** Private desktop actions never resolve a personal connector or accept a target. */
+import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult } from '../native-registry';
 import { callPrivateDesktop, type DesktopOperation } from '../../run/private-desktops';
 
@@ -44,6 +45,7 @@ function failure(message: string): NativeMcpResult {
 }
 
 const privateDesktop: NativeToolDefinition = {
+  annotations: destroys(),
   server: 'redbtn',
   description: 'Use an isolated desktop assigned only to this agent. Start once, then check status until ready. ' +
     'Take a screenshot before input. Use its pixel coordinates for click and move. Type enters text, key taps a chord, ' +

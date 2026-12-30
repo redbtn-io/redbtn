@@ -1,3 +1,4 @@
+import { reads, destroys } from '../../src/lib/tools/tool-annotations';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getNativeRegistry, type NativeToolContext, type NativeMcpResult } from '../../src/lib/tools/native-registry';
 import { resolveTools, sanitizeSchemaForProvider } from '../../src/lib/tools/tool-resolver';
@@ -29,7 +30,7 @@ const fixture: Tool[] = Object.entries({
   redbtn: 'get_global_state search_documents list_libraries task_create task_list send_email redrun_deploy',
 }).flatMap(([namespace, names]) => names.split(' ').map(name => ({
   name, namespace, source: namespace.includes('/') ? 'gateway' as const : 'native' as const,
-  inputSchema: { type: 'object' }, description: '',
+  inputSchema: { type: 'object' }, description: '', effect: 'destroy' as const,
 })));
 
 describe('everyday requests', () => {
@@ -93,9 +94,9 @@ beforeAll(() => {
   vi.spyOn(console, 'log').mockImplementation(() => {});
   const registry = getNativeRegistry();
   for (const name of ['send_email', 'fetch_url', 'demo', 'get_global_state', 'list_namespaces']) {
-    registry.register(name, { description: 'A demo', inputSchema: schema, handler });
+    registry.register(name, { annotations: reads(), description: 'A demo', inputSchema: schema, handler });
   }
-  registry.register('big', { description: 'A very big demo', handler, inputSchema: {
+  registry.register('big', { annotations: reads(), description: 'A very big demo', handler, inputSchema: {
     type: 'object', properties: Object.fromEntries(Array.from({ length: 200 }, (_, i) =>
       ['field' + i, { type: 'string', description: '👋'.repeat(90) }])),
   } });
@@ -339,7 +340,7 @@ it('discovers a mixed browser tool for an execute grant and hides it for read al
   const ctx = context();
   const registry = getNativeRegistry();
   if (!registry.has('browser_input_script')) {
-    registry.register('browser_input_script', { description: 'Browser script', inputSchema: schema, handler });
+    registry.register('browser_input_script', { annotations: destroys(), description: 'Browser script', inputSchema: schema, handler });
   }
   const browser = { resource: 'browser', actions: ['execute'], selector: '*' };
   ctx.state.capabilityProfile.capabilities.push(browser);
@@ -530,6 +531,7 @@ it('runs the neuron loop with graph defaults, inner logging and the original fun
     runPublisher: { toolStart: vi.fn(), toolComplete: vi.fn(), toolError: vi.fn() },
   };
   getNativeRegistry().register('probe_graph', {
+    annotations: destroys(),
     description: 'probe', handler, inputSchema: {
       type: 'object', required: ['environmentId', 'workingDir'],
       properties: { environmentId: { type: 'string' }, workingDir: { type: 'string' } },

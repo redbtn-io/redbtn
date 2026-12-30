@@ -21,6 +21,7 @@
  *     cache. Each tool call is independent.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -62,6 +63,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const setGlobalStateTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Write a value into a global-state namespace. Use to persist data that survives across runs (e.g. a counter, a learned preference, a cached lookup).',
   server: 'state',

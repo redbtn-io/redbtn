@@ -5,6 +5,7 @@
  * clean plaintext, or raw HTML using Happy-DOM content extraction.
  */
 
+import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { fetchAndParse, DEFAULT_BROWSER_HEADERS } from '../../nodes/scrape/parser';
 import { callerIsTrusted } from './_outbound-url';
@@ -69,6 +70,7 @@ async function fetchRawHtml(
 }
 
 const scrapeUrlTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Fetch a URL and extract its main readable content as clean Markdown with headings, lists, tables, and code blocks preserved.',
   server: 'web',

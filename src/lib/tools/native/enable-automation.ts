@@ -16,6 +16,7 @@
  * workflow that pauses + resumes a chain of automations).
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -52,6 +53,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const enableAutomationTool: NativeToolDefinition = {
+  annotations: changes({ idempotent: true }),
   description:
     "Enable a paused or disabled automation by id. Owner-only. Returns { ok: true, isEnabled: true } on success. Use when an agent should re-activate an automation after a config fix or as part of a multi-automation workflow.",
   server: 'automation',

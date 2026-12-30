@@ -29,6 +29,7 @@
  * environmentId mode — it removes the handshake cost and adds drop tolerance.
  */
 
+import { destroys } from '../tool-annotations';
 import { Client, ConnectConfig } from 'ssh2';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
@@ -90,6 +91,7 @@ interface SshShellArgs {
 }
 
 const sshShell: NativeToolDefinition = {
+  annotations: destroys(),
   description: 'Execute a command on a remote machine via SSH with real-time output streaming. Returns stdout, stderr, and exit code. Pass `environmentId` (preferred) to use a pooled, drop-tolerant managed Environment session — first call opens, subsequent calls reuse. Inline `host`/`user`/`sshKey` still work for one-shot use.',
   server: 'system',
 

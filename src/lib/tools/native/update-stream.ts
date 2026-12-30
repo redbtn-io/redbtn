@@ -12,6 +12,7 @@
  * role and surfaces as `403` from the upstream.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -49,6 +50,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const updateStreamTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Update an existing stream config (PATCH). Patch fields are optional. Member-level patches allow only name/description/tags; everything else (providerConfig, model, tools, triggers, etc.) requires owner role.',
   server: 'platform',

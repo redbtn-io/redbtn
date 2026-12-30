@@ -13,6 +13,7 @@
  * 'SYSTEM_ASSET_PROTECTED'`. Agents must use `fork_neuron` first.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -50,6 +51,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const deleteNeuronTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Permanently delete a neuron. REFUSES system neurons (isSystem: true) — fork them first via fork_neuron and delete the user-owned fork instead.',
   server: 'platform',

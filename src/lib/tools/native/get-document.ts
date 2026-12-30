@@ -16,6 +16,7 @@
  *   - output: full / chunks / metadata
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -54,6 +55,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const getDocumentTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Fetch a document from a Knowledge Library. Pick `format`: "metadata" (default, no body), "full" (reconstructed text), or "chunks" (list of vector chunks).',
   server: 'library',

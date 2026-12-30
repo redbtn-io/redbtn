@@ -15,6 +15,7 @@
  * "did it exist?" signal — that's why this tool calls fetch directly.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -52,6 +53,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const deleteGlobalStateTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Delete a single key from a global-state namespace. Returns whether the key existed before deletion.',
   server: 'state',

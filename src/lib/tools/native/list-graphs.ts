@@ -17,6 +17,7 @@
  * X-User-Id / X-Internal-Key, in that priority order.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -55,6 +56,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const listGraphsTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List graphs the caller can access (owned, shared, public, and system). Returns graphId/name/description/isOwned/isSystem for each. Use to discover graphs before invoking one with invoke_graph.',
   server: 'graph',

@@ -17,6 +17,7 @@
  * only the four binary fields.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -38,6 +39,7 @@ interface UploadToLibraryArgs {
 }
 
 const uploadToLibraryTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Upload a binary file (base64) to a Knowledge Library. The webapp parses, chunks, and embeds the file. Use for pdf/docx/png/csv/etc. For plain text ingestion, prefer `add_document`.',
   server: 'library',

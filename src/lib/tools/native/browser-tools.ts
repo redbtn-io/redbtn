@@ -43,6 +43,7 @@
  */
 
 import { bindConnector, lookupError, mongooseConnection, pinnedInstall, TargetError, visibleToAgent } from './_environment-target';
+import { reads, changes, destroys, type ToolAnnotations } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { resolveRunUserId } from './_run-identity';
@@ -359,6 +360,7 @@ type BuildFn = (args: AnyObject) => BrowserAction;
 
 function makeTool(
   _name: string,
+  annotations: ToolAnnotations,
   description: string,
   extraProps: AnyObject,
   required: string[],
@@ -375,6 +377,7 @@ function makeTool(
   };
   return {
     description,
+    annotations,
     server: 'browser',
     inputSchema: { type: 'object', properties, required },
     bindTarget: (args, context) => bindConnector(args, context, () => resolveTargetInstallId(context, args)),
@@ -391,6 +394,7 @@ function makeTool(
 // ─── browser_list ────────────────────────────────────────────────────────────
 
 const browserListTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     "List the registered browser environments (redbtn browser extension) for the current user, showing their environmentId, name, installId, connection status (online/offline), and capabilities.",
   server: 'browser',
@@ -474,6 +478,7 @@ const browserListTool: NativeToolDefinition = {
 
 const browserTabsTool = makeTool(
   'browser_tabs',
+  destroys(),
   "List, open, close or activate tabs in the target browser. action:'list' (default) returns the tabs; 'open' opens `url` in a new tab; 'close' / 'activate' act on `tabId`. Round-trips over Redis to the browser extension; fails safe with a browser_failed error if no browser is connected.",
   {
     action: { type: 'string', enum: ['list', 'open', 'close', 'activate'], default: 'list', description: "Tab operation: 'list', 'open', 'close' or 'activate'." },
@@ -486,6 +491,7 @@ const browserTabsTool = makeTool(
 
 const browserSnapshotTool = makeTool(
   'browser_snapshot',
+  reads(),
   'Take an accessibility snapshot of a tab in the target browser: a structured element tree with stable refs you can pass to browser_click / browser_type / browser_hover / browser_select / browser_upload. Fails safe with a browser_failed error if no browser is connected.',
   {},
   [],
@@ -494,6 +500,7 @@ const browserSnapshotTool = makeTool(
 
 const browserReadTool = makeTool(
   'browser_read',
+  reads(),
   "Read a tab's page content from the target browser as text or markdown (format:'text' default, 'markdown'). Fails safe with a browser_failed error if no browser is connected.",
   {
     format: { type: 'string', enum: ['text', 'markdown'], description: "Output format: 'text' or 'markdown'." },
@@ -504,6 +511,7 @@ const browserReadTool = makeTool(
 
 const browserScreenshotTool = makeTool(
   'browser_screenshot',
+  reads(),
   'Capture a screenshot of a tab in the target browser at 1:1 CSS viewport scale and return it as an image the model can see, plus geometry. Fails safe with a browser_failed error if no browser is connected.',
   {
     format: { type: 'string', enum: ['png', 'jpeg'], description: 'Image encoding. Default png.' },
@@ -516,6 +524,7 @@ const browserScreenshotTool = makeTool(
 
 const browserNavigateTool = makeTool(
   'browser_navigate',
+  destroys(),
   "Navigate a tab in the target browser: op:'url' (default when `url` is given) loads `url`; op:'back' / 'forward' / 'reload' move through history. Fails safe with a browser_failed error if no browser is connected.",
   {
     url: { type: 'string', description: 'URL to load.' },
@@ -529,6 +538,7 @@ const browserNavigateTool = makeTool(
 
 const browserClickTool = makeTool(
   'browser_click',
+  destroys(),
   'Click an element in a tab of the target browser — by `ref` from browser_snapshot, by CSS `selector`, by visible `text`, or by `x`/`y` coordinates (plus element-relative `offsetX`/`offsetY` or normalized `nx`/`ny` 0..1 for <canvas> / WebGL targets). Supports button (left/right/middle), modifiers, and double-click. Fails safe with a browser_failed error if no browser is connected.',
   {
     selector: { type: 'string', description: 'CSS selector to click directly without a snapshot (e.g. "canvas#stage").' },
@@ -565,6 +575,7 @@ const browserClickTool = makeTool(
 
 const browserDragTool = makeTool(
   'browser_drag',
+  destroys(),
   'Drag the mouse across a <canvas>, WebGL/Three.js scene, slider, or drag-and-drop target via CDP Input.dispatchMouseEvent with held mouse buttons. Supports 2-point drags (`from` + `to`, or `dx`/`dy`), multi-point strokes (`path` array of waypoints), or standalone `op: "down" | "up" | "move"`. Coordinates can be viewport (`x`/`y`), element-relative (`offsetX`/`offsetY`), or normalized `0..1` (`nx`/`ny`) inside `selector` or `ref`. Fails safe with a browser_failed error if no browser is connected.',
   {
     op: { type: 'string', enum: ['drag', 'down', 'up', 'move'], description: 'Operation: "drag" (default full press->move->release), or standalone "down", "up", "move".' },
@@ -623,6 +634,7 @@ const browserDragTool = makeTool(
 
 const browserResizeTool = makeTool(
   'browser_resize',
+  destroys(),
   'Resize a tab viewport or emulate a mobile/tablet/desktop screen via CDP Emulation.setDeviceMetricsOverride + touch emulation. Pass `preset: "mobile"` (390x844 @3x mobile), `"tablet"` (820x1180 @2x mobile), `"desktop"` (1440x900 @2x), or custom `width` + `height` (+ `deviceScaleFactor`, `mobile`, `orientation`). Pass `reset: true` (or `preset: "reset"`) to restore the normal browser viewport. Fails safe with a browser_failed error if no browser is connected.',
   {
     preset: { type: 'string', enum: ['mobile', 'iphone', 'tablet', 'ipad', 'desktop', 'reset'], description: 'Named viewport preset ("mobile"=390x844 @3x, "tablet"=820x1180 @2x, "desktop"=1440x900 @2x, "reset"=clear override).' },
@@ -651,6 +663,7 @@ const browserResizeTool = makeTool(
 
 const browserTypeTool = makeTool(
   'browser_type',
+  destroys(),
   'Type text into an element (by `ref` or CSS `selector`) or the focused element of a tab in the target browser. Fails safe with a browser_failed error if no browser is connected.',
   {
     text: { type: 'string', description: 'Text to type. Required.' },
@@ -663,6 +676,7 @@ const browserTypeTool = makeTool(
 
 const browserPressKeyTool = makeTool(
   'browser_press_key',
+  destroys(),
   'Press a key or key chord in a tab of the target browser, or HOLD keys for games. Pass `keys` as an array of key names (e.g. ["Control", "l"] or ["Enter"]), or a single `key`. `op: "down"` keeps keys held (e.g. ["w", "shift"]) across later calls until `op: "up"` or `op: "release_all"`, auto-repeating like a keyboard; `holdMs` presses, holds and releases in one call. Events carry real DOM codes (KeyW, ShiftLeft, Space). Held keys are always released on lock release, STOP, tab close, or after maxHoldMs without input calls. Fails safe with a browser_failed error if no browser is connected.',
   {
     keys: { type: 'array', items: { type: 'string' }, description: 'Key names to press together / in sequence; with op down/up, the keys to hold or release. Required unless `key` is given or op is release_all/held.' },
@@ -690,6 +704,7 @@ const browserPressKeyTool = makeTool(
 
 const browserMouseTool = makeTool(
   'browser_mouse',
+  destroys(),
   'Game-style mouse control in a tab of the target browser. `op: "move_relative"` sends `dx`/`dy` motion (spread over `durationMs`/`steps`) whose movementX/movementY sum exactly to dx/dy, which is what first-person cameras read; it works under pointer lock. `op: "lock"` clicks the target (default viewport centre) so the game can take the pointer lock, `op: "lock_status"` reports document.pointerLockElement, `op: "unlock"` exits it. `down`/`up`/`click`/`wheel`/`move` handle buttons; a held button stays down across later calls (aim while holding fire). Results report `path`: "cdp" (trusted events) or "synthetic" (in-page events, used when the browser cannot produce correct deltas under pointer lock, e.g. headless). Fails safe with a browser_failed error if no browser is connected.',
   {
     op: { type: 'string', enum: ['move_relative', 'move', 'down', 'up', 'click', 'wheel', 'lock', 'unlock', 'lock_status', 'release_all'], description: 'Operation. Default move_relative when dx/dy is given, else lock_status.' },
@@ -736,6 +751,7 @@ const browserMouseTool = makeTool(
 
 const browserGamepadTool = makeTool(
   'browser_gamepad',
+  destroys(),
   'Emulate a standard-mapping gamepad in a tab: overrides navigator.getGamepads() and fires gamepadconnected. `op: "connect"`, then `op: "set"` with `axes` { lx, ly, rx, ry } (-1..1) and `buttons` { a, b, x, y, lb, rb, lt, rt, select, start, ls, rs, dpadUp, dpadDown, dpadLeft, dpadRight, home } or indices 0-16 (0..1). Values persist until changed (`reset` neutralises first, `holdMs` neutralises after that long). `op: "disconnect"` removes it, `op: "status"` reads what the page sees. Fails safe with a browser_failed error if no browser is connected.',
   {
     op: { type: 'string', enum: ['connect', 'set', 'disconnect', 'status'], description: 'Operation. Default set (connects first if needed).' },
@@ -751,6 +767,7 @@ const browserGamepadTool = makeTool(
 
 const browserInputScriptTool = makeTool(
   'browser_input_script',
+  destroys(),
   'Run a timed input timeline inside the browser with millisecond precision (no round trips while it plays), for games: hold W, turn 360 degrees, fire at exact times. Each event has `t` (ms from start) or `after` (ms after the previous event) and one of: { key | keys, op: "down" | "up" | "press", holdMs }; { mouse: "move_relative", dx, dy, durationMs, steps }; { mouse: "move", x, y | nx, ny, durationMs }; { mouse: "down" | "up" | "click", button }; { mouse: "wheel", deltaY }; { wait: ms }; { gamepad: "connect" | "set" | "disconnect", axes, buttons, holdMs }; { screenshot: true, label } (frames returned for that moment); { evaluate: "expression", label } (value read at that moment, e.g. the camera pitch). Returns jitter (actual vs planned dispatch, p50/p95/max ms), the mouse delta path, frames and evaluations. Everything held is released at the end, on error, on abort, on tab close and on lock release. Max 120 s. `record: { fps, maxHeight, bitrate }` records the run (with `overlay: { fps, inputs }` drawing the page frame rate and held keys / mouse deltas into the video) and returns the clip like browser_record_stop. `op: "start"` returns at once; poll `op: "status"`, stop with `op: "abort"`. Fails safe with a browser_failed error if no browser is connected.',
   {
     op: { type: 'string', enum: ['run', 'start', 'status', 'abort'], description: 'run (default: play and wait), start (play in the background), status, abort (stop now, release everything).' },
@@ -783,6 +800,7 @@ const browserInputScriptTool = makeTool(
 
 const browserHoverTool = makeTool(
   'browser_hover',
+  destroys(),
   'Hover over an element in a tab of the target browser — by `ref` from browser_snapshot, CSS `selector`, visible `text`, or by `x`/`y` / `offsetX`/`offsetY` / `nx`/`ny` coordinates. Fails safe with a browser_failed error if no browser is connected.',
   {
     selector: { type: 'string', description: 'CSS selector to hover.' },
@@ -801,6 +819,7 @@ const browserHoverTool = makeTool(
 
 const browserScrollTool = makeTool(
   'browser_scroll',
+  changes(),
   'Scroll a tab of the target browser by `dx`/`dy` pixels (optionally at `selector`/`ref` or `x`/`y`/`offsetX`/`offsetY`/`nx`/`ny`, e.g. to wheel-zoom a <canvas>), or scroll an element into view by `ref` or CSS `selector`. Fails safe with a browser_failed error if no browser is connected.',
   {
     dx: { type: 'number', description: 'Horizontal scroll delta in pixels.' },
@@ -820,6 +839,7 @@ const browserScrollTool = makeTool(
 
 const browserSelectTool = makeTool(
   'browser_select',
+  destroys(),
   'Select an option in a <select> element (by `ref` or CSS `selector`) in a tab of the target browser, by option `value` or visible `text`. Fails safe with a browser_failed error if no browser is connected.',
   {
     selector: { type: 'string', description: 'CSS selector of the <select> element.' },
@@ -833,6 +853,7 @@ const browserSelectTool = makeTool(
 
 const browserFillFormTool = makeTool(
   'browser_fill_form',
+  destroys(),
   'Fill multiple form fields in a tab of the target browser in one call. `fields` is an array of field objects (e.g. { ref, value } or { selector, value } / { name, value }), as understood by the extension. Fails safe with a browser_failed error if no browser is connected.',
   {
     fields: { type: 'array', items: { type: 'object' }, description: 'Field objects to fill. Required.' },
@@ -843,6 +864,7 @@ const browserFillFormTool = makeTool(
 
 const browserWaitForTool = makeTool(
   'browser_wait_for',
+  reads(),
   'Wait for a condition in a tab of the target browser: an element `ref`, visible `text`, CSS `selector`, or `url` pattern to match, up to `timeoutMs`. Fails safe with a browser_failed error if no browser is connected.',
   {
     text: { type: 'string', description: 'Visible text to wait for.' },
@@ -856,6 +878,7 @@ const browserWaitForTool = makeTool(
 
 const browserDialogTool = makeTool(
   'browser_dialog',
+  destroys(),
   "Handle a native dialog (alert / confirm / prompt) in a tab of the target browser: op:'accept' (default) or op:'dismiss'; `promptText` supplies the prompt response when accepting. Fails safe with a browser_failed error if no browser is connected.",
   {
     op: { type: 'string', enum: ['accept', 'dismiss'], description: "'accept' or 'dismiss'. Default 'accept'." },
@@ -867,6 +890,7 @@ const browserDialogTool = makeTool(
 
 const browserEvaluateTool = makeTool(
   'browser_evaluate',
+  destroys(),
   'Evaluate a JavaScript `expression` in a tab (or iframe via `frame`) of the target browser and return its result. Powerful — use only when snapshot/read cannot answer. Fails safe with a browser_failed error if no browser is connected.',
   {
     expression: { type: 'string', description: 'JavaScript expression to evaluate. Required.' },
@@ -878,6 +902,7 @@ const browserEvaluateTool = makeTool(
 
 const browserConsoleTool = makeTool(
   'browser_console',
+  reads(),
   'Read recent console messages captured from a tab of the target browser, optionally filtered by `level` and capped by `limit`. Fails safe with a browser_failed error if no browser is connected.',
   {
     level: { type: 'string', description: 'Console level filter (e.g. log, info, warn, error).' },
@@ -889,6 +914,7 @@ const browserConsoleTool = makeTool(
 
 const browserNetworkTool = makeTool(
   'browser_network',
+  destroys(),
   'Read network requests captured from a tab of the target browser, including cross-origin iframes and workers. Supports filter (substring or /regex/), type, frame, status, media (pinned HLS/DASH playlists), headers, clear, reload, waitMs, and watch.',
   {
     limit: { type: 'number', description: 'Maximum number of requests to return (default 50, max 1500).' },
@@ -923,6 +949,7 @@ const browserNetworkTool = makeTool(
 
 const browserNetworkBodyTool = makeTool(
   'browser_network_body',
+  reads(),
   'Read the response body of a request listed by browser_network (by `requestId`), e.g. the text of an .m3u8 playlist. Text is returned decoded; binary stays base64.',
   {
     requestId: { type: 'string', description: 'requestId from a browser_network entry. Required.' },
@@ -934,6 +961,7 @@ const browserNetworkBodyTool = makeTool(
 
 const browserFramesTool = makeTool(
   'browser_frames',
+  reads(),
   "List the page's frames and cross-origin iframe/worker targets. These are the values browser_evaluate's `frame` can address.",
   {},
   [],
@@ -942,6 +970,7 @@ const browserFramesTool = makeTool(
 
 const browserUploadTool = makeTool(
   'browser_upload',
+  destroys(),
   'Upload file content to a file input (by `ref` or CSS `selector`) in a tab of the target browser: a single file via `fileName` + `contentBase64` (+ `mimeType`), or multiple via `files` (array of file objects). Fails safe with a browser_failed error if no browser is connected.',
   {
     selector: { type: 'string', description: 'CSS selector of the file input element.' },
@@ -957,6 +986,7 @@ const browserUploadTool = makeTool(
 
 const browserAcquireLockTool = makeTool(
   'browser_acquire_lock',
+  changes(),
   'Acquire the exclusive tab/browser lock on the target browser so other agents do not drive it concurrently. `minutes` sets the lock duration; `note` records why. Fails safe with a browser_failed error if no browser is connected.',
   {
     name: { type: 'string', description: 'Lock name (default "default").' },
@@ -970,6 +1000,7 @@ const browserAcquireLockTool = makeTool(
 
 const browserReleaseLockTool = makeTool(
   'browser_release_lock',
+  destroys(),
   'Release the tab/browser lock previously acquired with browser_acquire_lock on the target browser. Fails safe with a browser_failed error if no browser is connected.',
   {
     name: { type: 'string', description: 'Lock name (default "default").' },
@@ -982,6 +1013,7 @@ const browserReleaseLockTool = makeTool(
 
 const browserReloadTool = makeTool(
   'browser_reload',
+  destroys(),
   'Reload the redbtn Browser extension itself (to pick up an updated build on disk or a downloaded CRX update), or check its running version/buildId against disk (`checkOnly: true`).',
   {
     checkOnly: { type: 'boolean', description: 'When true, return running vs on-disk version/buildId without reloading.' },
@@ -994,6 +1026,7 @@ const browserReloadTool = makeTool(
 
 const browserRecordStartTool = makeTool(
   'browser_record_start',
+  changes(),
   'Start recording a tab as video, audio, or combined video+audio, for demos, walkthroughs and bug reports. Keep driving the page with the other browser_* tools, then call browser_record_stop to get the file. Pass `mode: "both"` (or `audio: true`) for combined video + audio, `mode: "audio"` for audio-only, or `mode: "video"` (default) for video-only. One recording at a time. For video modes, the tab must be active and visible, because Chrome only paints what is on screen; activate it with browser_tabs first if needed. Agent clicks and hovers are drawn as a cursor. Frames and audio from any site this browser does not permit are blanked/muted automatically. Fails safe with a browser_failed error if no browser is connected.',
   {
     mode: { type: 'string', enum: ['video', 'audio', 'both'], description: 'Recording mode: "video" (default), "audio" (audio-only), or "both" (combined video + audio).' },
@@ -1028,6 +1061,7 @@ const browserRecordStartTool = makeTool(
 
 const browserRecordStatusTool = makeTool(
   'browser_record_status',
+  reads(),
   'Check the current recording: state (idle, recording, finished), duration, frames captured, hiddenFrames (frames blanked because the site was not permitted) and bytes so far. A state of finished with an endReason means a limit or a closed tab ended it, and browser_record_stop must still be called to save it. Fails safe with a browser_failed error if no browser is connected.',
   {},
   [],
@@ -1037,6 +1071,7 @@ const browserRecordStatusTool = makeTool(
 
 const browserRecordStopTool = makeTool(
   'browser_record_stop',
+  destroys(),
   'Stop the recording and save it. The video is not returned inline. By default it is saved to the Downloads folder of the machine running the browser (download.path) and uploaded as a redbtn attachment of up to 50 MB (upload.url, upload.attachmentId). If one destination fails, downloadError or uploadError says why. If every destination fails the extension keeps the recording, so this can be called again. Fails safe with a browser_failed error if no browser is connected.',
   {
     save: { type: 'string', enum: ['both', 'download', 'upload'], description: 'Where to save the video. Default both.' },

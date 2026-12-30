@@ -6,6 +6,7 @@
  * listings; its documents keep whatever archived/live state they each have.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -42,6 +43,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const restoreLibraryTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Restore an archived Knowledge Library so it reappears in listings. Documents keep their individual archived/live states.',
   server: 'library',

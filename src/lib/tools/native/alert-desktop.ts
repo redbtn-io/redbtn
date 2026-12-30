@@ -40,6 +40,7 @@
  *   REDIS_URL — Redis connection (default redis://localhost:6379)
  */
 
+import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { bindConnector, lookupError, pinnedInstall } from './_environment-target';
@@ -120,6 +121,7 @@ async function resolveInstallId(context: NativeToolContext, environmentId: strin
 }
 
 const alertDesktopTool: NativeToolDefinition = {
+  annotations: destroys(),
   bindTarget: (args, context) => bindConnector(args, context,
     () => resolveInstallId(context, typeof args.environmentId === 'string' ? args.environmentId.trim() : '')),
   description:

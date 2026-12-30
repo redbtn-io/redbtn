@@ -9,6 +9,7 @@
  * Ported from: src/lib/mcp/servers/context-sse.ts → get_context_history
  */
 
+import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { MemoryManager } from '../../memory/memory';
 import { resolveCallerUserId, checkConversationAccess } from './_conversation-access';
@@ -51,6 +52,7 @@ function getMemoryManager(): MemoryManager {
 }
 
 const getContext: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Build formatted conversation context for LLM consumption. Automatically manages token limits, includes summaries, and formats messages.',
   server: 'context',

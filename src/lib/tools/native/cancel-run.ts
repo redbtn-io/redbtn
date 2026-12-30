@@ -32,6 +32,7 @@
  * `reason` is free-form text, sanity-capped to 500 chars by the route.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -69,6 +70,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const cancelRunTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     "Cancel an in-flight run by id. Posts an interrupt request to the webapp; the worker that owns the run aborts the run-level AbortController and cancels every in-flight LLM call. If the worker doesn't ACK within 5s the run is force-killed (Mongo + Redis cleanup). Already-terminal runs short-circuit ok:true with their existing status. Owner-only — caller must own the run.",
   server: 'system',

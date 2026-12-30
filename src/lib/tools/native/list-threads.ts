@@ -21,6 +21,7 @@
  * to drill into.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -58,6 +59,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const listThreadsTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List thread conversations branching off a parent conversation. Use to discover sub-discussions before drilling into one.',
   server: 'conversation',

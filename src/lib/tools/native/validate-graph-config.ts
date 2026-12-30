@@ -22,6 +22,7 @@
  * the Phase A platform pack — see the comment there.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -106,6 +107,7 @@ function makeToolCheck(): NonNullable<ValidateGraphOptions['toolCheck']> {
 }
 
 const validateGraphConfigTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     "Run a dry-run validator against a graph config and get back ALL errors + warnings (does not stop on first error) WITHOUT persisting or compiling. Use BEFORE create_graph / update_graph to catch missing references, bad condition expressions, unwired join edges, and stylistic issues. Returns { valid, errors[], warnings[] } where each issue has { severity, code, message, nodeId?, edgeIndex?, stepIndex? }.",
   server: 'platform',

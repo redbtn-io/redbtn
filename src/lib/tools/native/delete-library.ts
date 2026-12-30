@@ -7,6 +7,7 @@
  * library, so the permanent path archives first, then purges.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -44,6 +45,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const deleteLibraryTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Delete a Knowledge Library. By default this ARCHIVES it (hidden from listings, fully reversible with restore_library). Pass permanent: true to destroy the library, its documents, vectors, and stored files for good.',
   server: 'library',

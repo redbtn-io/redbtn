@@ -14,6 +14,7 @@
  *     disable_automation                         -> automation:write keyed by automationId
  * Unprofiled runs stay unrestricted (these resources are fail-open).
  */
+import { destroys } from '../../src/lib/tools/tool-annotations';
 import { describe, it, expect, afterEach } from 'vitest';
 import { enforceToolCapability, normalizeProfile } from '../../src/lib/permissions/enforce';
 import { DATA_TOOL_RULES } from '../../src/lib/permissions/tool-map';
@@ -166,6 +167,7 @@ describe('dispatch chokepoint (NativeToolRegistry.callTool)', () => {
   function registryWith(name: string, ran: Record<string, boolean>): NativeToolRegistry {
     const registry = new NativeToolRegistry();
     registry.register(name, {
+      annotations: destroys(),
       description: 'stub',
       inputSchema: { type: 'object' },
       handler: async () => {

@@ -13,6 +13,7 @@
  * about the new chunk count when it succeeds; we surface that here.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -53,6 +54,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const reprocessDocumentTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Reprocess a document — re-run parsing/OCR and re-embed its chunks. Useful after the source file changed or when an earlier process failed.',
   server: 'library',

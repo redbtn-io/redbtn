@@ -29,6 +29,7 @@
  * graphs and agents a parallel, scoped writer.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -102,6 +103,7 @@ function pickString(...vals: Array<unknown>): string | undefined {
 }
 
 const writeLogTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     "Write a single structured log entry into the shared redlog store (Redis + MongoDB). The entry is auto-scoped to the caller's runId and conversationId so it shows up in conversation and run log viewers without extra wiring. Levels: debug, info, success, warn, error, fatal. Use to leave diagnostic breadcrumbs, mark milestones, or attach structured metadata mid-graph.",
   server: 'system',

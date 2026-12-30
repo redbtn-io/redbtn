@@ -25,6 +25,7 @@
  * route.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -61,6 +62,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const endStreamSessionTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'End a live stream session early. Use to deactivate a session that\'s no longer needed — kills the active conversation and closes provider connections. Returns the persisted lifecycle status (typically "draining"; the manager finishes teardown asynchronously and the session eventually flips to "ended").',
   server: 'stream',

@@ -19,6 +19,7 @@
  *   as a forward-compatible declaration.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -57,6 +58,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const createConversationTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Create a new conversation. Use to spin up a fresh chat thread (optionally with a starting title or attached graph) before posting messages or running an agent.',
   server: 'conversation',

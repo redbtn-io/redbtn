@@ -15,6 +15,7 @@
  * for older conversations that pre-date the participants[] array.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -52,6 +53,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const listParticipantsTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List all participants in a conversation. Use to discover who is in the chat before mentioning, replying to, or removing someone.',
   server: 'conversation',

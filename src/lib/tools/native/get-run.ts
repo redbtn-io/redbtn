@@ -24,6 +24,7 @@
  *   - drive a UI bubble that re-attaches to an in-flight run after a refresh
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -61,6 +62,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const getRunTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Fetch the full live state of a single run by id (status, output, current node, graph progress, errors). Use to poll for terminal status after triggering a run with wait:false, or to inspect recent run details. Returns 404 once the run state expires from Redis (1 hour after completion); use get_recent_runs for older archived runs.',
   server: 'system',

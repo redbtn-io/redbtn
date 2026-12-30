@@ -8,6 +8,7 @@
  * Ported from: src/lib/mcp/servers/rag-sse.ts → search_documents
  */
 
+import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import mongoose from 'mongoose';
 import { DEFAULT_SIMILARITY_THRESHOLD } from '../../memory/vectors';
@@ -157,6 +158,7 @@ function mergeOverlappingChunks(chunks: string[]): string {
 }
 
 const searchDocuments: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Search the vector database using semantic similarity. Returns the most relevant documents for a query.',
   server: 'rag',

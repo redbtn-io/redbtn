@@ -14,6 +14,7 @@
  * should use the returned `graphId` for subsequent calls.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -51,6 +52,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const updateGraphTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Update an existing graph (PATCH). All fields in patch are optional. If the caller does not own the graph (or it is system/immutable), the webapp will auto-fork it and the response will include cloned: true and the new graphId — use that for subsequent edits. On a PUBLISHED graph, nodes/edges edits are saved to the draft and do not run until publish_graph (the response carries runtime.updated: false and a warning); use graph_patch to change the live config directly.',
   server: 'platform',

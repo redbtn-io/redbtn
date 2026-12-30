@@ -14,6 +14,7 @@
  * self-correcting rather than a silent empty result.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -32,6 +33,7 @@ import { redactSensitive } from '../../utils/redact-sensitive';
 type AnyObject = Record<string, any>;
 
 const queryStateRecordsTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Search a namespace\'s State Records. Filter on record fields ("data.*" paths), tags, or timestamps — e.g. answer "have I seen this error before?" or "what happened this month?" without loading everything. Omit the filter to list the newest records.',
   server: 'state',

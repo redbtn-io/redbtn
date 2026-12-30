@@ -9,6 +9,7 @@
  * neuronExecutor.formatToolResultForModel builds the vision message from
  * them. Text-only results are unwrapped exactly as before.
  */
+import { reads } from '../../src/lib/tools/tool-annotations';
 import { describe, it, expect, beforeAll } from 'vitest';
 import { resolveTools, hasImageBlock } from '../../src/lib/tools/tool-resolver';
 import { getNativeRegistry } from '../../src/lib/tools/native-registry';
@@ -30,6 +31,7 @@ beforeAll(() => {
   const reg = getNativeRegistry();
   if (!reg.has('test_image_tool')) {
     reg.register('test_image_tool', {
+      annotations: reads(),
       description: 'Returns an image and a caption',
       inputSchema: { type: 'object', properties: {} },
       handler: async () => structuredClone(IMAGE_RESULT) as Any,
@@ -37,6 +39,7 @@ beforeAll(() => {
   }
   if (!reg.has('test_text_json_tool')) {
     reg.register('test_text_json_tool', {
+      annotations: reads(),
       description: 'Returns JSON text',
       inputSchema: { type: 'object', properties: {} },
       handler: async () => ({ content: [{ type: 'text', text: '{"ok":true,"n":2}' }] }),

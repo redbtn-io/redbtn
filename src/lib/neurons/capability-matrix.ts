@@ -91,9 +91,12 @@ const MATRIX: Record<NeuronProvider, MatrixEntry[]> = {
       strategy: 'native',
     },
   ],
-  // Google — Gemini 1.5+ all support function calling
+  // Google — Gemini 1.5+ all support function calling. Matched as gemini-*
+  // minus the 1.0 family, because newer ids lead with a name, not a version
+  // (gemini-helium, gemini-live-1), and would miss a gemini-3* prefix.
   google: [
-    { patterns: ['gemini-1.5*', 'gemini-2*', 'gemini-3*'], strategy: 'native' },
+    { patterns: ['gemini-1.0*', 'gemini-pro*'], strategy: 'none' },
+    { patterns: ['gemini-*'], strategy: 'native' },
   ],
   // Ollama — explicitly tool-capable model families. Anything else gets
   // prompt-injection (which currently throws not-yet-implemented).
@@ -285,18 +288,19 @@ interface HostedMatrixEntry {
 const HOSTED_MATRIX: Record<NeuronProvider, HostedMatrixEntry[]> = {
   google: [
     {
-      patterns: ['gemini-2*', 'gemini-3*'],
-      specs: {
-        web_search: { googleSearch: {} },
-        code_execution: { codeExecution: {} },
-        url_context: { urlContext: {} },
-      },
-    },
-    {
       // Gemini 1.5 predates the unified `googleSearch` tool.
       patterns: ['gemini-1.5*'],
       specs: {
         web_search: { googleSearchRetrieval: {} },
+      },
+    },
+    { patterns: ['gemini-1.0*', 'gemini-pro*'], specs: {} },
+    {
+      patterns: ['gemini-*'],
+      specs: {
+        web_search: { googleSearch: {} },
+        code_execution: { codeExecution: {} },
+        url_context: { urlContext: {} },
       },
     },
   ],

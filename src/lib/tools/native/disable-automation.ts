@@ -18,6 +18,7 @@
  * reconfigured).
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -54,6 +55,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const disableAutomationTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     "Disable an active automation by id. Owner-only. Sets isEnabled=false and status=paused — cron schedulers and webhook receivers will skip it. Returns { ok: true, isEnabled: false } on success.",
   server: 'automation',

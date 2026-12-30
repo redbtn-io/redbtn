@@ -27,6 +27,7 @@
  *   - SFTP-writes back via the atomic temp+rename helper.
  */
 
+import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
@@ -91,6 +92,7 @@ function replaceAllLiteral(haystack: string, needle: string, replacement: string
 }
 
 const editFileTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Find-and-replace inside a file on a managed Environment via SFTP. By default requires `oldString` to match EXACTLY ONCE — if 0 or >1 matches the tool errors out without touching the file. Pass `replaceAll: true` to replace every occurrence. Atomic write via temp+rename. Requires environmentId.',
   server: 'fs',

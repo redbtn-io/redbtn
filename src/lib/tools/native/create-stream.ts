@@ -23,6 +23,7 @@
  * support.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -60,6 +61,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const createStreamTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Create a new stream config (long-lived realtime conversation/voice/websocket session). Provider mode wraps an LLM provider directly; graph mode dispatches every chunk to a graph. Use templates for common shapes (gemini-live, kokoro-tts, etc.).',
   server: 'platform',

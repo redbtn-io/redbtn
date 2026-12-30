@@ -26,6 +26,7 @@
  *   in that order. Pass an explicit value to override.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -86,6 +87,7 @@ function resolveSessionId(
 }
 
 const pushStreamEventTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     "Push an ephemeral status event to the originating Stream session's UI without writing to conversation history. Useful for progress indicators, partial findings, or 'thinking…' status updates that should be live but not persisted.",
   server: 'streams',

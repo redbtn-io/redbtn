@@ -21,6 +21,7 @@
  * want both.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -59,6 +60,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const getConversationSummaryTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Read the cached executive/trailing summary for a conversation. Use to ground a follow-up response in the conversation history without pulling the full message log.',
   server: 'conversation',

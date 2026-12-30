@@ -17,6 +17,7 @@
  * forking is the right next step.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -54,6 +55,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const updateNodeTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Update an existing node config (PATCH). Patch fields are optional. If the caller does not own the node (or it is system/immutable) and the patch includes step changes, the webapp auto-forks; the response includes forked: true + the new nodeId.',
   server: 'platform',

@@ -134,7 +134,7 @@ afterEach(() => {
 
 test('Studio sees the five package descriptors under elements and external MCP sees none', () => {
   expect(registry().listTools().filter(t => t.server === 'elements'))
-    .toEqual(tools.map(d => ({ ...d, server: 'elements', mcpExposed: false })));
+    .toEqual(tools.map(d => ({ ...d, annotations: registry().get(d.name)!.annotations, server: 'elements', mcpExposed: false })));
   expect(registry().listTools({ mcpExposedOnly: true }).some(t => t.server === 'elements')).toBe(false);
 });
 

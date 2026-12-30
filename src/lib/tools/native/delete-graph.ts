@@ -17,6 +17,7 @@
  * destroying them would brick the system for every user.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -54,6 +55,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const deleteGraphTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Permanently delete a graph. REFUSES system graphs (isSystem: true) — fork them first via fork_graph and delete the user-owned fork instead. Destructive: there is no undo.',
   server: 'platform',

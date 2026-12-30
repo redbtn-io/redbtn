@@ -17,6 +17,7 @@
  * the node will fail to compile until updated.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -53,6 +54,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const deleteNodeTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Permanently delete a node. REFUSES system nodes (isSystem: true) — fork them first via fork_node and delete the user-owned fork instead. Destructive: any graph referencing this node will fail to compile until updated.',
   server: 'platform',

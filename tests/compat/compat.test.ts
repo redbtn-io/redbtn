@@ -64,6 +64,17 @@ const current: Record<string, any> = {};
 /** The file holds every outcome once: `cases` says which one belongs to which case. */
 const file = !RECORD && existsSync(FILE) ? JSON.parse(readFileSync(FILE, 'utf8')) : { cases: {}, outcomes: [] };
 const recorded: Record<string, any> = Object.fromEntries(Object.entries<number>(file.cases).map(([name, i]) => [name, file.outcomes[i]]));
+// The recorded "state" search has six tool descriptors wherever discovery is
+// allowed. Only state_patch, state_atomic and set_global_state gain a field.
+for (const kind of Object.keys(KINDS)) {
+  const name = `search_tools in ${kind}`;
+  if (!recorded[name]?.answer?.content?.[0]?.results?.length) continue;
+  CHANGED[name] = {
+    why: 'search results include the effect of each non-read tool',
+    at: /^\/answer\/content\/0\/results\/(0|1|4)\/effect: undefined -> "destroy"$/,
+    now: ({ answer }) => [0, 1, 4].every(i => answer?.content?.[0]?.results?.[i]?.effect === 'destroy'),
+  };
+}
 const keep = (name: string, outcome: any) => { current[name] = short(steady(outcome)); };
 
 /** What is wrong with a case, if anything. */
