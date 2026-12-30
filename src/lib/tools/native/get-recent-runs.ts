@@ -2,7 +2,7 @@
  * Get Recent Runs — Native System Tool
  *
  * Reads the archived `runEvents` collection to expose recent run history as
- * a context source. Supports two query modes:
+ * a context source. Supports three query modes:
  *
  *   1. Graph mode  ({ graphId })  — runs of a specific graph (the original
  *      mode added in PR #3). Backed by the `{ graphId, userId, startedAt }`
@@ -13,7 +13,7 @@
  *      assistant turn. Backed by the `{ streamId, userId, startedAt }`
  *      compound index on runEvents.
  *
- * Exactly one of graphId / streamId must be provided.
+ *   3. Activity mode ({}) — only runs executed by the caller, across resources.
  *
  * The `runEvents` collection is populated:
  *   - For graph runs: unconditionally by the BullMQ run-archiver (60-day TTL).
@@ -27,7 +27,7 @@
  *     to follow up on what was said in the meeting.
  *   - Subagent graphs reading parent context.
  *
- * Access model: caller must be the resource owner, an explicit participant,
+ * For graph and stream modes, the caller must be the resource owner, an explicit participant,
  * or the resource must be public/system. Mirrors `verifyGraphAccess` /
  * `verifyStreamAccess` on the webapp side. Rejects with isError when
  * forbidden.
@@ -35,6 +35,7 @@
 
 import { reads } from '../tool-annotations';
 import mongoose from 'mongoose';
+import type { Db } from 'mongodb';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { isSystemResource } from '../../system-resource';
 import { redactSensitive } from '../../utils/redact-sensitive';
@@ -47,6 +48,7 @@ interface GetRecentRunsArgs {
   streamId?: string;
   limit?: number;
   includeOutput?: boolean;
+  automationsOnly?: boolean;
   maxBytes?: number;
   status?: 'completed' | 'error' | 'interrupted' | 'running';
   since?: string;
@@ -133,10 +135,120 @@ function runOwnerFilter(resource: AnyObject, userId: string): AnyObject {
   return {};
 }
 
+function addOutput(base: AnyObject, rawOutput: unknown, maxOutputBytes: number) {
+  if (rawOutput !== null && rawOutput !== undefined) {
+    try {
+      const strOutput = typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput);
+      if (strOutput && strOutput.length > maxOutputBytes) {
+        base.output = `${strOutput.slice(0, maxOutputBytes)}… [clipped, ${strOutput.length} chars total, byte cap: ${maxOutputBytes}]`;
+        base.outputTruncated = true;
+      } else {
+        base.output = rawOutput;
+      }
+    } catch {
+      base.output = rawOutput;
+    }
+  } else {
+    base.output = null;
+  }
+}
+
+// The publisher puts the final graph state in output, with content and
+// response aliases for the actual reply. Prefer those over state metadata.
+function resultSummary(output: unknown, error: unknown): string | null {
+  let result = output ?? error;
+  if (result && typeof result === 'object') {
+    const state = result as AnyObject;
+    const response = state.response ?? state.data?.response;
+    result = state.content || response?.content || response || state.text || state.summary
+      || state.result || state.message || ('content' in state ? null : state);
+  }
+  if (result == null) return null;
+  // Mask structured values first. Redact the serialized text too, since
+  // masking a token in a property name can increase the length.
+  const safe = redactSensitive(result);
+  const text = typeof safe === 'string' ? safe : redactSensitive(JSON.stringify(safe));
+  return text.slice(0, 300).replace(/[\uD800-\uDBFF]$/, '');
+}
+
+async function resourceNames(db: Db, runs: AnyObject[], kind: 'graph' | 'automation') {
+  const id = `${kind}Id`;
+  const ids = new Set<string>();
+  for (const run of runs) {
+    if (!run[`${kind}Name`] && typeof run[id] === 'string' && run[id]) ids.add(run[id]);
+  }
+  if (!ids.size) return new Map<string, string>();
+  const docs = await db.collection(`${kind}s`).find(
+    { [id]: { $in: [...ids] } },
+    { projection: { _id: 0, [id]: 1, name: 1 } },
+  ).toArray();
+  return new Map<string, string>(docs.map(doc => [doc[id], doc.name]));
+}
+
+async function recentActivity(
+  db: Db, query: AnyObject, limit: number, includeOutput: boolean, maxOutputBytes: number,
+) {
+  // Bring back only the last terminal event, even for runs with long traces.
+  // Consume the cursor incrementally so we don't retain a page of final states.
+  const projection = {
+    _id: 0, runId: 1, graphId: 1, graphName: 1, automationId: 1, automationName: 1,
+    streamId: 1, trigger: 1, status: 1, startedAt: 1, completedAt: 1,
+    terminal: {
+      $arrayElemAt: [
+        { $filter: {
+          input: '$events',
+          cond: { $in: ['$$this.type', ['run_complete', 'run_error', 'run_failed', 'run_interrupted']] },
+        } },
+        -1,
+      ],
+    },
+  };
+  // See ops/migrations/2026-12-30-recent-runs.js. Fail closed if the index is missing.
+  const cursor = db.collection('runEvents')
+    .find(query, { projection, hint: { userId: 1, startedAt: -1 } })
+    .sort({ startedAt: -1 })
+    .limit(limit);
+
+  const runs: AnyObject[] = [];
+  for await (const doc of cursor) {
+    const duration = doc.completedAt != null && doc.startedAt != null
+      ? new Date(doc.completedAt).getTime() - new Date(doc.startedAt).getTime()
+      : null;
+    const data = doc.terminal?.data;
+    const output = data?.output ?? null;
+    const run: AnyObject = {
+      runId: doc.runId,
+      graphId: doc.graphId ?? null,
+      graphName: doc.graphName ?? null,
+      automationId: doc.automationId ?? null,
+      automationName: doc.automationName ?? null,
+      streamId: doc.streamId ?? null,
+      trigger: doc.trigger ?? null,
+      status: doc.status,
+      startedAt: doc.startedAt,
+      durationMs: duration,
+      summary: resultSummary(output, data?.error),
+    };
+    if (includeOutput) addOutput(run, redactSensitive(output), maxOutputBytes);
+    runs.push(run);
+  }
+
+  // Resolve only names missing from this page, in at most two lookups.
+  const [graphs, automations] = await Promise.all([
+    resourceNames(db, runs, 'graph'),
+    resourceNames(db, runs, 'automation'),
+  ]);
+  for (const run of runs) {
+    run.graphName ??= graphs.get(run.graphId) ?? null;
+    run.automationName ??= automations.get(run.automationId) ?? null;
+  }
+  return runs;
+}
+
 const getRecentRuns: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'Fetch recent run history for a graph OR a stream. Returns metadata + optionally final output state. Use this to read prior outputs as context for a new run, alongside Global State, conversation history, and Knowledge Library RAG. Provide exactly one of graphId or streamId — graphId returns BullMQ-archived graph executions, streamId returns assistant turns synthesised from stream parser output (Discord voice, Zoom, etc.).',
+    'Use this to answer questions about recent activity. Omit graphId and streamId for the latest runs by the caller across all graphs and streams, newest first, with result summaries. For the last three automation runs use { "automationsOnly": true, "limit": 3 }. Set includeOutput to true for final output state. Pass graphId for one graph or streamId for archived assistant turns.',
   server: 'system',
 
   inputSchema: {
@@ -158,8 +270,11 @@ const getRecentRuns: NativeToolDefinition = {
       },
       includeOutput: {
         type: 'boolean',
-        description: 'Include each run\'s final-state output (heavier payload). Default true.',
-        default: true,
+        description: 'Include final output in addition to summaries. Defaults to false for recent activity and true with graphId or streamId.',
+      },
+      automationsOnly: {
+        type: 'boolean',
+        description: 'Only include runs with an automation ID in caller-wide recent activity.',
       },
       status: {
         type: 'string',
@@ -181,7 +296,6 @@ const getRecentRuns: NativeToolDefinition = {
   handler: async (rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> => {
     const args = rawArgs as GetRecentRunsArgs;
     const { graphId, streamId, status, since } = args;
-    const includeOutput = args.includeOutput !== false; // default true
     const requestedLimit =
       typeof args.limit === 'number' && Number.isFinite(args.limit) && args.limit > 0
         ? Math.min(Math.floor(args.limit), MAX_LIMIT)
@@ -191,11 +305,13 @@ const getRecentRuns: NativeToolDefinition = {
         ? Math.floor(args.maxBytes)
         : DEFAULT_MAX_OUTPUT_BYTES;
 
-    // ── Validate: exactly one of graphId or streamId ───────────────────
     const hasGraphId = typeof graphId === 'string' && graphId.length > 0;
     const hasStreamId = typeof streamId === 'string' && streamId.length > 0;
 
-    if (!hasGraphId && !hasStreamId) {
+    const activity = !hasGraphId && !hasStreamId;
+    const includeOutput = activity ? args.includeOutput === true : args.includeOutput !== false;
+
+    if (activity && (graphId !== undefined || streamId !== undefined)) {
       return {
         content: [{
           type: 'text',
@@ -272,14 +388,30 @@ const getRecentRuns: NativeToolDefinition = {
     const publisher = context?.publisher || null;
     const nodeId = context?.nodeId || 'get_recent_runs';
 
-    // Mode-dependent constants — declared up front so the success log can
-    // reference them after the try-block.
-    const mode: 'graph' | 'stream' = hasGraphId ? 'graph' : 'stream';
-    const targetId = hasGraphId ? graphId! : streamId!;
-
     try {
       const db = mongoose.connection.db;
       if (!db) throw new Error('MongoDB connection not available');
+
+      const filters: AnyObject = {};
+      if (status) filters.status = STATUS_API_TO_DB[status];
+      if (sinceDate) filters.startedAt = { $gt: sinceDate };
+
+      if (activity) {
+        // Sharing a graph never broadens the caller's personal history.
+        const query: AnyObject = { ...filters, userId: callerUserId };
+        const automationsOnly = args.automationsOnly === true;
+        if (automationsOnly) query.automationId = { $type: 'string', $ne: '' };
+        const limit = Math.max(1, requestedLimit); // MongoDB limit(0) is unbounded.
+        const runs = await recentActivity(db, query, limit, includeOutput, maxOutputBytes);
+        const body = {
+          count: runs.length, limit, status: status ?? null, since: sinceDate?.toISOString() ?? null,
+          includeOutput, automationsOnly, runs,
+        };
+        return { content: [{ type: 'text', text: JSON.stringify(redactSensitive(body)) }] };
+      }
+
+      const mode = hasGraphId ? 'graph' : 'stream';
+      const targetId = hasGraphId ? graphId! : streamId!;
 
       // ── 1. Access check ──────────────────────────────────────────────
       // Look up the underlying resource (graph or stream) to verify the
@@ -318,18 +450,7 @@ const getRecentRuns: NativeToolDefinition = {
       //   { graphId: 1, userId: 1, startedAt: -1 }   ← graph mode
       //   { streamId: 1, userId: 1, startedAt: -1 }  ← stream mode
       // Either index is hit naturally by filtering on the lead key here.
-      const query: AnyObject = runOwnerFilter(resource, callerUserId);
-      if (mode === 'graph') {
-        query.graphId = targetId;
-      } else {
-        query.streamId = targetId;
-      }
-      if (status) {
-        query.status = STATUS_API_TO_DB[status];
-      }
-      if (sinceDate) {
-        query.startedAt = { $gt: sinceDate };
-      }
+      const query = { ...runOwnerFilter(resource, callerUserId), [idField]: targetId, ...filters };
 
       // Project only what we need. Pull `events` only when output requested.
       const projection: AnyObject = {
@@ -369,21 +490,7 @@ const getRecentRuns: NativeToolDefinition = {
         };
         if (includeOutput) {
           const rawOutput = extractOutput(d.events as AnyObject[] | undefined);
-          if (rawOutput !== null && rawOutput !== undefined) {
-            try {
-              const strOutput = typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput);
-              if (strOutput && strOutput.length > maxOutputBytes) {
-                base.output = `${strOutput.slice(0, maxOutputBytes)}… [clipped, ${strOutput.length} chars total, byte cap: ${maxOutputBytes}]`;
-                base.outputTruncated = true;
-              } else {
-                base.output = rawOutput;
-              }
-            } catch {
-              base.output = rawOutput;
-            }
-          } else {
-            base.output = null;
-          }
+          addOutput(base, rawOutput, maxOutputBytes);
         }
         return base;
       });
