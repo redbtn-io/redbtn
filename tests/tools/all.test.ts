@@ -265,6 +265,35 @@ it('keeps native calls fast and available when the gateway is down', async () =>
   expect((await call(ctx, { name: 'gmail_messages_send', args: {} })).isError).toBe(true);
 });
 
+it('keeps usable services when the directory reports an outage and hides its error text', async () => {
+  const ctx = context(), fetcher = fakeGateway();
+  fetcher.mockResolvedValueOnce(Response.json({ result: reply({
+    namespaces: [{ namespace: 'google/gmail' }],
+    unavailable: [{ namespace: 'other/default', error: 'internal details' }],
+  }) }));
+  const result = await search(ctx, { source: 'gateway' });
+  expect(parse(result)).toEqual({
+    areas: { 'gateway:google/gmail': 3 },
+    unavailable: 'Some gateway services are unavailable.',
+  });
+  expect(text(result)).not.toContain('internal details');
+});
+
+it('discovers a mixed browser tool for an execute grant and hides it for read alone', async () => {
+  const ctx = context();
+  const registry = getNativeRegistry();
+  if (!registry.has('browser_input_script')) {
+    registry.register('browser_input_script', { description: 'Browser script', inputSchema: schema, handler });
+  }
+  const browser = { resource: 'browser', actions: ['execute'], selector: '*' };
+  ctx.state.capabilityProfile.capabilities.push(browser);
+  const names = async () => parse(await search(ctx, { query: 'browser_input_script', source: 'native' }))
+    .results.map((row: Tool) => row.name);
+  expect(await names()).toContain('browser_input_script');
+  browser.actions = ['read'];
+  expect(await names()).not.toContain('browser_input_script');
+});
+
 it('lists only audit-visible computers with names usable as machine', async () => {
   const ctx = context();
   ctx.listComputers = async () => ['Mac', 'Hidden'].map(name => ({ name, environmentId: name, online: true }));

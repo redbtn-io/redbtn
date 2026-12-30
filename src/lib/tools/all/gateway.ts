@@ -63,7 +63,9 @@ async function load(token: string): Promise<Catalog> {
   const namespaces: string[] = directory.namespaces.map((n: { namespace: string }) => n.namespace)
     .filter((ns: string) => typeof ns === 'string' && namespacePattern.test(ns) && ns !== 'redbtn/default');
   const groups: Tool[][] = [];
-  let partial = false;
+  // The directory can itself report a failed dynamic service. Never return
+  // that service's raw errors to the model or store them with the catalog.
+  let partial = Array.isArray(directory.unavailable) && directory.unavailable.length > 0;
   let next = 0;
   async function worker() {
     while (next < namespaces.length) {

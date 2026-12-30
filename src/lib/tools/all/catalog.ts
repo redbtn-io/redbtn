@@ -34,7 +34,7 @@ function canUseNative(name: string, profile?: CapabilityProfile) {
     const actions = new Set([check.action]);
     if (check.actionFor) {
       actions.add(check.actionFor({ op: 'get', action: 'list', checkOnly: true }));
-      actions.add(check.actionFor({ events: [{ op: 'evaluate' }] }));
+      actions.add(check.actionFor({ events: [{ evaluate: true }] }));
     }
     if (check.resource === 'workspace' && hasLegacyExecWildcard(profile)) return true;
     return profile.capabilities.some(grant => {
