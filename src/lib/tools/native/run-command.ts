@@ -134,7 +134,6 @@ const runCommandTool: NativeToolDefinition = {
   description:
     'Execute a shell command on the configured coding environment. SSH and connection details are handled automatically — just provide the command. ' +
     'Returns stdout, stderr, exit code, and duration. Use `cwd` to set working directory. ' +
-    'Very long output is cut in the middle and says where all of it is. ' +
     'For long-running processes (builds, tests, watchers) use ssh_run_async instead.',
   server: 'system',
 

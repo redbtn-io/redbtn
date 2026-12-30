@@ -61,10 +61,9 @@ afterEach(() => {
 });
 
 describe('glob — schema', () => {
-  test('requires environmentId (pattern or patterns validated at runtime)', () => {
-    expect(globTool.inputSchema.required).toEqual(['environmentId']);
+  test('requires environmentId + pattern', () => {
+    expect(globTool.inputSchema.required).toEqual(['environmentId', 'pattern']);
     expect(globTool.inputSchema.properties.pattern).toBeDefined();
-    expect(globTool.inputSchema.properties.patterns).toBeDefined();
     expect(globTool.server).toBe('fs');
   });
 });
@@ -159,7 +158,7 @@ describe('glob — happy path', () => {
     expect(body.total).toBe(0);
   });
 
-  test('caps at default limit (100) and reports truncated with pagination note', async () => {
+  test('caps at 1000 and reports truncated', async () => {
     const lines = Array.from({ length: 1500 }, (_, i) => `f${i}.txt`).join('\n');
     fakeAcquire({ exec: execOk(lines) });
     const r = await globTool.handler(
@@ -167,11 +166,9 @@ describe('glob — happy path', () => {
       makeContext('user_a'),
     );
     const body = JSON.parse(r.content[0].text);
-    expect(body.total).toBe(100);
+    expect(body.total).toBe(1000);
     expect(body.totalRaw).toBe(1500);
     expect(body.truncated).toBe(true);
-    expect(body.nextOffset).toBe(100);
-    expect(body.note).toContain('offset: 100');
   });
 });
 

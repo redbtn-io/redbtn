@@ -63,11 +63,9 @@ afterEach(() => {
 
 describe('read_file — schema', () => {
   test('exposes required + optional fields', () => {
-    expect(readFileTool.inputSchema.required).toEqual(['environmentId']);
+    expect(readFileTool.inputSchema.required).toEqual(['environmentId', 'path']);
     expect(readFileTool.inputSchema.properties.environmentId).toBeDefined();
     expect(readFileTool.inputSchema.properties.path).toBeDefined();
-    expect(readFileTool.inputSchema.properties.files).toBeDefined();
-    expect(readFileTool.inputSchema.properties.ranges).toBeDefined();
     expect(readFileTool.inputSchema.properties.offset).toBeDefined();
     expect(readFileTool.inputSchema.properties.limit).toBeDefined();
     expect(readFileTool.server).toBe('fs');

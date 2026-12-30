@@ -139,9 +139,12 @@ function buildReadScript(jobId: string, pid: number, lines: number, model: boole
   // printf with \0 produces literal NUL bytes; the surrounding quoting keeps
   // bash from interpreting any of the tag characters.
   const sep = (label: string) => `printf '\\0\\0${label}\\0\\0'`;
+  // Where nothing collects finished processes, as in a managed workspace,
+  // `kill -0` also finds a job that has ended.
+  const alive = model ? `{ kill -0 ${pid} && ! grep -qs '^State:.Z' /proc/${pid}/status; } 2>/dev/null` : `kill -0 ${pid} 2>/dev/null`;
   const state = [
     sep('ALIVE'),
-    `kill -0 ${pid} 2>/dev/null && echo 1 || echo 0`,
+    `${alive} && echo 1 || echo 0`,
     sep('EXIT'),
     `cat ${file('exit')} 2>/dev/null || echo NONE`,
   ];
@@ -411,7 +414,7 @@ const sshTail: NativeToolDefinition = {
       const n = Number.parseInt(parsed.exitCodeRaw.trim(), 10);
       if (Number.isFinite(n)) exitCode = n;
     }
-    // The code is the last thing a job writes. It can appear right after `kill -0`.
+    // The code is the last thing a job writes: with it, the job has ended.
     const isRunning = parsed.isRunning && !(model && exitCode !== undefined);
 
     // ── Reconcile status back to Redis if the job has exited ────────────────

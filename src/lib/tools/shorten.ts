@@ -163,10 +163,7 @@ function cutRecord(value: any, chars: number, entries: number): any {
 
 /** For the `properties` of a tool that answers with {@link recordAnswer}. */
 export const FULL = {
-  full: {
-    type: 'boolean',
-    description: `Return all of it, however long. Without this an answer over ${LIMITS.answer.toLocaleString('en-US')} characters is shortened and says so.`,
-  },
+  full: { type: 'boolean', description: 'Return all of a very long answer.' },
 };
 
 /** The answer of a tool that returns records: whole, unless it is huge and a model did not ask for all of it. */
