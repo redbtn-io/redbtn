@@ -10,7 +10,7 @@
  * `data.runId` stays as written: graphs use it as an ordinary output field. The
  * lookups read the top-level `runId` first, and that one is set.
  */
-import { activeRunContext } from './private-desktops';
+import { activeCapabilityScope, activeRunContext } from './private-desktops';
 
 type Fields = Record<string, any>;
 const object = (v: unknown): v is Fields => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -32,7 +32,7 @@ export function pinRunIdentity<T>(state: T): T {
   putBack(pinned, { runId: run.runId, userId, callerUserId });
   if (pinned.data != null) {
     if (!object(pinned.data) || Object.isFrozen(pinned.data)) pinned.data = object(pinned.data) ? { ...pinned.data } : {};
-    putBack(pinned.data, { userId, callerUserId, secretsIdentity, accountTier });
+    putBack(pinned.data, { userId, callerUserId, secretsIdentity, accountTier, _capabilityScope: activeCapabilityScope() });
   }
   return pinned as T;
 }

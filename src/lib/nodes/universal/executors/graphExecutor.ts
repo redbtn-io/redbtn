@@ -197,7 +197,8 @@ export async function executeGraph(
         data: {},
     };
 
-    if (inputMapping && Object.keys(inputMapping).length > 0) {
+    const mapped = !!inputMapping && Object.keys(inputMapping).length > 0;
+    if (mapped) {
         // Apply explicit field mapping: subgraph field ← resolved parent path
         for (const [subKey, parentPath] of Object.entries(inputMapping)) {
             const value = resolveStatePath(parentPath, state);
@@ -410,8 +411,11 @@ export async function executeGraph(
 
     let result: any;
     const t0 = Date.now();
+    // Without a profile of its own it keeps the one its data came with; mapped
+    // input carries none.
     const invoke = () => withPrivateDesktopScope(capabilityScopeId,
-        () => compiledGraph.graph.invoke(subInput, invokeConfig));
+        () => compiledGraph.graph.invoke(subInput, invokeConfig),
+        capabilityScopeId ?? (mapped ? undefined : subInput.data._capabilityScope));
 
     try {
         if (timeout && timeout > 0) {
