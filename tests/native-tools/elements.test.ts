@@ -183,6 +183,35 @@ test('only a listed reader and its exact read grant can forward a resource to th
   expect(hub.calls.every(c => c.headers.get('x-elements-data') === 'library:lib_a')).toBe(true);
 });
 
+test('an edit can name a source by the id find returned, and a repeat sends the same body', async () => {
+  const node = { listedTools: ['elements_find', 'elements_apply', 'list_documents'] };
+  run().capabilityProfile.capabilities.push({ resource: 'knowledge', selector: 'lib_a', actions: ['read'] });
+  const { matches } = (await call('elements_find', { q: '', scope: 'sources' }, node)).json();
+  const doc = { v: 1, kind: 'table', title: 'Trips', data: { ref: matches[0].id, shape: 'rows', mode: 'live' } };
+  const edit = { host: 'answer', base: 0, key: 'k1', ops: [{ op: 'put', as: 'a', doc }, { op: 'patch', id: 'el_1', rev: 1, set: { data: doc.data } },
+    { op: 'use', save: 'sv_1', version: 1, mode: 'copy', as: 'b', slots: { main: matches[0].id } }] };
+  const first = await call('elements_apply', edit, node);
+  expect(first.failed).toBe(false);
+  const sent = hub.calls.at(-1)!.body;
+  expect(sent.ops.map((op: Data) => (op.doc ?? op.set)?.data.ref ?? op.slots.main)).toEqual(['src_a', 'src_a', 'src_a']);
+  expect(hub.calls.filter(c => c.path === '/api/elements/resolve')).toHaveLength(1);
+  expect((await call('elements_apply', edit, node)).text).toBe(first.text);
+  expect(hub.calls.at(-1)!.body).toEqual(sent);
+  expect(doc.data.ref).toBe(matches[0].id);
+  const before = hub.calls.length;
+  const other = { ...edit, key: 'k2', ops: [{ op: 'put', as: 'a', doc: { ...doc, data: { ref: 'data_unknown' } } }] };
+  expect((await call('elements_apply', other, node)).text).toMatch(/^Find an available source/);
+  expect(hub.calls).toHaveLength(before);
+});
+
+test('an unknown id in an edit says what to fix, and only Elements being off says to use plain text', async () => {
+  const edit = { host: 'answer', base: 0, key: 'k1', ops };
+  hub.fetch.mockResolvedValueOnce(fail(404, 'NOT_AVAILABLE'));
+  expect((await call('elements_apply', edit)).text).toMatch(/^Nothing changed because .*data\.ref/);
+  hub.off = true;
+  expect((await call('elements_apply', edit)).text).toMatch(/^Elements is unavailable/);
+});
+
 test('apply pins the caller, exact assistant segment and run, and retries keep the call key', async () => {
   const args = { base: 0, host: 'answer', ops, userId: 'forged', messageId: 'forged', agentId: 'forged' };
   const first = await call('elements_apply', args);
