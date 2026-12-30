@@ -2343,6 +2343,8 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
   // state.data.input.userToken) and injected into every model-driven tool
   // call's _meta.credentials so MCP servers (via the gateway) authenticate AS
   // THE USER, not as the graph owner. Headers that render empty are dropped.
+  const requireToolAuthorization = Object.keys(config.toolCredentials?.headers ?? {})
+    .some(key => key.toLowerCase() === 'authorization');
   const toolCredentials: { type: string; headers: Record<string, string> } | undefined = (() => {
     const cfgCreds = config.toolCredentials;
     if (!cfgCreds || !cfgCreds.headers) return undefined;
@@ -2685,6 +2687,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
           // `_meta.credentials`, which the gateway reads
           // (`_meta.credentials.headers.Authorization`) to scope the request.
           credentials: toolCredentials,
+          requireToolAuthorization,
         });
         lastToolResult = result;
         lastToolName = displayName;

@@ -161,6 +161,8 @@ export interface NativeToolContext {
     prepareNative: (name: string, args: AnyObject) => Promise<AnyObject>;
   };
   listComputers?: () => Promise<Array<{ environmentId: string; name: string; online: boolean }>>;
+  /** A graph author chose a caller bearer. Never substitute the run token if it is missing. */
+  requireToolAuthorization?: boolean;
   /** Callback for real-time chunk interception (used by stream parsers) */
   onChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void;
   /**

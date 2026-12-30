@@ -20,6 +20,7 @@ export interface Catalog {
 function bearer(context: NativeToolContext) {
   const headers = context.credentials?.headers ?? {};
   const auth = Object.entries(headers).find(([key]) => key.toLowerCase() === 'authorization')?.[1];
+  if (context.requireToolAuthorization && !auth) throw new Error('Gateway sign-in unavailable.');
   const token = context.meta?.mintGatewayToken
     ? context.meta.mintGatewayToken()
     : auth !== undefined ? /^Bearer +([^\s]+)$/i.exec(auth)?.[1]

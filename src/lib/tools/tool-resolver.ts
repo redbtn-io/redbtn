@@ -65,6 +65,8 @@ export interface ToolInvocationContext {
   abortSignal: AbortSignal | null;
   /** Optional resolved credentials (when the neuron step references a connection) */
   credentials?: unknown;
+  /** True even if the configured Authorization template did not resolve. */
+  requireToolAuthorization?: boolean;
 }
 
 // =============================================================================
@@ -232,6 +234,7 @@ function resolveNative(
         // the LLM consumes the result wholesale.
         onChunk: undefined,
         credentials: ctx.credentials as any,
+        requireToolAuthorization: ctx.requireToolAuthorization,
       });
 
       // Unwrap MCP-shaped result for the LLM's benefit — but never when it

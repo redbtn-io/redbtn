@@ -391,3 +391,47 @@ it('runs the neuron loop with graph defaults, inner logging and the original fun
   expect(state.runPublisher.toolStart.mock.calls[0][1]).toBe('probe_graph');
   expect(callNeuron.mock.calls[1][2]).toContainEqual(expect.objectContaining({ name: 'call_tool', tool_call_id: 'a' }));
 });
+
+it.each([true, false])('uses only the configured graph caller credential when present = %s', async present => {
+  const { runNativeToolUseLoop } = await import('../../src/lib/nodes/universal/executors/neuronExecutor');
+  const logs = ['log', 'warn', 'error'].map(key => vi.spyOn(console, key as 'log').mockImplementation(() => {}));
+  const fetcher = fakeGateway([fixture[0]]);
+  const callerToken = 'rbt_fake_graph_caller';
+  const state = {
+    ...context().state,
+    data: { input: present ? { userToken: callerToken } : {} },
+    runPublisher: { toolStart: vi.fn(), toolComplete: vi.fn(), toolError: vi.fn() },
+  };
+  const callNeuron = vi.fn()
+    .mockResolvedValueOnce({ content: '', tool_calls: [
+      { id: 's', name: 'search_tools', args: { query: 'email', source: 'gateway' } },
+    ] })
+    .mockResolvedValueOnce({ content: '', tool_calls: [
+      { id: 'c', name: 'call_tool', args: { name: 'gmail_messages_list', args: {} } },
+    ] })
+    .mockResolvedValueOnce({ content: 'done', tool_calls: [] });
+  await runNativeToolUseLoop({
+    state, config: {
+      outputField: 'data.answer', toolStrategy: 'native',
+      toolCredentials: { headers: { Authorization: 'Bearer {{state.data.input.userToken}}' } },
+    },
+    model: { bindTools: () => ({}) }, baseMessages: [{ role: 'user', content: 'list messages' }],
+    resolvedTools: await resolveTools(['search_tools', 'call_tool'], state),
+    neuronId: 'fake', userId: state.userId, neuronRegistry: { callNeuron },
+  } as any);
+  const transcript = callNeuron.mock.calls[2][2];
+  const observed = JSON.stringify([transcript, logs.map(log => log.mock.calls),
+    state.runPublisher.toolStart.mock.calls, state.runPublisher.toolComplete.mock.calls]);
+  expect(observed).not.toContain(callerToken);
+  expect(observed).not.toContain(token);
+  if (present) {
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    for (const [, init] of fetcher.mock.calls) {
+      expect(init.headers).toMatchObject({ Authorization: 'Bearer ' + callerToken });
+    }
+    expect(transcript).toContainEqual(expect.objectContaining({ tool_call_id: 'c', content: expect.stringContaining('"ok":true') }));
+  } else {
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(JSON.stringify(transcript)).toContain('Gateway unavailable');
+  }
+});
