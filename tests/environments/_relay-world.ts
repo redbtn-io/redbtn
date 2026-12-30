@@ -56,7 +56,7 @@ export class RedisClient extends EventEmitter {
     server.clients.add(this);
   }
   async exists(key: string) { return this.server.has(key) ? 1 : 0; }
-  async pubsub(_command: 'NUMSUB', channel: string) {
+  async pubsub(_command: 'NUMSUB', channel: string): Promise<[string, number]> {
     return [channel, [...this.server.clients].filter((c) => c.channels.has(channel)).length];
   }
   async eval(_script: string, _keys: number, channel: string, message: string) {
@@ -77,7 +77,6 @@ export class HubStandIn {
   private redis: RedisClient | null = null;
   private connector: ConnectorStandIn | null = null;
   private acks = false;
-  private readonly seenParts = new Set<string>();
 
   constructor(
     private readonly server: RedisStandIn,
@@ -103,9 +102,10 @@ export class HubStandIn {
   receive(frame: Frame): void {
     const { kind, id } = frame;
     if (kind === 'exec_chunk') {
-      const part = `${id}:${frame.n}`;
-      if (frame.n !== undefined && this.seenParts.has(part)) return;
-      this.seenParts.add(part);
+      // Old engines do not filter playback. A new hub must remember
+      // forwarded numbers across processes, just as it remembers results.
+      if (this.opts.resultAck && frame.n !== undefined &&
+          !this.server.claim(`desktop:part:${id}:${frame.n}`)) return;
       this.server.publish(`desktop:stream:${id}`, JSON.stringify(frame));
     } else if (kind === 'exec_status') {
       // An older hub does not know this frame and drops it.

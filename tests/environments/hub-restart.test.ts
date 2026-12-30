@@ -104,7 +104,13 @@ describe('a command that runs across a restart of the hub', () => {
       expect(connector.runs).toEqual(['build', 'build']);
       expect(new Set(parts).size).toBe(parts.length);
       // Only a pair that both keep the parts loses none of them.
-      if (knows.hub && knows.connector) expect(parts.join('')).toBe(disturbed.value!.stdout);
+      if (knows.hub && knows.connector) {
+        expect(parts.join('')).toBe(disturbed.value!.stdout);
+        // Check what a legacy engine would see, before engine-side filtering.
+        const id = redis.sent('exec')[1].id;
+        const stream = redis.published.filter(p => p.channel === `desktop:stream:${id}`);
+        expect(stream.map(p => p.frame.chunk)).toEqual(FIVE_MINUTES.parts);
+      }
     });
   }
 
@@ -280,6 +286,18 @@ describe('a new command while the hub is away', () => {
     await pass(59_000);
     expect(seen.at).toBeUndefined();
     await pass(40_000);
+    expect(seen.value?.stdout).toBe('a');
+    expect(connector.runs).toEqual(['ls']);
+  });
+
+  it('allows a registration at the 90 second boundary', async () => {
+    const session = start({ ls: { ms: 100, parts: ['a'] } });
+    replaceHub(90_000);
+    setTimeout(() => connector.connect(), 90_000);
+    const seen = watch(session.exec('ls'));
+    await pass(89_999);
+    expect(redis.published).toHaveLength(0);
+    await pass(101);
     expect(seen.value?.stdout).toBe('a');
     expect(connector.runs).toEqual(['ls']);
   });
