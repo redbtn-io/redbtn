@@ -522,7 +522,9 @@ export function partitionToolRefs(refs: ToolRef[]): {
  *     exclusiveMinimum", seen with the Elite Entries MCP tools on
  *     gemini-2.5-flash and gemini-3.8-flash) become an inclusive `minimum` /
  *     `maximum` when none is set — the tool still validates its own input;
- *   - `const` becomes a one-value `enum` for strings and is dropped otherwise.
+ *   - `const` becomes a one-value `enum` for strings and is dropped otherwise;
+ *   - a fixed-position list (`items: [a, b]`) becomes a list of either kind with the same length;
+ *   - `propertyNames` is dropped.
  * Keywords are only rewritten when their value has the keyword's shape, so a
  * PROPERTY that happens to be named `const` or `exclusiveMinimum` (an object
  * value) is left alone. Other providers accept the narrowed schema unchanged.
@@ -534,7 +536,19 @@ export function sanitizeSchemaForProvider(schema: any): any {
   }
   const clean: Record<string, any> = {};
   for (const [key, value] of Object.entries(schema)) {
-    if (key === 'type' && Array.isArray(value)) {
+    if (key === 'properties' && value && typeof value === 'object' && !Array.isArray(value)) {
+      // The keys in here are names the tool chose, never keywords.
+      clean.properties = Object.fromEntries(Object.entries(value).map(([name, s]) => [name, sanitizeSchemaForProvider(s)]));
+    } else if (key === 'propertyNames') {
+      continue;
+    } else if (key === 'items' && Array.isArray(value)) {
+      const kinds = [...new Map(value.map((s) => [JSON.stringify(s), sanitizeSchemaForProvider(s)])).values()];
+      clean.items = kinds.length === 1 ? kinds[0] : { anyOf: kinds };
+      clean.minItems ??= value.length;
+      clean.maxItems ??= value.length;
+    } else if (key === 'additionalItems') {
+      continue;
+    } else if (key === 'type' && Array.isArray(value)) {
       const nonNullTypes = value.filter((t) => t !== 'null');
       if (nonNullTypes.length === 1 && typeof nonNullTypes[0] === 'string') {
         clean.type = nonNullTypes[0];

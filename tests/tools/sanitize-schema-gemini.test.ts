@@ -10,6 +10,7 @@
  * else passes through unchanged.
  */
 import { describe, it, expect } from 'vitest';
+import { tools } from '@redbtn/elements/agent';
 import { sanitizeSchemaForProvider, toBindToolsPayload } from '../../src/lib/tools/tool-resolver';
 
 // A real cached schema (mcpconnections "Elite Entries", eliteentries_place_paper_order).
@@ -46,6 +47,21 @@ describe('sanitizeSchemaForProvider', () => {
     expect(sanitizeSchemaForProvider({ type: 'string', const: 'fixed' })).toEqual({ type: 'string', enum: ['fixed'] });
     expect(sanitizeSchemaForProvider({ type: 'number', const: 3 })).toEqual({ type: 'number' });
     expect(sanitizeSchemaForProvider({ type: 'string', const: 'a', enum: ['a', 'b'] })).toEqual({ type: 'string', enum: ['a', 'b'] });
+  });
+
+  it('rewrites fixed-position lists and drops rules on property names (the Elements 400)', () => {
+    const point = { type: 'array', items: [{ type: 'number' }, { type: 'number' }] };
+    expect(sanitizeSchemaForProvider(point)).toEqual({ type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 });
+    expect(sanitizeSchemaForProvider({ type: 'array', items: [{ type: 'string' }, { type: 'number' }], additionalItems: false }))
+      .toEqual({ type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'number' }] }, minItems: 2, maxItems: 2 });
+    expect(sanitizeSchemaForProvider({ type: 'object', propertyNames: { pattern: '^a' } })).toEqual({ type: 'object' });
+    const named = { type: 'object', properties: { propertyNames: { type: 'string' }, items: { type: 'array', items: { type: 'string' } } } };
+    expect(sanitizeSchemaForProvider(named)).toEqual(named);
+  });
+
+  it('leaves no keyword Gemini refuses in the Elements tools', () => {
+    const text = JSON.stringify(toBindToolsPayload(tools as never));
+    expect(text).not.toMatch(/"(propertyNames|additionalItems|const|exclusiveM\w+)":|"items":\[/);
   });
 
   it('leaves PROPERTIES named like those keywords alone', () => {
