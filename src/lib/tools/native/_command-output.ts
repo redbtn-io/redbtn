@@ -57,7 +57,7 @@ const PASSING_TEST_RE = /^\s*(?:✓|✔|PASS\b|ok\s+\d+)/;
 
 const ERROR_LINE_PATTERNS: RegExp[] = [
   /^\s*(?:ERROR|FATAL|PANIC|FAIL|FAILED|ERR!|npm ERR!|E:\s|stderr:|✕|✗|✘|×\s|●\s|not ok\b)/,
-  /\b(?:error|fatal|panic|exception|traceback|unhandled\s*(?:rejection|exception)?|segfault|segmentation fault|assertion\s*failed)\b(?:\s*[:(\[]|\s+TS\d|\s+in\b)/i,
+  /\b(?:error|fatal|panic|exception|traceback|unhandled\s*(?:rejection|exception)?|segfault|segmentation fault|assertion\s*failed)\b(?:\s*[:([]|\s+TS\d|\s+in\b)/i,
   /\b(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError|AggregateError|AssertionError|RuntimeError|ValueError|KeyError|AttributeError|ImportError|ModuleNotFoundError|ZeroDivisionError|OSError|IOError|FileNotFoundError|PermissionError|TimeoutError|Error):/,
   /\bTS\d{4,5}:/,
   /\b(?:ENOENT|EACCES|EPERM|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EADDRINUSE|ENOMEM|ENOSPC|EISDIR|ENOTDIR|SIGKILL|SIGTERM|SIGSEGV|SIGABRT|OOMKilled)\b/,
@@ -86,7 +86,7 @@ export function isErrorLine(line: string): boolean {
 // ── Progress-bar detection ───────────────────────────────────────────────────
 
 const BAR_GLYPHS_RE = /[█▓▒░⣿⣷⣯⣟⡿⢿⣻⣽]{3,}/;
-const ASCII_BAR_RE = /\[[=#>\-.\s]{6,}\]\s*\d{1,3}%|\b\d{1,3}%\s*[\[(|][=#>\-█▓▒░\s]{4,}[\])|]/;
+const ASCII_BAR_RE = /\[[=#>\-.\s]{6,}\]\s*\d{1,3}%|\b\d{1,3}%\s*[[(|][=#>\-█▓▒░\s]{4,}[\])|]/;
 const TRANSFER_PROGRESS_RE =
   /^\s*(?:Receiving objects|Resolving deltas|Compressing objects|Counting objects|Writing objects|Unpacking objects|Downloading|Extracting|Pulling|Pushing|Uploading|Fetching|Waiting|Verifying|Building|Compiling|Installing|Progress|Transferring)\b.*(?:\b\d{1,3}%|\d+(?:\.\d+)?\s*(?:[kMGT]?i?B)\s*\/\s*\d+(?:\.\d+)?\s*(?:[kMGT]?i?B))/i;
 const CURL_METER_RE =
