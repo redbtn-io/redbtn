@@ -1088,16 +1088,24 @@ export interface ClaudeCodeUsage {
   output_tokens: number;
   total_tokens: number;
   uncached_input_tokens: number;
+  thinking_tokens?: number;
   input_token_details: { cache_creation: number; cache_read: number };
 }
 
-function buildUsage(uncached: number, cacheCreation: number, cacheRead: number, output: number): ClaudeCodeUsage {
+function buildUsage(
+  uncached: number,
+  cacheCreation: number,
+  cacheRead: number,
+  output: number,
+  thinking: unknown,
+): ClaudeCodeUsage {
   const input = uncached + cacheCreation + cacheRead;
   return {
     input_tokens: input,
     output_tokens: output,
     total_tokens: input + output,
     uncached_input_tokens: uncached,
+    ...(typeof thinking === 'number' && Number.isSafeInteger(thinking) && thinking >= 0 && { thinking_tokens: thinking }),
     input_token_details: { cache_creation: cacheCreation, cache_read: cacheRead },
   };
 }
@@ -1110,6 +1118,7 @@ export function mapResultUsage(usage: AnyObject | undefined): ClaudeCodeUsage {
     num(u.cache_creation_input_tokens),
     num(u.cache_read_input_tokens),
     num(u.output_tokens),
+    u.output_tokens_details?.thinking_tokens,
   );
 }
 
@@ -1121,6 +1130,7 @@ export function mapModelUsageEntry(entry: AnyObject | undefined): ClaudeCodeUsag
     num(e.cacheCreationInputTokens),
     num(e.cacheReadInputTokens),
     num(e.outputTokens),
+    e.thinkingTokens,
   );
 }
 

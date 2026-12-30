@@ -206,58 +206,56 @@ export interface CacheUsage {
   cacheReadInputTokens: number;
 }
 
-function num(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+export interface TokenBreakdown {
+  cachedInputTokens?: number;
+  cacheWriteInputTokens?: number;
+  reasoningTokens?: number;
+}
+
+/** Preserve reported zeroes and omit absent or invalid counters. */
+function firstCount(...values: unknown[]): number | undefined {
+  return values.find((v): v is number =>
+    typeof v === 'number' && Number.isSafeInteger(v) && v >= 0);
 }
 
 /**
- * Pull the cache split out of a provider response, whatever shape it arrived
- * in. Returns null when the response carries no cache counters at all (every
- * non-Anthropic provider before a cache hit, and Ollama always), so callers
- * can leave the usage sample untouched rather than writing zeroes.
- *
- * Recognised shapes:
- *  - LangChain unified: `usage_metadata.input_token_details.{cache_creation,cache_read}`
- *    (what `ChatAnthropic` emits, and what `claudeCodeExecutor` now synthesises)
- *  - Anthropic raw:     `usage.{cache_creation_input_tokens,cache_read_input_tokens}`
- *  - OpenAI:            `usage.prompt_tokens_details.cached_tokens` (implicit
- *                        caching — reads only, OpenAI never charges a write)
- *  - Google Gemini:     `usageMetadata.cachedContentTokenCount` (ditto)
- *
- * IMPORTANT: on every one of these providers the headline input-token number
- * (`usage_metadata.input_tokens`) ALREADY INCLUDES the cached tokens. This is
- * a breakdown of that number, never an addition to it.
+ * These counters describe the reported totals. Never add reads or writes to
+ * input, or reasoning to output. Prefer unified usage over raw copies.
  */
-export function extractCacheUsage(response: unknown): CacheUsage | null {
-  if (!response || typeof response !== 'object') return null;
+export function extractTokenBreakdown(response: unknown): TokenBreakdown {
+  if (!response || typeof response !== 'object') return {};
   const r = response as any;
+  const unified = r.usage_metadata;
+  const input = unified?.input_token_details;
+  const raw = r.usage ?? r.response_metadata?.usage;
+  const gemini = r.usageMetadata;
+  const result: TokenBreakdown = {};
 
-  const details = r.usage_metadata?.input_token_details;
-  if (details && typeof details === 'object') {
-    const created = num(details.cache_creation);
-    const read = num(details.cache_read);
-    if (created > 0 || read > 0) {
-      return { cacheCreationInputTokens: created, cacheReadInputTokens: read };
-    }
-    return null;
-  }
+  const read = firstCount(
+    input?.cache_read, unified?.cacheReadInputTokens, raw?.cache_read_input_tokens,
+    raw?.prompt_tokens_details?.cached_tokens,
+    raw?.input_tokens_details?.cached_tokens, gemini?.cachedContentTokenCount,
+  );
+  const write = firstCount(
+    input?.cache_creation, unified?.cacheCreationInputTokens, raw?.cache_creation_input_tokens,
+  );
+  const reasoning = firstCount(
+    unified?.output_token_details?.reasoning, unified?.thinking_tokens, unified?.reasoning_tokens,
+    unified?.reasoningTokens,
+    raw?.completion_tokens_details?.reasoning_tokens, raw?.output_tokens_details?.reasoning_tokens,
+    raw?.output_tokens_details?.thinking_tokens, gemini?.thoughtsTokenCount,
+  );
+  if (read !== undefined) result.cachedInputTokens = read;
+  if (write !== undefined) result.cacheWriteInputTokens = write;
+  if (reasoning !== undefined) result.reasoningTokens = reasoning;
+  return result;
+}
 
-  const usage = r.usage;
-  if (usage && typeof usage === 'object') {
-    const created = num(usage.cache_creation_input_tokens);
-    const read =
-      num(usage.cache_read_input_tokens) || num(usage.prompt_tokens_details?.cached_tokens);
-    if (created > 0 || read > 0) {
-      return { cacheCreationInputTokens: created, cacheReadInputTokens: read };
-    }
-  }
-
-  const gemini = num(r.usageMetadata?.cachedContentTokenCount);
-  if (gemini > 0) {
-    return { cacheCreationInputTokens: 0, cacheReadInputTokens: gemini };
-  }
-
-  return null;
+/** Run samples retain the original names and omit turns with no cache activity. */
+export function extractCacheUsage(response: unknown): CacheUsage | null {
+  const { cachedInputTokens = 0, cacheWriteInputTokens = 0 } = extractTokenBreakdown(response);
+  if (!cachedInputTokens && !cacheWriteInputTokens) return null;
+  return { cacheCreationInputTokens: cacheWriteInputTokens, cacheReadInputTokens: cachedInputTokens };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

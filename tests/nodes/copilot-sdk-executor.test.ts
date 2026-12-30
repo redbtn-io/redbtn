@@ -50,7 +50,7 @@ function makeHarness(options: {
       for (let index = 0; index < (options.usageCount ?? 1); index += 1) {
         handlers.get('assistant.usage')?.({
           agentId: undefined,
-          data: { model: 'gpt-5', inputTokens: 10, outputTokens: 4, cacheReadTokens: 2, cacheWriteTokens: 1 },
+          data: { model: 'gpt-5', inputTokens: 10, outputTokens: 4, cacheReadTokens: 2, cacheWriteTokens: 1, reasoningTokens: 3 },
         });
       }
       return { data: { content, model: 'gpt-5' } };
@@ -474,7 +474,7 @@ describe('Copilot SDK typed events, usage, and lifecycle', () => {
     expect(run.usage.mock.calls[0][0]).toEqual({
       usage_metadata: {
         input_tokens: 10, output_tokens: 4, total_tokens: 14,
-        uncached_input_tokens: 7,
+        uncached_input_tokens: 7, reasoning_tokens: 3,
         input_token_details: { cache_creation: 1, cache_read: 2 },
       },
     });

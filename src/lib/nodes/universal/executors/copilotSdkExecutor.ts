@@ -108,6 +108,7 @@ export interface CopilotSdkUsage {
   output_tokens: number;
   total_tokens: number;
   uncached_input_tokens: number;
+  reasoning_tokens?: number;
   input_token_details: { cache_creation: number; cache_read: number };
 }
 
@@ -116,6 +117,7 @@ interface UsageBucket {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  reasoning?: number;
   calls: number;
 }
 
@@ -639,6 +641,7 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
         output_tokens: bucket.output,
         total_tokens: input + bucket.output,
         uncached_input_tokens: Math.max(0, input - bucket.cacheRead - bucket.cacheWrite),
+        ...(bucket.reasoning !== undefined && { reasoning_tokens: bucket.reasoning }),
         input_token_details: { cache_creation: bucket.cacheWrite, cache_read: bucket.cacheRead },
       };
       try {
@@ -866,6 +869,9 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
       bucket.output += safeNumber(usage.outputTokens);
       bucket.cacheRead += safeNumber(usage.cacheReadTokens);
       bucket.cacheWrite += safeNumber(usage.cacheWriteTokens);
+      if (typeof usage.reasoningTokens === 'number' && Number.isSafeInteger(usage.reasoningTokens) && usage.reasoningTokens >= 0) {
+        bucket.reasoning = (bucket.reasoning ?? 0) + usage.reasoningTokens;
+      }
       bucket.calls += 1;
     }));
 

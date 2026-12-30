@@ -2151,17 +2151,9 @@ function emitNeuronUsage(params: {
         loopIteration: typeof s?.loopIteration === 'number' ? s.loopIteration : undefined,
         conversationId: s?.data?.conversationId || s?.conversationId,
         graphId: s?.graphId || s?.data?.graphId || s?.data?.options?.graphId,
-        // Forwarded for a future redToken that reads them directly; the
-        // installed client ignores unknown input keys, hence the sample
-        // enrichment below.
-        ...(cacheUsage ?? {}),
       });
-      // Surface the cache split on the usage sample redToken just appended to
-      // `state.metadata.tokens` (`recordNeuronCall` returns the very object it
-      // pushed). Strictly ADDITIVE — `inputTokens` keeps its meaning, which on
-      // every provider that reports a cache is the TOTAL input including the
-      // cached tokens, so the Rater's arithmetic is untouched and a later rate
-      // card can price `cacheReadInputTokens` at its own rate.
+      // The publisher handles the wire payload separately. Keep the existing
+      // run sample names and inclusive input total for progress consumers.
       if (cacheUsage && recorded?.sample) {
         recorded.sample.cacheCreationInputTokens = cacheUsage.cacheCreationInputTokens;
         recorded.sample.cacheReadInputTokens = cacheUsage.cacheReadInputTokens;
