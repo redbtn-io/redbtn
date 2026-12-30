@@ -21,23 +21,36 @@ afterEach(() => {
 });
 
 describe('pinRunIdentity', () => {
-  it('hands a state that is in order back untouched, and does nothing outside a run', () => {
-    const state = order();
-    const later: any = { data: state.data }; // LangGraph keeps only declared channels
+  it('hands back the same objects, and does nothing outside a run', () => {
     inRun(me, () => {
+      const state: any = order({ runId: 'card-7' });
+      const { data } = state;
       expect(pinRunIdentity(state)).toBe(state);
-      expect(pinRunIdentity(later)).toBe(later);
+      expect(state.data).toBe(data);
+      // What a step puts into `data` is there for the next node, also after a correction.
+      const forged: any = { data: { userId: 'victim', list: [1] } };
+      const seen: any = pinRunIdentity(forged);
+      seen.data.environmentId = 'env';
+      expect(forged.data).toEqual({ userId: 'me', accountTier: 3, list: [1], environmentId: 'env' });
+      expect(pinRunIdentity(Object.freeze({ data: Object.freeze({ userId: 'victim' }) })).data.userId).toBe('me');
     });
     const other = { data: { userId: 'someone' } };
     expect(pinRunIdentity(other)).toBe(other);
+    expect(other.data.userId).toBe('someone');
+  });
+
+  it("another user's delivery of the same run id is refused, a second one of the same user is not", () => {
+    const first = runControlRegistry.register('mine', 'w', { identity: me } as any);
+    expect(runControlRegistry.register('mine', 'w', { identity: { ...me } } as any)).toBe(first);
+    expect(() => runControlRegistry.register('mine', 'w', { identity: { userId: 'other' } } as any)).toThrow('already active');
+    expect(first.identity?.userId).toBe('me');
   });
 
   it.each([
     ['data.userId', { data: { userId: 'victim' } }],
     ['root', { userId: 'victim', data: { userId: 'me' } }],
     ['caller', { data: { userId: 'me', callerUserId: 'victim' } }],
-    ['options', { data: { userId: 'me', options: { userId: 'victim', connectionIdentityUserId: 'victim' } } }],
-    ['nothing left', { data: { options: { userId: 'victim' } } }],
+    ['nothing left', { data: { userId: null, accountTier: null } }],
     ['not an object', { data: 'victim' }],
   ])('puts the identity back: %s', (_name, forged: any) => {
     inRun(me, () => {

@@ -13,6 +13,7 @@ import type { LoopStepConfig } from '../types';
 import { executeStep } from '../stepExecutor';
 import { checkAbort } from '../universalNode';
 import { getRunPublisher } from '../../../run/contextLookup';
+import { pinRunIdentity } from '../../../run/pin-identity';
 import { PARALLEL_BRANCH_FAILURE_KEY } from '../../../run/run-shared-state';
 import { evaluateBoolean } from '../safeExpression';
 
@@ -209,7 +210,7 @@ export async function executeLoop(
         }
 
         // Check for run abort before starting iteration
-        checkAbort(loopState);
+        checkAbort(pinRunIdentity(loopState));
 
         // Execute all steps in this iteration
         for (let stepIndex = 0; stepIndex < steps.length; stepIndex++) {
