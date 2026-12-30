@@ -1667,9 +1667,8 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
 
       response = '';
       let chunkCount = 0;
-      // Capture the chunk carrying provider usage for metering. LangChain emits
-      // usage_metadata on (usually) the final chunk when stream-usage is on.
-      let streamUsageChunk: any = null;
+      // Provider usage for metering, added up over the stream.
+      let streamUsage: any = null;
 
       // -----------------------------------------------------------------------
       // Stream parser support: if config has streamParser, set up a ParserExecutor
@@ -1828,10 +1827,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
           const chunk = iterResult.value;
           chunkCount++;
 
-          // Track the chunk that carries usage metadata (for metering emit).
-          if (chunk?.usage_metadata || chunk?.response_metadata?.usage || chunk?.usageMetadata) {
-            streamUsageChunk = chunk;
-          }
+          streamUsage = addStreamUsage(streamUsage, chunk);
 
           if (chunkCount === 1) {
             console.log(`[NeuronExecutor] First chunk received after ${Date.now() - streamStartTime}ms`);
@@ -1879,7 +1875,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
 
       // Emit usage for the streaming call (best-effort — only if the provider
       // surfaced usage metadata on a chunk; some streams omit it).
-      if (streamUsageChunk) void emitUsage(streamUsageChunk);
+      if (streamUsage) void emitUsage(streamUsage);
 
       // Flush stream parser outputs (send remaining text to voice, etc.)
       if (neuronParser) {
@@ -2323,6 +2319,41 @@ const textOf = (content: unknown): string => typeof content === 'string'
     ? content.filter((p: any) => p?.type === 'text').map((p: any) => p.text || '').join('')
     : String(content ?? '');
 
+/**
+ * Add one chunk's token usage to what a stream reported so far.
+ *
+ * The totals arrive in pieces: Claude sends the input first and the output
+ * last, Gemini sends the difference with every chunk. Keeping one chunk lost
+ * the rest. The details (cached tokens) are repeated in full instead, so for
+ * those the highest value counts. Without `usage_metadata`, the last chunk
+ * with raw provider usage is kept.
+ */
+export function addStreamUsage(total: any, chunk: any): any {
+  const next = chunk?.usage_metadata;
+  if (!next) {
+    const raw = chunk?.response_metadata?.usage || chunk?.usageMetadata;
+    return raw && !total?.usage_metadata ? chunk : total;
+  }
+  const before = total?.usage_metadata ?? {};
+  const sum = (key: string) => (before[key] ?? 0) + (next[key] ?? 0);
+  const highest = (key: string) => {
+    const merged = { ...before[key] };
+    for (const [name, value] of Object.entries(next[key] ?? {})) {
+      if (typeof value === 'number') merged[name] = Math.max(merged[name] ?? 0, value);
+    }
+    return Object.keys(merged).length ? { [key]: merged } : {};
+  };
+  return {
+    usage_metadata: {
+      input_tokens: sum('input_tokens'),
+      output_tokens: sum('output_tokens'),
+      total_tokens: sum('total_tokens'),
+      ...highest('input_token_details'),
+      ...highest('output_token_details'),
+    },
+  };
+}
+
 /** A remark shorter than this before a tool call stays hidden, as it does without streaming. */
 const REMARK_CHARS = 120;
 
@@ -2337,6 +2368,7 @@ export async function collectToolTurn(
 ): Promise<{ message: any; shown: number }> {
   const iterator = stream[Symbol.asyncIterator]();
   let turn: any;
+  let usage: any;
   let text = '';
   let shown = 0;
   let calling = false;
@@ -2355,6 +2387,7 @@ export async function collectToolTurn(
       if (next.done) break;
       const chunk = next.value;
       turn = turn ? turn.concat(chunk) : chunk;
+      usage = addStreamUsage(usage, chunk);
       text += textOf(chunk?.content ?? '');
       calling ||= !!(chunk?.tool_call_chunks?.length || chunk?.tool_calls?.length);
       if (shown || (!calling && text.length >= REMARK_CHARS)) {
@@ -2376,7 +2409,7 @@ export async function collectToolTurn(
     invalid_tool_calls: turn.invalid_tool_calls ?? [],
     additional_kwargs: turn.additional_kwargs ?? {},
     response_metadata: turn.response_metadata ?? {},
-    usage_metadata: turn.usage_metadata,
+    usage_metadata: usage?.usage_metadata,
     id: turn.id,
   });
   return { message, shown };

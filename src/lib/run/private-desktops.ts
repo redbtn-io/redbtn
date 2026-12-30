@@ -29,7 +29,8 @@ interface Caller {
 // State is checkpointed and writable by graph steps. Correlate its run ID
 // with the *actual* invocation, including concurrent steps and nested runs.
 // A stale task cannot inherit a later registration with the same ID.
-const activeRun = new AsyncLocalStorage<{ run: RunControlContext; owner: RunControlContext['privateDesktop']; scope?: string }>();
+// `profile` is the capability scope the running graph was entered with.
+const activeRun = new AsyncLocalStorage<{ run: RunControlContext; owner: RunControlContext['privateDesktop']; scope?: string; profile?: string }>();
 
 export function withPrivateDesktopRun<T>(run: RunControlContext, execute: () => T): T {
   return activeRun.run({ run, owner: run.privateDesktop }, execute);
@@ -37,9 +38,14 @@ export function withPrivateDesktopRun<T>(run: RunControlContext, execute: () => 
 
 // Only graphExecutor can enter a trusted subgraph scope. A model-written
 // state field cannot borrow another invocation's grant or drop a restriction.
-export function withPrivateDesktopScope<T>(scope: string | undefined, execute: () => T): T {
+export function withPrivateDesktopScope<T>(scope: string | undefined, execute: () => T, profile = scope): T {
   const current = activeRun.getStore();
-  return current && scope ? activeRun.run({ ...current, scope }, execute) : execute();
+  return current ? activeRun.run({ ...current, scope: scope ?? current.scope, profile }, execute) : execute();
+}
+
+/** Undefined in the run's own graph, and outside a run. */
+export function activeCapabilityScope(): string | undefined {
+  return activeRun.getStore()?.profile;
 }
 
 /** The run this code executes for, whatever its state says. Undefined outside a run. */
@@ -71,7 +77,8 @@ export function privateDesktopContext(context: NativeToolContext): NativeToolCon
     const { streamId, sessionId, agentId } = stream;
     caller = { userId: state.userId, identity: { kind: 'stream', streamId, sessionId, agentId } };
   } else {
-    if (!valid(runId) || [state.runId, state.data?.runId].some(id => id != null && id !== runId)) return null;
+    // `data.runId` may be a graph's own field. It counts only without a top-level one.
+    if (!valid(runId) || (state.runId ?? state.data?.runId ?? runId) !== runId) return null;
     const scope = activeRun.getStore()?.scope;
     if (scope !== state.data?._capabilityScope || (scope && getCapabilityScopeKey(state) !== scope)) return null;
     const run = runControlRegistry.get(runId);

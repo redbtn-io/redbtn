@@ -108,7 +108,9 @@ export function getCapabilityProfile(state: any): any | undefined {
     return withDerivedGrants(subgraphProfiles.get(scope), runId, scope);
   }
   const ctx = runControlRegistry.get(runId);
-  return withDerivedGrants(ctx?.capabilityProfile ?? state?.capabilityProfile, runId, RUN_SCOPE);
+  // A run answers for itself, also when it has none. Only a caller outside a run
+  // (a voice session, a web app route) brings its profile along in the state.
+  return withDerivedGrants(ctx ? ctx.capabilityProfile : state?.capabilityProfile, runId, RUN_SCOPE);
 }
 
 /**

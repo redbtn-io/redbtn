@@ -1,0 +1,134 @@
+/**
+ * What worked in 0.0.354-alpha works the same way now.
+ *
+ * Every native tool in ten kinds of context, and the jobs of today, played
+ * against a world in memory (`world.ts`). `recorded.json` holds what that
+ * release answered and sent; this build must do the same, except for the cases
+ * in CHANGED, which say what is different and why.
+ *
+ * Needs `npm run build`; CI builds first and must not skip. To record again:
+ *   npm pack @redbtn/redbtn@0.0.354-alpha   (unpack it below this repository)
+ *   COMPAT_RECORD=<path to package/dist> npx vitest run tests/compat
+ */
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { DIST } from '../run/_real-run';
+import { callTool, KINDS, WAY_CALLS, WAYS } from './calls';
+import { jobs } from './jobs';
+import { openWorld, steady } from './world';
+
+const RECORD = process.env.COMPAT_RECORD;
+const FILE = path.resolve(__dirname, 'recorded.json');
+const dist = RECORD || process.env.COMPAT_DIST || DIST;
+
+/** Cases that answer differently on purpose: why, the places that differ, and what must be true now. */
+const CHANGED: Record<string, { why: string; at: RegExp; now?: (outcome: any) => boolean }> = {
+  'job: a graph that uses names of its own': { why: 'no tool signs in with, or sees, a field the graph calls authToken', at: /\/(authToken|authorization|resultLength): / },
+  'job: a graph that stores a card in data.runId': { why: 'tools are counted for the run, not for the card', at: /^\/sent\/\d+\/2\/(runId|idempotencyKey): "card-7/ },
+  'job: a private desktop and a card in data.runId': { why: 'the second call works too', at: /./, now: ({ result }) => result.status === 'completed' && result.data.later.status === 'ready' },
+  'private_desktop in a run whose steps wrote other ids': { why: 'the same', at: /./, now: ({ answer }) => answer.content[0].status === 'ready' },
+  'job: loops and branches': { why: 'a loop does not report the run id as written by it', at: /\/updatedFields: without runId$/ },
+  'job: a loop of a run for its caller': { why: 'nor the caller', at: /\/updatedFields: without (runId|callerUserId)$/ },
+  'job: a run that continues another': { why: 'the snapshot of the earlier run leaves its _secrets out', at: /\/previousRun\/(newTrigger|state\/data\/input)\/_secrets: .* -> undefined$/ },
+  'job: a list in data.options': { why: 'a subgraph gets the list, not an object made of it', at: /\/(options|resultLength): / },
+};
+
+/** Long texts by their beginning and a fingerprint, so the record stays readable. */
+const short = (value: any): any => typeof value === 'string'
+  ? value.length > 300 ? `${value.slice(0, 120)}… ${value.length} ${createHash('sha256').update(value).digest('hex').slice(0, 16)}` : value
+  : Array.isArray(value) ? value.map(short)
+    : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, short(v)])) : value;
+
+/** The answers are JSON in a text block: opened, so that a difference has a place. */
+const opened = (answer: any) => {
+  const text = answer?.content?.[0]?.text;
+  if (typeof text !== 'string') return answer;
+  try { return { ...answer, content: [JSON.parse(text), ...answer.content.slice(1)] }; } catch { return answer; }
+};
+
+const names = (list: any) => Array.isArray(list) && list.length > 0 && list.every((x) => typeof x === 'string');
+
+function differences(was: any, now: any, at = ''): string[] {
+  if (names(was) && names(now) && was.length !== now.length) {
+    return [...was.filter((x: string) => !now.includes(x)).map((x: string) => `${at}: without ${x}`), ...now.filter((x: string) => !was.includes(x)).map((x: string) => `${at}: with ${x}`)];
+  }
+  if (was && now && typeof was === 'object' && typeof now === 'object' && Array.isArray(was) === Array.isArray(now)) {
+    return [...new Set([...Object.keys(was), ...Object.keys(now)])].flatMap((k) => differences(was[k], now[k], `${at}/${k}`));
+  }
+  return JSON.stringify(was) === JSON.stringify(now) ? [] : [`${at}: ${JSON.stringify(was)} -> ${JSON.stringify(now)}`];
+}
+
+const current: Record<string, any> = {};
+/** The file holds every outcome once: `cases` says which one belongs to which case. */
+const file = !RECORD && existsSync(FILE) ? JSON.parse(readFileSync(FILE, 'utf8')) : { cases: {}, outcomes: [] };
+const recorded: Record<string, any> = Object.fromEntries(Object.entries<number>(file.cases).map(([name, i]) => [name, file.outcomes[i]]));
+const keep = (name: string, outcome: any) => { current[name] = short(steady(outcome)); };
+
+/** What is wrong with a case, if anything. */
+function complaints(name: string): string[] {
+  if (RECORD) return [];
+  const found = differences(recorded[name], current[name]);
+  const change = CHANGED[name];
+  if (change && !found.length) return [`${name}: is listed as changed (${change.why}) but is the same`];
+  if (change?.now && !change.now(current[name])) return [`${name}: ${change.why}, but it does not`, ...found];
+  return found.filter((d) => !change?.at.test(d)).map((d) => `${name} ${d}`);
+}
+
+describe.skipIf(!existsSync(dist) && !process.env.CI)('compared with 0.0.354-alpha', () => {
+  let world: ReturnType<typeof openWorld>;
+  beforeAll(() => {
+    if (!process.env.COMPAT_LOUD) for (const m of ['log', 'warn', 'error', 'info', 'debug'] as const) console[m] = () => {};
+    world = openWorld(dist);
+  });
+
+  it('every tool, in every kind of context', { timeout: 240_000 }, async () => {
+    const tools = world.engine.native.listTools().filter((t: any) => t.server !== 'test');
+    const idle: string[] = [];
+    for (const tool of tools) {
+      let reached = false;
+      for (const [kind, k] of Object.entries(KINDS)) {
+        const { answer, sent } = await callTool(world, tool, k);
+        keep(`${tool.name} in ${kind}`, { answer: opened(answer), sent });
+        // Reached its handler: it answered, or asked somebody other than the audit.
+        reached ||= (!answer?.isError && !answer?.threw) || sent.some((s) => !/exec-attempts|denials/.test(String(s[2])));
+      }
+      if (!reached) idle.push(tool.name);
+    }
+    expect(tools.length).toBeGreaterThanOrEqual(209);
+    expect(idle).toEqual([]);
+    expect(Object.keys(current).flatMap(complaints)).toEqual([]);
+  });
+
+  it('every way to a tool', { timeout: 60_000 }, async () => {
+    const wrong: string[] = [];
+    for (const [way, go] of Object.entries(WAYS)) for (const [kind, k] of Object.entries(KINDS)) for (const [i, [tool, args]] of WAY_CALLS.entries()) {
+      const name = `${way}: ${tool} ${i} in ${kind}`;
+      keep(name, await callTool(world, { name: tool }, k, (context) => go(world.engine, tool, args, context)));
+      wrong.push(...complaints(name));
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  it('the jobs of today', { timeout: 120_000 }, async () => {
+    const wrong: string[] = [];
+    for (const [name, job] of Object.entries(jobs(world))) {
+      const { answer, sent } = await world.watch(name.includes('caller') ? 'u-2' : 'u-1', job);
+      const { redis: _r, metadata: _m, ...result } = answer ?? {};
+      const events = answer?.events?.filter((e: any) => !e.event).map(({ output: _o, state: _s, input: _i, errorStack: _e, ...event }: any) => event);
+      delete result.events;
+      keep(`job: ${name}`, { result, events, sent });
+      expect(sent.map(([kind]) => kind), name).toContain('usage'); // counted, so also compared
+      wrong.push(...complaints(`job: ${name}`));
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  it('nothing recorded is missing', () => {
+    if (!RECORD) return expect(Object.keys(recorded).filter((name) => !(name in current))).toEqual([]);
+    const outcomes = [...new Set(Object.values(current).map((v) => JSON.stringify(v)))];
+    const cases = Object.entries(current).map(([name, v]) => `${JSON.stringify(name)}: ${outcomes.indexOf(JSON.stringify(v))}`);
+    writeFileSync(FILE, `{"cases": {\n${cases.join(',\n')}\n}, "outcomes": [\n${outcomes.join(',\n')}\n]}\n`);
+  });
+});

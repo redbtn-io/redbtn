@@ -287,7 +287,7 @@ export async function executeLoop(
     // Do NOT spread entire loopState (contains infrastructure like mcpClient, logger, etc.)
     const infrastructureKeys = ['mcpClient', 'logger', 'neuronRegistry', 'memory',
         // 'messageQueue' removed in v0.0.51-alpha — no longer in graph state
-        'userId', 'accountTier', 'options', 'query', 'data']; // IMPORTANT: Don't return 'data' directly - it overwrites parent state!
+        'runId', 'userId', 'callerUserId', 'accountTier', 'options', 'query', 'data']; // IMPORTANT: Don't return 'data' directly - it overwrites parent state!
     const result: Record<string, any> = {
         loopIterations: iteration,
         loopExitConditionMet: exitConditionMet,

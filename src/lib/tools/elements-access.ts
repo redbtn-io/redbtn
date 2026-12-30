@@ -4,6 +4,7 @@ import { RUN_SCOPE } from '../permissions/workspace-grants';
 import { isFailClosedResource } from '../permissions/enforce';
 import { decide } from '../permissions/matcher';
 import { getCapabilityProfile, getCapabilityScopeKey } from '../run/contextLookup';
+import { stateForTool } from '../run/pin-identity';
 import { runControlRegistry } from '../run/RunControlRegistry';
 import { buildHeaders, getBaseUrl } from './state-records-http';
 import type { NativeToolContext } from './native-registry';
@@ -102,7 +103,7 @@ export function elementsAccess(state: State, listed: boolean, toolId?: string | 
   const mode = canvas ? 'canvas' : 'chat';
   const sources = dataGrants(profile, names, identity.userId);
 
-  const headers = buildHeaders({ state });
+  const headers = buildHeaders({ state: stateForTool(state) });
   // Never elevate a bearer or fall back after a rejected request.
   if (headers.Authorization) delete headers['X-Internal-Key'];
   else if (!headers['X-Internal-Key']) return;

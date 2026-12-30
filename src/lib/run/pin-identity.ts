@@ -10,7 +10,7 @@
  * `data.runId` stays as written: graphs use it as an ordinary output field. The
  * lookups read the top-level `runId` first, and that one is set.
  */
-import { activeRunContext } from './private-desktops';
+import { activeCapabilityScope, activeRunContext } from './private-desktops';
 
 type Fields = Record<string, any>;
 const object = (v: unknown): v is Fields => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -32,7 +32,24 @@ export function pinRunIdentity<T>(state: T): T {
   putBack(pinned, { runId: run.runId, userId, callerUserId });
   if (pinned.data != null) {
     if (!object(pinned.data) || Object.isFrozen(pinned.data)) pinned.data = object(pinned.data) ? { ...pinned.data } : {};
-    putBack(pinned.data, { userId, callerUserId, secretsIdentity, accountTier });
+    putBack(pinned.data, { userId, callerUserId, secretsIdentity, accountTier, _capabilityScope: activeCapabilityScope() });
   }
   return pinned as T;
+}
+
+/**
+ * The state a tool gets. A server hands its user's sign-in over as `authToken`.
+ * A run has none, so there the name is a field of the graph: its templates read
+ * it, and no tool signs in with it.
+ */
+export function stateForTool(state: any): any {
+  const pinned = pinRunIdentity(state);
+  if (!activeRunContext()?.identity || !(pinned?.authToken || pinned?.data?.authToken)) return pinned;
+  return { ...pinned, authToken: undefined, data: { ...pinned.data, authToken: undefined } };
+}
+
+/** The conversation an MCP call belongs to: in a run the run's own, whatever `options` in its state names. */
+export function conversationOfCall(stated: string | undefined): string | undefined {
+  const identity = activeRunContext()?.identity;
+  return identity && stated ? identity.conversationId : stated;
 }
