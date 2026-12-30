@@ -43,6 +43,7 @@
 
 import { randomUUID } from 'crypto';
 import Redis from 'ioredis';
+import { calledBy } from '../calling-agent';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -384,7 +385,7 @@ export async function requestDesktop(args: RequestDesktopArgs): Promise<Computer
       sub
         .subscribe(replyChannel)
         .then(() => {
-          const message = JSON.stringify({ kind: 'computer', id, request: args.request });
+          const message = JSON.stringify({ kind: 'computer', id, request: args.request, ...calledBy() });
           return pub.publish(cmdChannel, message);
         })
         .catch((err: unknown) => {
@@ -536,7 +537,7 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
               args.abortSignal.addEventListener('abort', abortListener, { once: true });
             }
           }
-          const message = JSON.stringify({ kind: args.kind, id, ...(args.payload || {}) });
+          const message = JSON.stringify({ kind: args.kind, id, ...(args.payload || {}), ...calledBy() });
           return pub.publish(cmdChannel, message);
         })
         .catch((err: unknown) => {

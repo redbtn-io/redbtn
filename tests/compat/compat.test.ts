@@ -83,12 +83,14 @@ for (const kind of Object.keys(KINDS)) {
     now: ({ answer }) => [0, 1, 4].every(i => answer?.content?.[0]?.results?.[i]?.effect === 'destroy'),
   };
 }
+/** Requests to a computer now say which agent sent them, for the log of an administered one. Only in what is sent, never in an answer. */
+const AGENT_LABEL = /^\/sent\/\d+\/3\/_by: undefined -> \{"name":"[^"]+","via":"agent"\}$/;
 const keep = (name: string, outcome: any) => { current[name] = short(steady(outcome)); };
 
 /** What is wrong with a case, if anything. */
 function complaints(name: string): string[] {
   if (RECORD) return [];
-  const found = differences(recorded[name], current[name]);
+  const found = differences(recorded[name], current[name]).filter((d) => !AGENT_LABEL.test(d));
   const change = CHANGED[name];
   if (change && !found.length) return [`${name}: is listed as changed (${change.why}) but is the same`];
   if (change?.now && !change.now(current[name])) return [`${name}: ${change.why}, but it does not`, ...found];
