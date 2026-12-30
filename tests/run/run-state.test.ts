@@ -194,4 +194,24 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
       expect(fields.filter((field: string) => ['runId', 'userId', 'callerUserId'].includes(field))).toEqual([]);
     }
   });
+
+  describe('the state of a run after a step wrote data.runId', () => {
+    it('names the same secrets identity in every node of a mapped subgraph', async () => {
+      const seen = watch();
+      await engine.run([
+        graph('top', [[subgraph('part', { inputMapping: { q: 'state.data.query' } })]]),
+        graph('part', [[tool('look')], [set('data.runId', 'card-7')], [tool('look')]]),
+      ], { connectionIdentityUserId: 'caller', secretsIdentity: 'owner' });
+      expect(seen.map(({ state }) => [state.data.secretsIdentity, state.data.callerUserId])).toEqual([['owner', 'caller'], ['owner', 'caller']]);
+    });
+
+    it('has no keys it did not have before', async () => {
+      const seen = watch();
+      await engine.run([graph('top', [[tool('look')], [set('data.runId', 'card-7')], [tool('look')]])]);
+      const keys = seen.map(({ state }) => [state, state.data, state.data.options].map((part) => Object.keys(part).filter((key) => key !== 'toolOut').sort()));
+      expect(keys[1]).toEqual(keys[0]);
+      expect(keys[0].flat()).not.toEqual(expect.arrayContaining(['callerUserId']));
+      expect(keys[0].flat()).not.toEqual(expect.arrayContaining(['secretsIdentity']));
+    });
+  });
 });
