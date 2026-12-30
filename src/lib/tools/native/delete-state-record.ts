@@ -14,6 +14,7 @@
  * want a human to have thought about first.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -31,6 +32,7 @@ import {
 type AnyObject = Record<string, any>;
 
 const deleteStateRecordTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Delete a single State Record by its recordId. Idempotent — deleting a record that no longer exists reports deleted: false rather than failing.',
   server: 'state',

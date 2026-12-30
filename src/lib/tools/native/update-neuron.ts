@@ -8,6 +8,7 @@
  *   - output: { ok: true }
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -45,6 +46,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const updateNeuronTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Update an existing neuron config (PATCH). Patch fields are optional. Use to tune temperature/maxTokens, swap models, or update API key.',
   server: 'platform',

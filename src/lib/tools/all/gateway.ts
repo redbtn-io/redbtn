@@ -1,13 +1,20 @@
 import { createHash } from 'node:crypto';
 import type { NativeMcpResult, NativeToolContext } from '../native-registry';
 import { resolveRunOwnerUserId, resolveRunUserId } from '../native/_run-identity';
+import type { ToolAnnotations } from '../tool-annotations';
+import { toolEffect, type ToolEffect } from './effect';
 
 export type Tool = {
   name: string;
   source: 'native' | 'gateway';
   namespace: string;
+  effect: ToolEffect;
   description: string;
   inputSchema: Record<string, any>;
+};
+
+type GatewayTool = Pick<Tool, 'name' | 'description' | 'inputSchema'> & {
+  annotations?: Partial<ToolAnnotations>;
 };
 
 export interface Catalog {
@@ -113,9 +120,10 @@ async function load(token: string): Promise<Catalog> {
       const namespace = namespaces[index];
       try {
         const { tools } = await rpc(token, namespace, {}, end - Date.now());
-        groups[index] = tools.filter((t: Tool) => typeof t.name === 'string' && /^[\w.-]+$/.test(t.name) &&
-          !(namespace === 'desktop/default' && desktopAliases.has(t.name))).map((t: Tool): Tool => ({
+        groups[index] = tools.filter((t: GatewayTool) => typeof t.name === 'string' && /^[\w.-]+$/.test(t.name) &&
+          !(namespace === 'desktop/default' && desktopAliases.has(t.name))).map((t: GatewayTool): Tool => ({
           name: t.name, namespace, source: 'gateway',
+          effect: toolEffect(t.annotations),
           description: typeof t.description === 'string' ? t.description : '',
           inputSchema: t.inputSchema ?? { type: 'object' },
         }));

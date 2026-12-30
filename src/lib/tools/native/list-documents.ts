@@ -12,6 +12,7 @@
  * use either model. If both are supplied, `offset` wins.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -52,6 +53,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const listDocumentsTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List documents in a Knowledge Library, paginated. Returns id/filename/chunks/createdAt for each. Use to enumerate documents before reading or operating on them.',
   server: 'library',

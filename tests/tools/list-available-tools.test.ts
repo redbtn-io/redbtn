@@ -10,6 +10,7 @@
  * happens to have wired at the moment.
  */
 
+import { reads, changes, destroys } from '../../src/lib/tools/tool-annotations';
 import { describe, test, expect, vi, beforeEach } from 'vitest';
 import type {
   NativeToolContext,
@@ -30,7 +31,7 @@ vi.mock('../../src/lib/tools/native-registry', async () => {
       listTools: () => mockTools.slice(),
       get: (name: string) =>
         mockTools.find((t) => t.name === name)
-          ? { description: '', inputSchema: {}, server: 'system', handler: async () => ({ content: [] }) }
+          ? { annotations: reads(), description: '', inputSchema: {}, server: 'system', handler: async () => ({ content: [] }) }
           : undefined,
       has: (name: string) => mockTools.some((t) => t.name === name),
     }),
@@ -82,17 +83,17 @@ function setMockCatalogue(tools: NativeToolInfo[]): void {
 }
 
 const baseFixture: NativeToolInfo[] = [
-  { name: 'fetch_url', description: 'Fetch a URL via HTTP', inputSchema: {}, server: 'web' },
-  { name: 'web_search', description: 'Google Custom Search', inputSchema: {}, server: 'web' },
-  { name: 'fs_read', description: 'Read a file', inputSchema: {}, server: 'fs' },
-  { name: 'fs_write', description: 'Write a file', inputSchema: {}, server: 'fs' },
-  { name: 'delete_document', description: 'Delete a document', inputSchema: {}, server: 'library' },
-  { name: 'send_email', description: 'Send email', inputSchema: {}, server: 'notifications' },
-  { name: 'task_create', description: 'Create a task', inputSchema: {}, server: 'task' },
+  { name: 'fetch_url', annotations: destroys(), mcpExposed: false, description: 'Fetch a URL via HTTP', inputSchema: {}, server: 'web' },
+  { name: 'web_search', annotations: destroys(), mcpExposed: false, description: 'Google Custom Search', inputSchema: {}, server: 'web' },
+  { name: 'fs_read', annotations: reads(), mcpExposed: false, description: 'Read a file', inputSchema: {}, server: 'fs' },
+  { name: 'fs_write', annotations: destroys(), mcpExposed: false, description: 'Write a file', inputSchema: {}, server: 'fs' },
+  { name: 'delete_document', annotations: destroys(), mcpExposed: false, description: 'Delete a document', inputSchema: {}, server: 'library' },
+  { name: 'send_email', annotations: destroys(), mcpExposed: false, description: 'Send email', inputSchema: {}, server: 'notifications' },
+  { name: 'task_create', annotations: changes(), mcpExposed: false, description: 'Create a task', inputSchema: {}, server: 'task' },
   // The three meta tools — these MUST be stripped from results
-  { name: 'list_available_tools', description: 'meta', inputSchema: {}, server: 'meta' },
-  { name: 'get_tool_schema', description: 'meta', inputSchema: {}, server: 'meta' },
-  { name: 'invoke_tool', description: 'meta', inputSchema: {}, server: 'meta' },
+  { name: 'list_available_tools', annotations: reads(), mcpExposed: false, description: 'meta', inputSchema: {}, server: 'meta' },
+  { name: 'get_tool_schema', annotations: reads(), mcpExposed: false, description: 'meta', inputSchema: {}, server: 'meta' },
+  { name: 'invoke_tool', annotations: destroys(), mcpExposed: false, description: 'meta', inputSchema: {}, server: 'meta' },
 ];
 
 beforeEach(() => {

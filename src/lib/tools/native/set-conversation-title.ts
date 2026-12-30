@@ -13,6 +13,7 @@
  * here as `isError: true`.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -51,6 +52,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const setConversationTitleTool: NativeToolDefinition = {
+  annotations: changes({ idempotent: true }),
   description:
     'Rename a conversation by setting its title. Use after the agent has identified a meaningful subject for the chat (e.g. auto-titling).',
   server: 'conversation',

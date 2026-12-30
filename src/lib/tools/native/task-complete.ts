@@ -18,6 +18,7 @@
  * matches the convenience-of-use expectation.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -42,6 +43,7 @@ interface TaskCompleteArgs {
 }
 
 const taskCompleteTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Mark an agent task as completed. Sets status="completed", stamps completedAt, and optionally stores a result payload. Convenience wrapper around task_update.',
   server: 'task',

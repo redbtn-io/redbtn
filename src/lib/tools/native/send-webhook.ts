@@ -52,6 +52,7 @@
  *      host, keep their headers untouched.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -164,6 +165,7 @@ async function readResponseTextCapped(
 }
 
 const sendWebhookTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Send an outbound HTTP request to a webhook URL. Defaults to POST with ' +
     'application/json content-type when body is an object. Returns ' +

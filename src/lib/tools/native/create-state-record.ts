@@ -14,6 +14,7 @@
  * does not have to provision anything before logging its first record.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -31,6 +32,7 @@ import {
 type AnyObject = Record<string, any>;
 
 const createStateRecordTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Append a record to a namespace\'s State Records store. Use for a growing list of individually-searchable items (events, errors, observations, findings) that you will want to query later — not for a handful of settings (use set_global_state for those). Returns the new recordId.',
   server: 'state',

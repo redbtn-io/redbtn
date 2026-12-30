@@ -8,6 +8,7 @@
  * complete (same wait semantics as add_document).
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -48,6 +49,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const restoreDocumentTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Restore an archived Knowledge Library document. Re-embeds it from the stored source; the document becomes searchable again when processing completes (waited on by default).',
   server: 'library',

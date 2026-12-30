@@ -26,6 +26,7 @@
  *    call. Backwards-compatible with all existing graphs.
  */
 
+import { destroys } from '../tool-annotations';
 import { Client, SFTPWrapper } from 'ssh2';
 import mongoose from 'mongoose';
 import { environmentManager } from '../../environments/EnvironmentManager';
@@ -309,6 +310,7 @@ async function sftpMkdirp(sftp: SFTPWrapper, dirPath: string): Promise<void> {
 // ---------------------------------------------------------------------------
 
 const sshCopy: NativeToolDefinition = {
+  annotations: destroys(),
   description: 'Copy files to a remote machine via SSH/SFTP. Supports three content sources: Knowledge Library (libraryId), URL (sourceUrl), or inline content. Can sync an entire library to a remote directory. Pass `environmentId` (preferred) to use a pooled, drop-tolerant managed Environment session.',
   server: 'system',
 

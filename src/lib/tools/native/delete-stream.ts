@@ -18,6 +18,7 @@
  * session — we just proxy the request.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -55,6 +56,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const deleteStreamTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Permanently delete a stream config. REFUSES system streams (isSystem: true) — recreate via create_stream with your own config instead. Force-closes any active session for the deleted stream.',
   server: 'platform',

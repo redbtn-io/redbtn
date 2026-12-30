@@ -26,6 +26,7 @@
  *   - Malformed regex / unknown flag → `isError: true` + `code: 'VALIDATION'`.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -79,6 +80,7 @@ function buildResult(m: RegExpMatchArray | RegExpExecArray): RegexMatchResult {
 }
 
 const regexMatchTool: NativeToolDefinition = {
+  annotations: reads({ openWorld: false }),
   description:
     'Run a regular expression against text and return the matches. Use to extract structured fragments (IDs, dates, URLs, etc.) from free-form text. Set mode: "all" to capture every non-overlapping hit; default "first" returns only the first one.',
   server: 'pattern',

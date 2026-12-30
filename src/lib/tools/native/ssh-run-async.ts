@@ -80,6 +80,7 @@
  * @module lib/tools/native/ssh-run-async
  */
 
+import { destroys } from '../tool-annotations';
 import { randomBytes } from 'crypto';
 import type {
   NativeToolDefinition,
@@ -246,6 +247,7 @@ function buildWrapperCommand(
 }
 
 const sshRunAsync: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Start a long-running shell command on a managed Environment without waiting for it to finish. Returns { jobId, startedAt } immediately. Use ssh_tail to inspect output, ssh_kill to terminate, ssh_jobs to enumerate. The command runs under nohup with stdout/stderr captured to /tmp/<jobId>_out and /tmp/<jobId>_err on the remote — survives SSH drops.',
   server: 'system',

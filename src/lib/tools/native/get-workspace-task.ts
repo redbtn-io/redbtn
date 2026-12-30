@@ -17,6 +17,7 @@
  * of the `workspace-task` graph that belong to the run's user are visible;
  * anything else reads as not found.
  */
+import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { toolOk, toolError, resolveRunUserId, resolveWorkspaceDb } from './workspace-common';
 import { WORKSPACE_TASK_GRAPH_ID, readWorkspaceTaskState } from '../../workspaces/workspace-task-contract';
@@ -59,6 +60,7 @@ function prsFromTools(tools: unknown): string[] {
 }
 
 const tool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Status of a worker run started by workspace_task: queued | working | shipped | completed | failed | interrupted | ' +
     'unknown, with prUrl when it shipped and prUrls for multi-repository tasks and a short summary of what it reported. "interrupted" means the worker stopped ' +

@@ -52,6 +52,7 @@
  * and are never carried across a redirect.
  */
 
+import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { isInternalHost } from './_internal-hosts';
 import { buildHeaders } from './_task-helpers';
@@ -79,6 +80,7 @@ interface FetchUrlArgs {
 }
 
 const fetchUrlTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Fetch content from a URL or make an HTTP API call. Returns status code, headers, title, and body (automatically converted to clean Markdown for HTML pages or pretty JSON for APIs). Intended for public internet hosts: a URL is refused when its host resolves to a private, loopback or link-local address at request time, and every redirect hop is re-checked.',
   server: 'web',

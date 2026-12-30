@@ -39,6 +39,7 @@
  *     fails validation.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -96,6 +97,7 @@ function validationError(message: string): NativeMcpResult {
 }
 
 const statePatchTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Apply a JSON-patch-style ops list to an existing state value WITHOUT re-transmitting the full value. ' +
     'Use instead of set_global_state when only changing a small portion of a large value — e.g. flipping ' +

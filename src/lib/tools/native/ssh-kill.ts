@@ -38,6 +38,7 @@
  * @module lib/tools/native/ssh-kill
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeMcpResult,
@@ -84,6 +85,7 @@ function resolveUserId(context: NativeToolContext): string {
 }
 
 const sshKill: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Send a signal to a job started by ssh_run_async. Default signal TERM (graceful); use KILL for forced shutdown. Idempotent — succeeds even when the process has already exited. Updates the job status in the per-environment Redis index to `killed`.',
   server: 'system',

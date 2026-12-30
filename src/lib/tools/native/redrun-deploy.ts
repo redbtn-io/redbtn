@@ -18,6 +18,7 @@
  *   REDRUN_USER_ID   — scope to a specific user's workspaces (`x-user-id`)
  */
 
+import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -58,6 +59,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 const redrunDeployTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Deploy a RedRun workspace: runs git-sync (if git-sourced), triggers a build/redeploy, then polls until the build completes and the container is running. Returns buildState, runtime status, and the public URL.',
   inputSchema: {

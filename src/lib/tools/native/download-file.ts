@@ -42,6 +42,7 @@
  * with a model-chosen URL. There is no caller `headers` parameter to sanitise.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -80,6 +81,7 @@ function normalizeContentType(header: string | null): string | null {
 }
 
 const downloadFileTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Download a remote file (HTTP/HTTPS only) and return its bytes as base64 along with the detected MIME type and size. ' +
     'Use to hand the raw file off to another tool (parse_document, upload_attachment, upload_to_library) without touching disk. ' +

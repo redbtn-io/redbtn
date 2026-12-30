@@ -17,6 +17,7 @@
  *     (idempotent delete, mirrors `delete_global_state` behaviour for missing keys).
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -53,6 +54,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const deleteNamespaceTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Delete an entire global-state namespace and all of its keys. Owner-only. Idempotent: deleting a missing namespace returns ok with deletedKeys: 0.',
   server: 'state',

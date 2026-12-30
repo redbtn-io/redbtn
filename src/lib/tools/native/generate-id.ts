@@ -28,6 +28,7 @@
  *     `"req:"` work just as cleanly as `"req-"`.
  */
 
+import { reads } from '../tool-annotations';
 import { randomUUID, randomBytes } from 'crypto';
 import type {
   NativeToolDefinition,
@@ -101,6 +102,7 @@ function numericId(length: number): string {
 }
 
 const generateIdTool: NativeToolDefinition = {
+  annotations: reads({ openWorld: false }),
   description:
     'Generate a fresh identifier. format="uuid" returns an RFC 4122 v4 UUID; "short" returns an 8-char URL-safe nanoid; "numeric" returns a 12-digit random string. Optional prefix is concatenated verbatim. Use to mint correlation IDs, idempotency keys, ephemeral object names, etc.',
   server: 'utility',

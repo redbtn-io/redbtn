@@ -13,6 +13,7 @@
  * `reprocessed: false`.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -56,6 +57,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const updateDocumentTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Update a document\'s content or metadata. If `content` is supplied the document is re-chunked and re-embedded; otherwise only metadata is touched.',
   server: 'library',

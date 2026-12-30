@@ -6,6 +6,7 @@
  * failing?} rather than guessing. Intended for a deterministic graph step
  * after the agent has shipped, so no model is in the loop for the merge.
  */
+import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { REPOSITORY_RENAMED } from '../../workspaces/repositories';
 import { repoSlugFromPullRequestUrl } from '../../permissions/workspace-grants';
@@ -25,6 +26,7 @@ const DEFAULT_TIMEOUT_MS = 20 * 60 * 1000;
 const MAX_TIMEOUT_MS = 40 * 60 * 1000;
 
 const tool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Wait for a GitHub pull request\'s checks and merge it (squash) when they pass. ' +
     'Returns {merged, mergedSha?, checks: success|failure|pending|none|closed, failing?, reason?}.',

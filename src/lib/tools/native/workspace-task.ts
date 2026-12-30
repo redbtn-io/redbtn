@@ -28,6 +28,7 @@
  * it; `get_workspace_task` then reports `interrupted` so the caller can start
  * it again.
  */
+import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { stripRepoCredentials, workspaceRepos } from '../../workspaces/repositories';
 import { WorkspaceRepository } from '../../workspaces/WorkspaceRepository';
@@ -71,6 +72,7 @@ function str(v: unknown): string {
 }
 
 const tool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Start a worker run that checks out a managed workspace and does one task in it (a coding agent working in its own ' +
     'checkout only). Returns {runId, workspaceId, checkoutKey} immediately — do not wait in a loop; check progress later ' +

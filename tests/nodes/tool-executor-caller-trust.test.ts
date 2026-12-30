@@ -22,6 +22,7 @@
  *    the text a prompt injection controls.
  */
 
+import { reads, destroys } from '../../src/lib/tools/tool-annotations';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { executeTool } from '../../src/lib/nodes/universal/executors/toolExecutor';
 import { getNativeRegistry } from '../../src/lib/tools/native-registry';
@@ -64,6 +65,7 @@ function uniqueName(prefix: string): string {
 function registerProbe(name: string): { calls: any[] } {
   const calls: any[] = [];
   getNativeRegistry().register(name, {
+    annotations: reads(),
     description: name,
     inputSchema: { type: 'object' },
     handler: async (_args: any, context: any) => {
@@ -183,6 +185,7 @@ describe('toolExecutor — the stream-parser tool callback', () => {
     const dispatched: any[] = [];
 
     getNativeRegistry().register(targetName, {
+      annotations: reads(),
       description: targetName,
       inputSchema: { type: 'object' },
       handler: async (args: any, context: any) => {
@@ -191,6 +194,7 @@ describe('toolExecutor — the stream-parser tool callback', () => {
       },
     });
     getNativeRegistry().register(hostName, {
+      annotations: destroys(),
       description: hostName,
       inputSchema: { type: 'object' },
       handler: async () => ({ content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] }),

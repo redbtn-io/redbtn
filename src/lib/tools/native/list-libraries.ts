@@ -13,6 +13,7 @@
  * description).
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -50,6 +51,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const listLibrariesTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List Knowledge Libraries the caller can access (owned + shared). Returns id/name/description/documentCount for each. Use to discover libraries before reading or writing documents.',
   server: 'library',

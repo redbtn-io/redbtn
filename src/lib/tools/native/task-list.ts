@@ -18,6 +18,7 @@
  * not an error.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -50,6 +51,7 @@ const ALLOWED_STATUSES: ReadonlyArray<TaskStatus> = [
 ];
 
 const taskListTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List agent tasks scoped to the current run (default) or conversation. Optional filters: status (pending/in_progress/completed/cancelled), parentTaskId (children of a parent), limit. Default sort is createdAt ascending (FIFO).',
   server: 'task',

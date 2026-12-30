@@ -25,6 +25,7 @@
  * Auth: Bearer token or X-Internal-Key + X-User-Id headers.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -62,6 +63,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const getGlobalSchemaTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Fetch schema metadata for a global-state namespace. Use before writing to understand ' +
     'validation constraints. Pass `key` to get the effective schema for a specific key; ' +

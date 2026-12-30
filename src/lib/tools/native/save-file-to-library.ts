@@ -18,6 +18,7 @@
  *     `knowledge:write` on `libraryId`.
  */
 
+import { changes } from '../tool-annotations';
 import * as path from 'path';
 import type {
   NativeToolDefinition,
@@ -64,6 +65,7 @@ function isUnderWorkspace(resolvedPath: string, resolvedRoot: string): boolean {
 }
 
 const saveFileToLibraryTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Save a regular file from the current workspace into a Knowledge Library. ' +
     'Only regular files inside the workspace directory are allowed (symlinks and .. are resolved on the remote side). ' +

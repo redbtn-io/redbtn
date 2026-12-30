@@ -16,6 +16,7 @@
  * but it's a manual mutation, not a completion event.)
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -50,6 +51,7 @@ const ALLOWED_STATUSES: ReadonlyArray<TaskStatus> = [
 ];
 
 const taskUpdateTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Update fields on an existing agent task: status, subject, or description. Returns { ok: true } on success. Use task_complete to mark a task done in one call (it also stamps completedAt + result).',
   server: 'task',

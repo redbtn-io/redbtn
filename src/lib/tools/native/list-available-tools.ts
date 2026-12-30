@@ -29,6 +29,7 @@
  *     name is denied.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -149,6 +150,7 @@ export function readConfig(state: AnyObject | null | undefined): ToolToolsConfig
 }
 
 const listAvailableToolsTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List native tools available for dynamic invocation. Use this to discover tools by capability when you don\'t already know the name. Returns name + description for each match. Use get_tool_schema(name) to see the input shape, then invoke_tool(name, args) to call.',
   server: 'meta',

@@ -17,6 +17,7 @@
  * Per-user limit: 20 neurons.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -54,6 +55,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const createNeuronTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Create a new neuron (LLM endpoint config). Wraps an LLM provider (Ollama/OpenAI/Anthropic/Google/custom, OpenCode Zen: opencode-zen/zen, or a subscription-backed coding agent: claude-code for Claude, agy-cli for Antigravity/Gemini, copilot-sdk for GitHub Copilot, codex-cli for OpenAI Codex on ChatGPT subscription, opencode for OpenCode) with model selection and inference parameters. Used by graph nodes via neuron step type.',
   server: 'platform',

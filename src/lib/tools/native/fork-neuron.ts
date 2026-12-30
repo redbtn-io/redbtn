@@ -10,6 +10,7 @@
  *   - output: { neuronId, forkedFrom }
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -48,6 +49,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const forkNeuronTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Fork a neuron — create a personal mutable copy. Works for system, public, and shared neurons. Use before update_neuron or delete_neuron on system assets.',
   server: 'platform',

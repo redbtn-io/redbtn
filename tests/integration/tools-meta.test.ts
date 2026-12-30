@@ -23,6 +23,7 @@
  *     emitted on dispatch.
  */
 
+import { reads } from '../../src/lib/tools/tool-annotations';
 import {
   describe,
   test,
@@ -62,6 +63,7 @@ greetingHandler.mockImplementation(async (args) => ({
 }));
 
 const greetingTool: NativeToolDefinition = {
+  annotations: reads({ openWorld: false }),
   description:
     'Generate a greeting for the supplied name. Returns { greeting }.',
   server: 'demo',
@@ -81,6 +83,7 @@ const greetingTool: NativeToolDefinition = {
 };
 
 const arithmeticTool: NativeToolDefinition = {
+  annotations: reads({ openWorld: false }),
   description: 'Sum a list of numbers. Returns { total }.',
   server: 'demo',
   inputSchema: {

@@ -22,6 +22,7 @@
  *     defensive fallback to state.data.userId.
  */
 
+import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
@@ -59,6 +60,7 @@ function toolError(code: string, message: string, extra?: AnyObject): NativeMcpR
 }
 
 const readFileTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Read a file from a managed Environment via SFTP. Returns content with each line prefixed by its 1-indexed line number and a tab (e.g. "42\\tconst x = 1") so the LLM can cite exact line positions. Supports offset + limit to read a window of lines from large files. Defaults: offset=0, limit=2000 lines. Requires environmentId.',
   server: 'fs',

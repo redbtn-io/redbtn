@@ -13,6 +13,7 @@
  * surface it, so we forward whatever the API gives us (typically null).
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -50,6 +51,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const getConversationMetadataTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Read a compact metadata view of a conversation: id, title, graphId, timestamps, message count, and participant list. Use when you only need a summary, not the full message history.',
   server: 'conversation',

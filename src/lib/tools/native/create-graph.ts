@@ -18,6 +18,7 @@
  * every other native tool.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -55,6 +56,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const createGraphTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Create a new graph (DAG of nodes + edges). The platform is config-driven — graphs are JSON documents stored in MongoDB. Use this to build a workflow from scratch.',
   server: 'platform',

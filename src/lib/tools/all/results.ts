@@ -40,10 +40,12 @@ function chunk(text: string, offset: number) {
 export function schemaPage(tool: Tool, offset: number) {
   const raw = JSON.stringify(tool.inputSchema);
   if (offset < 0 || !Number.isSafeInteger(offset) || offset >= raw.length) return json({ error: 'Invalid schema offset.' }, true);
-  if (!offset && bytes({ inputSchema: tool.inputSchema }) <= MAX_BYTES) return json({ inputSchema: tool.inputSchema });
+  const effect = tool.effect === 'read' ? undefined : tool.effect;
+  const full = { inputSchema: tool.inputSchema, effect };
+  if (!offset && bytes(full) <= MAX_BYTES) return json(full);
   const schemaPart = chunk(raw, offset);
   const end = offset + schemaPart.length;
-  return json({ schemaPart, ...(end < raw.length && { nextOffset: end, hint: 'Repeat search_tools with this offset.' }) });
+  return json({ schemaPart, effect, ...(end < raw.length && { nextOffset: end, hint: 'Repeat search_tools with this offset.' }) });
 }
 
 interface Saved {

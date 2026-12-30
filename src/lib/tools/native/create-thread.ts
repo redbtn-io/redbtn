@@ -17,6 +17,7 @@
  * supplied; this keeps repeat calls from spamming duplicate intros.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -56,6 +57,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const createThreadTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Branch a new thread off a parent message in a conversation. Idempotent: returns the existing thread id if one already exists. Optionally posts an opening message into the new thread.',
   server: 'conversation',

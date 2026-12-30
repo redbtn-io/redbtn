@@ -9,6 +9,7 @@
  * The other strategies ('throw', 'fallback', 'skip', unset) are pinned too, so
  * this change cannot move them.
  */
+import { reads } from '../../src/lib/tools/tool-annotations';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { END, START, StateGraph } from '@langchain/langgraph';
 import {
@@ -31,6 +32,7 @@ let seq = 0;
 function failingTool(message = 'ssh: connect to host 10.0.0.9 port 22: Connection refused'): string {
   const name = `test_on_error_continue_fail_${Date.now()}_${seq++}`;
   getNativeRegistry().register(name, {
+    annotations: reads(),
     description: name,
     inputSchema: { type: 'object' },
     handler: async () => {
@@ -43,6 +45,7 @@ function failingTool(message = 'ssh: connect to host 10.0.0.9 port 22: Connectio
 function okTool(payload: unknown): string {
   const name = `test_on_error_continue_ok_${Date.now()}_${seq++}`;
   getNativeRegistry().register(name, {
+    annotations: reads(),
     description: name,
     inputSchema: { type: 'object' },
     handler: async () => ({ content: [{ type: 'text', text: JSON.stringify(payload) }] }),

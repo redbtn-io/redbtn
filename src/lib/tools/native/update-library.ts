@@ -13,6 +13,7 @@
  * the route silently drops fields it doesn't understand.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -52,6 +53,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const updateLibraryTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Update a Knowledge Library\'s name, description, or metadata. Use to rename or re-tag an existing library without recreating it.',
   server: 'library',

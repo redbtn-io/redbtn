@@ -55,6 +55,7 @@
  * next reader does not have to re-derive it.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -93,6 +94,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const startStreamSessionTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Start a new live session for a stream. Use to manually warm up a stream (chat, voice, websocket, etc.) when an automation, agent, or operator needs to drive it on demand. Returns the new sessionId so the caller can later fetch state or end the session.',
   server: 'stream',

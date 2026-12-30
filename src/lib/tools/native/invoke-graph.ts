@@ -56,6 +56,7 @@
  *   and `get_recent_runs` both find invoked runs correctly.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -158,6 +159,7 @@ function buildRedShape(state: AnyObject, publisher: any): AnyObject | null {
 }
 
 const invokeGraphTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Invoke another graph as a tool. Supports full access checking, recursion limit (max depth 5), and parent linkage. When wait=true (default), blocks until the child run completes or timeoutMs elapses. When wait=false, returns immediately with the runId; poll via get_run.',
   server: 'graph',

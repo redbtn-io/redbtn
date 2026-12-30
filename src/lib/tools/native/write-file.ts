@@ -20,6 +20,7 @@
  *   - userId source: graph state root, defensive fallback to state.data.
  */
 
+import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
@@ -55,6 +56,7 @@ function toolError(code: string, message: string, extra?: AnyObject): NativeMcpR
 }
 
 const writeFileTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Write content to a file on a managed Environment via SFTP. Atomic — writes to a temp path then renames, so partial writes never corrupt the target. Optionally applies a file mode (default 0o644). Requires environmentId.',
   server: 'fs',

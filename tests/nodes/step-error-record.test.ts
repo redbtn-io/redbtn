@@ -11,6 +11,7 @@
  * redacted and bounded, that a later success clears it, and that 'throw' is
  * exactly what it was.
  */
+import { reads } from '../../src/lib/tools/tool-annotations';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { END, START, StateGraph } from '@langchain/langgraph';
 import {
@@ -83,6 +84,7 @@ const FALLBACK_TO_EMPTY = { onError: 'fallback', fallbackValue: '', retryDelay: 
 
 function registerTool(name: string, handler: Any) {
   getNativeRegistry().register(name, {
+    annotations: reads(),
     description: name,
     inputSchema: { type: 'object' },
     handler,
