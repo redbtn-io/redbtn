@@ -111,6 +111,7 @@ describe('workspace_by_name — creation, reuse, race & delegation', () => {
     expect(first.created).toBe(true);
     expect(first.name).toBe('daily-research');
     expect(first.gitRepoUrl).toBeNull();
+    expect(first.gitBranch).toBe('main');
     expect(first.workspaceId).toMatch(/^ws_/);
 
     // Second call returns the same workspace.
@@ -220,7 +221,7 @@ describe('workspace_by_name — creation, reuse, race & delegation', () => {
       workspaceId: 'ws_winner1234',
       name: 'shared-notes',
       gitRepoUrl: null,
-      gitBranch: null,
+      gitBranch: 'main',
       created: false,
     });
   });

@@ -174,6 +174,32 @@ describe('workspace_ship', () => {
     expect(calls[0].data).toMatchObject({ action: 'push', ownerUserId: 'user-1', githubInstallationId: 146426922 });
   });
 
+  it.each([
+    { ok: true, installationId: 42, repository: { full_name: 'redbtn-io/renamed' } },
+    { ok: false, code: 'repository_renamed' },
+  ])('refuses a reported rename before push or merge', async answer => {
+    fakeHub(answer);
+    const { queue, calls } = fakeQueue();
+    const pushed = parse(await ship.handler({ branch: 'red/fix', title: 'fix' }, shipCtx(queue)));
+    const merged = parse(await merge.handler({ prUrl: 'https://github.com/redbtn-io/webapp/pull/7' }, mergeCtx(queue)));
+    for (const result of [pushed, merged]) {
+      expect(result.code).toBe('REPO_RENAMED');
+      expect(result.error).toMatch(/renamed on GitHub/i);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('checks the installation even for a mixed-case host', async () => {
+    fakeHub({ ok: false, code: 'not_installed' });
+    const { queue, calls } = fakeQueue();
+    const ctx = shipCtx(queue);
+    ctx.state.workspaceDb = workspaceDb({ ...WS_DOC, config: {
+      repos: [{ url: 'https://GitHub.com/redbtn-io/webapp', branch: 'beta', path: '' }],
+    } });
+    expect(parse(await ship.handler({ branch: 'red/fix', title: 'fix' }, ctx)).code).toBe('NO_GITHUB_APP');
+    expect(calls).toHaveLength(0);
+  });
+
   it('refuses with the install link when the owner has no installation for the repo', async () => {
     fakeHub({ ok: false, code: 'not_installed' });
     const { queue, calls } = fakeQueue();

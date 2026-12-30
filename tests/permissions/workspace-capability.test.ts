@@ -425,6 +425,8 @@ describe('workspaces with multiple repositories', () => {
 
   it('changing the list checks the old workspace plus each addition, including branch changes', async () => {
     const { decideRepositoryChange } = await import('../../src/lib/permissions/workspace-grants');
+    const unknown = [{ ...repos[0], url: 'unreadable' }];
+    expect(decideRepositoryChange(profile(WS), WS, unknown, [{ ...unknown[0], url: 'unknown' }]).allowed).toBe(false);
     const next = [{ ...repos[0], branch: 'release' }, { url: 'https://github.com/other/ui', branch: 'main', path: 'ui' }];
     const check = (...selectors: string[]) => decideRepositoryChange(profile(...selectors), WS, repos, next).allowed;
     expect(check(WS)).toBe(false);
@@ -435,9 +437,10 @@ describe('workspaces with multiple repositories', () => {
     expect(decideRepositoryChange(profile(WS), WS, repos, []).allowed).toBe(true);
   });
 
-  it.each(['server', 'tools/API'])('shipping %s checks only the selected repository, with its own base', async repo => {
+  it.each(['server', 'tools/API', ''])('shipping %s needs write on the workspace or every repository', async repo => {
     const address = await resolveWorkspaceToolAddress('workspace_ship', { repo }, ctx({ repos }));
-    expect(deniedBy(profile('tools/api@main'), 'workspace_ship', { repo }, address)).toBeNull();
+    expect(deniedBy(profile('tools/api@main'), 'workspace_ship', { repo }, address)).not.toBeNull();
+    expect(deniedBy(profile('tools/api@main', 'acme/app@beta'), 'workspace_ship', { repo }, address)).toBeNull();
     expect(deniedBy(profile(WS), 'workspace_ship', { repo }, address)).toBeNull();
     expect(deniedBy(profile('acme/app'), 'workspace_ship', { repo }, address)).not.toBeNull();
     expect(deniedBy(profile('tools/api@beta'), 'workspace_ship', { repo }, address)).not.toBeNull();

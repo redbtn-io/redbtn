@@ -113,6 +113,27 @@ describe('acquireWorkspace on a delegated run', () => {
     }));
   });
 
+  it('refuses a different repository reported by the worker before binding the checkout', async () => {
+    const { queue, jobs } = fakeQueue([{
+      url: 'https://github.com/redbtn-io/renamed', branch: 'beta', path: '', updated: true, commit: 'abc1234',
+    }]);
+    await expect(acquireWorkspace({} as Db, { workspaceId: WS, runId: 'R1', workerId: 'w1' }, { queue, environments }))
+      .rejects.toThrow(/renamed on GitHub/i);
+    expect(repo.bindCheckoutRuntime).not.toHaveBeenCalled();
+    expect(jobs[1].jobName).toBe('snapshot');
+  });
+
+  it('spawns scratch with the default branch', async () => {
+    const current = await repo.checkoutWorkspace();
+    current.workspace.config = { repos: [] };
+    repo.checkoutWorkspace.mockResolvedValueOnce(current);
+    const { queue, jobs } = fakeQueue();
+    const session = await acquireWorkspace({} as Db, { workspaceId: WS, runId: 'R1', workerId: 'w1' }, { queue, environments });
+    expect(jobs[0].data.gitBranch).toBe('main');
+    expect(hub.asked).toEqual([]);
+    await session.release({ skipSnapshot: true });
+  });
+
   it('spawns as the CALLER, asks the hub about the CALLER, and marks the owner for audit only', async () => {
     const { queue, jobs } = fakeQueue();
     const session = await acquireWorkspace(
@@ -126,7 +147,7 @@ describe('acquireWorkspace on a delegated run', () => {
     // The installation is the CALLER's — the owner's 111 never reaches the job.
     expect(hub.asked).toEqual([CALLER]);
     expect(spawn.data.githubInstallationId).toBe(777);
-    expect(spawn.data.repos).toEqual([{ url: spawn.data.gitRepoUrl, branch: spawn.data.gitBranch, path: '' }]);
+    expect(spawn.data.repos).toEqual([{ url: spawn.data.gitRepoUrl, branch: spawn.data.gitBranch, path: '', githubInstallationId: 777 }]);
 
     // …and the release job that closes the checkout carries the same marker.
     await session.release({ skipSnapshot: true });
@@ -147,13 +168,18 @@ describe('acquireWorkspace on a delegated run', () => {
     current.workspace.config = { repos, hotIdleSeconds: 90 };
     current.checkout.mode = mode;
     repo.checkoutWorkspace.mockResolvedValueOnce(current);
-    const { queue, jobs } = fakeQueue(statuses);
+    // Even if a worker echoes job-only fields, they must stay out of Mongo and the prompt.
+    const { queue, jobs } = fakeQueue(statuses.map(status => ({ ...status, githubInstallationId: 12345 })));
     const session = await acquireWorkspace({} as Db, { workspaceId: WS, runId: 'R1', workerId: 'w1' }, { queue, environments });
     expect(hub.asked).toEqual([CALLER, CALLER]);
-    expect(jobs[0].data).toMatchObject({ repos, githubInstallationIds: { app: 777, api: 888 } });
+    expect(jobs[0].data.repos).toEqual([
+      { ...repos[0], githubInstallationId: 777 }, { ...repos[1], githubInstallationId: 888 },
+    ]);
+    expect(jobs[0].data).not.toHaveProperty('githubInstallationIds');
     expect(jobs[0].data).not.toHaveProperty('gitRepoUrl');
     expect(jobs[0].data).not.toHaveProperty('gitBranch');
     expect(session.acquired.repos).toEqual(statuses);
+    expect(repo.bindCheckoutRuntime).toHaveBeenCalledWith(WS, 'chk1', 'R1', expect.objectContaining({ repos: statuses }));
     await session.release({ skipSnapshot: mode === 'branch' });
     expect(jobs[1].data).toMatchObject({ repos, removeVolume: mode === 'branch' });
     if (mode === 'exclusive') expect(jobs[1].data.park).toBeDefined();

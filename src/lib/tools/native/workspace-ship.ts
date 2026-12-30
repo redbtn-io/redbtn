@@ -10,7 +10,7 @@
  * checkout runs in that environment — see permissions/workspace-address.ts.
  */
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
-import { workspaceRepos, repositoryFields, selectRepo } from '../../workspaces/repositories';
+import { workspaceRepos, jobRepo, selectRepo, sameRepository, REPOSITORY_RENAMED } from '../../workspaces/repositories';
 import { WorkspaceRepository } from '../../workspaces/WorkspaceRepository';
 import { workspaceNodeQueue } from '../../workspaces/WorkspaceLifecycle';
 import {
@@ -24,11 +24,11 @@ import {
   BRANCH_RE,
 } from './workspace-common';
 
-import type { WorkspaceRepo } from '../../workspaces/types';
+import type { WorkspaceRepo, WorkspaceRepoStatus } from '../../workspaces/types';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { enforceToolCapability } from '../../permissions/enforce';
-import { decideWorkspace, recordShippedPullRequest, workspaceAliases, repoSlug, decideShipBase } from '../../permissions/workspace-grants';
+import { decideWorkspace, workspaceGroups, recordShippedPullRequest, workspaceAliases, repoSlug, repoSlugFromPullRequestUrl, decideShipBase } from '../../permissions/workspace-grants';
 import { getCapabilityProfile } from '../../run/contextLookup';
 import { persistDenial } from '../../permissions/persist-denial';
 import { CapabilityDeniedError } from '../../permissions/types';
@@ -37,7 +37,9 @@ type AnyObject = Record<string, any>;
 const PUSH_TIMEOUT_MS = 5 * 60 * 1000;
 
 /** Probe only the pinned checkout. A failed probe must never count as clean. */
-async function changedRepos(context: NativeToolContext, repos: WorkspaceRepo[], userId: string): Promise<WorkspaceRepo[]> {
+async function changedRepos(
+  context: NativeToolContext, repos: WorkspaceRepo[], userId: string, checkout?: WorkspaceRepoStatus[],
+): Promise<WorkspaceRepo[]> {
   const ws = context.state.data.ws;
   const environmentId = ws.environmentId;
   enforceToolCapability(getCapabilityProfile(context.state), 'run_command', { environmentId });
@@ -45,14 +47,14 @@ async function changedRepos(context: NativeToolContext, repos: WorkspaceRepo[], 
   const session = await environmentManager.acquire(env, sshKey, userId);
   const changed = [];
   for (const repo of repos) {
-    const initial = ws.repos?.find((r: WorkspaceRepo) => r.path === repo.path)?.commit;
-    // Some branch checkouts have no remote tracking ref. The spawn commit
-    // still lets us detect work committed in this checkout.
-    const fallback = /^[0-9a-f]{7,64}$/i.test(initial) ? " || git rev-parse --verify " + initial : '';
+    const initial = checkout?.find(r => r.path === repo.path)?.commit;
+    // Kept copies may already be ahead of origin before this run starts.
+    const baseline = typeof initial === 'string' && /^[0-9a-f]{7,64}$/i.test(initial)
+      ? initial : 'refs/remotes/origin/' + repo.branch;
     const command = [
       'set -e',
       'dirty=$(git --no-optional-locks status --porcelain --untracked-files=normal)',
-      "base=$(git rev-parse --verify 'refs/remotes/origin/" + repo.branch + "' 2>/dev/null" + fallback + ')',
+      "base=$(git rev-parse --verify '" + baseline + "')",
       'ahead=$(git rev-list --count "$base"..HEAD)',
       'if [ -n "$dirty" ] || [ "$ahead" -gt 0 ]; then echo changed; else echo clean; fi',
     ].join('\n');
@@ -104,10 +106,27 @@ const tool: NativeToolDefinition = {
       if (!workspace) return toolError(`workspace ${ws.workspaceId} not found`, 'NOT_FOUND');
       const repos = workspaceRepos(workspace.config);
       if (!repos.length) return toolError('this workspace has no repository configured', 'NO_REPO');
+      // Recheck the current list before even inspecting a checkout held by another scope.
+      const profile = getCapabilityProfile(context.state);
+      if (profile && (repos.length > 1 || process.env.PERMISSIONS_SHADOW !== 'true')) {
+        const write = decideWorkspace(profile, 'write', workspaceGroups(ws.workspaceId, repos));
+        if (!write.allowed) return toolError(write.reason ?? 'workspace:write is required', 'FORBIDDEN');
+      }
+      const stored = workspace.activeCheckouts?.find(c => c.checkoutId === ws.checkoutId);
+      for (const held of [stored?.repos, ws.repos]) {
+        if (!Array.isArray(held)) continue;
+        for (const repo of repos) {
+          const folder = held.find(r => r.path === repo.path);
+          if (!folder || !sameRepository(repo.url, folder.url) || folder.branch !== repo.branch) {
+            return toolError('The checkout in /workspace/' + repo.path + ' no longer matches the configured repository. ' +
+              'If it was renamed on GitHub, update the workspace and open a new checkout.', 'CHECKOUT_MISMATCH');
+          }
+        }
+      }
       const selector = String(args.repo ?? '').trim();
       let target = selectRepo(repos, selector);
       if (!selector && repos.length > 1) {
-        const changed = await changedRepos(context, repos, workspace.userId);
+        const changed = await changedRepos(context, repos, workspace.userId, stored?.repos ?? ws.repos);
         if (changed.length !== 1) {
           const names = changed.map(r => repoSlug(r.url)).join(', ') || 'none';
           return toolError('Specify repo. Repositories with changes: ' + names, 'REPO_REQUIRED');
@@ -117,11 +136,6 @@ const tool: NativeToolDefinition = {
       if (!target) return toolError('Unknown repository or folder: ' + selector, 'NO_REPO');
       const { url: gitRepoUrl, branch: configuredBase, path: repoPath } = target;
       const aliases = workspaceAliases({ workspaceId: ws.workspaceId, repo: gitRepoUrl, branch: configuredBase });
-      const profile = getCapabilityProfile(context.state);
-      if (profile) {
-        const write = decideWorkspace(profile, 'write', aliases);
-        if (!write.allowed) return toolError(write.reason ?? 'workspace:write is required', 'FORBIDDEN');
-      }
       let body = typeof args.body === 'string' ? args.body : '';
       if (args.mergeOrder !== undefined) {
         if (!Array.isArray(args.mergeOrder)) return toolError('mergeOrder must be a list of repositories');
@@ -183,8 +197,8 @@ const tool: NativeToolDefinition = {
           title,
           body,
           base,
-          ...repositoryFields(repos),
-          repoPath,
+          repos: repos.map(repo => repo === target ? jobRepo(repo, githubInstallationId) : repo),
+          ...(repos.length === 1 ? { gitRepoUrl } : { repoPath }),
           ownerUserId: workspace.userId,
           githubInstallationId,
           // Audit only — whose automation delegated this run, when it was
@@ -193,6 +207,10 @@ const tool: NativeToolDefinition = {
         },
         PUSH_TIMEOUT_MS
       );
+      const expected = repoSlug(gitRepoUrl);
+      if (result?.prUrl && expected && repoSlugFromPullRequestUrl(result.prUrl) !== expected) {
+        return toolError(REPOSITORY_RENAMED + ' Check GitHub before repeating the push.', 'REPO_RENAMED');
+      }
       // The pull request is known here and nowhere else. Parked on the active
       // checkout, the release copies it into the workspace's history, so the
       // detail page can say what this run shipped. Never fatal: the push

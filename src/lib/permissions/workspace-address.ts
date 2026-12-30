@@ -56,12 +56,8 @@ function groupedAddress(groups: string[][]): ExtractedAddress {
 }
 
 function shipAddress(workspaceId: string, repos: WorkspaceRepo[], selector: string): ExtractedAddress {
-  const target = selectRepo(repos, selector);
-  if (target) return groupedAddress(workspaceGroups(workspaceId, [target]));
-  if (selector) return { addresses: [], unscoped: true };
-  // Auto-selection happens inside the checkout. Admit candidates here, then
-  // recheck the single resolved target in the handler before pushing anything.
-  return { addresses: [workspaceId], anyOf: [...new Set(workspaceGroups(workspaceId, repos).flat())] };
+  if (selector && !selectRepo(repos, selector)) return { addresses: [], unscoped: true };
+  return groupedAddress(workspaceGroups(workspaceId, repos));
 }
 
 async function forRepo(base: ExtractedAddress, args: AnyObject, context: NativeToolContext): Promise<ExtractedAddress> {

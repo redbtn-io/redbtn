@@ -2,8 +2,10 @@
  * Shared plumbing for the managed-workspace tools (`workspace_for_repo`,
  * `workspace_by_name`, `workspace_ship`, `workspace_merge`).
  */
+import type { Db } from 'mongodb';
 import type { NativeToolContext, NativeMcpResult } from '../native-registry';
 import { bullLifecycleQueue, type LifecycleQueue } from '../../workspaces/WorkspaceLifecycle';
+import { REPOSITORY_RENAMED } from '../../workspaces/repositories';
 import { WorkspaceRepository } from '../../workspaces/WorkspaceRepository';
 import {
   resolveGithubInstallation,
@@ -35,7 +37,7 @@ export function isDuplicateKeyError(err: unknown): boolean {
 }
 
 /** The run's Mongo handle: an injected one (tests) or the live mongoose connection. */
-export function resolveWorkspaceDb(context: NativeToolContext): AnyObject | null {
+export function resolveWorkspaceDb(context: NativeToolContext): Db | null {
   if (context?.state?.workspaceDb) return context.state.workspaceDb;
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -139,14 +141,9 @@ export function resolveRunAccountTier(context: NativeToolContext): number | unde
 
 /** `owner/name`, a github.com URL, or an ssh remote → canonical parts + clone URL. */
 export function normalizeGithubRepo(input: unknown): { owner: string; repo: string; url: string } | null {
-  const raw = String(input ?? '').trim();
-  const m =
-    /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(raw) ||
-    /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(raw) ||
-    /^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(raw);
-  if (!m) return null;
-  const [, owner, repo] = m;
-  if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return null;
+  const slug = repoSlug(input);
+  if (!slug) return null;
+  const [owner, repo] = slug.split('/');
   return { owner, repo, url: `https://github.com/${owner}/${repo}.git` };
 }
 
@@ -175,6 +172,9 @@ export async function resolveJobInstallation(
   repo: string
 ): Promise<{ githubInstallationId: number | null; error?: NativeMcpResult }> {
   const installation = await resolveGithubInstallation(userId, repo);
+  if (installation.code === 'repository_renamed') {
+    return { githubInstallationId: null, error: toolError(REPOSITORY_RENAMED, 'REPO_RENAMED') };
+  }
   if (isMissingInstallation(installation.code)) {
     return {
       githubInstallationId: null,

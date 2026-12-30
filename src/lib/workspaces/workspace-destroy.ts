@@ -300,7 +300,14 @@ export async function destroyWorkspace(
     },
   } as never);
 
-  const repos = workspaceRepos(workspace.config);
+  // Folder hints are optional. Node, volume and snapshot cleanup must also
+  // work for documents written before the current repository schema.
+  let repos: ReturnType<typeof workspaceRepos> = [];
+  try {
+    repos = workspaceRepos(workspace.config);
+  } catch {
+    console.warn('[destroyWorkspace] Ignoring invalid repository list for ' + workspaceId);
+  }
   const targets = await resolveDestroyTargets(queue, workspace, options.nodeIds ?? []);
 
   // Never been on a node: the document was the only thing this workspace had.

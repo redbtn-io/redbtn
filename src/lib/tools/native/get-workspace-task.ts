@@ -20,6 +20,7 @@
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { toolOk, toolError, resolveWorkspaceDb } from './workspace-common';
 import { WORKSPACE_TASK_GRAPH_ID, readWorkspaceTaskState } from '../../workspaces/workspace-task-contract';
+import { runPullRequests } from '../../workspaces/workspace-pull-requests';
 import { isRunProgressStale } from '../../run/progress-heartbeat';
 
 type AnyObject = Record<string, any>;
@@ -41,7 +42,7 @@ function isoOf(v: unknown): string | undefined {
 
 function prsFromTools(tools: unknown): string[] {
   if (!Array.isArray(tools)) return [];
-  const urls = new Set<string>();
+  const urls: string[] = [];
   for (const t of tools) {
     if (t?.toolName !== 'workspace_ship' && t?.name !== 'workspace_ship') continue;
     const raw = t.result ?? t.output;
@@ -52,15 +53,15 @@ function prsFromTools(tools: unknown): string[] {
           ? raw.content.map((c: AnyObject) => (typeof c?.text === 'string' ? c.text : '')).join('')
           : JSON.stringify(raw ?? '');
     const m = /https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+/.exec(text);
-    if (m) urls.add(m[0]);
+    if (m) urls.push(m[0]);
   }
-  return [...urls];
+  return urls;
 }
 
 const tool: NativeToolDefinition = {
   description:
     'Status of a worker run started by workspace_task: queued | working | shipped | completed | failed | interrupted | ' +
-    'unknown, with prUrls and the first prUrl when it shipped and a short summary of what it reported. "interrupted" means the worker stopped ' +
+    'unknown, with prUrl when it shipped and prUrls for multi-repository tasks and a short summary of what it reported. "interrupted" means the worker stopped ' +
     '(e.g. a platform redeploy) and will not resume — start the task again with workspace_task if it still needs doing.',
   inputSchema: {
     type: 'object',
@@ -83,15 +84,12 @@ const tool: NativeToolDefinition = {
       }
       const workspaceId = str(rs.input?.workspaceId) || null;
       const reported = rs.output?.data?.prUrls;
-      const prUrls = Array.isArray(reported)
-        ? reported.filter((url: unknown): url is string => typeof url === 'string')
-        : prsFromTools(rs.tools);
-      if (workspaceId) {
-        for (const url of await prsFromWorkspace(context, { workspaceId }, runId)) {
-          if (!prUrls.includes(url)) prUrls.push(url);
-        }
-      }
-      const [prUrl] = prUrls;
+      const tools = prsFromTools(rs.tools);
+      const { prUrls, prUrl, multiple } = await runPullRequests(
+        workspaceId ? resolveWorkspaceDb(context) : null, runId, workspaceId,
+        [...(Array.isArray(reported) ? reported.filter(url => typeof url === 'string') : []), ...tools],
+        rs.input?.repos?.length > 1,
+      );
       const content = typeof rs.output?.content === 'string' ? rs.output.content : '';
       let status: string;
       switch (rs.status) {
@@ -119,7 +117,7 @@ const tool: NativeToolDefinition = {
         runId,
         workspaceId,
         status,
-        prUrls,
+        ...(multiple ? { prUrls } : {}),
         ...(prUrl ? { prUrl } : {}),
         summary: content ? content.slice(-SUMMARY_CHARS) : null,
         ...(rs.error ? { error: String(rs.error).slice(0, 500) } : {}),
@@ -140,10 +138,7 @@ const tool: NativeToolDefinition = {
       if (doc.graphId !== WORKSPACE_TASK_GRAPH_ID || doc.userId !== owner) {
         return toolError(`workspace task ${runId} not found`, 'NOT_FOUND');
       }
-      const prUrls = await prsFromWorkspace(context, {
-        $or: [{ 'activeCheckouts.runId': runId }, { 'checkoutHistory.runId': runId }],
-      }, runId);
-      const [prUrl] = prUrls;
+      const { prUrls, prUrl, multiple } = await runPullRequests(db, runId);
       const status =
         doc.status === 'completed' ? (prUrl ? 'shipped' : 'completed')
           : doc.status === 'error' || doc.status === 'failed' ? 'failed'
@@ -151,7 +146,7 @@ const tool: NativeToolDefinition = {
       return toolOk({
         runId,
         status,
-        prUrls,
+        ...(multiple ? { prUrls } : {}),
         ...(prUrl ? { prUrl } : {}),
         startedAt: isoOf(doc.startedAt) ?? null,
         completedAt: isoOf(doc.completedAt) ?? null,
@@ -161,24 +156,6 @@ const tool: NativeToolDefinition = {
     }
   },
 };
-
-/** Preserve shipping order, including checkouts written before prUrls. */
-async function prsFromWorkspace(context: NativeToolContext, filter: AnyObject, runId: string): Promise<string[]> {
-  const db = resolveWorkspaceDb(context);
-  if (!db) return [];
-  try {
-    const ws = await db.collection('agentWorkspaces')
-      .findOne(filter, { projection: { activeCheckouts: 1, checkoutHistory: 1 } });
-    const urls = new Set<string>();
-    for (const c of [...(ws?.checkoutHistory ?? []), ...(ws?.activeCheckouts ?? [])]) {
-      if (c?.runId !== runId) continue;
-      for (const url of c.prUrls ?? [c.pr?.url]) if (typeof url === 'string' && url) urls.add(url);
-    }
-    return [...urls];
-  } catch {
-    return [];
-  }
-}
 
 export default tool;
 module.exports = tool;

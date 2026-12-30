@@ -131,6 +131,12 @@ export class WorkspaceRepository {
       input.resticRepository ||
       `s3:${(process.env.WORKSPACE_S3_ENDPOINT || 's3-endpoint-unset').replace(/\/$/, '')}/${process.env.WORKSPACE_S3_BUCKET || 'workspaces'}/${workspaceId}`;
 
+    // The legacy single-remote API also accepts non-GitHub remotes and older
+    // branch names. Keep those in their original shape, outside the strict list.
+    const repos = workspaceRepos(input.config);
+    const fields = input.config?.repos === undefined && repos.length
+      ? { gitRepoUrl: repos[0].url, gitBranch: repos[0].branch }
+      : { ...repositoryFields(repos), ...(!repos.length ? { gitBranch: input.config?.gitBranch || 'main' } : {}) };
     const doc: IWorkspace = {
       workspaceId,
       userId: input.userId,
@@ -143,7 +149,7 @@ export class WorkspaceRepository {
         cpuLimit: input.config?.cpuLimit || '2.0',
         memLimit: input.config?.memLimit || '4096m',
         defaultCwd: '/workspace',
-        ...repositoryFields(normalizeRepos(workspaceRepos(input.config))),
+        ...fields,
         warmTtlSeconds: tiered.warmTtlSeconds,
         hotIdleSeconds: tiered.hotIdleSeconds,
         snapshotRetention: tiered.snapshotRetention,
@@ -225,7 +231,8 @@ export class WorkspaceRepository {
       { workspaceId, userId, version: current.version, 'activeCheckouts.0': { $exists: false } },
       {
         $set: { ...Object.fromEntries(Object.entries(fields).map(([key, value]) => ['config.' + key, value])), updatedAt: new Date() },
-        ...(repos.length === 1 ? {} : { $unset: { 'config.gitRepoUrl': '', 'config.gitBranch': '' } as const }),
+        // A parked container still has the previous folder layout.
+        $unset: { parkedCheckout: '', ...(repos.length === 1 ? {} : { 'config.gitRepoUrl': '', 'config.gitBranch': '' }) } as const,
         $inc: { version: 1 },
       },
       { returnDocument: 'after' },
@@ -381,8 +388,8 @@ export class WorkspaceRepository {
    * checkout is what lets the release copy it across without the two tools
    * having to know a history exists.
    *
-   * The two fields are set through their own dot paths so a merge note cannot
-   * blank the url a ship note wrote, and a re-ship cannot blank a merged sha.
+   * A re-ship keeps the merge SHA only when it names the same PR. The
+   * filtered unset tests the previous URL in the same atomic update.
    * Returns whether it landed: a checkout that has already been released (or
    * reaped) is not an error worth failing a successful push over, and the
    * callers treat a false as "nothing to record it on".
@@ -400,10 +407,18 @@ export class WorkspaceRepository {
     if (Object.keys(set).length === 0) return false;
     set.updatedAt = new Date();
 
+    const clearOldMerge = pr.prUrl && !pr.mergedSha;
     const res = await this.collection.updateOne(
       { workspaceId, activeCheckouts: { $elemMatch: { checkoutId } } } as Filter<IWorkspace>,
-      { $set: set, ...(pr.prUrl ? { $addToSet: { 'activeCheckouts.$[elem].prUrls': pr.prUrl } } : {}) },
-      { arrayFilters: [{ 'elem.checkoutId': checkoutId }] }
+      {
+        $set: set,
+        ...(pr.prUrl ? { $addToSet: { 'activeCheckouts.$[elem].prUrls': pr.prUrl } } : {}),
+        ...(clearOldMerge ? { $unset: { 'activeCheckouts.$[changed].pr.mergedSha': '' } as const } : {}),
+      },
+      { arrayFilters: [
+        { 'elem.checkoutId': checkoutId },
+        ...(clearOldMerge ? [{ 'changed.checkoutId': checkoutId, 'changed.pr.url': { $ne: pr.prUrl } }] : []),
+      ] }
     );
     return res.matchedCount > 0;
   }

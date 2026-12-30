@@ -71,6 +71,7 @@ import {
   derivePromptCacheKey,
   promptCacheKeyInvokeOptions,
 } from '../../../neurons/prompt-cache';
+import { runPullRequests } from '../../../workspaces/workspace-pull-requests';
 import { workspaceRepos, repositoryPrompt, checkoutRepos } from '../../../workspaces/repositories';
 import { WorkspaceRepository } from '../../../workspaces/WorkspaceRepository';
 import { acquireWorkspace, WorkspaceSession } from '../../../workspaces/WorkspaceLifecycle';
@@ -286,6 +287,7 @@ export async function resolveWorkspaceEnvironment(state: any): Promise<string | 
       state.data?.ws?.checkoutId;
 
     let repo = state.workspaceRepository;
+    if (!repo && state.workspaceDb) repo = new WorkspaceRepository(state.workspaceDb);
     if (!repo) {
       try {
         // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -569,17 +571,23 @@ function setWorkspaceWorkingDir(state: any, defaultCwd = '/workspace'): void {
   if (state.parameters && !state.parameters.workingDir) state.parameters.workingDir = defaultCwd;
 }
 
-function attachRunArtifacts(state: any, partial: Partial<any>): Partial<any> {
+async function attachRunArtifacts(state: any, partial: Partial<any>): Promise<Partial<any>> {
   const runId = state?.runId || state?.data?.runId;
   if (!runId || !partial || typeof partial !== 'object') return partial;
-  const shippedPrs = listShippedPullRequests(runId);
+  const workspaceId = state.parameters?.workspaceId || state.data?.workspaceId || state.data?.ws?.workspaceId;
+  const { prUrls: shippedPrs, prUrl, multiple } = await runPullRequests(
+    workspaceId ? getWorkspaceDb(state) : null, runId, workspaceId, listShippedPullRequests(runId),
+    state.data?.ws?.repos?.length > 1,
+  );
   const savedFiles = listSavedLibraryFiles(runId);
   if (shippedPrs.length === 0 && savedFiles.length === 0) return partial;
   const out: Record<string, any> = { ...partial };
   if (shippedPrs.length > 0) {
     out['data._shippedPrs'] = shippedPrs;
-    out['data.prUrls'] = shippedPrs;
-    out['data.prUrl'] = shippedPrs[0];
+    if (multiple) {
+      out['data.prUrls'] = shippedPrs;
+      if (!('data.prUrl' in out) && state.data?.prUrl === undefined) out['data.prUrl'] = prUrl;
+    }
     if (state?.data && typeof state.data === 'object') state.data._shippedPrs = shippedPrs;
   }
   if (savedFiles.length > 0) {
@@ -955,9 +963,13 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     workspaceSession = await acquireWorkspaceForStep(state);
     await resolveWorkspaceEnvironment(state);
     const repos = state.data?.ws?.repos;
-    if (Array.isArray(repos) && repos.length) {
+    const block = Array.isArray(repos) ? repositoryPrompt(repos) : '';
+    if (block) {
       // Insert as a template value so a worker note cannot introduce template expressions.
-      state.data.ws.repositoryPrompt = repositoryPrompt(repos);
+      const field = !config.systemPrompt && config.userPrompt.match(/^\{\{state\.([\w.]+)\}\}$/)?.[1];
+      const first = field ? getNestedProperty(state, field)?.[0] : undefined;
+      const carried = first?.role === 'system' ? first.content : '';
+      state.data.ws.repositoryPrompt = [carried, block].filter(Boolean).join('\n\n');
       config = { ...config, systemPrompt: [config.systemPrompt, '{{state.data.ws.repositoryPrompt}}'].filter(Boolean).join('\n\n') };
     }
 
