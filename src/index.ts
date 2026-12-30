@@ -136,6 +136,15 @@ export type {
   RunProgressStalenessOptions,
   RunProgressStalenessResult,
 } from "./lib/run";
+export { withRunPublisher } from './lib/run/identity';
+export {
+  checkpointScope,
+  initializeRunState,
+  RunStateConflictError,
+  type InitializeRunStateResult,
+  type RunOwner,
+} from './lib/run/run-state';
+
 export {
   getRunState,
   getActiveRunForConversation,
@@ -725,3 +734,5 @@ export class Red {
   }
 
 }
+
+export { prepareRunJob, prepareWorkerRun, type RunJob } from './lib/run/job';

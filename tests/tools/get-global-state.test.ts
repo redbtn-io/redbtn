@@ -13,7 +13,7 @@ import getGlobalStateTool from '../../src/lib/tools/native/get-global-state';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -106,7 +106,7 @@ describe('get_global_state — happy path', () => {
     expect(body).toEqual({ value: null, exists: false });
   });
 
-  test('forwards Authorization header when authToken in state', async () => {
+  test('forwards Authorization header when authToken on publisher', async () => {
     let observedHeaders: Record<string, string> | undefined;
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       observedHeaders = (init?.headers || {}) as Record<string, string>;
@@ -114,7 +114,7 @@ describe('get_global_state — happy path', () => {
     }) as unknown as typeof globalThis.fetch;
 
     const ctx = makeMockContext({
-      state: { authToken: 'pat_test_token', userId: 'user-123' } as any,
+      publisher: { authToken: 'pat_test_token', user: 'user-123' },
     });
     await getGlobalStateTool.handler({ namespace: 'ns', key: 'k' }, ctx);
     expect(observedHeaders?.['Authorization']).toBe('Bearer pat_test_token');
@@ -131,7 +131,7 @@ describe('get_global_state — happy path', () => {
         return new Response(JSON.stringify({ key: 'k', value: 'v' }), { status: 200 });
       }) as unknown as typeof globalThis.fetch;
 
-      const ctx = makeMockContext({ state: { userId: 'svc-user' } as any });
+      const ctx = makeMockContext({ publisher: { user: 'svc-user' } });
       await getGlobalStateTool.handler({ namespace: 'ns', key: 'k' }, ctx);
       expect(observedHeaders?.['X-Internal-Key']).toBe('secret-internal');
       expect(observedHeaders?.['X-User-Id']).toBe('svc-user');

@@ -1,3 +1,4 @@
+import { serverIdentity, withServerIdentity, requireRunIdentity, runIdentity } from '../../../run/identity';
 /**
  * Neuron Step Executor
  *
@@ -25,7 +26,7 @@ import { getNativeRegistry } from '../../../tools/native-registry';
 import { randomUUID } from 'node:crypto';
 import { endPrivateDesktopAgents } from '../../../run/private-desktops';
 import { runControlRegistry } from '../../../run/RunControlRegistry';
-import { getRunPublisher, getNeuronRegistry, getMcpClient, getGraphRegistry, getMeteringClient, getCapabilityProfile, getCapabilityScopeKey } from '../../../run/contextLookup';
+import { resolveRunId, getRunPublisher, getNeuronRegistry, getMcpClient, getGraphRegistry, getMeteringClient, getCapabilityProfile, getCapabilityScopeKey } from '../../../run/contextLookup';
 import { decideWorkspace, workspaceGroups, addDerivedGrant, recordWorkspaceCheckout, revokeCheckoutGrants, repoSlug, listShippedPullRequests } from '../../../permissions/workspace-grants';
 import { listSavedLibraryFiles } from '../../../tools/native/library-upload';
 import { CapabilityDeniedError } from '../../../permissions/types';
@@ -90,7 +91,7 @@ import {
  * direct/test callers.
  */
 function getRunSignal(state: any): AbortSignal | undefined {
-    const runId = state?.runId || state?.data?.runId;
+    const runId = resolveRunId(state);
     const ctx = runControlRegistry.get(runId);
     if (ctx) return ctx.controller.signal;
     return state?._abortController?.signal;
@@ -237,7 +238,7 @@ export class WorkspaceEnvironmentUnavailableError extends Error {
 // Check identity before parsing configuration or reporting any repository
 // aliases. Org runs carry the hub's org:<id> principal as their userId.
 function authorizeCheckout(state: any, workspaceId: string, workspace: IWorkspace, held?: IWorkspaceCheckout): void {
-  const userId = resolveRunUserId({ state });
+  const userId = resolveRunUserId();
   if (!userId || workspace.userId !== userId || workspace.workspaceId !== workspaceId) throw new WorkspaceNotFoundError(workspaceId);
   const profile = getCapabilityProfile(state);
   if (!profile) return;
@@ -276,10 +277,8 @@ function bindExistingCheckout(state: any, workspace: IWorkspace, checkout: IWork
  * or the engine worker itself) while the model was told its tree was
  * /workspace, and the executors then mkdir'd that tree on the host (48a P0-7).
  *
- * Precedence:
- * 1. Explicit state.parameters.environmentId or state.data.environmentId
- * 2. Embedded checkout info on state.data.ws / state.data.workspaceCheckout
- * 3. Active checkout looked up from WorkspaceRepository via workspaceId
+ * A standalone environment is checked by the tools that access it. When
+ * a workspace is named, all supplied hints must match its live checkout.
  */
 export async function resolveWorkspaceEnvironment(state: any): Promise<string | undefined> {
   if (!state || typeof state !== 'object') return undefined;
@@ -296,19 +295,16 @@ export async function resolveWorkspaceEnvironment(state: any): Promise<string | 
   const explicitEnv = state.parameters?.environmentId || state.data?.environmentId;
   const embedded = state.data?.ws ?? state.data?.workspaceCheckout ?? state.parameters?.workspaceCheckout;
   const checkoutId = state.parameters?.checkoutId || state.data?.checkoutId || embedded?.checkoutId;
-  if (explicitEnv && !embedded?.environmentId && !checkoutId) {
-    if (workspaceId) setWorkspaceWorkingDir(state);
-    return explicitEnv;
-  }
+  if (explicitEnv && !workspaceId) return explicitEnv;
 
   if (workspaceId) {
-    const runId = state.runId || state.data?.runId;
+    const runId = resolveRunId(state);
     const db = getWorkspaceDb(state);
     const repo = state.workspaceRepository ?? (db && new WorkspaceRepository(db));
     if (repo && typeof repo.getWorkspace === 'function') {
       try {
         const ws = await repo.getWorkspace(workspaceId);
-        if (!ws || !ws.userId || ws.userId !== resolveRunUserId({ state })) throw new WorkspaceNotFoundError(workspaceId);
+        if (!ws || ws.workspaceId !== workspaceId || !ws.userId || ws.userId !== resolveRunUserId()) throw new WorkspaceNotFoundError(workspaceId);
         if (runId) {
           const checkout = ws.activeCheckouts?.find((c: IWorkspaceCheckout) =>
             c.runId === runId && (!checkoutId || c.checkoutId === checkoutId) &&
@@ -341,15 +337,14 @@ export async function resolveWorkspaceEnvironment(state: any): Promise<string | 
 /**
  * The automation OWNER on a run that executes as somebody else, else null.
  *
- * Run-as-caller delegation (docs/RUN-AS-CALLER-DELEGATION-SPEC.md) puts the
- * verified caller on state as `callerUserId`; `state.userId` stays the owner.
- * The workspace tools already resolve the caller for every identity decision,
- * so this is purely the audit marker the lifecycle jobs carry.
+ * The run identity supplies both subjects. This is purely the audit
+ * marker the workspace lifecycle jobs carry.
  */
-function delegatedFromUserId(state: any): string | null {
-  const caller = state?.callerUserId || state?.data?.callerUserId;
-  if (typeof caller !== 'string' || !caller) return null;
-  const owner = state?.userId || state?.data?.userId;
+function delegatedFromUserId(): string | null {
+  const identity = runIdentity();
+  const caller = identity?.connectionIdentityUserId;
+  if (!caller) return null;
+  const owner = identity.userId;
   return typeof owner === 'string' && owner && owner !== caller ? owner : null;
 }
 
@@ -378,8 +373,7 @@ function workspaceWaitMs(state: any): number {
  * job, so the redrun worker listened on a queue with no producer (48a).
  *
  * Ownership:
- *   - An explicit `environmentId` on state wins; the caller is pinning a target
- *     and owns its lifecycle. No session, nothing to release.
+ *   - An explicit environment for a workspace must match the held checkout.
  *   - An existing checkout for this run (state.data.ws / an active checkout in
  *     Mongo) means an OUTER owner holds it — bind to it, do not release it.
  *   - Otherwise this step owns the checkout for its duration.
@@ -396,20 +390,20 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
   if (!workspaceId) return null;
 
   const embedded = state.data?.ws ?? state.data?.workspaceCheckout ?? state.parameters?.workspaceCheckout;
-  if (embedded?.environmentId || embedded?.checkoutId || state.data?.checkoutId || state.parameters?.checkoutId) {
+  if (embedded?.environmentId || embedded?.checkoutId || state.data?.checkoutId || state.parameters?.checkoutId ||
+      state.parameters?.environmentId || state.data?.environmentId) {
     await resolveWorkspaceEnvironment(state);
     return null;
   }
-  if (state.parameters?.environmentId || state.data?.environmentId) return null;
   const db = getWorkspaceDb(state);
   if (!db) return null;
 
-  const runId = state.runId || state.data?.runId;
+  const runId = resolveRunId(state);
   if (!runId) {
     throw new WorkspaceEnvironmentUnavailableError(workspaceId, 'the run has no runId to hold a checkout with');
   }
 
-  const existing = await new WorkspaceRepository(db).getWorkspaceForUser(workspaceId, resolveRunUserId({ state }));
+  const existing = await new WorkspaceRepository(db).getWorkspaceForUser(workspaceId, requireRunIdentity().actor);
   if (!existing) throw new WorkspaceNotFoundError(workspaceId);
   const mine = existing.activeCheckouts?.find(c =>
     c.runId === runId && c.environmentId && new Date(c.leaseExpiresAt).getTime() > Date.now());
@@ -420,7 +414,7 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
   authorizeCheckout(state, workspaceId, existing);
 
   const profile = getCapabilityProfile(state);
-  const delegatedFrom = delegatedFromUserId(state);
+  const delegatedFrom = delegatedFromUserId();
   const session = await acquireWorkspace(db, {
     authorize: workspace => authorizeCheckout(state, workspaceId, workspace),
     userId: existing.userId,
@@ -485,7 +479,7 @@ function deriveCheckoutGrants(
   checkout: { workspaceId: string; environmentId: string; checkoutId?: string; workspace?: any },
 ): void {
   if (!profile || !checkout.environmentId) return;
-  const scopeKey = getCapabilityScopeKey(state);
+  const scopeKey = getCapabilityScopeKey();
   const ws = checkout.workspace;
   const repos = state.data?.ws?.repos ?? workspaceRepos(ws?.config);
   const single = repos.length === 1 ? repos[0] : undefined;
@@ -529,12 +523,12 @@ function setWorkspaceWorkingDir(state: any, defaultCwd = '/workspace'): void {
 }
 
 async function attachRunArtifacts(state: any, partial: Partial<any>): Promise<Partial<any>> {
-  const runId = state?.runId || state?.data?.runId;
+  const runId = resolveRunId(state);
   if (!runId || !partial || typeof partial !== 'object') return partial;
   const workspaceId = state.parameters?.workspaceId || state.data?.workspaceId || state.data?.ws?.workspaceId;
   const { prUrls: shippedPrs, prUrl, multiple } = await runPullRequests(
     workspaceId ? getWorkspaceDb(state) : null, runId, workspaceId, listShippedPullRequests(runId),
-    state.data?.ws?.repos?.length > 1, resolveRunUserId({ state }),
+    state.data?.ws?.repos?.length > 1, resolveRunUserId(),
   );
   const savedFiles = listSavedLibraryFiles(runId);
   if (shippedPrs.length === 0 && savedFiles.length === 0) return partial;
@@ -562,6 +556,8 @@ async function attachRunArtifacts(state: any, partial: Partial<any>): Promise<Pa
  * @returns Partial state with output field set to LLM response
  */
 export async function executeNeuron(rawConfig: NeuronStepConfig, state: any): Promise<Partial<any>> {
+    const server = serverIdentity(state);
+    if (server) return withServerIdentity(server, () => executeNeuron(rawConfig, state));
   // `toolsFrom` is resolved ONCE, here, before anything else sees the step:
   // every path below — the API tool loop, every CLI executor's run bridge,
   // retries and the fallback neuron — reads `config.tools`, so they all get
@@ -733,7 +729,7 @@ async function explainMissingSecret(error: unknown, config: NeuronStepConfig, st
   try {
     if (!looksLikeProviderAuthError(error)) return null;
     const neuronId = resolveEffectiveNeuronId(config, state);
-    const userId = state?.userId || state?.data?.userId;
+    const userId = requireRunIdentity().userId;
     if (!neuronId) return null;
     const cfg = await getNeuronRegistry(state).getConfig(neuronId, userId);
     return missingSecretMessage(error, cfg, userId);
@@ -802,7 +798,7 @@ async function executeNeuronWithFallback(
     // The fallback must be a neuron THIS caller can resolve. Checking up front
     // keeps a typo'd id from turning a rate-limit into a "neuron not found".
     const neuronRegistry = getNeuronRegistry(state);
-    const userId = state?.userId || state?.data?.userId;
+    const userId = requireRunIdentity().userId;
     try {
       const fallbackCfg = await neuronRegistry?.getConfig?.(fallbackId, userId);
       if (!fallbackCfg) throw new Error('registry returned no config');
@@ -902,15 +898,13 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
   // workspace out; released in the `finally` below.
   let workspaceSession: WorkspaceSession | null = null;
   const workspaceStartedAt = Date.now();
-  // What the binding looked like before we touched it. THE EXECUTOR ONLY STRIPS
-  // WHAT IT WROTE: acquiring promotes environmentId/checkoutId/ws/workingDir
-  // (and workspaceId, when it came from `parameters`) onto state, and once the
-  // `finally` releases the checkout those point at a container that has just
-  // been stopped and snapshotted. Undo exactly those writes so the next step —
-  // and, for a single-step node whose state object is passed through by
-  // reference, the next NODE — doesn't inherit a dead checkout. A
-  // `data.workspaceId` the node's own transform step wrote is NOT ours and
-  // stays: that field is the node's configuration. See workspace-binding.ts.
+  // Keep a step's requested workspace local. The checkout path below verifies
+  // its owner and capabilities before binding an environment.
+  if (config.workspaceId) {
+    const requested = renderTemplate(config.workspaceId, state).trim();
+    if (!requested) throw new Error('Missing workspaceId for workspace step');
+    state = { ...state, data: { ...state.data }, parameters: { ...state.parameters, workspaceId: requested } };
+  }
   const workspaceBindingBefore: WorkspaceBindingSnapshot = snapshotWorkspaceBinding(state);
 
   try {
@@ -949,7 +943,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     const abortSignal: AbortSignal | undefined = getRunSignal(state);
 
     // Run identifier — needed by callNeuron for direct cancellation.
-    const callRunId: string | undefined = state?.runId || state?.data?.runId;
+    const callRunId = requireRunIdentity().runId;
 
     // Determine which neuron ID to use — see `resolveEffectiveNeuronId`.
     //
@@ -983,13 +977,16 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     }
 
     // Get model instance from registry (returns LangChain BaseChatModel)
-    // Support userId at root or in data
-    const userId = state.userId || state.data?.userId;
+    const userId = requireRunIdentity().userId;
 
     // Prompt attachments as the model will see them: hub-stored chat images
     // (relative, auth-gated urls) become data: urls. Resolved once per call.
+    const attachmentRun = callRunId ? runControlRegistry.get(callRunId) : undefined;
     const promptAttachments =
-      config.multimodal === false ? [] : await resolveImageAttachments(resolveAttachmentSource(state), { userId });
+      config.multimodal === false ? [] : await resolveImageAttachments(resolveAttachmentSource(state), {
+        userId,
+        authorizedAttachmentIds: attachmentRun?.authorizedAttachmentIds,
+      });
 
     // redToken usage metering (shadow mode) — see emitNeuronUsage(). Thin
     // closure binding the common per-execution args; each call path passes its
@@ -1559,7 +1556,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
         previews: messages.map((m: any, i: number) => ({
           idx: i,
           role: m.role,
-          contentStart: m.content?.substring(0, 80),
+          contentStart: typeof m.content === 'string' ? m.content.slice(0, 80) : undefined,
           contentLength: m.content?.length
         }))
       });
@@ -1694,7 +1691,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
                 return mcp.callTool(
                   toolName,
                   params,
-                  undefined,
+                  { conversationId: requireRunIdentity().conversationId },
                   abortSignal,
                 );
               }
@@ -1956,7 +1953,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
       }
       // The derived exec grant lives exactly as long as the checkout this step
       // held: once released, the run has no exec authority over that environment.
-      revokeCheckoutGrants(state?.runId || state?.data?.runId, workspaceSession.environmentId);
+      revokeCheckoutGrants(resolveRunId(state), workspaceSession.environmentId);
       // Unconditional: a release that threw still leaves the binding pointing at
       // a checkout this step no longer owns. Only ever runs when WE owned it —
       // when an outer owner holds the checkout `acquireWorkspaceForStep` returns
@@ -2125,10 +2122,12 @@ function emitNeuronUsage(params: {
   modelHint?: string;
   stepIdOverride?: string;
 }): void {
+  const bundle = getMeteringClient(params.state);
+  const pub = getRunPublisher(params.state);
+  const identity = runIdentity();
   // Run async work detached so the hot path never awaits metering.
   void (async () => {
     try {
-      const bundle = getMeteringClient(params.state);
       // bundle is { neuron, tool, resource, publisher }; emit via the neuron surface.
       const neuron = bundle?.neuron;
       if (!neuron || !params.providerResponse) return;
@@ -2153,8 +2152,8 @@ function emitNeuronUsage(params: {
         nodeId: s?.nodeId || s?.data?.currentNodeId || s?.data?.nodeId,
         stepId: baseStepId ? `${baseStepId}${execToken}` : baseStepId,
         loopIteration: typeof s?.loopIteration === 'number' ? s.loopIteration : undefined,
-        conversationId: s?.data?.conversationId || s?.conversationId,
-        graphId: s?.graphId || s?.data?.graphId || s?.data?.options?.graphId,
+        conversationId: identity?.conversationId,
+        graphId: identity?.graphId,
         // Forwarded for a future redToken that reads them directly; the
         // installed client ignores unknown input keys, hence the sample
         // enrichment below.
@@ -2177,7 +2176,6 @@ function emitNeuronUsage(params: {
         );
       }
 
-      const pub = getRunPublisher(params.state);
       if (pub && typeof pub.recordUsage === 'function' && recorded?.sample) {
         pub.recordUsage({
           model: modelStr || params.neuronId,
@@ -2276,7 +2274,7 @@ export async function runNativeToolUseLoop(args: NativeToolUseLoopArgs): Promise
   const tracker = await StepResumeTracker.create(args.state, args.config as any, 'api', args.neuronId);
   // Two concurrent invocations of the same graph node still need separate desktops.
   const privateDesktopAgentId = randomUUID();
-  const runId = args.state?.runId || args.state?.data?.runId;
+  const runId = resolveRunId(args.state);
   const run = runId ? runControlRegistry.get(runId) : undefined;
   try {
     const out = await runNativeToolUseLoopCore(args, tracker, privateDesktopAgentId);
@@ -2385,16 +2383,13 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
   let stopLoop = false;
   const neuronStepId = config.outputField;
 
-  // Resolve per-run tool credentials once at loop start. These are templated
-  // from state (e.g. a short-lived end-user bearer at
-  // state.data.input.userToken) and injected into every model-driven tool
-  // call's _meta.credentials so MCP servers (via the gateway) authenticate AS
-  // THE USER, not as the graph owner. Headers that render empty are dropped.
+  // Header templates are for explicitly attached MCP servers. They may
+  // reference runtime data, so they cannot authenticate native gateway tools.
   const requireToolAuthorization = Object.keys(config.toolCredentials?.headers ?? {})
     .some(key => key.toLowerCase() === 'authorization');
   const toolCredentials: { type: string; headers: Record<string, string> } | undefined = (() => {
     const cfgCreds = config.toolCredentials;
-    if (!cfgCreds || !cfgCreds.headers) return undefined;
+    if (!cfgCreds?.headers || !resolvedTools.some(tool => tool.source === 'mcp')) return undefined;
     const headers: Record<string, string> = {};
     for (const [key, tmpl] of Object.entries(cfgCreds.headers)) {
       let rendered: string;
@@ -2696,7 +2691,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       // in-flight tool dispatch. The dispatcher itself reads
       // `ctx.abortSignal` (sourced from RunControlRegistry above), so this
       // is defense-in-depth.
-      const ctxRunId = state?.runId || state?.data?.runId || null;
+      const ctxRunId = runIdentity()?.runId ?? null;
       const runCtx = ctxRunId ? runControlRegistry.get(ctxRunId) : undefined;
       let onCancelHandler: (() => void) | null = null;
       const localAbort = new AbortController();
@@ -2736,11 +2731,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
           callId: toolCallId || `${neuronStepId}:${iteration}:${toolCalls.indexOf(toolCall)}`,
           toolId,
           abortSignal: localAbort.signal ?? null,
-          // Per-run credentials (templated from state) so MCP tool calls
-          // authenticate as the END USER. The MCP resolver forwards this as
-          // `_meta.credentials`, which the gateway reads
-          // (`_meta.credentials.headers.Authorization`) to scope the request.
-          credentials: toolCredentials,
+          credentials: resolved.source === 'mcp' ? toolCredentials : undefined,
           requireToolAuthorization,
         });
         lastToolResult = result;

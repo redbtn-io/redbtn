@@ -1,3 +1,4 @@
+import { buildHeaders } from '../../run/identity';
 /**
  * Add Document — Native Library Tool (consolidated)
  *
@@ -53,25 +54,6 @@ function getBaseUrl(): string {
     process.env.NEXTAUTH_URL ||
     'http://localhost:3000'
   );
-}
-
-function buildHeaders(context: NativeToolContext, contentType: string | null): Record<string, string> {
-  const headers: Record<string, string> = {};
-  if (contentType) headers['Content-Type'] = contentType;
-
-  const authToken =
-    (context?.state?.authToken as string | undefined) ||
-    (context?.state?.data?.authToken as string | undefined);
-  const userId =
-    (context?.state?.userId as string | undefined) ||
-    (context?.state?.data?.userId as string | undefined);
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-
-  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-  if (userId) headers['X-User-Id'] = userId;
-  if (internalKey) headers['X-Internal-Key'] = internalKey;
-
-  return headers;
 }
 
 /**

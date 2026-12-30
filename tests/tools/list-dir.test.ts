@@ -41,7 +41,7 @@ interface FakeSession {
 
 function makeContext(userId: string): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: userId },
     state: { userId },
     runId: 'r',
     nodeId: 'n',

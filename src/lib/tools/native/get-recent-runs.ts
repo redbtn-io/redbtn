@@ -1,3 +1,4 @@
+import { resolveRunOwnerUserId } from '../../run/identity';
 /**
  * Get Recent Runs — Native System Tool
  *
@@ -238,27 +239,14 @@ const getRecentRuns: NativeToolDefinition = {
       sinceDate = d;
     }
 
-    // Resolve caller userId from graph state. Mirrors the convention used
-    // by neuronExecutor / graphExecutor — `state.userId` first, fall back
-    // to `state.data.userId` for callers that nest under data.
-    const publisherUserId =
-      typeof (context?.publisher as AnyObject | undefined)?.user === 'string'
-        ? ((context?.publisher as AnyObject).user as string).trim()
-        : '';
-    const stateUserId =
-      typeof context?.state?.userId === 'string' ? context.state.userId.trim() : '';
-    const stateDataUserId =
-      typeof context?.state?.data?.userId === 'string' ? context.state.data.userId.trim() : '';
-    const callerUserId =
-      publisherUserId || stateUserId || stateDataUserId || null;
-
+    const callerUserId = resolveRunOwnerUserId(context);
     if (!callerUserId) {
       return {
         content: [
           {
             type: 'text',
             text: JSON.stringify({
-              error: 'No userId available in graph state — cannot perform access check',
+              error: 'No userId available in the run context — cannot perform access check',
             }),
           },
         ],
@@ -286,27 +274,13 @@ const getRecentRuns: NativeToolDefinition = {
       const idField = mode === 'graph' ? 'graphId' : 'streamId';
       const resourceCol = db.collection(collectionName);
       const resource = await resourceCol.findOne({ [idField]: targetId });
-      if (!resource) {
+      const role = resource && resolveRole(resource, callerUserId);
+      if (!role) {
         return {
           content: [{
             type: 'text',
             text: JSON.stringify({ error: `${mode === 'graph' ? 'Graph' : 'Stream'} not found: ${targetId}` }),
           }],
-          isError: true,
-        };
-      }
-
-      const role = resolveRole(resource, callerUserId);
-      if (!role) {
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({
-                error: `Forbidden: caller does not have access to ${mode} ${targetId}`,
-              }),
-            },
-          ],
           isError: true,
         };
       }

@@ -27,6 +27,7 @@ import {
   setSubgraphProfile,
   clearSubgraphProfile,
 } from '../../src/lib/run/contextLookup';
+import { withGraphScope, withRunPublisher } from '../../src/lib/run/identity';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { NativeToolRegistry } from '../../src/lib/tools/native-registry';
 
@@ -276,16 +277,13 @@ describe('subgraph-scoped capability isolation', () => {
     const scopeId = 'subgraph-writer-scope-1';
     setSubgraphProfile(scopeId, RED_MEMORY_WRITER_CAPABILITY_PROFILE);
 
-    const parentState = { data: { runId: 'stream-run' }, capabilityProfile: parentProfile };
-    const subgraphState = {
-      data: { runId: 'stream-run', _capabilityScope: scopeId },
-      capabilityProfile: parentProfile,
-    };
+    const state = { data: { runId: 'stream-run' }, capabilityProfile: parentProfile };
+    const inSubgraph = () => withRunPublisher({ user: 'owner' }, () => withGraphScope(scopeId, () => getCapabilityProfile(state)?.name));
 
-    expect(getCapabilityProfile(parentState)?.name).toBe('parent-stream-profile');
-    expect(getCapabilityProfile(subgraphState)?.name).toBe('red-memory-writer-jailed');
+    expect(getCapabilityProfile(state)?.name).toBe('parent-stream-profile');
+    expect(inSubgraph()).toBe('red-memory-writer-jailed');
 
     clearSubgraphProfile(scopeId);
-    expect(getCapabilityProfile(subgraphState)?.name).toBe('parent-stream-profile');
+    expect(inSubgraph()).toBe('parent-stream-profile');
   });
 });

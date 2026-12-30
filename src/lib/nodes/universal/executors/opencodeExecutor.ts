@@ -1,3 +1,4 @@
+import { runIdentity } from '../../../run/identity';
 /**
  * `opencode` neuron executor — an OpenCode CLI child, not a chat model.
  *
@@ -914,7 +915,7 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
   const { config, state, neuronCfg, neuronId, userId, callRunId, abortSignal, emitUsage } = options;
 
   const stepId = config.outputField;
-  const runId = callRunId || state?.runId || state?.data?.runId || 'norun';
+  const runId = runIdentity()?.runId || callRunId || 'norun';
   const publisher: AnyObject | undefined = getRunPublisher(state);
   const streamToUser = (config as AnyObject).stream === true;
 

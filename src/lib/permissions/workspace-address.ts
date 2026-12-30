@@ -25,6 +25,7 @@
  *
  * @module lib/permissions/workspace-address
  */
+import { runIdentity } from '../run/identity';
 import type { NativeToolContext } from '../tools/native-registry';
 import { getDataToolRule, type ExtractedAddress } from './tool-map';
 import {
@@ -41,7 +42,7 @@ import { readWorkspaceTaskState } from '../workspaces/workspace-task-contract';
 type AnyObject = Record<string, any>;
 
 function runIdOf(context: NativeToolContext | undefined): string | null {
-  const id = context?.runId || context?.state?.runId || context?.state?.data?.runId;
+  const id = runIdentity(context)?.runId ?? context?.runId;
   return typeof id === 'string' && id ? id : null;
 }
 
@@ -193,6 +194,7 @@ async function forTaskRun(args: AnyObject, context: NativeToolContext): Promise<
   if (!runId || !userId || !db) return unknown;
   try {
     const rs = await readWorkspaceTaskState(context, runId);
+    if (rs && rs.userId !== runIdentity(context)?.userId) return unknown;
     const workspaceId = str(rs?.input?.workspaceId);
     const ws = await db.collection('agentWorkspaces').findOne(
       workspaceId ? { userId, workspaceId } : {

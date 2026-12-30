@@ -1,3 +1,4 @@
+import { resolveRunUserIdOrEmpty } from '../../run/identity';
 /**
  * ssh_run_async — Native System Tool (Env Phase D — process pack)
  *
@@ -56,7 +57,7 @@
  *
  * # Job metadata in Redis
  *
- * We DO keep a per-environment job index in Redis (`env:{envId}:jobs`)
+ * We DO keep a per-user job index in Redis (`env:{envId}:jobs:{userId}`)
  * mapping `jobId → { command, cwd, env, startedAt, status, pid }`. This is
  * just bookkeeping for `ssh_jobs` — it lets us enumerate jobs without
  * shelling out to the remote. The hash has a 24h TTL.
@@ -70,7 +71,7 @@
  * # Errors surface as tool errors (isError:true)
  *
  *   - Bad input (missing environmentId/command, wrong types) → VALIDATION
- *   - userId missing in graph state → MISSING_USER
+ *   - userId missing in the run context → MISSING_USER
  *   - Environment lookup / access / secret resolution failures pass through
  *     with their original code (ENV_NOT_FOUND, ENV_ACCESS_DENIED, ...)
  *   - Manager.acquire failure → ACQUIRE_FAILED
@@ -93,9 +94,9 @@ import { channelKey } from '../../channel';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
 
-/** Per-environment Redis hash key holding `jobId → JSON metadata`. */
-export function jobsHashKey(environmentId: string): string {
-  return channelKey(`env:${environmentId}:jobs`);
+/** Per-user and environment Redis hash key holding `jobId → JSON metadata`. */
+export function jobsHashKey(environmentId: string, userId: string): string {
+  return channelKey(`env:${encodeURIComponent(environmentId)}:jobs:${encodeURIComponent(userId)}`);
 }
 
 /** TTL on the per-environment jobs hash. After 24h with no activity it expires. */
@@ -164,17 +165,6 @@ function validationError(message: string, code = 'VALIDATION'): NativeMcpResult 
     ],
     isError: true,
   };
-}
-
-/**
- * Resolve userId from the graph state root, falling back to nested data
- * (mirrors the helper used by ssh-shell/ssh-copy).
- */
-function resolveUserId(context: NativeToolContext): string {
-  const state = (context?.state ?? {}) as AnyObject;
-  // Delegated caller identity first (run-as-caller): SSH session ownership
-  // must follow the identity whose environment/credentials opened it.
-  return String(state.callerUserId || state?.data?.callerUserId || state.userId || state?.data?.userId || '');
 }
 
 /**
@@ -297,10 +287,10 @@ const sshRunAsync: NativeToolDefinition = {
       return validationError('env must be an object when provided');
     }
 
-    const userId = resolveUserId(context);
+    const userId = resolveRunUserIdOrEmpty(context);
     if (!userId) {
       return validationError(
-        'ssh_run_async requires a userId in graph state — got empty. This usually means the tool was invoked outside a run context.',
+        'ssh_run_async requires a userId in the run context — got empty. This usually means the tool was invoked outside a run context.',
         'MISSING_USER',
       );
     }
@@ -458,7 +448,7 @@ const sshRunAsync: NativeToolDefinition = {
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const redis: any = await getRedisClient();
-      const key = jobsHashKey(environmentId);
+      const key = jobsHashKey(environmentId, userId);
       const pipeline = redis.pipeline();
       pipeline.hset(key, jobId, JSON.stringify(meta));
       pipeline.expire(key, JOBS_HASH_TTL_SECONDS);

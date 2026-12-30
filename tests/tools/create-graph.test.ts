@@ -10,7 +10,7 @@ import createGraphTool from '../../src/lib/tools/native/create-graph';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -89,7 +89,7 @@ describe('create_graph — happy path', () => {
     expect(captured.name).toBe('X');
   });
 
-  test('Bearer token from state.authToken is forwarded', async () => {
+  test('Bearer token from publisher is forwarded', async () => {
     let authHeader = '';
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       authHeader = (init?.headers as Record<string, string>)?.['Authorization'] || '';
@@ -98,7 +98,7 @@ describe('create_graph — happy path', () => {
 
     await createGraphTool.handler(
       { config: { name: 'X', nodes: [{ id: 'a' }], edges: [] } },
-      makeMockContext({ state: { authToken: 'jwt-xyz' } }),
+      makeMockContext({ publisher: { user: 'user-1', authToken: 'jwt-xyz' } }),
     );
     expect(authHeader).toBe('Bearer jwt-xyz');
   });

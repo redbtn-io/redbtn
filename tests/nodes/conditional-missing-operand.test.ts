@@ -62,3 +62,17 @@ describe('conditional: quoted relational comparisons', () => {
     expect(run('"{{state.data.mode}}" == "fast"', { mode: 'fast' })).toBe(true);
   });
 });
+
+it('keeps comparison and logical operators inside a supplied operand literal', () => {
+  const condition = '"{{state.data.mode}}" == "fast"';
+  expect(run(condition, { mode: 'slow || true' })).toBe(false);
+  expect(run(condition, { mode: 'fast' })).toBe(true);
+});
+
+it('compares configured filter operands without parsing operators from item text', async () => {
+  const { executeTransform } = await import('../../src/lib/nodes/universal/executors/transformExecutor');
+  const result = await executeTransform({
+    operation: 'filter', inputField: 'data.items', outputField: 'accepted', filterCondition: '{{state.item}} > 5',
+  } as any, { data: { items: ['1 > 0', 7, 2] } });
+  expect(result.accepted).toEqual([7]);
+});

@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('u1', { graphId: 'g1' });
+
 /**
  * Transform `increment` / `decrement` on a global-state counter.
  *

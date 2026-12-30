@@ -1,3 +1,4 @@
+import { buildHeaders } from '../../run/identity';
 /**
  * SSH Copy — Native System Tool
  *
@@ -35,7 +36,7 @@ import { enforceToolCapability } from '../../permissions/enforce';
 import { readAllowlistedSshKey } from './ssh-key-path';
 import { safeFetch } from '../../net/ssrf-guard';
 import { callerIsTrusted } from './_outbound-url';
-import { resolveRunUserId, resolveRunUserIdOrEmpty } from './_run-identity';
+import { resolveRunUserIdOrEmpty } from './_run-identity';
 
 // Test seam — mirrors ssh_shell's factory so the inline SSH path can be
 // exercised with a mock client (no real network) in unit tests.
@@ -99,27 +100,6 @@ function getBaseUrl(): string {
   return process.env.WEBAPP_URL || 'http://localhost:3000';
 }
 
-function buildLibraryAccessHeaders(context: NativeToolContext): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const authToken =
-    (context?.state?.authToken as string | undefined) ||
-    (context?.state?.data?.authToken as string | undefined);
-  // The DELEGATED caller first, then the run owner — the same rule the rest of
-  // this tool now uses. On a delegated run the library read must be access
-  // checked as the person the run acts FOR: with an owner-resolved header and a
-  // caller-resolved environment (below), a caller could trigger a delegated
-  // automation that copies the OWNER's private documents onto the CALLER's own
-  // host. Undelegated runs carry no callerUserId and are unchanged.
-  const userId = resolveRunUserId(context);
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-
-  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-  if (userId) headers['X-User-Id'] = userId;
-  if (internalKey) headers['X-Internal-Key'] = internalKey;
-
-  return headers;
-}
-
 async function verifyLibraryReadAccess(libraryId: string | undefined, context: NativeToolContext): Promise<void> {
   if (!libraryId) return;
 
@@ -127,18 +107,27 @@ async function verifyLibraryReadAccess(libraryId: string | undefined, context: N
   enforceToolCapability(profile ?? null, 'get_document', { libraryId });
 
   const url = `${getBaseUrl()}/api/v1/libraries/${encodeURIComponent(libraryId)}?limit=1`;
-  const response = await fetch(url, { headers: buildLibraryAccessHeaders(context) });
-  if (!response.ok) {
-    let errBody = '';
-    try {
-      errBody = await response.text();
-    } catch {
-      /* ignore */
+  // Library tools use the execution owner. A copy also moves the bytes
+  // onto the caller's host, so a delegated caller must have read access too.
+  const owner = buildHeaders(context);
+  const readers = [owner];
+  if (resolveRunUserIdOrEmpty(context) !== owner['X-User-Id']) {
+    readers.push(buildHeaders(context, 'application/json', true));
+  }
+  for (const headers of readers) {
+    const response = await fetch(url, { headers });
+    if (!response.ok) {
+      let errBody = '';
+      try {
+        errBody = await response.text();
+      } catch {
+        /* ignore */
+      }
+      throw new Error(
+        `Knowledge Library access denied for ${libraryId}: ${response.status} ${response.statusText}` +
+        (errBody ? `: ${errBody.slice(0, 200)}` : ''),
+      );
     }
-    throw new Error(
-      `Knowledge Library access denied for ${libraryId}: ${response.status} ${response.statusText}` +
-      (errBody ? `: ${errBody.slice(0, 200)}` : ''),
-    );
   }
 }
 
@@ -687,7 +676,7 @@ async function executeViaEnvironment(args: ExecuteViaEnvironmentArgs): Promise<N
         type: 'text',
         text: JSON.stringify({
           success: false,
-          error: `ssh_copy with environmentId requires a userId in graph state — got empty.`,
+          error: `ssh_copy with environmentId requires a userId in the run context — got empty.`,
         }),
       }],
       isError: true,

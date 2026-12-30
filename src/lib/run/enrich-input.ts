@@ -1,3 +1,5 @@
+import { isSystemResource } from '../system-resource';
+import { createRunIdentity } from './identity';
 /**
  * Unified Input Enrichment Pipeline
  *
@@ -14,9 +16,8 @@
  *   7. Injecting _trigger with the canonical Trigger descriptor
  *
  * Both the graph processor and the automation processor can call this helper.
- * It preserves ALL existing enrichment logic from the automation processor
- * and extends it with conversation-level enrichment previously done inline
- * in the chat completions API route.
+ * Split jobs resolve placeholders only in surviving stored configuration.
+ * See docs/run-input-and-ownership.md for the job and rollout contract.
  *
  * Phase 1 of the Unified Run/Trigger architecture.
  * See: explanations/UNIFIED-RUN-TRIGGERS.md
@@ -24,6 +25,8 @@
  * @module lib/run/enrich-input
  */
 
+import { cleanValue } from './state-updates';
+import { inputData, isNewJob } from './input-data';
 import type { TriggeredRun, EnrichedInput, EnrichmentResult, Trigger } from './trigger-types';
 import type { RawAutomationConcurrency } from './automation-concurrency';
 import { isUsableConversationId } from '../conversation/conversation-id';
@@ -58,13 +61,17 @@ interface AutomationDoc {
 
 /** Minimal conversation document shape */
 interface ConversationDoc {
+  participants?: Array<{ userId: string; deletedAt?: unknown }>;
+  userId?: string;
   graphInputs?: Record<string, unknown>;
   configOverrides?: Record<string, unknown>;
   graphId?: string;
 }
 
 /** Minimal graph document shape (for inputSchema defaults) */
-interface GraphDoc {
+interface GraphDoc extends Record<string, unknown> {
+  userId?: unknown;
+  isSystem?: boolean;
   graphId: string;
   inputSchema?: Array<{ key: string; default?: unknown }>;
 }
@@ -73,9 +80,10 @@ interface GraphDoc {
 // Secret-placeholder regex constants (mirrors automation processor)
 // =============================================================================
 
+const hasPlaceholder = (value: unknown) => typeof value === 'string' && /\{\{(?:secret|state):[^}]+\}\}/.test(value);
 const PLACEHOLDER_RE = /^\{\{secret:([^}]+)\}\}$/;
 const STATE_INLINE_RE = /\{\{state:([^.}]+)\.([^}]+)\}\}/g;
-const STATE_EXACT_RE = /^\{\{state:([^.}]+)\.([^}]+)\}\}$/;
+
 
 // =============================================================================
 // Helpers
@@ -148,26 +156,16 @@ function replaceStateRefs(
 ): Record<string, unknown> {
   const out: Record<string, unknown> = { ...input };
 
-  // 1. Inline substitution: replace occurrences within larger strings
+  // Only scan the original text. A resolved value can itself look like a reference.
   for (const [k, v] of Object.entries(out)) {
     if (typeof v !== 'string') continue;
     const replaced = v.replace(STATE_INLINE_RE, (_match, ns, key) => {
       const refKey = `${ns}.${key}`;
       const val = resolved[refKey];
-      if (val === undefined) return _match; // leave unresolved refs intact
+      if (val === undefined) return '';
       return typeof val === 'string' ? val : JSON.stringify(val);
     });
     if (replaced !== v) out[k] = replaced;
-  }
-
-  // 2. Exact match: preserve native type (number, boolean, object)
-  for (const [k, v] of Object.entries(out)) {
-    if (typeof v !== 'string') continue;
-    const exactMatch = v.match(STATE_EXACT_RE);
-    if (!exactMatch) continue;
-    const refKey = `${exactMatch[1]}.${exactMatch[2]}`;
-    const val = resolved[refKey];
-    if (val !== undefined) out[k] = val;
   }
 
   return out;
@@ -248,36 +246,35 @@ async function loadAutomationDoc(
 // =============================================================================
 
 async function loadConversationEnrichment(
-  conversationId: string,
+  conversationId: string | undefined,
+  userId: string,
   graphId: string | undefined,
+  strict: boolean,
 ): Promise<{
   graphInputs: Record<string, unknown>;
   schemaDefaults: Record<string, unknown>;
+  trustedSchema: boolean;
   configOverrides: Record<string, unknown>;
 }> {
-  const graphInputs: Record<string, unknown> = {};
-  const schemaDefaults: Record<string, unknown> = {};
-  const configOverrides: Record<string, unknown> = {};
+  const graphInputs: Record<string, unknown> = Object.create(null);
+  const schemaDefaults: Record<string, unknown> = Object.create(null);
+  const configOverrides: Record<string, unknown> = Object.create(null);
 
-  // Conversation-less automation runs have no document to load. The
-  // ObjectId check below already skips non-ObjectId ids, but fail fast on
-  // unusable ids (undefined / "undefined" / unrendered templates) so the
-  // id can never reach a query.
-  if (!isUsableConversationId(conversationId)) {
-    return { graphInputs, schemaDefaults, configOverrides };
-  }
-
+  let trustedSchema = false;
+  if (!strict && !isUsableConversationId(conversationId)) return { graphInputs, schemaDefaults, configOverrides, trustedSchema };
   try {
     const mongoose = (await import('mongoose')).default;
     const MongooseObjectId = mongoose.Types.ObjectId;
 
-    if (MongooseObjectId.isValid(conversationId)) {
+    if (conversationId && isUsableConversationId(conversationId) && MongooseObjectId.isValid(conversationId)) {
       const ConvModel = await getConversationModel();
       const conv = await ConvModel.findById(new MongooseObjectId(conversationId)).lean() as ConversationDoc | null;
-      if (conv?.graphInputs && typeof conv.graphInputs === 'object') {
+      const member = (conv?.userId != null && String(conv.userId) === userId) ||
+        conv?.participants?.some(p => !p?.deletedAt && String(p?.userId) === userId);
+      if ((!strict || member) && conv?.graphInputs && typeof conv.graphInputs === 'object') {
         Object.assign(graphInputs, conv.graphInputs);
       }
-      if (conv?.configOverrides && typeof conv.configOverrides === 'object') {
+      if ((!strict || (conv?.userId != null && String(conv.userId) === userId)) && conv?.configOverrides && typeof conv.configOverrides === 'object') {
         Object.assign(configOverrides, conv.configOverrides);
       }
     }
@@ -293,9 +290,10 @@ async function loadConversationEnrichment(
       if (db) {
         const graph = await db.collection('graphs').findOne(
           { graphId },
-          { projection: { inputSchema: 1 } },
+          { projection: { inputSchema: 1, userId: 1, isSystem: 1 } },
         ) as GraphDoc | null;
         if (graph?.inputSchema && Array.isArray(graph.inputSchema)) {
+          trustedSchema = isSystemResource(graph) || (graph.userId != null && String(graph.userId) === userId);
           for (const field of graph.inputSchema) {
             if (field.default !== undefined && graphInputs[field.key] === undefined) {
               schemaDefaults[field.key] = field.default;
@@ -308,7 +306,7 @@ async function loadConversationEnrichment(
     }
   }
 
-  return { graphInputs, schemaDefaults, configOverrides };
+  return { graphInputs, schemaDefaults, trustedSchema, configOverrides };
 }
 
 // =============================================================================
@@ -547,7 +545,7 @@ export async function resolveSecrets(
   secretsIdentity?: SecretsIdentity,
   orgSecrets?: OrgSecretsContext,
 ): Promise<{ resolvedSecrets: Record<string, string>; enriched: Record<string, unknown> }> {
-  const resolvedSecrets: Record<string, string> = {};
+  const resolvedSecrets: Record<string, string> = Object.create(null);
 
   // Automation-level opt-out from caller-scoped secrets
   // (docs/RUN-AS-CALLER-DELEGATION-SPEC.md §4). `secretsIdentity:'owner'`
@@ -562,7 +560,7 @@ export async function resolveSecrets(
 
   // Collect secret names from three sources:
   //   1. automation.secretNames   — explicit per-automation declaration
-  //   2. {{secret:NAME}} placeholders found in the input (e.g. graphInputs)
+  //   2. {{secret:NAME}} placeholders in owner configuration
   //   3. _secrets.NAME references in the graph's own node configs
   // Source 3 is what makes secrets "just work" for any chat/agent: the graph
   // declares what it needs by referencing it, so the user's matching secret is
@@ -618,7 +616,7 @@ export async function resolveSecrets(
     // Passing userId lets the hardened redsecrets fallback (>=0.2.0) match only
     // documents owned by that user; the installed 0.1.0 ignores the field, so
     // this is forward-compatible and safe to land ahead of the package fix.
-    const ownerUserId = delegatedSecretsUserId ?? (automationDoc?.userId ?? userId);
+    const ownerUserId = delegatedSecretsUserId ?? String(automationDoc?.userId ?? userId);
 
     // One greppable line saying the bot's own secrets were used on a run that
     // is otherwise executing as somebody else. Without it, a delegated run
@@ -659,7 +657,7 @@ export async function resolveSecrets(
       Object.assign(resolvedSecrets, orgBatch);
 
       const automationOrgOwned =
-        !!automationDoc && automationDoc.ownerKind === 'org' && automationDoc.orgId === orgId;
+        !!automationDoc && automationDoc.ownerKind === 'org' && String(automationDoc.orgId) === orgId;
       if (automationOrgOwned) {
         const automationBatch = await secretsRepo.resolve(db, {
           names: secretNames,
@@ -756,7 +754,7 @@ async function resolveStateRefs(
           resolvedState[refKey] = value;
           console.log(`[enrich-input] Resolved state ref {{state:${refKey}}} for run ${runId}`);
         } else {
-          console.warn(`[enrich-input] State ref {{state:${refKey}}} not found or expired — leaving unresolved`);
+          console.warn(`[enrich-input] State ref {{state:${refKey}}} not found or expired`);
         }
       } catch (err) {
         console.warn(`[enrich-input] Failed to resolve state ref {{state:${refKey}}}:`, err);
@@ -764,11 +762,6 @@ async function resolveStateRefs(
     }
   } catch (err) {
     console.error(`[enrich-input] Failed to access global state model for run ${runId}:`, err);
-    return { resolvedState, enriched: input };
-  }
-
-  if (Object.keys(resolvedState).length === 0) {
-    return { resolvedState, enriched: input };
   }
 
   const enriched = replaceStateRefs(input, resolvedState);
@@ -782,15 +775,13 @@ async function resolveStateRefs(
 /**
  * Options for enrichInput(). All optional fields follow the TriggeredRun shape.
  */
-export interface EnrichInputOptions {
+export interface EnrichInputOptions extends Pick<TriggeredRun, 'input' | 'storedInput' | 'runtimeInput' | 'authorizedAttachmentIds'> {
   /** Resolved or generated run ID (for logging) */
   runId: string;
   /** User ID (required for secret scoping + state lookups) */
   userId: string;
   /** Graph ID — may be resolved from automationDoc if omitted */
   graphId?: string;
-  /** Raw input from the trigger source */
-  input: Record<string, unknown>;
   /** Trigger descriptor forwarded into _trigger */
   trigger: Trigger;
   /** Automation ID — enables automation-specific enrichment */
@@ -840,53 +831,66 @@ export interface EnrichInputOptions {
  * @returns EnrichmentResult containing the fully enriched input and derived metadata
  */
 export async function enrichInput(options: EnrichInputOptions): Promise<EnrichmentResult> {
-  const {
-    runId,
-    userId,
-    trigger,
-    automationId,
-    conversationId,
-    secretsIdentityUserId,
-    secretsIdentity,
-    secretsOrgId,
-  } = options;
+  const { trigger, automationId, runId } = options;
+  // Enrichment runs before the publisher is initialized. Use the same
+  // server-only subject selection as dispatch, never stored or trigger input.
+  const { userId, conversationId, connectionIdentityUserId: secretsIdentityUserId,
+    secretsIdentity, secretsOrgId: explicitOrg } = createRunIdentity({
+      ...options, connectionIdentityUserId: options.secretsIdentityUserId,
+    });
 
-  let { graphId, input } = options;
+  let { graphId } = options;
+  const strict = isNewJob(options);
+  const stored = strict ? options.storedInput ?? {} : {};
+  const orgUserId = strict && userId.startsWith('org:') ? userId.slice(4) : undefined;
+  if (orgUserId && explicitOrg && explicitOrg !== orgUserId) {
+    throw new Error('[enrich-input] Organization does not match the execution identity');
+  }
+  const secretsOrgId = explicitOrg ?? orgUserId;
 
   // ── Step 1: Load automation document ────────────────────────────────────────
   let automationDoc: AutomationDoc | null = null;
   if (automationId) {
     automationDoc = await loadAutomationDoc(automationId);
+    if (strict && automationDoc) {
+      const owned = automationDoc.ownerKind === 'org'
+        ? !!secretsOrgId && String(automationDoc.orgId) === secretsOrgId
+        : automationDoc.userId != null && String(automationDoc.userId) === userId;
+      if (!owned) throw new Error('This automation does not match the execution identity. Please check the owner and organization settings.');
+    }
 
     // Resolve graphId from automation if not explicitly provided
     if (!graphId && automationDoc?.graphId) {
       graphId = automationDoc.graphId;
       console.log(`[enrich-input] Resolved graphId from automation ${automationId}: ${graphId}`);
     }
-
-    // Merge inputMapping (automation defaults) under raw input (raw values take precedence)
-    if (automationDoc?.inputMapping && typeof automationDoc.inputMapping === 'object') {
-      input = { ...automationDoc.inputMapping, ...input };
-    }
   }
 
   // ── Step 2: Load conversation graphInputs + schema defaults + configOverrides ─
-  let conversationConfigOverrides: Record<string, unknown> = {};
-  if (conversationId) {
-    const { graphInputs, schemaDefaults, configOverrides: convOverrides } =
-      await loadConversationEnrichment(conversationId, graphId);
+  const { graphInputs, schemaDefaults, trustedSchema, configOverrides: conversationConfigOverrides } =
+    await loadConversationEnrichment(conversationId, userId, graphId, strict);
 
-    // Merge order: schemaDefaults < graphInputs < raw input
-    input = { ...schemaDefaults, ...graphInputs, ...input };
-
-    // Capture conversation-level overrides for later injection
-    conversationConfigOverrides = convOverrides;
+  let config: Record<string, unknown>;
+  let literal: Record<string, unknown> = {};
+  if (strict) {
+    const runtime = inputData(options.runtimeInput);
+    const schema = inputData(schemaDefaults);
+    config = { ...(trustedSchema ? schema : {}), ...inputData(automationDoc?.inputMapping), ...inputData(stored) };
+    for (const key of Object.keys(runtime)) delete config[key];
+    for (const value of Object.values(config)) {
+      if (typeof value === 'string' && !PLACEHOLDER_RE.test(value) && hasPlaceholder(value.replace(STATE_INLINE_RE, ''))) {
+        throw new Error('A saved setting contains an invalid reference. Use a secret on its own or a state reference with a namespace and key.');
+      }
+    }
+    literal = { ...(trustedSchema ? {} : schema), ...inputData(graphInputs), ...runtime };
+    for (const key of Object.keys(config)) delete literal[key];
+    if (Object.values(literal).some(hasPlaceholder)) {
+      console.warn('[enrich-input] Leaving placeholders in unverified input literal. Pass storedInput and runtimeInput separately.');
+    }
+  } else {
+    // Alpha receives the already merged bag, including any producer overrides.
+    config = cleanValue({ ...schemaDefaults, ...graphInputs, ...automationDoc?.inputMapping, ...options.input });
   }
-
-  // ── Step 3: Inject webhook/event-specific data (passed as part of input) ───
-  // No-op: callers are responsible for merging webhookPayload / eventData
-  // into the raw input before calling enrichInput(). The automation processor
-  // already does this in its fullInput construction step.
 
   // ── Step 4: Resolve secrets ─────────────────────────────────────────────────
   // Also resolve any secrets the graph references via `_secrets.NAME` so a chat
@@ -894,7 +898,7 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
   const graphReferencedSecretNames = await collectGraphReferencedSecretNames(graphId);
   const { resolvedSecrets, enriched: afterSecrets } =
     await resolveSecrets(
-      input,
+      config,
       userId,
       automationDoc,
       runId,
@@ -903,19 +907,22 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
       secretsIdentity,
       secretsOrgId ? { orgId: secretsOrgId } : undefined,
     );
-  input = afterSecrets;
-
-  // ── Step 5: Resolve global-state refs ───────────────────────────────────────
-  const { resolvedState, enriched: afterState } =
-    await resolveStateRefs(input, userId, runId);
-  input = afterState;
-
-  // ── Step 6: Build enriched input with system fields ──────────────────────────
-  const enriched: EnrichedInput = { ...input };
+  // Alpha scans the result of secret resolution. Split jobs scan only the original setting.
+  const { resolvedState, enriched: afterState } = await resolveStateRefs(strict ? config : afterSecrets, userId, runId);
+  const enriched: EnrichedInput = { ...literal, ...afterState };
+  if (strict) {
+    const required = [...detectSecretPlaceholders(config), ...(automationDoc?.secretNames ?? []), ...graphReferencedSecretNames];
+    if (required.some(name => !Object.prototype.hasOwnProperty.call(resolvedSecrets, name))) {
+      throw new Error('A secret named in the saved settings is unavailable. Check the secret name and access.');
+    }
+    for (const [key, value] of Object.entries(config)) {
+      if (typeof value === 'string' && PLACEHOLDER_RE.test(value)) enriched[key] = afterSecrets[key];
+    }
+  }
 
   // _secrets — only inject when at least one was resolved
   if (Object.keys(resolvedSecrets).length > 0) {
-    enriched._secrets = resolvedSecrets;
+    enriched._secrets = cleanValue({ ...resolvedSecrets });
   }
 
   // _state — only inject when at least one was resolved
@@ -924,17 +931,19 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
   }
 
   // _configOverrides — merge automation + conversation overrides.
-  // Priority: automation.configOverrides < conversation.configOverrides
-  // (conversation-level overrides take precedence over automation defaults).
-  const configOverrides: Record<string, unknown> = {};
+  // Priority: automation < same-owner conversation < explicitly stored agent.
+  const configOverrides: Record<string, unknown> = Object.create(null);
   if (automationDoc?.configOverrides && typeof automationDoc.configOverrides === 'object') {
     Object.assign(configOverrides, automationDoc.configOverrides);
   }
   if (Object.keys(conversationConfigOverrides).length > 0) {
     Object.assign(configOverrides, conversationConfigOverrides);
   }
+  if (stored._configOverrides && typeof stored._configOverrides === 'object') {
+    Object.assign(configOverrides, stored._configOverrides);
+  }
   if (Object.keys(configOverrides).length > 0) {
-    enriched._configOverrides = configOverrides;
+    enriched._configOverrides = cleanValue({ ...configOverrides });
   }
 
   // _automation — metadata for graph nodes that need to know they're in an automation

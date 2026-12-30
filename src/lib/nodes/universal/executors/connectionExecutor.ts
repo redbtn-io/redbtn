@@ -1,3 +1,4 @@
+import { serverIdentity, withServerIdentity, requireRunIdentity } from '../../../run/identity';
 /**
  * Connection Step Executor
  *
@@ -16,6 +17,8 @@ const DEBUG = false;
  * Execute a connection step (with error handling wrapper)
  */
 export async function executeConnection(config: ConnectionStepConfig, state: any): Promise<Partial<any>> {
+    const server = serverIdentity(state);
+    if (server) return withServerIdentity(server, () => executeConnection(config, state));
     // If error handling configured, use it
     if (config.errorHandling) {
         const { value, recovered } = await executeWithErrorHandlingDetailed(
@@ -54,6 +57,7 @@ async function executeConnectionInternal(config: ConnectionStepConfig, state: an
     }
 
     // Get ConnectionManager from run-context registry (with state fallback for tests)
+    requireRunIdentity();
     const connectionManager = getConnectionManager(state);
     if (!connectionManager) {
         throw new Error('ConnectionManager not available in run context. Connections feature may not be enabled.');

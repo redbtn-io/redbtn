@@ -1,5 +1,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getNativeRegistry, type NativeToolContext, type NativeMcpResult } from '../../src/lib/tools/native-registry';
+import { createRunIdentity, runIdentity, withRunContext, withRunPublisher } from '../../src/lib/run/identity';
+import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { resolveTools, sanitizeSchemaForProvider } from '../../src/lib/tools/tool-resolver';
 import { toolLogInput } from '../../src/lib/tools/elements-access';
 import { rank } from '../../src/lib/tools/all/catalog';
@@ -77,15 +79,36 @@ const reply = (value: unknown) => ({ content: [{ type: 'text' as const, text: JS
 const grant = (selector: string) => ({ resource: 'tool', actions: ['execute', 'read'], selector });
 const token = 'rpat_fake_only_123456';
 let serial = 0;
-function context(): NativeToolContext {
+const runs = new Set<string>();
+const registered = (ctx: NativeToolContext) => runControlRegistry.get(ctx.runId!)!;
+const profile = () => ({ name: 'fake', capabilities: [grant('*')] });
+
+function context(subjects: { userId?: string; connectionIdentityUserId?: string; authToken?: string; gatewayToken?: string } = {}): NativeToolContext {
+  const runId = 'run' + ++serial;
+  const identity = createRunIdentity({ runId, userId: 'u' + serial, authToken: token, ...subjects });
+  runControlRegistry.register(runId, 'worker', { identity, capabilityProfile: profile() });
+  runs.add(runId);
   return {
-    runId: 'run', nodeId: 'step', toolId: 'tool', publisher: null, abortSignal: null, untrustedCaller: true,
-    state: {
-      userId: 'u' + ++serial, authToken: token,
-      capabilityProfile: { name: 'fake', capabilities: [grant('*')] },
-    },
+    runId, nodeId: 'step', toolId: 'tool', publisher: null, abortSignal: null, untrustedCaller: true,
+    state: { userId: identity.userId },
   };
 }
+
+function voice(): NativeToolContext {
+  const user = 'voice' + ++serial;
+  const sessionId = 'session' + serial;
+  const streamId = 'stream';
+  return {
+    runId: null, nodeId: 'step', toolId: 'tool', abortSignal: null, untrustedCaller: true,
+    publisher: { user, sessionId, streamId, capabilityProfile: profile() },
+    state: { userId: user, sessionId, streamId },
+  };
+}
+
+afterEach(() => {
+  for (const id of runs) runControlRegistry.unregister(id);
+  runs.clear();
+});
 const handler = vi.fn(async (_args: object, _ctx: NativeToolContext) => reply({ ok: true }));
 const schema = { type: 'object', properties: { to: { type: 'string' }, mode: { type: 'string', enum: ['a', 'b'] } }, required: ['to'] };
 beforeAll(() => {
@@ -165,7 +188,7 @@ it('refuses gateway discovery and dispatch without a granting profile', async ()
   const ctx = context();
   const fetcher = fakeGateway();
   for (const profile of [undefined, { capabilities: [grant('call_tool'), grant('search_tools'), grant('gmail_messages_send')] }]) {
-    ctx.state.capabilityProfile = profile;
+    registered(ctx).capabilityProfile = profile;
     expect(parse(await search(ctx, { source: 'gateway' })).areas).toEqual({});
     expect((await call(ctx, { name: 'gmail_messages_send', args: {} })).isError).toBe(true);
   }
@@ -174,7 +197,7 @@ it('refuses gateway discovery and dispatch without a granting profile', async ()
 
 it('restricts gateway grants to namespace and name and keeps the per-user cache separate', async () => {
   const ctx = context(), fetcher = fakeGateway();
-  ctx.state.capabilityProfile.capabilities = [grant('call_tool'), grant('search_tools'), grant('gateway:google/gmail/gmail_messages_list')];
+  registered(ctx).capabilityProfile.capabilities = [grant('call_tool'), grant('search_tools'), grant('gateway:google/gmail/gmail_messages_list')];
   const [a, b] = await Promise.all([search(ctx), search(ctx)]);
   expect(parse(a).areas).toEqual({ 'gateway:google/gmail': 1 });
   expect(a).toEqual(b);
@@ -187,7 +210,7 @@ it('restricts gateway grants to namespace and name and keeps the per-user cache 
 
 it('enforces scoped inner permissions and state deny lists, preserving caller trust', async () => {
   const ctx = context();
-  ctx.state.capabilityProfile.capabilities.push({ resource: 'state', actions: ['read'], selector: 'safe' });
+  registered(ctx).capabilityProfile.capabilities.push({ resource: 'state', actions: ['read'], selector: 'safe' });
   ctx.state.toolToolsConfig = { deny: ['big'] };
   const found = parse(await search(ctx, { source: 'native', query: 'demo' })).results.map((t: Tool) => t.name);
   expect(found).not.toContain('send_email');
@@ -237,17 +260,18 @@ it('reads more without rerunning, scoped to the same user and run', async () => 
   expect(handler).toHaveBeenCalledTimes(1);
 });
 
-it.each(['state', 'data'])('never uses the owner bearer for a caller delegated through %s', async location => {
-  const ctx = context();
+it.each(['state', 'data'])('never uses the owner bearer for a delegated caller despite a forged %s', async location => {
+  const userId = 'owner-' + location;
+  const self = context({ userId, connectionIdentityUserId: userId });
   const fetcher = fakeGateway([fixture[0]]);
   const args = { name: 'gmail_messages_list', args: {} };
   // A self-triggered automation still uses its normal run credential.
-  const identity: Record<string, unknown> = location === 'state' ? ctx.state : (ctx.state.data = {});
-  identity.callerUserId = ctx.state.userId;
-  expect(parse(await search(ctx, { source: 'gateway' })).areas).toEqual({ 'gateway:google/gmail': 1 });
+  expect(parse(await search(self, { source: 'gateway' })).areas).toEqual({ 'gateway:google/gmail': 1 });
   fetcher.mockClear();
 
-  identity.callerUserId = 'different-caller-' + location;
+  const ctx = context({ userId, connectionIdentityUserId: 'different-caller-' + location });
+  const forged = { userId, callerUserId: userId, authToken: token };
+  ctx.state = location === 'state' ? forged : { data: forged };
   expect(parse(await search(ctx, { source: 'gateway' }))).toMatchObject({
     areas: {}, unavailable: expect.stringContaining('Gateway unavailable'),
   });
@@ -290,15 +314,15 @@ it('uses the neuron bearer only at the exact HTTPS gateway and never follows red
   });
 });
 
-it.each(['echo', 'escaped echo', 'redirect', 'throw'])('keeps credentials private on %s', async mode => {
+it.each(['echo', 'escaped echo', 'text echo', 'redirect', 'throw'])('keeps credentials private on %s', async mode => {
   const ctx = context();
   const logs = ['log', 'warn', 'error'].map(key => vi.spyOn(console, key as 'log').mockImplementation(() => {}));
   const fetcher = fakeGateway(undefined, reply({ error: token }));
   await search(ctx);
   const before = fetcher.mock.calls.length;
-  if (mode === 'escaped echo') {
+  if (mode === 'escaped echo' || mode === 'text echo') {
     const encoded = JSON.stringify({ data: token }).replace('rpat_', '\\u0072pat_');
-    fetcher.mockResolvedValueOnce(Response.json({ result: { content: [{ type: 'text', text: encoded }] } }));
+    fetcher.mockResolvedValueOnce(Response.json({ result: { content: [{ type: 'text', text: (mode === 'text echo' ? 'Prefix ' : '') + encoded }] } }));
   }
   if (mode === 'redirect') fetcher.mockResolvedValueOnce(Response.redirect('https://elsewhere.invalid'));
   if (mode === 'throw') fetcher.mockRejectedValueOnce(new Error(token));
@@ -342,7 +366,7 @@ it('discovers a mixed browser tool for an execute grant and hides it for read al
     registry.register('browser_input_script', { description: 'Browser script', inputSchema: schema, handler });
   }
   const browser = { resource: 'browser', actions: ['execute'], selector: '*' };
-  ctx.state.capabilityProfile.capabilities.push(browser);
+  registered(ctx).capabilityProfile.capabilities.push(browser);
   const names = async () => parse(await search(ctx, { query: 'browser_input_script', source: 'native' }))
     .results.map((row: Tool) => row.name);
   expect(await names()).toContain('browser_input_script');
@@ -371,22 +395,65 @@ it('measures cold and cached searches over a synthetic gateway roster', async ()
 });
 
 it('will not take a gateway grant from writable state on an unprofiled graph run', async () => {
-  const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
   const ctx = context(), fetcher = fakeGateway();
+  registered(ctx).capabilityProfile = undefined;
+  ctx.state.capabilityProfile = profile();
   ctx.state.runId = ctx.runId;
-  runControlRegistry.register('run', 'worker');
-  try {
-    expect(parse(await search(ctx, { source: 'gateway' })).areas).toEqual({});
-    expect((await call(ctx, { name: 'gmail_messages_send', args: {} })).isError).toBe(true);
-    expect(fetcher).not.toHaveBeenCalled();
-  } finally {
-    runControlRegistry.unregister('run');
+  expect(parse(await search(ctx, { source: 'gateway' })).areas).toEqual({});
+  expect((await call(ctx, { name: 'gmail_messages_send', args: {} })).isError).toBe(true);
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it('isolates voice calls and cursors by the bound session with no run or progress publisher', async () => {
+  const ctx = voice();
+  const publisher = ctx.publisher!;
+  ctx.publisher = null;
+  ctx.state = { userId: 'forged', sessionId: 'forged', streamId: 'forged', authToken: 'rbt_state',
+    capabilityProfile: { name: 'fake', capabilities: [] } };
+  const fetcher = fakeGateway([fixture[0]]);
+  const mintGatewayToken = vi.fn(() => token);
+  ctx.meta = { mintGatewayToken, allow: () => true, prepareNative: async (_name, args) => args };
+
+  expect((await search(ctx)).isError).toBe(true);
+  expect(mintGatewayToken).not.toHaveBeenCalled();
+  expect(fetcher).not.toHaveBeenCalled();
+  const args = { name: 'demo', args: { to: 'x' } };
+  const cursor = await withRunPublisher(publisher, async () => {
+    expect(parse(await call(ctx, { name: fixture[0].name, args: {} }))).toEqual({ ok: true });
+    handler.mockImplementationOnce(async () => {
+      expect(runIdentity()?.actor).toBe(publisher.user);
+      return reply({ text: 'x'.repeat(12000) });
+    });
+    return parse(await call(ctx, args)).cursor;
+  });
+  expect(cursor).toBeTruthy();
+  const next = () => call(ctx, { ...args, cursor });
+  ctx.state.sessionId = publisher.sessionId;
+  expect((await withRunPublisher({ ...publisher, sessionId: 'other' }, next)).isError).toBe(true);
+  expect(parse(await withRunPublisher(publisher, next)).part).toBeTruthy();
+  expect(handler).toHaveBeenCalledTimes(1);
+  for (const [, init] of fetcher.mock.calls) {
+    expect(init.headers).toMatchObject({ Authorization: 'Bearer ' + token });
   }
 });
 
+it('rejects an owner sign-in repeated as a delegated gateway credential', async () => {
+  const ctx = context({ connectionIdentityUserId: 'caller', gatewayToken: token });
+  const fetcher = fakeGateway();
+  expect((await call(ctx, { name: fixture[0].name, args: {} })).isError).toBe(true);
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it('ignores state sign-in on an authenticated but unsigned run', async () => {
+  const ctx = context({ authToken: undefined }), fetcher = fakeGateway();
+  ctx.state = { userId: 'other', authToken: token, data: { authToken: token } };
+  expect(parse(await search(ctx, { source: 'gateway' })).areas).toEqual({});
+  expect((await call(ctx, { name: fixture[0].name, args: {} })).isError).toBe(true);
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
 it('uses the session policy in both discovery and execution, without passing a signer to native tools', async () => {
-  const ctx = context();
-  delete ctx.state.authToken;
+  const ctx = voice();
   const fetcher = fakeGateway();
   ctx.meta = {
     mintGatewayToken: vi.fn(() => token),
@@ -407,7 +474,7 @@ it('uses the session policy in both discovery and execution, without passing a s
 });
 
 it('offers only resolved and validated gateway calls to the voice session before sending', async () => {
-  const ctx = context();
+  const ctx = voice();
   const fetcher = fakeGateway([{ ...fixture[0], inputSchema: schema }]);
   const claim = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
   ctx.meta = {
@@ -430,7 +497,7 @@ it('offers only resolved and validated gateway calls to the voice session before
 });
 
 it('keeps distinct gateway desktop tools and routes machine, hiding settings and alert aliases', async () => {
-  const ctx = context();
+  const ctx = voice();
   const fetcher = fakeGateway(['desktop_alert', 'desktop_window', 'desktop_set_settings', 'desktop_get_settings'].map(name => ({
     ...fixture[0], name, namespace: 'desktop/default',
     inputSchema: { type: 'object', properties: { machine: { type: 'string' } } },
@@ -483,7 +550,7 @@ it('gives up on a reply that stalls halfway and ignores the abort', async () => 
 it('bounds the per-user cache lifetime and shares it across voice token renewals', async () => {
   vi.useFakeTimers();
   try {
-    const ctx = context(), fetcher = fakeGateway();
+    const ctx = voice(), fetcher = fakeGateway();
     ctx.meta = { mintGatewayToken: () => token, allow: () => true, prepareNative: async (_name, args) => args };
     await search(ctx);
     const n = fetcher.mock.calls.length;
@@ -538,11 +605,12 @@ it('runs the neuron loop with graph defaults, inner logging and the original fun
   const callNeuron = vi.fn()
     .mockResolvedValueOnce({ content: '', tool_calls: [{ id: 'a', name: 'call_tool', args: { name: 'probe_graph', args: {} } }] })
     .mockResolvedValueOnce({ content: 'done', tool_calls: [] });
-  await runNativeToolUseLoop({
+  registered(ctx).runPublisher = state.runPublisher;
+  await withRunContext(registered(ctx), async () => runNativeToolUseLoop({
     state, config: { outputField: 'data.answer' }, model: { bindTools: () => ({}) },
     baseMessages: [{ role: 'user', content: 'run the probe' }], resolvedTools: await resolveTools(['call_tool'], state),
     neuronId: 'fake', userId: state.userId, neuronRegistry: { callNeuron },
-  } as any);
+  } as any));
   expect(handler.mock.calls[0][0]).toEqual({ environmentId: 'env_A', workingDir: '/test' });
   expect(handler.mock.calls[0][1].untrustedCaller).toBe(true);
   expect(state.runPublisher.toolStart.mock.calls[0][1]).toBe('probe_graph');
@@ -554,9 +622,10 @@ it.each([true, false])('uses only the configured graph caller credential when pr
   const logs = ['log', 'warn', 'error'].map(key => vi.spyOn(console, key as 'log').mockImplementation(() => {}));
   const fetcher = fakeGateway([fixture[0]]);
   const callerToken = 'rbt_fake_graph_caller';
+  const ctx = context({ gatewayToken: present ? callerToken : undefined });
   const state = {
-    ...context().state,
-    data: { input: present ? { userToken: callerToken } : {} },
+    ...ctx.state,
+    data: { input: { userToken: 'rbt_forged_input' } },
     runPublisher: { toolStart: vi.fn(), toolComplete: vi.fn(), toolError: vi.fn() },
   };
   const callNeuron = vi.fn()
@@ -567,7 +636,8 @@ it.each([true, false])('uses only the configured graph caller credential when pr
       { id: 'c', name: 'call_tool', args: { name: 'gmail_messages_list', args: {} } },
     ] })
     .mockResolvedValueOnce({ content: 'done', tool_calls: [] });
-  await runNativeToolUseLoop({
+  registered(ctx).runPublisher = state.runPublisher;
+  await withRunContext(registered(ctx), async () => runNativeToolUseLoop({
     state, config: {
       outputField: 'data.answer', toolStrategy: 'native',
       toolCredentials: { headers: { Authorization: 'Bearer {{state.data.input.userToken}}' } },
@@ -575,7 +645,7 @@ it.each([true, false])('uses only the configured graph caller credential when pr
     model: { bindTools: () => ({}) }, baseMessages: [{ role: 'user', content: 'list messages' }],
     resolvedTools: await resolveTools(['search_tools', 'call_tool'], state),
     neuronId: 'fake', userId: state.userId, neuronRegistry: { callNeuron },
-  } as any);
+  } as any));
   const transcript = callNeuron.mock.calls[2][2];
   const observed = JSON.stringify([transcript, logs.map(log => log.mock.calls),
     state.runPublisher.toolStart.mock.calls, state.runPublisher.toolComplete.mock.calls]);

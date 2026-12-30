@@ -61,7 +61,7 @@ import type { CapabilityProfile } from '../../src/lib/permissions/types';
 const RUN = 'run_desktop_harden';
 
 function ctx(): any {
-  return { publisher: { emit: vi.fn() }, state: { userId: 'user_a', runId: RUN }, runId: RUN, nodeId: 'n', toolId: 't', abortSignal: null };
+  return { publisher: { user: 'user_a', emit: vi.fn() }, state: { userId: 'user_a', runId: RUN }, runId: RUN, nodeId: 'n', toolId: 't', abortSignal: null };
 }
 
 function body(r: any) {

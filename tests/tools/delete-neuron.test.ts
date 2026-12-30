@@ -8,7 +8,7 @@ import deleteNeuronTool from '../../src/lib/tools/native/delete-neuron';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',

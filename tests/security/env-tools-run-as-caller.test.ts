@@ -25,10 +25,9 @@
  * So, for every one of those tools plus the desktop pair, this asserts the same
  * three things:
  *
- *   1. with `state.callerUserId` set, the environment is resolved as the CALLER;
- *   2. with only the `state.data.callerUserId` mirror set, likewise;
- *   3. with neither (an ordinary run), as the OWNER — the regression that
- *      matters most, because delegation must be invisible to normal runs.
+ *   1. a verified caller on the publisher selects that caller's environment
+ *   2. a caller id in graph state alone is ignored
+ *   3. ordinary runs resolve as the owner
  *
  * # How
  *
@@ -85,7 +84,7 @@ const delegated = () => ({
   data: { userId: OWNER, callerUserId: CALLER, environmentId: ENV },
 });
 
-/** The same delegation seen only through the `state.data` mirror. */
+/** Untrusted caller mirror without a delegated run. */
 const mirrored = () => ({
   userId: OWNER,
   data: { userId: OWNER, callerUserId: CALLER, environmentId: ENV },
@@ -94,9 +93,9 @@ const mirrored = () => ({
 /** An ordinary, undelegated run — only the owner is on it. */
 const plain = () => ({ userId: OWNER, data: { userId: OWNER, environmentId: ENV } });
 
-const ctx = (state: Record<string, unknown>): NativeToolContext =>
+const ctx = (state: Record<string, unknown>, caller?: string, user: string | null = OWNER): NativeToolContext =>
   ({
-    publisher: null,
+    publisher: user ? { user, connectionIdentityUserId: caller, accountTier: 3 } : null,
     state,
     runId: 'run_1789534315735_ixbvhn',
     nodeId: 'n',
@@ -163,15 +162,15 @@ function acquiredAs(): string | undefined {
 
 describe('environment file/exec tools — the identity they act as', () => {
   test.each(TOOLS)('$name resolves the environment as the delegated CALLER', async ({ name, call }) => {
-    await call(ctx(delegated()));
+    await call(ctx(delegated(), CALLER));
     expect(resolvedAs()).toBe(CALLER);
     if (POOLING.has(name)) expect(acquiredAs()).toBe(CALLER);
   });
 
-  test.each(TOOLS)('$name accepts the state.data.callerUserId mirror alone', async ({ name, call }) => {
+  test.each(TOOLS)('$name ignores an untrusted state.data.callerUserId mirror', async ({ name, call }) => {
     await call(ctx(mirrored()));
-    expect(resolvedAs()).toBe(CALLER);
-    if (POOLING.has(name)) expect(acquiredAs()).toBe(CALLER);
+    expect(resolvedAs()).toBe(OWNER);
+    if (POOLING.has(name)) expect(acquiredAs()).toBe(OWNER);
   });
 
   test.each(TOOLS)('$name still resolves as the OWNER on an undelegated run', async ({ name, call }) => {
@@ -180,13 +179,13 @@ describe('environment file/exec tools — the identity they act as', () => {
     if (POOLING.has(name)) expect(acquiredAs()).toBe(OWNER);
   });
 
-  test.each(TOOLS)('$name falls back to the nested state.data.userId owner', async ({ call }) => {
-    await call(ctx({ data: { userId: OWNER, environmentId: ENV } }));
+  test.each(TOOLS)('$name ignores a forged nested owner', async ({ call }) => {
+    await call(ctx({ data: { userId: CALLER, environmentId: ENV } }));
     expect(resolvedAs()).toBe(OWNER);
   });
 });
 
-describe('ssh_copy — the Knowledge Library read is access-checked as the caller', () => {
+describe('ssh_copy — the Knowledge Library read is checked for both endpoints', () => {
   /**
    * The other half of `ssh_copy`. With an owner-resolved library header and a
    * caller-resolved environment, a delegated run would read the OWNER's private
@@ -209,8 +208,14 @@ describe('ssh_copy — the Knowledge Library read is access-checked as the calle
     globalThis.fetch = originalFetch;
   });
 
-  test('sends the CALLER as X-User-Id on a delegated run', async () => {
-    await sshCopyTool.handler({ environmentId: ENV, remotePath: '/tmp/out/', libraryId: 'lib_1' }, ctx(delegated()));
+  test('checks the owner before copying to a delegated caller', async () => {
+    await sshCopyTool.handler({ environmentId: ENV, remotePath: '/tmp/out/', libraryId: 'lib_1' }, ctx(delegated(), CALLER));
+    expect(seen.map(h => h['X-User-Id'])).toEqual([OWNER]);
+  });
+
+  test('also checks the CALLER after the owner passes', async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(Response.json({}));
+    await sshCopyTool.handler({ environmentId: ENV, remotePath: '/tmp/out/', libraryId: 'lib_1' }, ctx(delegated(), CALLER));
     expect(seen.at(-1)?.['X-User-Id']).toBe(CALLER);
   });
 
@@ -222,21 +227,21 @@ describe('ssh_copy — the Knowledge Library read is access-checked as the calle
 
 describe('a missing identity still fails the way each tool already failed', () => {
   test('run_command returns NO_USER rather than acting as nobody', async () => {
-    const r = await runCommandTool.handler({ environmentId: ENV, command: 'echo hi' }, ctx({ data: {} }));
+    const r = await runCommandTool.handler({ environmentId: ENV, command: 'echo hi' }, ctx({ data: {} }, undefined, null));
     const body = JSON.parse((r as { content: Array<{ text: string }> }).content[0].text);
     expect(body.code).toBe('NO_USER');
     expect(loadAndResolveEnvironment).not.toHaveBeenCalled();
   });
 
   test('read_file returns NO_USER rather than acting as nobody', async () => {
-    const r = await readFileTool.handler({ environmentId: ENV, path: '/a' }, ctx({ data: {} }));
+    const r = await readFileTool.handler({ environmentId: ENV, path: '/a' }, ctx({ data: {} }, undefined, null));
     const body = JSON.parse((r as { content: Array<{ text: string }> }).content[0].text);
     expect(body.code).toBe('NO_USER');
     expect(loadAndResolveEnvironment).not.toHaveBeenCalled();
   });
 
   test('alert_desktop keeps its fail-safe delivered:0 note', async () => {
-    const r = await alertDesktopTool.handler({ environmentId: ENV, title: 't', body: 'b' }, ctx({ data: {} }));
+    const r = await alertDesktopTool.handler({ environmentId: ENV, title: 't', body: 'b' }, ctx({ data: {} }, undefined, null));
     const body = JSON.parse((r as { content: Array<{ text: string }> }).content[0].text);
     expect(body.delivered).toBe(0);
     expect(body.note).toMatch(/No userId available/);
@@ -245,18 +250,18 @@ describe('a missing identity still fails the way each tool already failed', () =
 });
 
 describe('_run-identity — the one definition of the precedence', () => {
-  test('prefers a top-level callerUserId over the owner', () => {
-    expect(resolveRunUserId(ctx(delegated()))).toBe(CALLER);
+  test('uses the verified caller for delegated operations', () => {
+    expect(resolveRunUserId(ctx(delegated(), CALLER))).toBe(CALLER);
   });
 
-  test('prefers the data.callerUserId mirror when only it is set', () => {
-    expect(resolveRunUserId(ctx(mirrored()))).toBe(CALLER);
+  test('ignores the data.callerUserId mirror', () => {
+    expect(resolveRunUserId(ctx(mirrored()))).toBe(OWNER);
   });
 
-  test('falls back to the owner chain on an undelegated run', () => {
+  test('uses the trusted owner on an undelegated run', () => {
     expect(resolveRunUserId(ctx(plain()))).toBe(OWNER);
     expect(resolveRunUserId(ctx({ data: { options: { userId: OWNER } } }))).toBe(OWNER);
-    expect(resolveRunUserId(ctx({ data: {} }))).toBeNull();
+    expect(resolveRunUserId(ctx({ data: {} }, undefined, null))).toBeNull();
   });
 
   test('ignores an empty or non-string caller rather than acting as nobody', () => {
@@ -265,19 +270,19 @@ describe('_run-identity — the one definition of the precedence', () => {
   });
 
   test('resolveRunOwnerUserId stays owner-only — billing must not follow the caller', () => {
-    expect(resolveRunOwnerUserId(ctx(delegated()))).toBe(OWNER);
-    expect(resolveRunOwnerUserId(ctx({ callerUserId: CALLER, data: {} }))).toBeNull();
+    expect(resolveRunOwnerUserId(ctx(delegated(), CALLER))).toBe(OWNER);
+    expect(resolveRunOwnerUserId(ctx({ callerUserId: CALLER, data: {} }, undefined, null))).toBeNull();
   });
 
   test('resolveRunUserIdOrEmpty is the same rule with a string floor', () => {
-    expect(resolveRunUserIdOrEmpty(ctx(delegated()))).toBe(CALLER);
-    expect(resolveRunUserIdOrEmpty(ctx({ data: {} }))).toBe('');
+    expect(resolveRunUserIdOrEmpty(ctx(delegated(), CALLER))).toBe(CALLER);
+    expect(resolveRunUserIdOrEmpty(ctx({ data: {} }, undefined, null))).toBe('');
   });
 
   test('workspace-common re-exports the same rule, not a copy of it', async () => {
     const wc = await import('../../src/lib/tools/native/workspace-common');
-    expect(wc.resolveRunUserId(ctx(delegated()))).toBe(CALLER);
+    expect(wc.resolveRunUserId(ctx(delegated(), CALLER))).toBe(CALLER);
     expect(wc.resolveRunUserId(ctx(plain()))).toBe(OWNER);
-    expect(wc.resolveRunOwnerUserId(ctx(delegated()))).toBe(OWNER);
+    expect(wc.resolveRunOwnerUserId(ctx(delegated(), CALLER))).toBe(OWNER);
   });
 });

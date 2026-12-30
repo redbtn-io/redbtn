@@ -28,6 +28,8 @@ export interface LockResult {
  * Options for lock acquisition
  */
 export interface AcquireLockOptions {
+  /** Identifies duplicate deliveries even before the conversation pointer exists. */
+  runId?: string;
   ttlSeconds?: number;
   autoRenew?: boolean;
   renewalIntervalMs?: number;
@@ -70,6 +72,10 @@ const RENEW_LOCK_SCRIPT = `
   end
 `;
 
+function deliveryPrefix(runId: string): string {
+  return JSON.stringify(runId) + ':';
+}
+
 function generateToken(): string {
   return `${Date.now()}-${Math.random().toString(36).substring(2, 15)}`;
 }
@@ -85,7 +91,8 @@ export class RunLock {
     assertUsableConversationId(conversationId, 'RunLock.acquire');
     const agentId = options?.agentId;
     const key = RunKeys.lock(conversationId, agentId);
-    const token = generateToken();
+    const nonce = generateToken();
+    const token = options?.runId ? deliveryPrefix(options.runId) + nonce : nonce;
     const ttl = options?.ttlSeconds ?? RunConfig.LOCK_TTL_SECONDS;
     const waitMs = Math.max(0, options?.waitMs ?? 0);
     const retryIntervalMs = Math.max(25, options?.retryIntervalMs ?? 150);
@@ -141,6 +148,16 @@ export class RunLock {
     const ttl = ttlSeconds ?? RunConfig.LOCK_TTL_SECONDS;
     const result = await this.redis.eval(RENEW_LOCK_SCRIPT, 1, key, token, ttl.toString());
     return result === 1;
+  }
+
+  async isHeldByRun(conversationId: string, runId: string, agentId?: string): Promise<boolean> {
+    const token = await this.redis.get(RunKeys.lock(conversationId, agentId));
+    if (!token || token.startsWith('"')) return !!token?.startsWith(deliveryPrefix(runId));
+    // Alpha locks are opaque nonces. Its publisher owns the pointer and run envelope.
+    const [pointer, raw] = await this.redis.mget(RunKeys.conversationRun(conversationId), RunKeys.state(runId));
+    if (pointer !== runId || !raw) return false;
+    const state = JSON.parse(raw);
+    return state.runId === runId && (state.status === 'running' || state.status === 'pending');
   }
 
   async isLocked(conversationId: string, agentId?: string): Promise<boolean> {

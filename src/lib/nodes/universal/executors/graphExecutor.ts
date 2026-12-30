@@ -1,3 +1,6 @@
+import { serverIdentity, withServerIdentity, requireRunIdentity, withGraphScope } from '../../../run/identity';
+import { checkpointScope } from '../../../run/run-state';
+import { applicationFields, executorUpdates, plainRecord, stepUpdates } from '../../../run/state-updates';
 /**
  * Graph Step Executor
  *
@@ -14,13 +17,13 @@
 // not circular — toolExecutor imports the same helper statically). Replaces an
 // earlier module-top `require`, which couldn't resolve the extensionless `.ts`
 // when the source is loaded directly under vitest.
+import { inputData } from '../../../run/input-data';
 import {
     getGraphRegistry,
     setSubgraphProfile,
     clearSubgraphProfile,
     getOverrideCeiling,
 } from '../../../run/contextLookup';
-import { withPrivateDesktopScope } from '../../../run/private-desktops';
 import { intersectProfiles } from '../../../permissions/constrain';
 import { resolveCapabilityProfile } from '../../../permissions/resolve';
 import { MODEL_DRIVEN_STATE_KEY, isModelDrivenState } from '../../../tools/caller-trust';
@@ -55,7 +58,7 @@ export interface GraphStepConfig {
     /**
      * Secret names to resolve and forward to the subgraph.
      * Resolved secrets are injected as `state.data.input._secrets` in the subgraph.
-     * Falls back to forwarding parent state's `_secrets` when the list is empty.
+     * Only trusted graphs inherit all secrets when omitted. An empty list selects none.
      */
     secretNames?: string[];
     /** Error handling for this step (propagates to parent error handler by default) */
@@ -93,7 +96,7 @@ function resolveStatePath(path: string, state: any): any {
     const parts = cleaned.split('.');
     let current: any = { state };
     for (const part of parts) {
-        if (current === undefined || current === null) return undefined;
+        if (current == null || !Object.prototype.hasOwnProperty.call(current, part)) return undefined;
         current = current[part];
     }
     return current;
@@ -104,10 +107,13 @@ function resolveStatePath(path: string, state: any): any {
  */
 function setNestedPath(obj: Record<string, any>, path: string, value: any): void {
     const parts = path.split('.');
+    if (parts.includes('__proto__')) {
+        throw new Error('Invalid subgraph mapping path');
+    }
     let current = obj;
     for (let i = 0; i < parts.length - 1; i++) {
         const key = parts[i];
-        if (typeof current[key] !== 'object' || current[key] === null) {
+        if (!Object.prototype.hasOwnProperty.call(current, key) || typeof current[key] !== 'object' || current[key] === null) {
             current[key] = {};
         }
         current = current[key];
@@ -128,6 +134,8 @@ export async function executeGraph(
     state: any,
     runtimeOverrides?: GraphExecutorRuntimeOverrides,
 ): Promise<Partial<any>> {
+    const server = serverIdentity(state);
+    if (server) return withServerIdentity(server, () => executeGraph(config, state, runtimeOverrides), state.capabilityProfile);
     const { graphId, inputMapping, outputField, timeout } = config;
 
     // Validate required config
@@ -153,8 +161,8 @@ export async function executeGraph(
         );
     }
 
-    const userId: string = state.data?.userId || state.userId;
-    if (!userId) throw new Error('Graph step requires userId in state');
+    const identity = requireRunIdentity();
+    const { userId, connectionIdentityUserId } = identity;
 
     console.log(`[GraphExecutor] Invoking subgraph '${graphId}' at depth ${currentDepth + 1} for user ${userId}`);
 
@@ -164,15 +172,13 @@ export async function executeGraph(
     // Resolve a human-readable subgraph name for the visibility tag. getConfig
     // is LRU-cached in GraphRegistry, so this is cheap. Best-effort — fall back
     // to the graphId when the registry doesn't expose getConfig (e.g. in tests).
-    let subgraphName = graphId;
+    let subConfig = compiledGraph.config;
     try {
-        if (typeof graphRegistry.getConfig === 'function') {
-            const cfg = await graphRegistry.getConfig(graphId, userId);
-            subgraphName = cfg?.name || cfg?.graphName || graphId;
-        }
+        subConfig ??= await graphRegistry.getConfig?.(graphId, userId);
     } catch {
-        // ignore — name is cosmetic, graphId is a fine fallback
+        // No authenticated metadata: inherit the parent profile and no implicit secrets.
     }
+    const subgraphName = subConfig?.name || subConfig?.graphName || graphId;
 
     // Build the subgraph's initial state.
     // Infrastructure (neuronRegistry, mcpClient, memory, runPublisher,
@@ -181,35 +187,38 @@ export async function executeGraph(
     // are visible via `getX(state)` helpers without being copied into state.
     // Keeping them out of state is what lets MongoCheckpointer serialize
     // checkpoints without hitting Mongoose-internal Symbols.
-    // We propagate runId/userId here so the registry lookups inside the
-    // subgraph resolve correctly.
+    // These are template defaults. The child inherits the bound invocation.
     const subInput: Record<string, any> = {
-        runId: state.runId,
-        userId: state.userId,
-        // Run-as-caller delegation survives subgraph invocation: without this
-        // a delegated parent would spawn an OWNER-identity subgraph, and any
-        // ssh_shell inside it would silently resolve the owner's environments.
-        ...(state.callerUserId || state.data?.callerUserId
-            ? { callerUserId: state.callerUserId || state.data?.callerUserId }
-            : {}),
+        runId: identity.runId,
+        userId,
+        ...(connectionIdentityUserId ? { callerUserId: connectionIdentityUserId } : {}),
         // Track depth to prevent recursion
         _subgraphDepth: currentDepth + 1,
         data: {},
     };
 
-    if (inputMapping && Object.keys(inputMapping).length > 0) {
+    const mapped = inputMapping && Object.keys(inputMapping).length > 0;
+    let wholeInput = !mapped;
+    if (mapped) {
         // Apply explicit field mapping: subgraph field ← resolved parent path
         for (const [subKey, parentPath] of Object.entries(inputMapping)) {
             const value = resolveStatePath(parentPath, state);
-            setNestedPath(subInput.data, subKey, value);
+            if (subKey === 'input' && value !== undefined && value === state.data?.input) {
+                wholeInput = true;
+                // The engine rebuilds its own slots in a copied input bag below.
+                subInput.data.input = value;
+                continue;
+            }
+            const mapped = stepUpdates({ [subKey]: value }, ['data'], state);
+            if (Object.prototype.hasOwnProperty.call(mapped, subKey)) setNestedPath(subInput.data, subKey, mapped[subKey]);
         }
     } else {
         // Default: pass a shallow clone of the parent's data
         subInput.data = { ...(state.data || {}) };
     }
 
-    // Always propagate essential execution context
-    subInput.data.userId = userId;
+    // Supply defaults only when the graph did not provide application data.
+    if (!('userId' in subInput.data)) subInput.data.userId = userId;
     // SECURITY: the model-driven taint must survive EVERY subgraph hop.
     // `tool-resolver.resolveGraph` stamps it when a neuron invokes a graph as a
     // tool, and `toolExecutor` reads it to refuse internal auth to tool steps
@@ -220,57 +229,50 @@ export async function executeGraph(
         subInput[MODEL_DRIVEN_STATE_KEY] = true;
         subInput.data[MODEL_DRIVEN_STATE_KEY] = true;
     }
-    if (subInput.callerUserId) subInput.data.callerUserId = subInput.callerUserId;
-    subInput.data.accountTier = state.data?.accountTier;
-    subInput.data.defaultNeuronId = state.data?.defaultNeuronId;
-    subInput.data.defaultWorkerNeuronId = state.data?.defaultWorkerNeuronId;
-    subInput.data.systemMessage = state.data?.systemMessage;
+    if (subInput.callerUserId && !('callerUserId' in subInput.data)) subInput.data.callerUserId = subInput.callerUserId;
+    if (connectionIdentityUserId && !('secretsIdentity' in subInput.data)) {
+        subInput.data.secretsIdentity = identity.secretsIdentity ?? 'caller';
+    }
+    if (!('accountTier' in subInput.data)) subInput.data.accountTier = identity.accountTier;
+    for (const key of ['defaultNeuronId', 'defaultWorkerNeuronId', 'systemMessage']) {
+        if (!(key in subInput.data)) subInput.data[key] = state.data?.[key];
+    }
     // Carry conversation messages so subgraph nodes can use history
     if (!subInput.data.messages) {
         subInput.messages = state.messages || [];
     }
 
-    // -----------------------------------------------------------------------
-    // CRITICAL: propagate the parent run's runId INTO subInput.data.
-    //
-    // `RedGraphState` (lib/graphs/state.js) does NOT declare a top-level
-    // `runId` channel — only `data` is a channel. So `subInput.runId` set
-    // above is DROPPED by LangGraph when the subgraph runs, and the subgraph's
-    // nodes resolve the run context via `resolveRunId(state) = state.runId ||
-    // state.data.runId` (lib/run/contextLookup.ts). Without `data.runId`, the
-    // inner tool/neuron executors get NO runPublisher/logger → their tool
-    // calls and logs never surface on the parent run.
-    //
-    // When inputMapping is used, subInput.data starts empty and never carries
-    // data.runId, which is exactly the bug observed on run
-    // run_K5bQmNvIHTxjpHNbRrfC_ (graph LpERO9iVE-u4): the subgraph's inner
-    // get_context_history / now tool calls were invisible at the parent level.
-    //
-    // We therefore force-set data.runId and data.options.runId to the PARENT
-    // runId so every subgraph node resolves the parent's RunPublisher.
-    // -----------------------------------------------------------------------
-    const parentRunId: string | undefined =
-        state.runId || state.data?.runId || state.data?.options?.runId;
+    // Keep the parent's run id visible in templates after LangGraph
+    // drops top-level fields that are not channels.
+    const parentRunId = identity.runId;
+    if (!('conversationId' in subInput.data)) subInput.data.conversationId = identity.conversationId;
     if (parentRunId) {
-        subInput.data.runId = parentRunId;
-        subInput.data.options = {
-            ...(subInput.data.options || {}),
-            runId: parentRunId,
-        };
+        if (!('runId' in subInput.data)) subInput.data.runId = parentRunId;
+        if (!('options' in subInput.data)) subInput.data.options = { runId: parentRunId };
     }
 
     // Tag this execution as a subgraph invocation so graph nodes and logs can
     // distinguish it from a top-level chat/webhook/cron run.
     // Carry the parent run's runId forward so child runs are traceable.
-    subInput.data.input = subInput.data.input || {};
-    subInput.data.input._trigger = {
-        type: 'subgraph',
-        metadata: {
-            parentRunId,
-            parentGraphId: state.data?.options?.graphId,
-            subgraphDepth: currentDepth + 1,
-        },
-    };
+    // Do not mutate the parent's input or treat mapped data as parameters.
+    const selected = subInput.data.input;
+    const inputBag = selected === undefined || plainRecord(selected);
+    if (inputBag) {
+        subInput.data.input = {
+            ...(wholeInput ? selected : inputData(selected)),
+            ...inputData(runtimeOverrides?.input),
+        };
+        // Rebuild from the selected subset below, even if no name resolves.
+        delete subInput.data.input._secrets;
+        subInput.data.input._trigger = {
+            type: 'subgraph',
+            metadata: {
+                parentRunId,
+                parentGraphId: identity.graphId,
+                subgraphDepth: currentDepth + 1,
+            },
+        };
+    }
 
     // -----------------------------------------------------------------------
     // Subgraph VISIBILITY tag. The tool executor reads `state.data._subgraph`
@@ -297,70 +299,31 @@ export async function executeGraph(
     // them up the same way automation runs do.
     // -----------------------------------------------------------------------
     const mergedConfigOverrides: Record<string, any> = {
+        ...(wholeInput ? state.data?.input?._configOverrides : {}),
         ...(config.configOverrides || {}),
         ...(runtimeOverrides?.configOverrides || {}),
     };
-    if (Object.keys(mergedConfigOverrides).length > 0) {
+    if (inputBag && Object.keys(mergedConfigOverrides).length > 0) {
         subInput.data.input = subInput.data.input || {};
         subInput.data.input._configOverrides = mergedConfigOverrides;
         console.log(`[GraphExecutor] Injecting configOverrides for '${graphId}': ${Object.keys(mergedConfigOverrides).join(', ')}`);
     }
 
-    // -----------------------------------------------------------------------
-    // Runtime input overrides from caller (e.g. parser subgraph output).
-    // Merged into data.input so they're accessible as {{state.data.input.X}}.
-    // -----------------------------------------------------------------------
-    if (runtimeOverrides?.input && Object.keys(runtimeOverrides.input).length > 0) {
-        subInput.data.input = subInput.data.input || {};
-        Object.assign(subInput.data.input, runtimeOverrides.input);
-    }
-
-    // -----------------------------------------------------------------------
-    // secretNames — resolve secrets and forward to subgraph.
-    // If secretNames is provided and non-empty, we resolve each named secret
-    // from parent state's _secrets map (already resolved by the time it reaches
-    // a node) and forward only the requested subset.
-    // If secretNames is absent or empty, forward the parent's entire _secrets
-    // blob so the subgraph can access the same secrets the parent has.
-    // -----------------------------------------------------------------------
-    const parentSecrets: Record<string, any> = state.data?.input?._secrets || state._secrets || {};
-    if (config.secretNames && config.secretNames.length > 0) {
-        const subset: Record<string, any> = {};
-        for (const name of config.secretNames) {
-            if (parentSecrets[name] !== undefined) {
-                subset[name] = parentSecrets[name];
-            } else {
-                console.warn(`[GraphExecutor] Secret '${name}' not found in parent state for subgraph '${graphId}'`);
-            }
-        }
-        if (Object.keys(subset).length > 0) {
-            subInput.data.input = subInput.data.input || {};
-            subInput.data.input._secrets = subset;
-        }
-    } else if (Object.keys(parentSecrets).length > 0) {
-        // Forward full parent secrets when no explicit list
-        subInput.data.input = subInput.data.input || {};
-        subInput.data.input._secrets = parentSecrets;
-    }
+    const trusted = subConfig?.isSystem === true ||
+        (subConfig?.userId != null && String(subConfig.userId) === userId);
+    const parentSecrets = state.data?.input?._secrets ?? state._secrets ?? {};
+    const names = config.secretNames ?? (trusted ? Object.keys(parentSecrets) : []);
+    const secrets = Object.fromEntries(Object.entries(parentSecrets).filter(([name]) => names.includes(name)));
+    if (inputBag && Object.keys(secrets).length) subInput.data.input._secrets = secrets;
 
     // Use a unique ephemeral thread_id so the subgraph checkpointer doesn't
     // collide with the parent run's checkpoint. Doubles as the capability
     // scopeId below (unique per invocation → concurrency-safe).
     const threadId = `subgraph_${graphId}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
-    let subConfig: any;
-    try {
-        subConfig = (compiledGraph as any)?.config
-            || (typeof graphRegistry.getConfig === 'function'
-                ? await graphRegistry.getConfig(graphId, userId)
-                : undefined);
-    } catch {
-        // Fall back to undefined subConfig
-    }
-
     const subRecursionLimit = resolveRecursionLimit(subConfig);
     const invokeConfig = {
-        configurable: { thread_id: threadId },
+        configurable: { thread_id: threadId, user_id: userId, ...checkpointScope(identity) },
         recursionLimit: subRecursionLimit,
     };
 
@@ -390,13 +353,9 @@ export async function executeGraph(
             ? intersectProfiles(declaredSubProfile, ceiling)
             : declaredSubProfile;
         if (subProfile && subConfig) {
-            const trusted =
-                subConfig.isSystem === true
-                || (subConfig.userId != null && String(subConfig.userId) === String(userId));
             if (trusted) {
                 capabilityScopeId = threadId;
                 setSubgraphProfile(capabilityScopeId, subProfile);
-                subInput.data._capabilityScope = capabilityScopeId;
                 console.log(`[GraphExecutor] Subgraph '${graphId}' running under its OWN capability profile (trusted).`);
             } else {
                 console.warn(`[GraphExecutor] Subgraph '${graphId}' declares a capability profile but is neither system nor owned by the run user — inheriting parent profile (no self-widen).`);
@@ -410,23 +369,25 @@ export async function executeGraph(
 
     let result: any;
     const t0 = Date.now();
-    const invoke = () => withPrivateDesktopScope(capabilityScopeId,
-        () => compiledGraph.graph.invoke(subInput, invokeConfig));
+    const invoke = () => withGraphScope(capabilityScopeId,
+        () => compiledGraph.graph.invoke(subInput, invokeConfig), subInput);
 
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const invocation = Promise.resolve().then(invoke).finally(() => {
+        if (capabilityScopeId) clearSubgraphProfile(capabilityScopeId);
+    });
     try {
         if (timeout && timeout > 0) {
-            const timeoutPromise = new Promise<never>((_, reject) =>
-                setTimeout(
-                    () => reject(new Error(`Subgraph '${graphId}' timed out after ${timeout}ms`)),
-                    timeout
-                )
-            );
-            result = await Promise.race([
-                invoke(),
-                timeoutPromise,
-            ]);
+            const timeoutPromise = new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                    // The invocation can outlive the caller. Deny further work until it settles.
+                    if (capabilityScopeId) setSubgraphProfile(capabilityScopeId, { name: 'expired', capabilities: [] });
+                    reject(new Error(`Subgraph '${graphId}' timed out after ${timeout}ms`));
+                }, timeout);
+            });
+            result = await Promise.race([invocation, timeoutPromise]);
         } else {
-            result = await invoke();
+            result = await invocation;
         }
     } catch (err) {
         if (isGraphRecursionError(err)) {
@@ -434,7 +395,7 @@ export async function executeGraph(
         }
         throw err;
     } finally {
-        if (capabilityScopeId) clearSubgraphProfile(capabilityScopeId);
+        if (timer) clearTimeout(timer);
     }
 
     const elapsed = Date.now() - t0;
@@ -447,7 +408,8 @@ export async function executeGraph(
     // Extract meaningful output — prefer result.data (standard graph output), fall back to root
     const output = result?.data ?? result;
 
-    return { [outputField]: output };
+    return executorUpdates({ [outputField]: ['data', 'input', 'data.input', 'parameters', 'data.parameters'].includes(outputField) && output && typeof output === 'object'
+        ? applicationFields(output, outputField.split('.')) : output });
 }
 
 export default executeGraph;

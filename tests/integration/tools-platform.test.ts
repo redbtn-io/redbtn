@@ -73,7 +73,7 @@ const ALL_TOOLS = [
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'agent-int' },
     state: { userId: 'agent-int' },
     runId: 'integration-' + Date.now(),
     nodeId: 'integration-node',
@@ -148,7 +148,7 @@ describe('platform pack — graph CRUD loop (create → update → fork → dele
 
   test('agent chains create → update → fork → delete and each step uses prior output', async () => {
     const registry = getNativeRegistry();
-    const ctx = makeMockContext({ state: { authToken: 'jwt-int' } });
+    const ctx = makeMockContext({ publisher: { user: 'agent-int', authToken: 'jwt-int' } });
 
     // Track the simulated server-side state across calls
     const state: { graphs: Record<string, any> } = { graphs: {} };

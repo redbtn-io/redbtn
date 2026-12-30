@@ -43,8 +43,8 @@ const OWNER = 'owner-user';
 const CALLER = 'caller-user';
 
 const parse = (r: any) => JSON.parse(r.content[0].text);
-const ctx = (state: any) =>
-  ({ state, publisher: null, runId: 'run-1', nodeId: 'n', toolId: 't', abortSignal: null }) as any;
+const ctx = (state: any, caller?: string, user: string | null = OWNER) =>
+  ({ state, publisher: user ? { user, connectionIdentityUserId: caller, accountTier: 3 } : null, runId: 'run-1', nodeId: 'n', toolId: 't', abortSignal: null }) as any;
 
 /** A run the hub delegated: owner on `userId`, verified caller on `callerUserId`. */
 const delegated = (extra: Record<string, unknown> = {}) => ({
@@ -98,20 +98,20 @@ function fakeQueue() {
 }
 
 describe('resolveRunUserId — the identity a workspace tool acts as', () => {
-  it('prefers a top-level callerUserId over the owner', () => {
-    expect(resolveRunUserId(ctx(delegated()))).toBe(CALLER);
+  it('uses the verified caller for delegated operations', () => {
+    expect(resolveRunUserId(ctx(delegated(), CALLER))).toBe(CALLER);
   });
 
-  it('prefers data.callerUserId when only the mirror is set', () => {
+  it('ignores the data.callerUserId mirror', () => {
     expect(resolveRunUserId(ctx({ userId: OWNER, data: { userId: OWNER, callerUserId: CALLER } }))).toBe(
-      CALLER
+      OWNER
     );
   });
 
-  it('falls back to the owner chain on an undelegated run', () => {
+  it('uses the trusted owner on an undelegated run', () => {
     expect(resolveRunUserId(ctx(plain()))).toBe(OWNER);
     expect(resolveRunUserId(ctx({ data: { options: { userId: OWNER } } }))).toBe(OWNER);
-    expect(resolveRunUserId(ctx({ data: {} }))).toBeNull();
+    expect(resolveRunUserId(ctx({ data: {} }, undefined, null))).toBeNull();
   });
 
   it('ignores a non-string or empty callerUserId rather than acting as nobody', () => {
@@ -122,16 +122,16 @@ describe('resolveRunUserId — the identity a workspace tool acts as', () => {
 
 describe('the owner-keyed resolvers stay on the owner', () => {
   it('resolveRunOwnerUserId never returns the caller', () => {
-    expect(resolveRunOwnerUserId(ctx(delegated()))).toBe(OWNER);
+    expect(resolveRunOwnerUserId(ctx(delegated(), CALLER))).toBe(OWNER);
     expect(resolveRunOwnerUserId(ctx(plain()))).toBe(OWNER);
   });
 
   it('resolveRunAccountTier is the OWNER tier — tier gating and metering do not delegate', () => {
-    expect(resolveRunAccountTier(ctx(delegated()))).toBe(3);
+    expect(resolveRunAccountTier(ctx(delegated(), CALLER))).toBe(3);
   });
 
   it('resolveDelegatedFromUserId names the owner only when the two differ', () => {
-    expect(resolveDelegatedFromUserId(ctx(delegated()))).toBe(OWNER);
+    expect(resolveDelegatedFromUserId(ctx(delegated(), CALLER))).toBe(OWNER);
     expect(resolveDelegatedFromUserId(ctx(plain()))).toBeNull();
     expect(
       resolveDelegatedFromUserId(ctx({ userId: OWNER, callerUserId: OWNER, data: { userId: OWNER } }))
@@ -145,7 +145,7 @@ describe('workspace_for_repo on a delegated run', () => {
     const out = parse(
       await forRepo.handler(
         { repo: 'redbtn-io/webapp', branch: 'beta' },
-        ctx({ ...delegated(), workspaceDb: db })
+        ctx({ ...delegated(), workspaceDb: db }, CALLER)
       )
     );
     expect(out.created).toBe(true);
@@ -163,7 +163,7 @@ describe('workspace_for_repo on a delegated run', () => {
     // change, the delegated run bound straight to it.
     docs.push({ workspaceId: 'ws_owner', userId: OWNER, name, config: {} });
     const out = parse(
-      await forRepo.handler({ repo: 'redbtn-io/webapp', branch: 'beta' }, ctx({ ...delegated(), workspaceDb: db }))
+      await forRepo.handler({ repo: 'redbtn-io/webapp', branch: 'beta' }, ctx({ ...delegated(), workspaceDb: db }, CALLER))
     );
     expect(out.created).toBe(true);
     expect(out.workspaceId).not.toBe('ws_owner');
@@ -223,7 +223,7 @@ describe('the lifecycle jobs a delegated run enqueues', () => {
     const out = parse(
       await merge.handler(
         { prUrl: 'https://github.com/redbtn-io/webapp/pull/9', timeoutMs: 5000 },
-        ctx({ ...delegated(), workspaceQueue: queue })
+        ctx({ ...delegated(), workspaceQueue: queue }, CALLER)
       )
     );
     expect(out.merged).toBe(true);
@@ -249,6 +249,8 @@ describe('the lifecycle jobs a delegated run enqueues', () => {
     const { db, docs } = fakeDb();
     docs.push({
       workspaceId: 'ws_caller',
+      activeCheckouts: [{ runId: 'run-1', checkoutId: 'chk_1', environmentId: 'env_1', nodeId: '10.100.0.8',
+        mode: 'branch', checkoutKey: 'card-42', leaseExpiresAt: Date.now() + 60000 }],
       userId: CALLER,
       name: 'github.com/redbtn-io/webapp@beta',
       config: { gitRepoUrl: 'https://github.com/redbtn-io/webapp.git', gitBranch: 'beta' },
@@ -269,7 +271,7 @@ describe('the lifecycle jobs a delegated run enqueues', () => {
       workspaceQueue: queue,
     };
     const out = parse(
-      await ship.handler({ branch: 'red/fix', title: 'fix: it', environmentId: 'env_1' }, ctx(state))
+      await ship.handler({ branch: 'red/fix', title: 'fix: it', environmentId: 'env_1' }, ctx(state, CALLER))
     );
     expect(out.prUrl).toBe('https://github.com/redbtn-io/webapp/pull/9');
     expect(calls[0].queueName).toBe(workspaceNodeQueue('10.100.0.8'));

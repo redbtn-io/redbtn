@@ -1,3 +1,4 @@
+import { runIdentity } from '../../../run/identity';
 /**
  * `claude-code` neuron executor — a Claude Code CLI child, not a chat model.
  *
@@ -1226,7 +1227,7 @@ export async function runClaudeCodeStep(
   const { config, state, neuronCfg, neuronId, userId, callRunId, abortSignal, emitUsage } = options;
 
   const stepId = config.outputField;
-  const runId = callRunId || state?.runId || state?.data?.runId || 'norun';
+  const runId = runIdentity()?.runId || callRunId || 'norun';
   const publisher: AnyObject | undefined = getRunPublisher(state);
   // Interrupt CONTINUATION (lib/run/step-resume.ts): resume the interrupted
   // run's session for this step, and keep ours if we are interrupted.

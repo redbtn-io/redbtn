@@ -16,7 +16,7 @@ import writeLogTool, {
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1', conversationId: 'conv-1' },
     state: { userId: 'user-1', conversationId: 'conv-1' },
     runId: 'run-1',
     nodeId: 'node-1',
@@ -221,7 +221,7 @@ describe('write_log — happy path', () => {
   test('omits scope.conversationId when not on context', async () => {
     await writeLogTool.handler(
       { level: 'info', message: 'no conv' },
-      makeMockContext({ state: { userId: 'u1' }, runId: 'r2', nodeId: null }),
+      makeMockContext({ publisher: { user: 'u1' }, runId: 'r2', nodeId: null }),
     );
     const call = fake.calls[0];
     expect(call.scope?.conversationId).toBeUndefined();
@@ -229,15 +229,13 @@ describe('write_log — happy path', () => {
     expect(call.scope?.userId).toBe('u1');
   });
 
-  test('omits scope entirely when no IDs are bound on the context', async () => {
-    // Scope ends up as an empty object → should be passed as undefined so
-    // redlog doesn't index this entry under any list.
+  test('keeps owner scope when no run or conversation is bound', async () => {
     await writeLogTool.handler(
       { level: 'info', message: 'orphan' },
-      makeMockContext({ state: {}, runId: null, nodeId: null }),
+      makeMockContext({ publisher: { user: 'user-1' }, state: {}, runId: null, nodeId: null }),
     );
     const call = fake.calls[0];
-    expect(call.scope).toBeUndefined();
+    expect(call.scope).toEqual({ userId: 'user-1' });
   });
 
   test('rejects non-object metadata silently (no merge of non-objects)', async () => {

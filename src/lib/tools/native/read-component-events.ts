@@ -1,3 +1,4 @@
+import { buildHeaders, resolveRunOwnerUserId } from '../../run/identity';
 /**
  * Read Component Events — Native Tool (chat-interactive-widgets phase 10).
  *
@@ -30,7 +31,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
-import { drainRunComponentEvents } from '../../run/run-publisher';
+import { drainRunComponentEvents, getRunState } from '../../run/run-publisher';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -44,21 +45,6 @@ interface ReadArgs {
 
 function getBaseUrl(): string | null {
   return process.env.WEBAPP_URL || null;
-}
-
-function buildHeaders(context: NativeToolContext): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const authToken =
-    (context?.state?.authToken as string | undefined) ||
-    (context?.state?.data?.authToken as string | undefined);
-  const userId =
-    (context?.state?.userId as string | undefined) ||
-    (context?.state?.data?.userId as string | undefined);
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-  if (userId) headers['X-User-Id'] = userId;
-  if (internalKey) headers['X-Internal-Key'] = internalKey;
-  return headers;
 }
 
 const readComponentEventsTool: NativeToolDefinition = {
@@ -149,7 +135,7 @@ const readComponentEventsTool: NativeToolDefinition = {
     // Fallback path — direct Redis drain. Used when running the engine
     // standalone (no webapp / WEBAPP_URL). Pulls the redis client off the
     // publisher (which is the same client the engine uses for everything).
-    const publisher = context.publisher as unknown as { redis?: unknown } | null;
+    const publisher = context.publisher;
     const redis = publisher?.redis ?? null;
     if (!redis) {
       return {
@@ -169,8 +155,16 @@ const readComponentEventsTool: NativeToolDefinition = {
       };
     }
     try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const events = await drainRunComponentEvents(redis as any, runId, { peek });
+      const userId = resolveRunOwnerUserId(context);
+      if (!userId || runId !== publisher?.id) {
+        if (!userId || (await getRunState(redis, runId))?.userId !== userId) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ error: 'Run unavailable', code: 'NOT_FOUND' }) }],
+            isError: true,
+          };
+        }
+      }
+      const events = await drainRunComponentEvents(redis, runId, { peek });
       return {
         content: [{ type: 'text', text: JSON.stringify({ runId, events, peek, count: events.length }) }],
       };

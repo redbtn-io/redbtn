@@ -1,3 +1,4 @@
+import { runStateEval } from '../setup/run-state-redis';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RunPublisher } from '../../src/lib/run/run-publisher';
 
@@ -8,6 +9,7 @@ function makeRedis() {
   const convPublished: any[] = [];
   const redis: any = {
     get: vi.fn(async (k: string) => values.get(k) ?? null),
+    eval: runStateEval(values),
     set: vi.fn(async (k: string, v: string) => { values.set(k, v); return 'OK'; }),
     publish: vi.fn(async (_channel: string, message: string) => { convPublished.push(JSON.parse(message)); return 1; }),
     rpush: vi.fn(async () => 1),

@@ -30,7 +30,7 @@ function call(args: Record<string, unknown>, ctx = context) {
   return ctx.privateDesktopStream ? execute() : withPrivateDesktopRun(run, execute);
 }
 const stream = (sessionId = 'session'): NativeToolContext => ({
-  ...context, runId: null, privateDesktopAgentId: undefined,
+  ...context, publisher: { user: 'owner' }, runId: null, privateDesktopAgentId: undefined,
   state: { userId: 'owner', capabilityProfile: profile, streamId: 'stream', sessionId },
   privateDesktopStream: { streamId: 'stream', sessionId, agentId: 'voice' },
 });
@@ -127,15 +127,16 @@ describe('private desktop identity and lifecycle', () => {
     }
   });
 
-  it('matches the active subgraph grant, rejecting forged, dropped and expired scopes', async () => {
+  it('matches the active subgraph grant, whatever the state says, and rejects an expired scope', async () => {
     run.capabilityProfile = null;
     setSubgraphProfile('trusted', profile);
     const execute = () => registry.callTool('private_desktop', { action: 'start' }, context);
     const invoke = () => withPrivateDesktopRun(run, () => withPrivateDesktopScope('trusted', execute));
     try {
-      expect((await invoke()).isError).toBe(true);
       context.state.data._capabilityScope = 'trusted';
       expect((await call({ action: 'start' })).isError).toBe(true);
+      expect(posts()).toEqual([]);
+      context.state.data._capabilityScope = 'other';
       expect((await invoke()).isError).toBeFalsy();
     } finally {
       clearSubgraphProfile('trusted');
@@ -168,7 +169,7 @@ describe('private desktop identity and lifecycle', () => {
 
   it('scopes streams by trusted session and preserves image input for voice', async () => {
     for (const sessionId of ['session', 'other']) {
-      const result = await call({ action: 'screenshot' }, stream(sessionId));
+      const result = await call({ action: 'screenshot' }, { ...stream(sessionId), publisher: sessionId === 'session' ? null : stream().publisher });
       expect(posts().at(-1)?.identity).toEqual({ kind: 'stream', streamId: 'stream', sessionId, agentId: 'voice' });
       expect(JSON.parse((result.content[0] as any).text).image).toEqual(image);
     }
@@ -179,9 +180,9 @@ describe('private desktop identity and lifecycle', () => {
     const invalid = [
       { ...s, privateDesktopStream: undefined }, { ...s, runId: 'run' }, { ...s, privateDesktopAgentId: 'other' },
       { ...s, state: { ...s.state, sessionId: 'other' } }, { ...s, state: { ...s.state, streamId: 'other' } },
-      { ...s, state: { ...s.state, userId: '' } }, { ...s, state: { ...s.state, data: { runId: 'run' } } },
+      { ...s, publisher: null, state: { ...s.state, userId: undefined } }, { ...s, state: { ...s.state, data: { runId: 'run' } } },
       { ...context, privateDesktopAgentId: undefined, nodeId: null }, { ...context, runId: null },
-      { ...context, state: { runId: 'other' } }, { ...context, state: { data: { runId: 'other' } } },
+      { ...context, runId: 'other' },
       { ...context, abortSignal: AbortSignal.abort() },
     ];
     for (const ctx of invalid) expect((await call({ action: 'start' }, ctx)).isError).toBe(true);

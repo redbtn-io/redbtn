@@ -34,24 +34,7 @@ export interface ConversationAccessResult {
   error: string | null;
 }
 
-/**
- * Resolve the caller's trusted user id. Prefers `context.publisher.user`
- * (set server-side from the authenticated run) over the mutable
- * `state.userId` / `state.data.userId`, which a malicious/compromised
- * graph could otherwise set to impersonate another user. Same precedence
- * as get-recent-runs.ts.
- */
-export function resolveCallerUserId(context: NativeToolContext): string | null {
-  const publisherUserId =
-    typeof (context?.publisher as AnyObject | undefined)?.user === 'string'
-      ? ((context?.publisher as AnyObject).user as string).trim()
-      : '';
-  const stateUserId =
-    typeof context?.state?.userId === 'string' ? context.state.userId.trim() : '';
-  const stateDataUserId =
-    typeof context?.state?.data?.userId === 'string' ? context.state.data.userId.trim() : '';
-  return publisherUserId || stateUserId || stateDataUserId || null;
-}
+export { resolveRunOwnerUserId as resolveCallerUserId } from '../../run/identity';
 
 /**
  * Build a MongoDB filter to match the conversation document in
@@ -132,18 +115,9 @@ export async function checkConversationAccess(
     projection: { userId: 1, participants: 1, isSystem: 1 },
   });
 
-  if (!doc) {
+  const role = doc && resolveRole(doc, callerUserId);
+  if (!role || !allowRoles.includes(role)) {
     return { ok: false, role: null, error: `Conversation not found: ${conversationId}` };
   }
-
-  const role = resolveRole(doc, callerUserId);
-  if (!role || !allowRoles.includes(role)) {
-    return {
-      ok: false,
-      role: role ?? null,
-      error: `Forbidden: caller does not have access to conversation ${conversationId}`,
-    };
-  }
-
   return { ok: true, role, error: null };
 }

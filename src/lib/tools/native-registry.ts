@@ -11,12 +11,12 @@
 
 import { callTool, searchTools } from './all/meta';
 import { registerElements } from './native/elements';
+import { currentInvocation, RunAccessError, withDispatcher } from '../run/identity';
 import { getCapabilityProfile } from '../run/contextLookup';
 import { enforceToolCapability, isFailClosedResource } from '../permissions/enforce';
 import { CapabilityDeniedError } from '../permissions/types';
 import { persistDenial } from '../permissions/persist-denial';
-import { activeRunContext, privateDesktopContext, type PrivateDesktopStream } from '../run/private-desktops';
-import { pinRunIdentity } from '../run/pin-identity';
+import { privateDesktopContext, type PrivateDesktopStream } from '../run/private-desktops';
 import { isTargetError, withVisibility } from './native/_environment-target';
 import { isGuardedExecTool, runExecGuard, ExecBlockedError, auditAttempt } from '../permissions/exec-guard';
 import { getDataToolRule, isDataTool } from '../permissions/tool-map';
@@ -491,15 +491,25 @@ export class NativeToolRegistry {
    *     LLM can adapt rather than crashing the run.
    */
   async callTool(name: string, args: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
+    try {
+      // A desktop requires the original agent invocation or an authenticated
+      // stream. Re-entering a run by its dispatcher ID would lose that distinction.
+      if (name === 'private_desktop') return await this.dispatch(name, args, context);
+      return await withDispatcher(context, () => {
+        // Native handlers also use context.runId directly. Keep it aligned
+        // with the invocation that supplied the identity and permissions.
+        const runId = currentInvocation()?.run.runId;
+        return this.dispatch(name, args, runId && runId !== context.runId ? { ...context, runId } : context);
+      });
+    } catch (err) {
+      if (err instanceof RunAccessError) return { isError: true, content: [{ type: 'text', text: err.message }] };
+      throw err;
+    }
+  }
+
+  private async dispatch(name: string, args: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
     const tool = this.tools.get(name);
     if (!tool) throw new Error(`Native tool not found: ${name}`);
-
-    if (context) {
-      const state = pinRunIdentity(context.state);
-      const run = activeRunContext();
-      const runId = run?.identity && context.runId ? run.runId : context.runId;
-      if (state !== context.state || runId !== context.runId) context = { ...context, state, runId };
-    }
 
     if (name === 'private_desktop') {
       const verified = privateDesktopContext(context);
@@ -522,8 +532,7 @@ export class NativeToolRegistry {
       const id = context?.state?.data?.environmentId || (name === 'view_image' ? context?.state?.parameters?.environmentId : undefined);
       if (typeof id === 'string' && id) args = { ...args, environmentId: id };
     }
-    // save_file_to_library's environment is strictly platform-pinned from run
-    // state; discard any caller-supplied environmentId before gating and audit.
+    // Match the file reader's selection from state before gating and audit.
     if (name === 'save_file_to_library') {
       const pinnedEnv = resolvePinnedEnvironmentId(context?.state);
       args = { ...(args ?? {}) };
@@ -558,6 +567,7 @@ export class NativeToolRegistry {
       // enforcement entirely for unprofiled runs and defeated fail-closed.)
       enforceToolCapability(profile ?? null, name, args ?? {}, resolved ?? undefined);
     } catch (err) {
+      if (err instanceof RunAccessError) throw err;
       if (err instanceof CapabilityDeniedError) {
         if (err.resource === 'elements') {
           return { isError: true, content: [{ type: 'text', text: 'Use only the Elements mode granted to this conversation.' }] };

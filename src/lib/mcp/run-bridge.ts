@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { requireRunIdentity, withDispatcher } from '../run/identity';
 /**
  * Per-run MCP tool bridge (Unix domain socket, nonce-gated).
  *
@@ -90,7 +92,6 @@
  * @module lib/mcp/run-bridge
  */
 
-import { AsyncLocalStorage } from 'node:async_hooks';
 import * as net from 'net';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -1420,8 +1421,7 @@ export async function startRunToolBridge(
             toolName,
             args,
             {
-              conversationId: (state as any).options?.conversationId
-                ?? (state as any).data?.options?.conversationId,
+              conversationId: requireRunIdentity({ runId }).conversationId,
               credentials,
             },
             abortSignal ?? undefined,
@@ -1524,8 +1524,6 @@ export async function startRunToolBridge(
     }
   }
 
-  // The CLI connects from outside the run; its calls belong to the run that started this bridge.
-  const requestOfRun = AsyncLocalStorage.bind(handleRequest);
   async function handleRequest(socket: net.Socket, req: JsonRpcRequest): Promise<void> {
     const { id, method, params } = req;
     const isNotification = id === undefined || id === null;
@@ -1600,6 +1598,9 @@ export async function startRunToolBridge(
 
   // ── Connections ────────────────────────────────────────────────────────────
 
+  // A socket callback can run on an async resource created outside this
+  // invocation. Bind the run and subgraph scope when the bridge starts.
+  const dispatchRequest = withDispatcher({ runId }, () => AsyncLocalStorage.bind(handleRequest));
   server.on('connection', (socket) => {
     // Belt for `maxConnections` above: the ceiling is enforced twice, once by
     // Node against its own connection count and once against the set we hold.
@@ -1725,7 +1726,7 @@ export async function startRunToolBridge(
       // would both stall those and make the inflight cap unreachable. The
       // cap is what bounds concurrency, and it is checked and incremented
       // with no `await` between the two, so a burst cannot race past it.
-      void requestOfRun(socket, req).catch((err) => {
+      void dispatchRequest(socket, req).catch((err) => {
         console.warn('[RunBridge] request handler threw:', err);
       });
       return !socket.destroyed;

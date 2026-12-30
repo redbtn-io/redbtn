@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user_test');
+
 /**
  * `agy-cli` neuron executor — the contract.
  *
@@ -1088,7 +1091,7 @@ socket.on('data', (chunk) => {
 
     const callResp = dumpData.responses.find((r: any) => r.id === 3);
     expect(callResp).toBeDefined();
-    expect(callResp.result.isError).toBeUndefined();
+    expect(callResp.result.isError, JSON.stringify(callResp.result)).toBeUndefined();
     expect(callResp.result.content[0].text).toContain('Card 99');
     expect(mcpToolInvoked).toBe(true);
   });

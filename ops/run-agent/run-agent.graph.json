@@ -223,15 +223,6 @@
             "condition": "{{state.data.readyForAgent}}",
             "config": {
               "operation": "set",
-              "outputField": "data.workspaceId",
-              "value": "{{state.data.workspacePrep.workspaceId}}"
-            }
-          },
-          {
-            "type": "transform",
-            "condition": "{{state.data.readyForAgent}}",
-            "config": {
-              "operation": "set",
               "outputField": "data.workspaceMode",
               "value": "{{state.data.workspacePrep.workspaceMode}}"
             }
@@ -267,6 +258,7 @@
             "type": "neuron",
             "condition": "{{state.data.readyForAgent}}",
             "config": {
+              "workspaceId": "{{state.data.workspacePrep.workspaceId}}",
               "neuronId": "{{state.data.cfg.neuronId}}",
               "tools": [],
               "toolsFrom": "data.agentTools",
@@ -283,22 +275,6 @@
                 "onError": "fallback",
                 "fallbackValue": ""
               }
-            }
-          },
-          {
-            "type": "transform",
-            "config": {
-              "operation": "set",
-              "outputField": "data.workspaceId",
-              "value": ""
-            }
-          },
-          {
-            "type": "transform",
-            "config": {
-              "operation": "set",
-              "outputField": "data.ws",
-              "value": ""
             }
           },
           {
@@ -386,22 +362,6 @@
       "config": {
         "name": "Fail run",
         "steps": [
-          {
-            "type": "transform",
-            "config": {
-              "operation": "set",
-              "outputField": "data.workspaceId",
-              "value": ""
-            }
-          },
-          {
-            "type": "transform",
-            "config": {
-              "operation": "set",
-              "outputField": "data.ws",
-              "value": ""
-            }
-          },
           {
             "type": "transform",
             "config": {

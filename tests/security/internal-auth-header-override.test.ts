@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user-1', { authToken: 'jwt-abc' });
+
 /**
  * A caller-supplied header must not pre-empt the platform's own.
  *

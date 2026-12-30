@@ -145,7 +145,7 @@ const fakeStore = new FakeStore();
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'agent-int', conversationId: 'conv-logs-int' },
     state: {
       userId: 'agent-int',
       conversationId: 'conv-logs-int',
@@ -264,15 +264,14 @@ describe('logs pack integration — registration + chained execution', () => {
     expect(JSON.parse(wrongCat.content[0].text).count).toBe(0);
   });
 
-  test('write_log without context IDs writes a scope-less entry; query_logs cannot find it by scope', async () => {
+  test('write_log keeps owner scope outside a run', async () => {
     const registry = getNativeRegistry();
     const orphanCtx = makeMockContext({
-      state: {},
+      publisher: { user: 'agent-int' }, state: {},
       runId: null,
       nodeId: null,
     });
 
-    // No scope binds the entry
     const w = await registry.callTool(
       'write_log',
       { level: 'info', message: 'orphaned breadcrumb' },
@@ -280,7 +279,7 @@ describe('logs pack integration — registration + chained execution', () => {
     );
     expect(w.isError).toBeFalsy();
     expect(fakeStore.entries).toHaveLength(1);
-    expect(fakeStore.entries[0].scope).toBeUndefined();
+    expect(fakeStore.entries[0].scope).toEqual({ userId: 'agent-int' });
 
     // Querying by some unrelated runId returns nothing — confirms the
     // entry was correctly written without a scope (so no scope filter

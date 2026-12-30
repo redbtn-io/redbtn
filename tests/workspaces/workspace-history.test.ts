@@ -23,6 +23,8 @@ import {
   type ICheckoutHistoryEntry,
   type LifecycleQueue,
 } from '../../src/lib/workspaces';
+import { withRunPublisher } from '../../src/lib/run/identity';
+import { noteShippedPullRequest } from '../../src/lib/tools/native/workspace-common';
 import ship from '../../src/lib/tools/native/workspace-ship';
 import merge from '../../src/lib/tools/native/workspace-merge';
 
@@ -58,7 +60,7 @@ const NODE = '10.100.0.8';
 
 const parse = (r: any) => JSON.parse(r.content[0].text);
 const ctx = (state: any) =>
-  ({ state, publisher: null, runId: 'run-1', nodeId: 'n', toolId: 't', abortSignal: null }) as any;
+  ({ state, publisher: { user: 'user-1' }, runId: 'run-b', nodeId: 'n', toolId: 't', abortSignal: null }) as any;
 
 /** A queue that answers the shipping jobs the way the node's worker does. */
 function fakeQueue(overrides: Record<string, any> = {}) {
@@ -201,6 +203,13 @@ describe.skipIf(!available)('checkout history', () => {
     expect(shipped.prUrl).toBe(PUSHED_PR);
     expect(calls[0].queueName).toBe(workspaceNodeQueue(NODE));
 
+    // The checkout and PR are real, but neither caller holds this lease.
+    for (const publisher of [{ user: 'user-2', id: 'run-b' }, { user: 'user-1', id: 'run-other' }]) {
+      await withRunPublisher(publisher, () => noteShippedPullRequest(ctx(state), state.data.ws, {
+        prUrl: PUSHED_PR, mergedSha: 'foreign',
+      }));
+      expect((await repo.getWorkspace(ws.workspaceId))!.activeCheckouts[0].pr).toEqual({ url: PUSHED_PR });
+    }
     await merge.handler({ prUrl: 'https://github.com/other/project/pull/42' }, ctx(state));
     const before = (await repo.getWorkspace(ws.workspaceId))!.activeCheckouts[0];
     expect(before.pr).toEqual({ url: PUSHED_PR });

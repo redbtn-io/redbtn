@@ -12,10 +12,10 @@
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import fetchUrlTool from '../../src/lib/tools/native/fetch-url';
 
-function ctx(state: Record<string, unknown> = {}): any {
+function ctx(publisher: Record<string, unknown> = {}): any {
   return {
-    publisher: null,
-    state,
+    publisher: { user: publisher.userId, authToken: publisher.authToken },
+    state: { userId: 'forged', authToken: 'forged' },
     runId: 'r-fetch-url-auth',
     nodeId: 'n-fetch-url-auth',
     toolId: 't-fetch-url-auth',
@@ -171,16 +171,9 @@ describe('fetch_url — run-owner auth attachment', () => {
     }
   });
 
-  test('a public internal endpoint with no run credentials still succeeds', async () => {
-    const res = await fetchUrlTool.handler(
-      { url: 'https://app.redbtn.io/health' },
-      ctx({}),
-    );
-    const keys = headerKeysLower(captured[0].headers);
-    expect(keys).not.toContain('authorization');
-    expect(keys).not.toContain('x-user-id');
-    expect(res.isError).not.toBe(true);
-    const payload = JSON.parse((res.content[0] as any).text);
-    expect(payload.status).toBe(200);
+  test('refuses internal requests without a trusted identity', async () => {
+    const res = await fetchUrlTool.handler({ url: 'https://app.redbtn.io/health' }, { ...ctx({}), state: {} });
+    expect(res.isError).toBe(true);
+    expect(captured).toHaveLength(0);
   });
 });

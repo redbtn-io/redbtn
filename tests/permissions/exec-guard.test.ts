@@ -12,7 +12,7 @@ const redisState = {
   expire: vi.fn(async (_k: string, _s: number): Promise<number> => 1),
 };
 
-const ctx: any = { state: { userId: 'u1', authToken: 'tok', runId: 'r1' } };
+const ctx: any = { publisher: { user: 'u1', authToken: 'tok' }, runId: 'r1', state: { userId: 'u1', authToken: 'tok', runId: 'r1' } };
 const okArgs = { environmentId: 'env_ABC', command: 'ls' };
 
 beforeEach(() => {
@@ -154,7 +154,7 @@ describe('exec-guard — SHADOW mode (Goal 3: log-only migration)', () => {
 describe('exec-guard — engine run context audits as a service principal', () => {
   const RED_OPS_PRINCIPAL = '69a0b790a0ae8660290a78da';
   // Representative worker/engine context: a userId + run identity, NO Bearer token.
-  const engineCtx: any = { state: { userId: RED_OPS_PRINCIPAL, runId: 'run_x', graphId: 'tHXXSTFtOuM9' } };
+  const engineCtx: any = { publisher: { user: RED_OPS_PRINCIPAL, graphId: 'tHXXSTFtOuM9' }, runId: 'run_x', state: { userId: RED_OPS_PRINCIPAL, runId: 'run_x', graphId: 'tHXXSTFtOuM9' } };
 
   afterEach(() => { delete process.env.INTERNAL_SERVICE_KEY; });
 

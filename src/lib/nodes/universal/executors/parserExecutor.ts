@@ -1,3 +1,6 @@
+import { currentInvocation, withoutStateIdentity, serverIdentity, withServerIdentity, runIdentity } from '../../../run/identity';
+import { markStateModelDriven } from '../../../tools/caller-trust';
+import { ReservedFieldError, stepUpdates } from '../../../run/state-updates';
 /**
  * ParserExecutor -- processes streaming chunks through parser node steps.
  *
@@ -11,7 +14,6 @@
  */
 import type { NodeConfig, UniversalStep } from '../types';
 import { getToolResultErrorMessage } from './toolResultError';
-import { pinRunIdentity } from '../../../run/pin-identity';
 // Static, unlike the transform/conditional executors below it: templateRenderer
 // pulls in nothing that reaches back here, and a lazy `require` of it is not
 // resolvable from an ESM caller — which silently turned every parser tool step
@@ -174,7 +176,17 @@ export class ParserExecutor {
     private _secrets: Record<string, string> = {};
 
     /** Inject context into the parser state (e.g. channelId, triggerType, runPublisher). */
+    // Capture only what the server gave us before any parser step executed.
+    private serverParent?: ReturnType<typeof serverIdentity>;
+    private sessionProfile?: unknown;
+
     setContext(ctx: Record<string, any>): void {
+        const parent = ctx._parentState ?? ctx;
+        const identity = serverIdentity(parent);
+        if (identity) {
+            this.serverParent = identity;
+            this.sessionProfile = parent.capabilityProfile;
+        }
         if (ctx.runPublisher !== undefined) {
             this._runPublisher = ctx.runPublisher;
         }
@@ -331,7 +343,7 @@ export class ParserExecutor {
                     } else if (output.type === 'pubsub') {
                         await this._flushPubsubOutput(output, flushPs, flushCtx);
                     } else if (output.type === 'subgraph') {
-                        await this._flushSubgraphOutput(output, flushPs, flushCtx);
+                        await withoutStateIdentity(() => this._flushSubgraphOutput(output, flushPs, flushCtx));
                     } else if (output.type === 'websocket') {
                         console.log(`[ParserExecutor] WebSocket output "${output.id || 'websocket'}" not yet implemented`);
                     }
@@ -384,7 +396,7 @@ export class ParserExecutor {
             } else if (output.type === 'pubsub') {
                 await this._flushPubsubOutput(output, ps, ctx);
             } else if (output.type === 'subgraph') {
-                await this._flushSubgraphOutput(output, ps, ctx);
+                await withoutStateIdentity(() => this._flushSubgraphOutput(output, ps, ctx));
             } else if (output.type === 'websocket') {
                 console.log(`[ParserExecutor] WebSocket output "${output.id || 'websocket'}" not yet implemented`);
             }
@@ -812,7 +824,11 @@ export class ParserExecutor {
         console.log(`[ParserExecutor] subgraph output "${label}": dispatching tool "${toolName}" → graph "${resolvedGraphId}"${output.fireAndForget ? ' (fire-and-forget)' : ''}`);
 
         // Build the common execution helper (shared by both sync and async paths)
-        const { executeGraph } = require('./graphExecutor');
+        // Standalone voice dispatch supplies its server-built parent. In a run the binding always wins.
+        const { executeGraph } = await import('./graphExecutor');
+        const invoke = () => executeGraph(stepConfig, fakeState, runtimeOverrides);
+        const execute = () => this.serverParent && !currentInvocation() && !runIdentity()
+            ? withServerIdentity(this.serverParent, invoke, this.sessionProfile) : invoke();
         const stepConfig = {
             graphId: resolvedGraphId,
             outputField: '_subgraphOutput',
@@ -821,11 +837,11 @@ export class ParserExecutor {
         };
 
         const parentState = ps._parentState || {};
-        const fakeState: Record<string, any> = {
+        const fakeState: Record<string, any> = markStateModelDriven({
             ...parentState,
             _graphRegistry: this._graphRegistry,
             _subgraphDepth: parentState._subgraphDepth ?? 0,
-        };
+        });
 
         const runtimeOverrides = {
             input: toolArgs,
@@ -846,12 +862,12 @@ export class ParserExecutor {
             }
         };
 
-        if (output.fireAndForget) {
+        if (output.fireAndForget && !currentInvocation()) {
             // Don't await — run in background and publish result when done.
             // Clear the pending tool call immediately so the parser can continue.
             this._parserState._pendingToolCall = undefined;
 
-            executeGraph(stepConfig, pinRunIdentity(fakeState), runtimeOverrides)
+            execute()
                 .then((result: Record<string, any>) => {
                     const subgraphOutput = result['_subgraphOutput'];
                     console.log(`[ParserExecutor] subgraph output "${label}": async graph "${resolvedGraphId}" completed`);
@@ -864,7 +880,7 @@ export class ParserExecutor {
         }
 
         try {
-            const result = await executeGraph(stepConfig, pinRunIdentity(fakeState), runtimeOverrides);
+            const result = await execute();
             const subgraphOutput = result['_subgraphOutput'];
 
             console.log(`[ParserExecutor] subgraph output "${label}": graph "${resolvedGraphId}" completed`);
@@ -1136,7 +1152,7 @@ export class ParserExecutor {
                         }
                     }
                     const { executeTransform } = require('./transformExecutor');
-                    const result = await executeTransform(step.config, pinRunIdentity(state));
+                    const result = await withoutStateIdentity(() => executeTransform(step.config, state));
                     // Merge result into state — with special handling for nested
                     // paths like `_parserState.X` that should be written into the
                     // actual _parserState object (transformExecutor returns these
@@ -1147,7 +1163,7 @@ export class ParserExecutor {
                                 const path = key.substring('_parserState.'.length).split('.');
                                 let cur: any = this._parserState;
                                 for (let i = 0; i < path.length - 1; i++) {
-                                    if (cur[path[i]] == null || typeof cur[path[i]] !== 'object') cur[path[i]] = {};
+                                    if (!Object.prototype.hasOwnProperty.call(cur, path[i]) || cur[path[i]] == null || typeof cur[path[i]] !== 'object') cur[path[i]] = {};
                                     cur = cur[path[i]];
                                 }
                                 cur[path[path.length - 1]] = value;
@@ -1160,7 +1176,7 @@ export class ParserExecutor {
                     const { executeConditional } = require('./conditionalExecutor');
                     const result = executeConditional(step.config, state);
                     if (result && typeof result === 'object') {
-                        Object.assign(state, result);
+                        Object.assign(state, stepUpdates(result));
                     }
                 } else if (step.type === 'tool' && this._executeTool) {
                     // Check condition if present
@@ -1207,14 +1223,18 @@ export class ParserExecutor {
                                 const keys = path.split('.');
                                 let cur = obj;
                                 for (let i = 0; i < keys.length - 1; i++) {
-                                    if (cur[keys[i]] == null || typeof cur[keys[i]] !== 'object') cur[keys[i]] = {};
+                                    if (!Object.prototype.hasOwnProperty.call(cur, keys[i]) || cur[keys[i]] == null || typeof cur[keys[i]] !== 'object') cur[keys[i]] = {};
                                     cur = cur[keys[i]];
                                 }
                                 cur[keys[keys.length - 1]] = val;
                             };
-                            setPath(this._parserState, outputField, extracted);
-                            console.log(`[ParserExecutor] tool step ${toolName} → ${outputField}: ${JSON.stringify(extracted).substring(0, 200)}`);
+                            const updates = stepUpdates({ [outputField]: extracted }, [], state);
+                            for (const [path, value] of Object.entries(updates)) {
+                                setPath(this._parserState, path, value);
+                                console.log(`[ParserExecutor] tool step ${toolName} → ${path}: ${JSON.stringify(value)?.substring(0, 200)}`);
+                            }
                         } catch (err: any) {
+                            if (err instanceof ReservedFieldError) throw err;
                             console.warn(`[ParserExecutor] Tool step "${toolName}" failed:`, err.message);
                         }
                     } else {
@@ -1242,6 +1262,7 @@ export class ParserExecutor {
             // The toolExecutor handles routing based on type
             return output;
         } catch (err: any) {
+            if (err instanceof ReservedFieldError) throw err;
             console.warn(`[ParserExecutor] Step execution error: ${err.message || err}`);
             this._consecutiveErrors++;
             if (this._consecutiveErrors >= this._maxErrors) {

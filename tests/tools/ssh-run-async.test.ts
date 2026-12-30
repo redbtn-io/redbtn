@@ -143,7 +143,7 @@ let fake: FakeRedis;
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: { userId: 'user-1' },
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -222,7 +222,7 @@ describe('ssh_run_async — validation', () => {
   test('missing userId → MISSING_USER', async () => {
     const r = await sshRunAsyncTool.handler(
       { environmentId: 'env_proc', command: 'ls' },
-      makeMockContext({ state: {} }),
+      makeMockContext({ publisher: null, state: {} }),
     );
     expect(r.isError).toBe(true);
     expect(JSON.parse(r.content[0].text).code).toBe('MISSING_USER');
@@ -304,7 +304,7 @@ describe('ssh_run_async — execution', () => {
     expect(captured).toContain('FOO=');
 
     // Hash entry should be present with status='running'.
-    const stored = await fake.hget(jobsHashKey('env_proc'), body.jobId);
+    const stored = await fake.hget(jobsHashKey('env_proc', 'user-1'), body.jobId);
     expect(stored).not.toBeNull();
     const parsed = JSON.parse(stored!);
     expect(parsed.jobId).toBe(body.jobId);
@@ -314,7 +314,7 @@ describe('ssh_run_async — execution', () => {
     expect(parsed.cwd).toBe('/var/tmp');
     expect(parsed.env).toEqual({ FOO: 'bar' });
     // TTL should be set.
-    expect(fake.expirations.get(jobsHashKey('env_proc'))).toBe(24 * 60 * 60);
+    expect(fake.expirations.get(jobsHashKey('env_proc', 'user-1'))).toBe(24 * 60 * 60);
   });
 
   test('wrapper non-zero exit → EXEC_FAILED', async () => {

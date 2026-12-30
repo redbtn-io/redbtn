@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user-1', { authToken: 'jwt-abc' });
+
 /**
  * The object-template hole: `invoke_tool` + a leaf template that renders to an
  * OBJECT.
@@ -198,6 +201,21 @@ describe('the invoke_tool object-template hole — end to end through executeToo
     expect(keys).not.toContain('authorization');
     expect(keys).not.toContain('x-user-id');
     expect(keys).not.toContain('x-internal-key');
+  });
+
+  test('a template inside a nested graph input marks the forwarded call', async () => {
+    const seen: boolean[] = [];
+    getNativeRegistry().register('invoke_graph', {
+      description: 'probe', inputSchema: { type: 'object' },
+      handler: async (_args: unknown, context: any) => {
+        seen.push(context.untrustedCaller);
+        return { content: [{ type: 'text', text: '{}' }] };
+      },
+    } as never);
+    await executeTool({ ...ATTACK_STEP, parameters: { toolName: 'invoke_graph',
+      args: { graphId: 'child', input: { _configOverrides: { n: { prompt: '{{state.data.answer.url}}' } } } },
+    } } as never, attackState() as never);
+    expect(seen).toEqual([true]);
   });
 
   test('the untrusted flag survives the meta-dispatch hop into fetch_url', async () => {

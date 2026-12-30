@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { NativeMcpResult, NativeToolContext } from '../native-registry';
-import { resolveRunOwnerUserId, resolveRunUserId } from '../native/_run-identity';
+import { gatewayHeaders, requireRunIdentity } from '../../run/identity';
 
 export type Tool = {
   name: string;
@@ -15,23 +15,21 @@ export interface Catalog {
   unavailable?: string;
 }
 
-// The hub supplies a signer, never a token in session or graph state.
-// Graph neurons already resolve toolCredentials per invocation.
+// Check delegation before catalog lookup and again before the actual call.
+// A configured caller credential must never fall back to the owner's login.
 function bearer(context: NativeToolContext) {
-  const headers = context.credentials?.headers ?? {};
-  const auth = Object.entries(headers).find(([key]) => key.toLowerCase() === 'authorization')?.[1];
-  // A delegated run can carry the owner's authToken alongside a different
-  // callerUserId. Only a per-call bearer can select the caller's connections
-  // in that case. Check before cache lookup as well as before dispatch.
-  const delegated = !context.meta?.mintGatewayToken && resolveRunUserId(context) !== resolveRunOwnerUserId(context);
-  if (!auth && (delegated || context.requireToolAuthorization)) {
-    throw new Error('Gateway caller sign-in unavailable.');
-  }
+  const identity = requireRunIdentity(context);
+  const delegated = identity.actor !== identity.userId;
+  const auth = Object.entries(context.credentials?.headers ?? {})
+    .find(([key]) => key.toLowerCase() === 'authorization')?.[1];
   const token = context.meta?.mintGatewayToken
     ? context.meta.mintGatewayToken()
     : auth !== undefined ? /^Bearer +([^\s]+)$/i.exec(auth)?.[1]
-      : context.state.authToken ?? context.state.data?.authToken;
-  if (typeof token !== 'string' || !/^(?:r(?:bt|pat)_[^\s{}]+|[\w-]+\.[\w-]+\.[\w-]+)$/.test(token)) throw new Error('Gateway sign-in unavailable.');
+      : identity.gatewayToken ?? (delegated || context.requireToolAuthorization ? undefined : identity.authToken);
+  if (typeof token !== 'string' || (delegated && token === identity.authToken) ||
+      !/^(?:r(?:bt|pat)_[^\s{}]+|[\w-]+\.[\w-]+\.[\w-]+)$/.test(token)) {
+    throw new Error('Gateway sign-in unavailable.');
+  }
   return token;
 }
 
@@ -68,7 +66,7 @@ async function request(token: string, target: string, params: object, signal: Ab
   if (target !== 'all' && !namespacePattern.test(target)) throw new Error('Invalid gateway namespace.');
   const response = await fetch('https://mcp.redbtn.io/' + target, {
     method: 'POST',
-    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    headers: gatewayHeaders(token),
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: target === 'all' ? 'tools/call' : 'tools/list', params }),
     redirect: 'error',
     signal,
@@ -80,10 +78,12 @@ async function request(token: string, target: string, params: object, signal: Ab
   // parse that second layer, where an escaped character can hide an echo.
   if (JSON.stringify(body.result).includes(token)) throw new Error('Unsafe gateway response.');
   if (Array.isArray(body.result.content)) {
-    const text = body.result.content
+    const text: string = body.result.content
       .filter((part: { type: string }) => part.type === 'text')
       .map((part: { text: string }) => part.text).join('\n');
     if (text.includes('\\')) {
+      const plain = text.replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+      if (plain.includes(token)) throw new Error('Unsafe gateway response.');
       let decoded: unknown;
       try { decoded = JSON.parse(text); } catch { /* Plain text stays as sent. */ }
       if (decoded !== undefined && JSON.stringify(decoded).includes(token)) throw new Error('Unsafe gateway response.');
@@ -141,11 +141,10 @@ const cache = new Map<string, CacheEntry>();
 
 export function gatewayCatalog(context: NativeToolContext): Promise<Catalog> {
   try {
-    const user = resolveRunUserId(context);
-    if (!user) return Promise.resolve(unavailable);
+    const { actor, streamId, sessionId } = requireRunIdentity(context);
     // Separate graph credentials, including different grants for the same user.
     const token = context.meta?.mintGatewayToken ? undefined : bearer(context);
-    const key = JSON.stringify([user, token ? createHash('sha256').update(token).digest('hex') : 'voice']);
+    const key = JSON.stringify([actor, streamId, sessionId, token ? createHash('sha256').update(token).digest('hex') : 'voice']);
     const now = Date.now();
     const hit = cache.get(key);
     if (hit && hit.expires > now) return hit.value;

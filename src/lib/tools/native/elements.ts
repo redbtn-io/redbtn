@@ -255,7 +255,7 @@ function client(access: ElementsAccess, signal: AbortSignal | null) {
 
 async function execute(name: ToolName, args: Data, context: NativeToolContext): Promise<NativeMcpResult> {
   try {
-    const access = elementsAccess(context.state, context.listedTools?.includes(name) === true, context.toolId, context.listedTools);
+    const access = elementsAccess(context.state, context.listedTools?.includes(name) === true, context.toolId, context.listedTools, context);
     if (!access || context.runId !== access.runId) return failure('Attach Elements to this conversation before using it.');
     const hub = client(access, context.abortSignal);
     let data: Data;

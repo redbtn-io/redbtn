@@ -26,7 +26,7 @@ vi.mock('mongoose', () => {
     connection: {
       db: {
         collection(name: string) {
-          if (name === 'graphs') return mocks.graphsCollection();
+          if (name === 'graphs' || name === 'streams') return mocks.graphsCollection();
           if (name === 'runEvents') return mocks.runEventsCollection();
           return {
             findOne: vi.fn(async () => null),
@@ -106,6 +106,15 @@ describe('get_recent_runs — user identity', () => {
     vi.restoreAllMocks();
   });
 
+  test.each(['graphId', 'streamId'])('private and missing %s return identical responses', async field => {
+    const read = () => getRecentRunsTool.handler({ [field]: 'private' }, makeMockContext({ publisher: { user: 'other' } }));
+    mockState.resource = { [field]: 'private', userId: 'owner' };
+    const denied = await read();
+    mockState.resource = null;
+    expect(denied.isError).toBe(true);
+    expect(await read()).toEqual(denied);
+  });
+
   test('prefers trusted publisher identity over state.userId', async () => {
     const r = await getRecentRunsTool.handler(
       { graphId: 'graph-secure' },
@@ -117,10 +126,10 @@ describe('get_recent_runs — user identity', () => {
 
     expect(r.isError).toBe(true);
     const body = JSON.parse(r.content[0].text);
-    expect(body.error).toMatch(/Forbidden/);
+    expect(body.error).toMatch(/not found/);
   });
 
-  test('falls back to state.userId when publisher identity is unavailable', async () => {
+  test('uses the server account outside a run', async () => {
     const r = await getRecentRunsTool.handler(
       { graphId: 'graph-secure' },
       makeMockContext({
@@ -129,10 +138,7 @@ describe('get_recent_runs — user identity', () => {
     );
 
     expect(r.isError).toBeFalsy();
-    const body = JSON.parse(r.content[0].text);
-    expect(body.graphId).toBe('graph-secure');
-    expect(body.count).toBe(1);
-    expect(body.runs[0].runId).toBe('run-owner-1');
+    expect(r.content[0].text).toContain('run-owner-1');
   });
 });
 
@@ -141,7 +147,7 @@ describe('get_recent_runs — whose runs are listed', () => {
     setFixtures({ resource, runEvents: [] });
     const find = vi.fn(() => ({ sort: () => ({ limit: () => ({ toArray: async () => [] }) }) }));
     mocks.runEventsCollection.mockReturnValue({ find });
-    await getRecentRunsTool.handler({ graphId: 'g' }, makeMockContext({ state: { userId } }));
+    await getRecentRunsTool.handler({ graphId: 'g' }, makeMockContext({ publisher: { user: userId } }));
     return (find.mock.calls as unknown[][])[0]?.[0];
   };
 

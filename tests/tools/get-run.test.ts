@@ -10,7 +10,7 @@ import getRunTool from '../../src/lib/tools/native/get-run';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: { userId: 'user-1' },
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -131,7 +131,7 @@ describe('get_run — happy path', () => {
 
     await getRunTool.handler(
       { runId: 'r' },
-      makeMockContext({ state: { authToken: 'tok-r', userId: 'user-7' } }),
+      makeMockContext({ publisher: { authToken: 'tok-r', user: 'user-7' } }),
     );
     expect(capturedHeaders['Authorization']).toBe('Bearer tok-r');
     expect(capturedHeaders['X-User-Id']).toBe('user-7');

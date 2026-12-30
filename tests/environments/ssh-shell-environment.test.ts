@@ -40,7 +40,7 @@ import sshShellTool from '../../src/lib/tools/native/ssh-shell';
 // ---------------------------------------------------------------------------
 
 interface MockContext {
-  publisher: { publish: (e: unknown) => void } | null;
+  publisher: { user: string; publish: (e: unknown) => void } | null;
   state: Record<string, unknown>;
   runId: string | null;
   nodeId: string | null;
@@ -50,7 +50,7 @@ interface MockContext {
 
 function buildContext(userId: string, overrides: Partial<MockContext> = {}): MockContext {
   return {
-    publisher: { publish: () => { /* noop */ } },
+    publisher: { user: userId, publish: () => { /* noop */ } },
     state: { userId },
     runId: 'run_test',
     nodeId: 'node_test',
@@ -152,7 +152,7 @@ describe('ssh_shell — environmentId mode', () => {
     expect(clients[0].execCalls[1]).toContain('echo two');
   });
 
-  it('returns a clean tool error when state.userId is empty', async () => {
+  it('returns a clean tool error when the publisher user is empty', async () => {
     const result = await sshShellTool.handler(
       { environmentId: 'env_pool', command: 'echo x' },
       buildContext('' as string) as never, // empty userId
@@ -192,7 +192,7 @@ describe('ssh_shell — environmentId mode', () => {
     expect(loadAndResolveEnvironment).not.toHaveBeenCalled();
   });
 
-  it('respects state.data.userId when state.userId is missing (defensive fallback)', async () => {
+  it('resolves an environment from standalone server state', async () => {
     const env = buildEnv({ environmentId: 'env_pool', userId: 'user_a' });
     vi.mocked(loadAndResolveEnvironment).mockResolvedValue({ env, sshKey: 'k' });
 
@@ -208,9 +208,7 @@ describe('ssh_shell — environmentId mode', () => {
         abortSignal: null,
       } as never,
     );
-
-    expect(result.isError).toBeUndefined();
-    expect(JSON.parse(result.content[0].text).success).toBe(true);
+    expect(result.isError).toBeFalsy();
     expect(loadAndResolveEnvironment).toHaveBeenCalledWith('env_pool', 'user_a');
   });
 

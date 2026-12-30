@@ -169,7 +169,9 @@ export interface RunControlContext {
    * checkpoints, and read-sites use the `getX(state)` helpers in
    * `contextLookup.ts` which fall back to `state.X` for direct/test callers.
    */
+  readonly identity?: import('./identity').RunIdentity;
   runPublisher?: any;
+  authorizedAttachmentIds?: ReadonlySet<string>;
   neuronRegistry?: any;
   mcpClient?: any;
   memory?: any;
@@ -208,8 +210,6 @@ export interface RunControlContext {
    * tools) then stay inside that grant: see `getOverrideCeiling`.
    */
   capabilityProfileIsOverride?: boolean;
-  /** Who the run acts for, from its options. What state says is checked against it (`pin-identity.ts`). */
-  identity?: Readonly<{ userId: string; callerUserId?: string; secretsIdentity?: string; accountTier?: number }>;
   /** Server-supplied owner and actual graph. Never read either from a tool's arguments. */
   privateDesktop?: { readonly userId: string; readonly graphId: string; agents: Set<string> };
   /**
@@ -286,15 +286,13 @@ export class RunControlRegistry {
   private static readonly TOMBSTONE_TTL_MS = 15 * 60 * 1000;
 
   /**
-   * Create + register a new control context for a run. Idempotent — if a
-   * context already exists for `runId` it's returned as-is (the engine
-   * handles run-id collisions at a higher layer).
+   * A second delivery carrying its own identity cannot replace an active run.
    *
    * The optional `infra` argument attaches run-scoped infrastructure objects
    * (RunPublisher, NeuronRegistry, etc.) — see `RunControlContext` docstring
    * for why these live here instead of in graph state. When `register()` is
-   * called a second time for the same runId, infra objects in the second
-   * call merge into the existing context (subgraphs inherit the parent's
+   * called again to attach services without a new identity, those services
+   * merge into the existing context (subgraphs inherit the parent's
    * registry without needing a new registration).
    */
   register(
@@ -303,6 +301,7 @@ export class RunControlRegistry {
     infra?: Partial<Pick<
       RunControlContext,
       | 'runPublisher'
+      | 'authorizedAttachmentIds'
       | 'neuronRegistry'
       | 'mcpClient'
       | 'memory'
@@ -321,11 +320,7 @@ export class RunControlRegistry {
   ): RunControlContext {
     const existing = this.contexts.get(runId);
     if (existing) {
-      // The same run delivered twice may attach again, another user's never.
-      const was = existing.identity, now = infra?.identity;
-      if (was && now && (was.userId !== now.userId || was.callerUserId !== now.callerUserId)) {
-        throw new Error('Run already active');
-      }
+      if (existing.identity && infra?.identity) throw new Error('Run already active');
       if (infra) Object.assign(existing, infra);
       return existing;
     }
@@ -352,6 +347,7 @@ export class RunControlRegistry {
     infra: Partial<Pick<
       RunControlContext,
       | 'runPublisher'
+      | 'authorizedAttachmentIds'
       | 'neuronRegistry'
       | 'mcpClient'
       | 'memory'

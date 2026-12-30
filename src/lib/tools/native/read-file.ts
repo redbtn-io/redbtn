@@ -18,8 +18,6 @@
  *     lines, slices to the requested window, and prefixes each line with
  *     `${1-indexed lineNumber}\t` so the LLM can cite exact line positions.
  *   - Defaults match the Read tool used by coding agents: offset=0, limit=2000.
- *   - userId source: graph state root (set by buildInitialState) with
- *     defensive fallback to state.data.userId.
  */
 
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
@@ -120,17 +118,9 @@ const readFileTool: NativeToolDefinition = {
       limit = args.limit;
     }
 
-    // ── userId source — the DELEGATED caller first (state.callerUserId, set by
-    // buildInitialState iff the run executes as executionIdentity:'caller'),
-    // then the run owner. An environment and its SSH key are caller-side
-    // resources under docs/RUN-AS-CALLER-DELEGATION-SPEC.md, exactly as for the
-    // ssh_* tools. Resolving only the owner here is what denied every file/exec
-    // tool on a delegated run with ENV_ACCESS_DENIED while ssh_run_async on the
-    // SAME environment worked (run_1789534315735_ixbvhn, 2026-09-16).
-    // Undelegated runs carry no callerUserId, so they are unchanged.
     const userId = resolveRunUserIdOrEmpty(context);
     if (!userId) {
-      return toolError('NO_USER', 'read_file requires a userId in graph state — got empty. This usually means the tool was invoked outside a run context.');
+      return toolError('NO_USER', 'read_file requires a userId in the run context — got empty. This usually means the tool was invoked outside a run context.');
     }
 
     // ── Load + access-check + secret-resolve ────────────────────────────────

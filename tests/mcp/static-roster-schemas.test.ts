@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('account-a');
+
 /**
  * Neurons must see an MCP tool's real description and input schema.
  *

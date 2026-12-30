@@ -69,7 +69,7 @@ describe.skipIf(!built && !process.env.CI)('connector binding (dist, real mongoo
   };
 
   const ctx = (selector = '*'): any => ({
-    publisher: null,
+    publisher: { user: 'user_a', authToken: 'token' },
     runId: null,
     nodeId: 'n',
     toolId: 't',

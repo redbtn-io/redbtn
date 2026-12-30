@@ -72,6 +72,8 @@ import {
   type RunBridgeToolRef,
 } from '../../src/lib/mcp/run-bridge';
 import { getNativeRegistry } from '../../src/lib/tools/native-registry';
+import { createRunIdentity, withGraphScope, withRunContext } from '../../src/lib/run/identity';
+import { clearSubgraphProfile, setSubgraphProfile } from '../../src/lib/run/contextLookup';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { __setRedisForTest } from '../../src/lib/permissions/exec-guard';
 import type { CapabilityProfile } from '../../src/lib/permissions/types';
@@ -447,7 +449,7 @@ beforeEach(() => {
   delete process.env.PERMISSIONS_SHADOW;
   vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true }) as Response));
 
-  runControlRegistry.register(RUN_ID, 'test-worker', { capabilityProfile: execProfile as any });
+  runControlRegistry.register(RUN_ID, 'test-worker', { runPublisher: { user: 'u-test', authToken: 'test-token' }, capabilityProfile: execProfile as any });
 });
 
 afterEach(async () => {
@@ -555,6 +557,41 @@ describe('tools/list — allowlist intersection', () => {
     expect(table[0].description).toBe('List cards on board');
   });
 
+  it('keeps the delegated actor and graph grant on gateway calls from the CLI socket', async () => {
+    const run = runControlRegistry.register(RUN_ID, 'test-worker', {
+      identity: createRunIdentity({ runId: RUN_ID, userId: 'owner', connectionIdentityUserId: 'caller',
+        authToken: 'rbt_owner', gatewayToken: 'rbt_caller' }),
+      capabilityProfile: { name: 'parent', capabilities: [] },
+    });
+    const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+      const { params } = JSON.parse(String(init.body));
+      const result = url.endsWith('/all')
+        ? { content: [{ type: 'text', text: params.name === 'search_tools'
+          ? JSON.stringify({ namespaces: [{ namespace: 'cli/demo' }] }) : 'done' }] }
+        : { tools: [{ name: 'cli_test' }] };
+      return Response.json({ result });
+    });
+    vi.stubGlobal('fetch', fetcher);
+    setSubgraphProfile('child', { name: 'child', capabilities: [
+      { resource: 'tool', actions: ['execute', 'read'], selector: '*' },
+    ] });
+    try {
+      const { bridge: b } = await withRunContext(run, () => withGraphScope('child', () => start({
+        state: { userId: 'other', authToken: 'rbt_forged', data: { _capabilityScope: 'wrong' } },
+        resolvedTools: [{ name: 'call_tool', source: 'native' }],
+      })));
+      const c = await client(b);
+      const res = await c.send('tools/call', { name: 'call_tool', arguments: { name: 'cli_test', args: {} } });
+      expect(res.result.content[0].text).toBe('done');
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      for (const [, init] of fetcher.mock.calls) {
+        expect(init.headers).toMatchObject({ Authorization: 'Bearer rbt_caller' });
+      }
+    } finally {
+      clearSubgraphProfile('child');
+    }
+  });
+
   it('dispatches tools/call to MCP tool via invoke and wraps result in CallToolResult', async () => {
     let invokedArgs: any;
     const mcpTool: RunBridgeToolRef = {
@@ -594,9 +631,10 @@ describe('tools/list — allowlist intersection', () => {
       inputSchema: { type: 'object', properties: { cardId: { type: 'string' } } },
       source: 'mcp',
     };
+    runControlRegistry.attachInfra(RUN_ID, { mcpClient: fakeMcpClient });
     const { bridge: b } = await start({
       resolvedTools: [mcpTool],
-      state: { runId: RUN_ID, mcpClient: fakeMcpClient, data: {} },
+      state: { runId: RUN_ID, mcpClient: { callTool: () => { throw new Error('unexpected state client'); } }, data: {} },
     });
     const c = await client(b);
     const res = await c.send('tools/call', { name: 'redboard__card_get', arguments: { cardId: 'c1' } });
@@ -705,7 +743,7 @@ describe('CLI neuron tool parity', () => {
       ],
     };
     runControlRegistry.unregister(RUN_ID);
-    runControlRegistry.register(RUN_ID, 'test-worker', { capabilityProfile: computerProfile as any });
+    runControlRegistry.register(RUN_ID, 'test-worker', { runPublisher: { user: 'u-test', authToken: 'test-token' }, capabilityProfile: computerProfile as any });
 
     const tools: RunBridgeToolRef[] = [
       { name: 'desktop_screenshot', description: 'capture screen', inputSchema: { type: 'object', properties: {} }, source: 'native' },

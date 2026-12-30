@@ -1,3 +1,4 @@
+import { withRunPublisher } from '../../src/lib/run/identity';
 /**
  * Interrupt continuation (lib/run/step-resume.ts): an interrupted neuron step
  * keeps its transcript; the run started with resumeFromRunId continues it.
@@ -46,6 +47,22 @@ function fakeRedis() {
 }
 
 describe('transcripts', () => {
+  it('keeps numbered prose and CLI sessions, scrubbing resolved values from both formats', async () => {
+    const redis = fakeRedis();
+    const state = { data: { input: { _secrets: { A: '1', B: 'private-value' } } } };
+    const create = (kind: 'cli' | 'api') => withRunPublisher({ user: 'u', id: kind }, () =>
+      StepResumeTracker.create(state, {}, kind, undefined, { redis }));
+    const api = await create('api');
+    await api.checkpoint([new HumanMessage('Step 1: private-value')]);
+    const saved = await loadStepResume(redis, 'api', api.stepKey, 'u');
+    expect(saved?.messages?.[0].content).toBe('Step 1: [redacted]');
+    const cli = await create('cli');
+    await cli.recordInterruptedCli('claude-code', 'session', { file: packFile(Buffer.from('Step 1: private-value')) });
+    const record = await loadStepResume(redis, 'cli', cli.stepKey, 'u');
+    expect(record?.sessionId).toBe('session');
+    expect(unpackFile(record!.files!.file).toString()).toBe('Step 1: [redacted]');
+  });
+
   it('a tool call without a result gets a synthetic "interrupted before completion" result', () => {
     const t = toStoredTranscript([
       new SystemMessage('sys'),
@@ -90,6 +107,9 @@ describe('transcripts', () => {
   it('step key = graph node id + step index', () => {
     expect(stepResumeKey({ _currentGraphNodeId: 'operator', _currentStepIndex: 3 }, { outputField: 'data.r' })).toBe('operator#3');
     expect(stepResumeKey({}, { outputField: 'data.r' })).toBe('out:data.r');
+    // A child graph can have a node of the same name.
+    expect(stepResumeKey({ _currentGraphNodeId: 'operator', _currentStepIndex: 3, data: { _subgraph: { graphId: 'child' } } }, {}))
+      .toBe('child/operator#3');
   });
 });
 
@@ -104,7 +124,7 @@ describe('API tool loop: interrupt, then continue', () => {
     runId,
     _currentGraphNodeId: 'operator',
     _currentStepIndex: 2,
-    runPublisher: { chunk: async () => {}, toolStart: async () => {}, toolComplete: async () => {}, toolError: async () => {}, getRedisClient: () => redis },
+    runPublisher: { user: 'u', chunk: async () => {}, toolStart: async () => {}, toolComplete: async () => {}, toolError: async () => {}, getRedisClient: () => redis },
     data: { ...extra },
   });
 
@@ -119,17 +139,17 @@ describe('API tool loop: interrupt, then continue', () => {
         return { content: '', tool_calls: [{ id: `a${callsA}`, name: 'step', args: { n: callsA } }] };
       },
     };
-    await expect(runNativeToolUseLoop({
+    await expect(withRunPublisher({ user: 'u', id: 'runA' }, () => runNativeToolUseLoop({
       config: { userPrompt: 'task A', outputField: 'data.r' } as Any,
       state: runState(redis, 'runA'),
       model: { bindTools: () => ({}) },
       baseMessages: [new SystemMessage('sys'), new HumanMessage('Do steps 1..5')],
       resolvedTools: tools(log, () => ac.abort()),
       neuronId: 'n', userId: 'u', callRunId: 'runA', abortSignal: ac.signal, neuronRegistry: registryA,
-    } as Any)).rejects.toThrow();
+    } as Any))).rejects.toThrow();
     expect(log).toEqual(['step1', 'step2', 'step3']);
 
-    const saved = await loadStepResume(redis as Any, 'runA', 'operator#2');
+    const saved = await loadStepResume(redis as Any, 'runA', 'operator#2', 'u');
     expect(saved?.status).toBe('interrupted');
     const roles = saved!.messages!.map((m) => m.role);
     expect(roles).toEqual(['system', 'user', 'assistant', 'tool', 'assistant', 'tool', 'assistant', 'tool']);
@@ -140,14 +160,14 @@ describe('API tool loop: interrupt, then continue', () => {
     const registryB = {
       callNeuron: async (_n: string, _u: string, msgs: Any[]) => { seen = msgs; return { content: 'Answered B; steps 1-3 were done, 4-5 left.', tool_calls: [] }; },
     };
-    const out = await runNativeToolUseLoop({
+    const out = await withRunPublisher({ user: 'u', id: 'runB', previousRunId: 'runA' }, () => runNativeToolUseLoop({
       config: { userPrompt: 'msg B', outputField: 'data.r' } as Any,
-      state: runState(redis, 'runB', { previousRun: { runId: 'runA' } }),
+      state: runState(redis, 'runB'),
       model: { bindTools: () => ({}) },
       baseMessages: [new SystemMessage('sys'), new HumanMessage('What is the weather?')],
       resolvedTools: tools(log),
       neuronId: 'n', userId: 'u', callRunId: 'runB', abortSignal: undefined, neuronRegistry: registryB,
-    } as Any);
+    } as Any));
     expect(out).toMatch(/Answered B/);
     expect(log).toEqual(['step1', 'step2', 'step3']); // nothing redone
     const types = seen.map((m: Any) => (m._getType ? m._getType() : m.role));
@@ -156,15 +176,19 @@ describe('API tool loop: interrupt, then continue', () => {
     expect(seen[8].content).toContain(INTERRUPT_NOTICE_TAG);
     expect(seen[8].content).toContain('What is the weather?');
     // A's record was consumed, B completed and left none.
-    expect(await loadStepResume(redis as Any, 'runA', 'operator#2')).toBeNull();
-    expect(await loadStepResume(redis as Any, 'runB', 'operator#2')).toBeNull();
+    expect(await loadStepResume(redis as Any, 'runA', 'operator#2', 'u')).toBeNull();
+    expect(await loadStepResume(redis as Any, 'runB', 'operator#2', 'u')).toBeNull();
   });
 
   it('continueInterrupted:false opts a step out; no redis = today\'s behaviour', async () => {
     const redis = fakeRedis();
-    await saveStepResume(redis as Any, 'runA', { v: 1, stepKey: 'operator#2', kind: 'api', status: 'interrupted', updatedAt: 1, messages: [{ role: 'user', content: 'old' }] });
-    const t = await StepResumeTracker.create({ ...runState(redis, 'runB', { previousRun: { runId: 'runA' } }) }, { outputField: 'data.r', continueInterrupted: false }, 'api');
-    expect(t.resumed).toBeNull();
+    await saveStepResume(redis as Any, 'runA', { v: 1, userId: 'u', stepKey: 'operator#2', kind: 'api', status: 'interrupted', updatedAt: 1, messages: [{ role: 'user', content: 'old' }] });
+    const create = (config: Any, previousRunId?: string) => withRunPublisher({ user: 'u', id: 'runB', previousRunId }, () =>
+      StepResumeTracker.create(runState(redis, 'runB', { previousRun: { runId: 'runA' } }), { outputField: 'data.r', ...config }, 'api', undefined, { log: () => {} }));
+    expect((await create({ continueInterrupted: false }, 'runA')).resumed).toBeNull();
+    // What a graph stores as its previous run is not what this run continues.
+    expect((await create({})).resumed).toBeNull();
+    expect((await create({}, 'runA')).resumed?.messages).toEqual([{ role: 'user', content: 'old' }]);
     const t2 = await StepResumeTracker.create({ data: { previousRun: { runId: 'runA' } } }, { outputField: 'x' }, 'api');
     expect(t2.enabled).toBe(false);
     expect(t2.seed([new HumanMessage('hi')])).toHaveLength(1);
@@ -174,11 +198,11 @@ describe('API tool loop: interrupt, then continue', () => {
 describe('CLI records', () => {
   it('a continuing run waits for the interrupted CLI step to finish saving its transcript', async () => {
     const redis = fakeRedis();
-    await saveStepResume(redis as Any, 'runA', { v: 1, stepKey: 'k', kind: 'cli', status: 'in-progress', updatedAt: 1, cli: 'claude-code', sessionId: 's' });
+    await saveStepResume(redis as Any, 'runA', { v: 1, userId: 'u', stepKey: 'k', kind: 'cli', status: 'in-progress', updatedAt: 1, cli: 'claude-code', sessionId: 's' });
     setTimeout(() => {
-      void saveStepResume(redis as Any, 'runA', { v: 1, stepKey: 'k', kind: 'cli', status: 'interrupted', updatedAt: 2, cli: 'claude-code', sessionId: 's', files: { 's.jsonl': packFile(Buffer.from('{}\n')) } });
+      void saveStepResume(redis as Any, 'runA', { v: 1, userId: 'u', stepKey: 'k', kind: 'cli', status: 'interrupted', updatedAt: 2, cli: 'claude-code', sessionId: 's', files: { 's.jsonl': packFile(Buffer.from('{}\n')) } });
     }, 50);
-    const rec = await awaitStepResume(redis as Any, 'runA', 'k', { kind: 'cli', pollMs: 10, maxWaitMs: 2000 });
+    const rec = await awaitStepResume(redis as Any, 'runA', 'k', 'u', { kind: 'cli', pollMs: 10, maxWaitMs: 2000 });
     expect(rec?.status).toBe('interrupted');
     expect(unpackFile(rec!.files!['s.jsonl']).toString()).toBe('{}\n');
   });

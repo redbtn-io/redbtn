@@ -1,3 +1,6 @@
+import { ownsLegacyRun } from './legacy-owner';
+import { checkpointScope } from './run-state';
+import { runIdentity } from './identity';
 /**
  * Interrupt CONTINUATION for neuron steps.
  *
@@ -6,7 +9,7 @@
  * appends that message and reruns."
  *
  * The interrupted run (A) keeps a per-step record of its in-flight work in
- * Redis (`run:step-resume:{runA}`, field = step key):
+ * Redis (`run:step-resume:{runA}`, field = owner and step key):
  *   - API neurons: the tool-loop transcript (system/user/assistant tool_calls/
  *     tool results), written after every iteration and on abort, with a
  *     synthetic "interrupted before completion" result for any call that never
@@ -17,8 +20,9 @@
  * A completed step deletes its record.
  *
  * The continuing run (B) is started with `resumeFromRunId = A`, which the
- * engine surfaces as `state.data.previousRun`. When B executes the SAME step
- * (same graph node id + step index) it consumes A's record: the API loop is
+ * engine verifies and keeps in the run identity (graphs can read a copy at
+ * `state.data.previousRun`). When B executes the SAME step (same child graph,
+ * graph node id and step index) it consumes A's record: the API loop is
  * seeded with A's messages and the CLI `--resume`s A's session, then the new
  * prompt is appended behind an [INTERRUPT NOTICE]. Nothing per graph beyond
  * passing `resumeFromRunId`. A step opts out with `continueInterrupted: false`.
@@ -34,6 +38,9 @@ import { getRunPublisher } from './contextLookup';
 type AnyObject = Record<string, any>;
 
 export interface StepResumeRedis {
+  eval?(script: string, count: number, ...args: string[]): Promise<unknown>;
+  get?(key: string): Promise<string | null>;
+  mget?(...keys: string[]): Promise<(string | null)[]>;
   hset(key: string, field: string, value: string): Promise<unknown>;
   hget(key: string, field: string): Promise<string | null>;
   hdel(key: string, ...fields: string[]): Promise<unknown>;
@@ -51,6 +58,9 @@ export interface StoredMessage {
 }
 
 export interface StepResumeRecord {
+  [legacyField]?: string;
+  runOwner?: string;
+  userId: string;
   v: 1;
   stepKey: string;
   kind: 'api' | 'cli';
@@ -85,22 +95,39 @@ export function stepResumeTtlSeconds(): number {
 /**
  * Stable identity of "this step" across two runs of the same graph:
  * graph node id + step index (set by universalNode), falling back to the
- * step's outputField.
+ * step's outputField. A child graph can reuse the node ids of its parent, so
+ * its steps are kept under its own id.
  */
 export function stepResumeKey(state: AnyObject, config: AnyObject): string {
   const node = typeof state?._currentGraphNodeId === 'string' ? state._currentGraphNodeId : '';
   const idx = typeof state?._currentStepIndex === 'number' ? state._currentStepIndex : undefined;
-  if (node && idx !== undefined) return `${node}#${idx}`;
+  const child = typeof state?.data?._subgraph?.graphId === 'string' ? state.data._subgraph.graphId + '/' : '';
+  if (node && idx !== undefined) return `${child}${node}#${idx}`;
   return `out:${String(config?.outputField || 'neuron')}`;
 }
 
 /** The interrupted run this run continues, if any (and the step allows it). */
-export function previousRunIdFor(state: AnyObject, config: AnyObject): string | undefined {
-  if (config?.continueInterrupted === false) return undefined;
-  const pr = state?.data?.previousRun ?? state?.previousRun;
-  const id = pr?.runId;
-  return typeof id === 'string' && id ? id : undefined;
+export function previousRunIdFor(config: AnyObject): string | undefined {
+  return config?.continueInterrupted === false ? undefined : runIdentity()?.previousRunId;
 }
+
+// Alpha reads and consumes only node#index. Keep the most recent record
+// there, moving a colliding parent/sibling to its own field atomically.
+// The small companion field identifies the occupant without parsing a large transcript in Lua.
+function alphaKey(stepKey: string) {
+  return stepKey.startsWith('out:') ? stepKey : stepKey.slice(stepKey.lastIndexOf('/') + 1);
+}
+
+const storeStep = `
+  local prior = redis.call('HGET', KEYS[1], ARGV[2])
+  if prior and prior ~= ARGV[3] then
+    local old = redis.call('HGET', KEYS[1], ARGV[1])
+    if old then redis.call('HSET', KEYS[1], prior, old) end
+  end
+  redis.call('HDEL', KEYS[1], ARGV[3])
+  redis.call('HSET', KEYS[1], ARGV[1], ARGV[4], ARGV[2], ARGV[3])
+  return redis.call('EXPIRE', KEYS[1], ARGV[5])
+`;
 
 export async function saveStepResume(
   redis: StepResumeRedis,
@@ -117,24 +144,54 @@ export async function saveStepResume(
     // resume then starts a fresh session with the notice (logged by caller).
     body = JSON.stringify({ ...record, files: undefined, messages: undefined, tooLarge: true });
   }
-  await redis.hset(key, record.stepKey, body);
-  await redis.expire(key, stepResumeTtlSeconds());
+  const field = JSON.stringify([record.runOwner ?? record.userId, record.stepKey]);
+  const alias = alphaKey(record.stepKey);
+  if (redis.eval) {
+    await redis.eval(storeStep, 1, key, alias, JSON.stringify([alias]), field, body, String(stepResumeTtlSeconds()));
+  } else {
+    await redis.hset(key, field, body);
+    await redis.expire(key, stepResumeTtlSeconds());
+  }
 }
 
-export async function deleteStepResume(redis: StepResumeRedis, runId: string, stepKey: string): Promise<void> {
-  await redis.hdel(RunKeys.stepResume(runId), stepKey);
+export async function deleteStepResume(redis: StepResumeRedis, runId: string, stepKey: string, userId: string, runOwner?: string): Promise<void> {
+  const key = RunKeys.stepResume(runId);
+  const field = JSON.stringify([runOwner ?? userId, stepKey]);
+  const alias = alphaKey(stepKey);
+  if (!redis.eval) return void await redis.hdel(key, field);
+  await redis.eval(`
+    if redis.call('HGET', KEYS[1], ARGV[2]) == ARGV[3] then
+      redis.call('HDEL', KEYS[1], ARGV[1], ARGV[2])
+    end
+    return redis.call('HDEL', KEYS[1], ARGV[3])
+  `, 1, key, alias, JSON.stringify([alias]), field);
 }
+
+const legacyField = Symbol('legacy field');
 
 export async function loadStepResume(
   redis: StepResumeRedis,
   runId: string,
   stepKey: string,
+  userId: string,
+  runOwner?: string,
 ): Promise<StepResumeRecord | null> {
-  const raw = await redis.hget(RunKeys.stepResume(runId), stepKey);
-  if (!raw) return null;
+  if (!userId) return null;
+  const key = RunKeys.stepResume(runId);
+  const scoped = JSON.stringify([runOwner ?? userId, stepKey]);
   try {
-    const rec = JSON.parse(raw) as StepResumeRecord;
-    return rec && rec.v === 1 ? rec : null;
+    for (const field of new Set([scoped, stepKey, alphaKey(stepKey)])) {
+      const raw = await redis.hget(key, field);
+      if (!raw) continue;
+      const rec = JSON.parse(raw);
+      if (rec?.v !== 1) return null;
+      if (rec.userId !== undefined || rec.runOwner !== undefined) {
+        return rec.stepKey === stepKey && rec.userId === userId && rec.runOwner === runOwner ? rec : null;
+      }
+      if (field === scoped || rec.stepKey !== field || !await ownsLegacyRun(runId, userId, runOwner, redis)) return null;
+      return { ...rec, userId, runOwner, [legacyField]: field };
+    }
+    return null;
   } catch {
     return null;
   }
@@ -150,15 +207,16 @@ export async function awaitStepResume(
   redis: StepResumeRedis,
   runId: string,
   stepKey: string,
-  opts: { kind?: 'api' | 'cli'; maxWaitMs?: number; pollMs?: number } = {},
+  userId: string,
+  opts: { runOwner?: string; kind?: 'api' | 'cli'; maxWaitMs?: number; pollMs?: number } = {},
 ): Promise<StepResumeRecord | null> {
   const maxWait = opts.maxWaitMs ?? 15_000;
   const poll = opts.pollMs ?? 500;
   const deadline = Date.now() + maxWait;
-  let rec = await loadStepResume(redis, runId, stepKey);
+  let rec = await loadStepResume(redis, runId, stepKey, userId, opts.runOwner);
   while (rec && rec.status === 'in-progress' && (opts.kind ?? rec.kind) === 'cli' && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, poll));
-    rec = await loadStepResume(redis, runId, stepKey);
+    rec = await loadStepResume(redis, runId, stepKey, userId, opts.runOwner);
   }
   return rec;
 }
@@ -439,6 +497,9 @@ export class StepResumeTracker {
     readonly kind: 'api' | 'cli',
     readonly neuronId: string | undefined,
     readonly previousRunId: string | undefined,
+    private readonly userId: string | undefined,
+    private readonly runOwner?: string,
+    private readonly secrets: string[] = [],
   ) {}
 
   static async create(
@@ -456,23 +517,28 @@ export class StepResumeTracker {
         redis = null;
       }
     }
-    const runId = (state?.runId || state?.data?.runId || null) as string | null;
+    const identity = runIdentity();
+    const runId = identity?.runId ?? null;
     const tracker = new StepResumeTracker(
       redis,
       runId,
       stepResumeKey(state, config),
       kind,
       neuronId,
-      previousRunIdFor(state, config),
+      previousRunIdFor(config),
+      identity?.userId,
+      identity && checkpointScope(identity).run_owner,
+      Object.values(state.data?.input?._secrets ?? {}).filter((v): v is string => typeof v === 'string' && !!v),
     );
-    if (redis && tracker.previousRunId && tracker.previousRunId !== runId) {
+    if (redis && tracker.userId && tracker.previousRunId && tracker.previousRunId !== runId) {
       try {
-        const rec = await awaitStepResume(redis, tracker.previousRunId, tracker.stepKey, { kind });
+        const rec = await awaitStepResume(redis, tracker.previousRunId, tracker.stepKey, tracker.userId, { kind, runOwner: tracker.runOwner });
         if (rec && rec.kind === kind) {
           tracker.resumed = rec;
           // Consumed: a second execution of this step in THIS run (a loop)
           // must not be seeded again.
-          await deleteStepResume(redis, tracker.previousRunId, tracker.stepKey);
+          if (rec[legacyField]) await redis.hdel(RunKeys.stepResume(tracker.previousRunId), rec[legacyField]);
+          else await deleteStepResume(redis, tracker.previousRunId, tracker.stepKey, tracker.userId, tracker.runOwner);
           (deps?.log ?? console.log)(
             `[StepResume] ${tracker.stepKey}: continuing interrupted run ${tracker.previousRunId} ` +
               `(${kind}${rec.messages ? `, ${rec.messages.length} messages` : ''}${rec.sessionId ? `, session ${rec.sessionId}` : ''})`,
@@ -486,7 +552,7 @@ export class StepResumeTracker {
   }
 
   get enabled(): boolean {
-    return !!this.redis && !!this.runId;
+    return !!this.redis && !!this.runId && !!this.userId;
   }
 
   /** API: the opening messages for this step (seeded when continuing). */
@@ -528,7 +594,7 @@ export class StepResumeTracker {
   async complete(): Promise<void> {
     if (!this.enabled) return;
     try {
-      await deleteStepResume(this.redis!, this.runId!, this.stepKey);
+      await deleteStepResume(this.redis!, this.runId!, this.stepKey, this.userId!, this.runOwner);
     } catch {
       /* best-effort */
     }
@@ -547,8 +613,33 @@ export class StepResumeTracker {
 
   private async save(partial: Partial<StepResumeRecord>): Promise<void> {
     try {
+      if (this.secrets.length) {
+        // Match short values only as whole strings. A one-digit secret
+        // should not erase an entire turn containing a numbered list.
+        const scrub = (text: string) => {
+          for (const secret of this.secrets) {
+            const encoded = JSON.stringify(secret);
+            if (secret.length < 8) text = text.split(encoded).join('"[redacted]"');
+            else {
+              text = text.split(encoded.slice(1, -1)).join('[redacted]');
+              text = text.split(secret).join('[redacted]');
+            }
+          }
+          return text;
+        };
+        if (partial.messages) partial.messages = JSON.parse(scrub(JSON.stringify(partial.messages)));
+        if (partial.files) {
+          partial.files = Object.fromEntries(Object.entries(partial.files).map(([name, packed]) => {
+            const text = unpackFile(packed).toString('utf8');
+            const safe = scrub(text);
+            return [name, safe === text ? packed : packFile(Buffer.from(safe))];
+          }));
+        }
+      }
       await saveStepResume(this.redis!, this.runId!, {
         v: 1,
+        userId: this.userId,
+        runOwner: this.runOwner,
         stepKey: this.stepKey,
         kind: this.kind,
         status: 'in-progress',

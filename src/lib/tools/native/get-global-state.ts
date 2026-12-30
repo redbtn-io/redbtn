@@ -1,3 +1,4 @@
+import { buildHeaders } from '../../run/identity';
 /**
  * Get Global State — Native Tool
  *
@@ -9,11 +10,6 @@
  *             path/offset/limit + size budgets (optional)
  *   - output: { value: any, exists: boolean, ... }
  *
- * Auth pattern (mirrors GlobalStateClient.getValue):
- *   - Authorization: Bearer ${authToken} when context.state.authToken present
- *   - Fallback: X-Internal-Key + X-User-Id headers
- *
- * ── Why this tool is bounded ──────────────────────────────────────────────
  * A single global-state VALUE is unbounded. Measured in production
  * 2026-09-02/03, namespace `Red-Projects`:
  *
@@ -120,30 +116,6 @@ interface GetGlobalStateArgs {
  */
 function getBaseUrl(): string {
   return process.env.WEBAPP_URL || 'http://localhost:3000';
-}
-
-/**
- * Build the auth-and-content headers used for state-API calls.
- *
- * Mirrors GlobalStateClient.getHeaders() — auth precedence is
- * Bearer first, then internal-key + user-id, then anonymous.
- */
-function buildHeaders(context: NativeToolContext): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-
-  const authToken =
-    (context?.state?.authToken as string | undefined) ||
-    (context?.state?.data?.authToken as string | undefined);
-  const userId =
-    (context?.state?.userId as string | undefined) ||
-    (context?.state?.data?.userId as string | undefined);
-  const internalKey = process.env.INTERNAL_SERVICE_KEY;
-
-  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-  if (userId) headers['X-User-Id'] = userId;
-  if (internalKey) headers['X-Internal-Key'] = internalKey;
-
-  return headers;
 }
 
 /**

@@ -14,7 +14,7 @@ import { MCP_EXPOSED_TOOLS } from '../../src/lib/tools/native-registry';
 
 function ctx(): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'u1', authToken: 'tok' },
     state: { userId: 'u1', authToken: 'tok' },
     runId: 'test-run',
     nodeId: 'test-node',

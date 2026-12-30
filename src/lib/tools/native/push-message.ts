@@ -1,3 +1,7 @@
+import { checkConversationAccess } from './_conversation-access';
+import Redis from 'ioredis';
+import { createConversationPublisher } from '../../conversation';
+import { runIdentity } from '../../run/identity';
 /**
  * push_message -- native tool for sending messages to conversations
  *
@@ -44,16 +48,19 @@ const definition: NativeToolDefinition = {
 
     const role = (args.role as string) || 'assistant';
 
-    // Determine target conversation
-    const conversationId = (args.conversationId as string)
-      || (context.state?.data?.conversationId as string | undefined)
-      || (context.state?.options?.conversationId as string | undefined)
-      || (context.state?.conversationId as string | undefined);
-
-    if (!isUsableConversationId(conversationId)) {
+    const identity = runIdentity(context);
+    const conversationId = args.conversationId ?? identity?.conversationId;
+    if (!identity || !isUsableConversationId(conversationId)) {
       return {
-        content: [{ type: 'text', text: JSON.stringify({ error: 'No usable conversationId available. Pass it explicitly or run within a conversation context.' }) }],
+        content: [{ type: 'text', text: JSON.stringify({ error: 'No usable conversationId available for this run.' }) }],
         isError: true,
+      };
+    }
+
+    if (args.conversationId !== undefined) {
+      const access = await checkConversationAccess(conversationId, identity.userId, { allowRoles: ['owner', 'member'] });
+      if (!access.ok) return {
+        content: [{ type: 'text', text: JSON.stringify({ error: access.error }) }], isError: true,
       };
     }
 
@@ -61,15 +68,10 @@ const definition: NativeToolDefinition = {
     publisher?.emit?.('log', `push_message to ${conversationId}: ${content.substring(0, 50)}...`);
 
     try {
-      // Get Redis connection from environment
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const IORedis = require('ioredis');
       const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-      const redis = new IORedis(redisUrl);
+      const redis = new Redis(redisUrl);
 
       try {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const { createConversationPublisher } = require('../../conversation/index');
         const convPublisher = createConversationPublisher({
           redis,
           conversationId,
@@ -80,7 +82,7 @@ const definition: NativeToolDefinition = {
           content,
           metadata: {
             source: 'push_message_tool',
-            runId: context.state?.runId,
+            runId: identity?.runId,
           },
         });
 
