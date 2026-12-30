@@ -125,6 +125,14 @@ describe('RunPublisher progress heartbeat', () => {
     );
   });
 
+  it.each([true, false])('publishes trusted delegation (%s) separately from input', async delegated => {
+    const { redis, values } = makeRedis();
+    const publisher = new RunPublisher({ redis: redis as any, runId: 'run', userId: 'owner' });
+    await publisher.init('graph', 'Graph', { delegated: !delegated, userId: 'someone-else' });
+    await publisher.graphStart(1, 'entry', delegated);
+    expect(readRunState(values, 'run')).toMatchObject({ delegated, userId: 'owner', status: 'running' });
+  });
+
   it('refreshes lastProgressAt for graph lifecycle events', async () => {
     const { redis, values } = makeRedis();
     const publisher = new RunPublisher({

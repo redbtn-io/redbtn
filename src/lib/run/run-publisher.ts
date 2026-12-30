@@ -1012,8 +1012,9 @@ export class RunPublisher {
   // Graph Events
   // ===========================================================================
 
-  async graphStart(nodeCount: number, entryNodeId: string): Promise<void> {
+  async graphStart(nodeCount: number, entryNodeId: string, delegated?: boolean): Promise<void> {
     this.ensureInitialized();
+    this.state!.delegated = delegated;
     this.state!.status = 'running';
     this.state!.graph.entryNodeId = entryNodeId;
     await this.saveState();
