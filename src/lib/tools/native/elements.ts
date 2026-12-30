@@ -4,12 +4,13 @@ import { tools, partsGuide, type ToolName } from '@redbtn/elements/agent';
 import { fits, fittingKinds, fields, validId, credentialLike } from '@redbtn/elements';
 import { redactSensitive } from '../../utils/redact-sensitive';
 import { getBaseUrl } from '../state-records-http';
-import { elementsAccess, hubRequest, type ElementsAccess } from '../elements-access';
+import { elementsAccess, elementsAvailable, hubRequest, type ElementsAccess } from '../elements-access';
 import type { NativeToolContext, NativeToolRegistry, NativeMcpResult } from '../native-registry';
 
 type Data = Record<string, any>;
 const MAX_BYTES = 16384;
 const unavailable = 'Elements is unavailable here, so reply in plain text.';
+const unknownId = 'Nothing changed because this edit names an id that does not exist. For data.ref use an id returned by elements_find or elements_read, or the "as" of a source in the same call. For other ids read the host again. Then send the edit again.';
 const retry = 'Try the same request again later without changing its key.';
 const denied = 'Use only Elements hosts and sources granted to this conversation.';
 class Advice extends Error {}
@@ -126,6 +127,42 @@ function client(access: ElementsAccess, signal: AbortSignal | null) {
     return request('elements/resolve', plan.kind === 'librarySearch' && q ? { ...plan, q } : plan);
   }
 
+  // An edit may name a source by the id find returned. The hub only knows opened ones, so open it once and reuse
+  // the result: a repeated edit must send the same body.
+  async function opened(id: unknown): Promise<unknown> {
+    if (typeof id !== 'string' || !id.startsWith('data_')) return id;
+    const known = access.plans.get('ref:' + id);
+    if (known) return known.ref;
+    const { ref } = await source(id);
+    access.plans.set('ref:' + id, { ref });
+    return ref;
+  }
+
+  async function openSources(ops: Data[]): Promise<Data[]> {
+    const own = new Set(ops.map(op => op.as));
+    const swap = async (id: unknown) => own.has(id) ? id : opened(id);
+    const ready: Data[] = [];
+    for (const op of ops) {
+      const next = structuredClone(op);
+      const data = op.op === 'put' ? next.doc?.data : op.op === 'patch' ? next.set?.data : undefined;
+      if (data) data.ref = await swap(data.ref);
+      if (op.op === 'use' && next.slots) for (const [slot, id] of Object.entries(next.slots)) next.slots[slot] = await swap(id);
+      ready.push(next);
+    }
+    return ready;
+  }
+
+  async function apply(path: string, body: Data) {
+    const ops = await openSources(body.ops);
+    try {
+      return await request(path, { ...body, ops });
+    } catch (err) {
+      // The hub answers the same way for a wrong id and for Elements being off. Only one of them is worth another try.
+      if (err instanceof Advice && err.message === unavailable && await elementsAvailable(access)) throw new Advice(unknownId);
+      throw err;
+    }
+  }
+
   async function find(args: Data): Promise<Data> {
     const scope = args.scope ?? (args.forRef ? 'kinds' : args.forKind ? 'sources' : 'all');
     const limit = Math.min(20, Number(args.limit) || 20);
@@ -212,7 +249,7 @@ function client(access: ElementsAccess, signal: AbortSignal | null) {
     }
   }
 
-  return { request, host, find, read };
+  return { request, host, find, read, apply };
 }
 
 async function execute(name: ToolName, args: Data, context: NativeToolContext): Promise<NativeMcpResult> {
@@ -243,7 +280,7 @@ async function execute(name: ToolName, args: Data, context: NativeToolContext): 
         key = args.key ?? stepKey(context, name);
         const base = args.base;
         if (name === 'elements_apply') {
-          data = await hub.request(path + '/ops', { base, key, ops: args.ops });
+          data = await hub.apply(path + '/ops', { base, key, ops: args.ops });
         } else {
           const { roots, tags, slots, save, expectVersion } = args;
           data = await hub.request('elements/saves', {
