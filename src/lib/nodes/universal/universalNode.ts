@@ -470,7 +470,7 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
 
             if (eventPublisher) {
                 const stepName = (step as any).name || step.type;
-                const nodePub = getRunPublisher(currentState);
+                const nodePub = nodePublisher;
                 await eventPublisher.nodeProgress(graphNodeId, stepName, {
                     index: i,
                     total: steps.length,
