@@ -11,6 +11,7 @@
  */
 import type { NodeConfig, UniversalStep } from '../types';
 import { getToolResultErrorMessage } from './toolResultError';
+import { pinRunIdentity } from '../../../run/pin-identity';
 // Static, unlike the transform/conditional executors below it: templateRenderer
 // pulls in nothing that reaches back here, and a lazy `require` of it is not
 // resolvable from an ESM caller — which silently turned every parser tool step
@@ -850,7 +851,7 @@ export class ParserExecutor {
             // Clear the pending tool call immediately so the parser can continue.
             this._parserState._pendingToolCall = undefined;
 
-            executeGraph(stepConfig, fakeState, runtimeOverrides)
+            executeGraph(stepConfig, pinRunIdentity(fakeState), runtimeOverrides)
                 .then((result: Record<string, any>) => {
                     const subgraphOutput = result['_subgraphOutput'];
                     console.log(`[ParserExecutor] subgraph output "${label}": async graph "${resolvedGraphId}" completed`);
@@ -863,7 +864,7 @@ export class ParserExecutor {
         }
 
         try {
-            const result = await executeGraph(stepConfig, fakeState, runtimeOverrides);
+            const result = await executeGraph(stepConfig, pinRunIdentity(fakeState), runtimeOverrides);
             const subgraphOutput = result['_subgraphOutput'];
 
             console.log(`[ParserExecutor] subgraph output "${label}": graph "${resolvedGraphId}" completed`);
@@ -1135,7 +1136,7 @@ export class ParserExecutor {
                         }
                     }
                     const { executeTransform } = require('./transformExecutor');
-                    const result = await executeTransform(step.config, state);
+                    const result = await executeTransform(step.config, pinRunIdentity(state));
                     // Merge result into state — with special handling for nested
                     // paths like `_parserState.X` that should be written into the
                     // actual _parserState object (transformExecutor returns these

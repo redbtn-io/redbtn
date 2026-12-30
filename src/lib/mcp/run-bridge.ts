@@ -90,6 +90,7 @@
  * @module lib/mcp/run-bridge
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as net from 'net';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -1523,6 +1524,8 @@ export async function startRunToolBridge(
     }
   }
 
+  // The CLI connects from outside the run; its calls belong to the run that started this bridge.
+  const requestOfRun = AsyncLocalStorage.bind(handleRequest);
   async function handleRequest(socket: net.Socket, req: JsonRpcRequest): Promise<void> {
     const { id, method, params } = req;
     const isNotification = id === undefined || id === null;
@@ -1722,7 +1725,7 @@ export async function startRunToolBridge(
       // would both stall those and make the inflight cap unreachable. The
       // cap is what bounds concurrency, and it is checked and incremented
       // with no `await` between the two, so a burst cannot race past it.
-      void handleRequest(socket, req).catch((err) => {
+      void requestOfRun(socket, req).catch((err) => {
         console.warn('[RunBridge] request handler threw:', err);
       });
       return !socket.destroyed;

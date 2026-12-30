@@ -321,6 +321,11 @@ export class RunControlRegistry {
   ): RunControlContext {
     const existing = this.contexts.get(runId);
     if (existing) {
+      // The same run delivered twice may attach again, another user's never.
+      const was = existing.identity, now = infra?.identity;
+      if (was && now && (was.userId !== now.userId || was.callerUserId !== now.callerUserId)) {
+        throw new Error('Run already active');
+      }
       if (infra) Object.assign(existing, infra);
       return existing;
     }
