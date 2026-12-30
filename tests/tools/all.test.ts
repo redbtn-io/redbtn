@@ -37,6 +37,7 @@ describe('everyday requests', () => {
     ['text', 'messages_send'], ['send an SMS', 'messages_send'], ['email', 'send_email'],
     ['find email', 'gmail_messages_list'], ['send gmail', 'gmail_messages_send'],
     ['calendar', 'gcal_events_list'], ['schedule a meeting', 'gcal_events_insert'],
+    ['my next meeting', 'gcal_events_list'], ['show my meetings tomorrow', 'gcal_events_list'],
     ['list calendar events tonight', 'gcal_events_list'], ['find files on drive', 'gdrive_files_list'],
     ['message on Discord', 'discord_messages_send'], ['list messages on Slack', 'slack_messages_list'],
     ['post to Slack', 'slack_messages_send'], ['send a Telegram message', 'send_message'],

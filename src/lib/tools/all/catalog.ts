@@ -87,7 +87,7 @@ const noise = new Set('a an the to of for in on my and or with by from tool tool
 function words(text: string) {
   return [...new Set(text.toLowerCase().split(/[^a-z0-9]+/).filter(w => w && !noise.has(w)).map(w =>
     w.length > 4 && w.endsWith('ies') ? w.slice(0, -3) + 'y' :
-    w !== 'messaging' && w.length > 5 && w.endsWith('ing') ? w.slice(0, -3) :
+    w !== 'meeting' && w !== 'messaging' && w.length > 5 && w.endsWith('ing') ? w.slice(0, -3) :
     w.length > 3 && w.endsWith('s') && !w.endsWith('ss') ? w.slice(0, -1) : w))];
 }
 
