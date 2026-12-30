@@ -11,10 +11,17 @@ import type { NativeToolContext } from './native-registry';
 type State = NativeToolContext['state'];
 export const isElementsTool = (name: string): name is ToolName => tools.some(t => t.name === name);
 
+/** Keep the outer function name for the model protocol only. */
+export function toolLogName(name: string, args: unknown): string {
+  const inner = (args as State)?.name;
+  return name === 'call_tool' && typeof inner === 'string' && /^[a-zA-Z0-9_.-]{1,160}$/.test(inner.trim())
+    ? inner.trim() : name;
+}
+
 export function toolLogInput(name: string, args: unknown) {
   // Meta dispatch can wrap an entire Elements request in args.
   const nested = (args as State)?.toolName;
-  return isElementsTool(name) || (name === 'invoke_tool' && typeof nested === 'string' && isElementsTool(nested.trim()))
+  return isElementsTool(toolLogName(name, args)) || (name === 'invoke_tool' && typeof nested === 'string' && isElementsTool(nested.trim()))
     ? undefined : args;
 }
 

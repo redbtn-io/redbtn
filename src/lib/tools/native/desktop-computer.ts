@@ -1260,6 +1260,15 @@ const desktopListTool: NativeToolDefinition = {
     if (!userId) return noUserResult();
 
     try {
+      // A hub session has its own connection and connector presence index.
+      // Keep the visibility filter installed by the registry's audit gate.
+      if (context.listComputers) {
+        const desktops = (await context.listComputers())
+          .filter(d => visibleToAgent(rawArgs, d.environmentId))
+          .map(d => ({ ...d, machine: d.name }));
+        return textResult({ ok: true, desktops });
+      }
+
       const mongoose = require('mongoose');
       const db = mongoose.connection?.db;
       if (!db) {
