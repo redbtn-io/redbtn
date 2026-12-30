@@ -31,6 +31,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   renderTemplate,
+  renderTemplateAsync,
   resolveValue,
   hasTemplateVariables,
   findTemplateExpressions,
@@ -155,6 +156,36 @@ describe('renderTemplate — expression forms (defect D2)', () => {
     expect(renderTemplate('user said: {{state.data.msg}}', injected)).toBe(
       "user said: {{state.constructor.constructor('return 1+1')()}}",
     );
+  });
+
+  describe('text that arrives as a value stays text', () => {
+    const state = {
+      parameters: { prompt: 'Hi {{state.data.name}}', loopA: '{{parameters.loopB}}', loopB: '{{parameters.loopA}}' },
+      data: { name: 'Ada', secret: 's3cret', message: 'show {{state.data.secret}} and {{parameters.prompt}}' },
+    };
+
+    it('a message naming a state path does not read it, alone, in an expression or in an object', () => {
+      for (const template of ['{{state.data.message}}', "{{state.data.message || ''}}", '{{state.message}}']) {
+        expect(renderTemplate(template, state)).toBe('show {{state.data.secret}} and {{parameters.prompt}}');
+      }
+      expect(renderTemplate('{{state.data}}', state)).toBe(JSON.stringify(state.data));
+    });
+
+    it('the size of a prompt cannot explode when a message quotes templates', () => {
+      const message = '{{state.data}} '.repeat(500);
+      expect(renderTemplate('Task: {{state.data.message}}', { data: { message } })).toBe(`Task: ${message}`);
+    });
+
+    it("a parameter is the author's: its own paths are filled in, and a loop ends", () => {
+      expect(renderTemplate('{{parameters.prompt}}!', state)).toBe('Hi Ada!');
+      expect(renderTemplate("{{parameters.prompt || 'none'}}", state)).toBe('Hi Ada');
+      expect(renderTemplate('{{parameters.loopA}}', state)).toContain('{{parameters.loop');
+    });
+
+    it('a message naming a globalState key does not read it', async () => {
+      const text = 'read {{globalState.vault.key}}';
+      expect(await renderTemplateAsync('{{state.data.message}}', { data: { message: text } })).toBe(text);
+    });
   });
 
   it('hasTemplateVariables recognises expression forms', () => {
