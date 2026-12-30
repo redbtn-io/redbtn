@@ -300,7 +300,7 @@ const rangeItemSchema = {
 const readFileTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    `Read one or more files with line numbers (default ${DEFAULT_LIMIT} lines); pass \`files\` or \`ranges\` to batch reads in one call, and \`offset\`/\`startLine\` to page.`,
+    `Read files with line numbers (default ${DEFAULT_LIMIT} lines; pass \`files\` or \`ranges\` to batch reads in one call, and \`offset\`/\`startLine\` to page).`,
   server: 'fs',
   inputSchema: {
     type: 'object',

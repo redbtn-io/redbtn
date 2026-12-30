@@ -129,7 +129,7 @@ function parseSortKey(s: AnyObject): number {
 const listStreamSessionsTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'List stream sessions, optionally filtered by stream and status. Use to enumerate active or recent sessions across one or all of the caller\'s streams (e.g. "show me every active voice session" or "show me the last 20 ended sessions for stream X"). When streamId is omitted the search fans out across every stream the caller can access.',
+    'List stream sessions as compact summaries (filter with `streamId` and `status` to avoid fan-out; pass `full: true` for raw docs).',
   server: 'stream',
   inputSchema: {
     type: 'object',

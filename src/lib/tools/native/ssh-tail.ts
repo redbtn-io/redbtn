@@ -258,7 +258,7 @@ function parseReadOutput(raw: string): {
 const sshTail: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'Read the most recent stdout/stderr lines and run/exit status of a job started by ssh_run_async. Polls the remote for liveness via kill -0 and the exit code from /tmp/<jobId>_exit. Default lines=50. Returns { stdout, stderr, exitCode?, isRunning, status }. Updates the per-environment job index in Redis when a freshly-detected exit is observed.',
+    'Poll new stdout/stderr and exit status since the last check for an ssh_run_async job (pass `sinceLast: false` with `lines` for a fixed tail).',
   server: 'system',
 
   inputSchema: {

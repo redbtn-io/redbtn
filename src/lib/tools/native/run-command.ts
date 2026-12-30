@@ -211,9 +211,7 @@ function toolError(code: string, message: string, extra?: AnyObject): NativeMcpR
 const runCommandTool: NativeToolDefinition = {
   annotations: destroys(),
   description:
-    'Execute a shell command on the configured coding environment. SSH and connection details are handled automatically — just provide the command. ' +
-    'Returns stdout, stderr, exit code, and duration. Use `cwd` to set working directory. ' +
-    'For long-running processes (builds, tests, watchers) use ssh_run_async instead.',
+    'Run a shell command (long output is cleaned and shortened in the middle with full text saved to a file; use ssh_run_async for background jobs).',
   server: 'system',
 
   inputSchema: {

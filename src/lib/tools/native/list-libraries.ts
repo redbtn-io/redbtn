@@ -56,7 +56,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 const listLibrariesTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'List Knowledge Libraries the caller can access (owned + shared). Returns id/name/description/documentCount for each. Use to discover libraries before reading or writing documents.',
+    'List accessible knowledge libraries as compact summaries (use `search` to filter or `full: true` for full descriptions).',
   server: 'library',
   inputSchema: {
     type: 'object',

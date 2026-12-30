@@ -57,7 +57,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 const listDocumentsTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'List documents in a Knowledge Library, paginated. Returns id/filename/chunks/createdAt for each. Use to enumerate documents before reading or operating on them.',
+    'List documents in a library as compact entries (default 20; pass `offset` to page or `full: true` for timestamps).',
   server: 'library',
   inputSchema: {
     type: 'object',

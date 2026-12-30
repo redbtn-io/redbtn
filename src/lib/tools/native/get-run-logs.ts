@@ -86,7 +86,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 const getRunLogsTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    "Fetch redlog entries captured during a single run (debug / info / warn / error). Use for root-causing failures, audit trails, or timing analysis. NOT the live event stream — for streaming chunks/tool events use the SSE endpoint instead. Logs are filtered client-side by `level` (minimum severity) and capped by `limit` (default 200, max 1000); `hasMore` indicates the route returned more entries than the limit.",
+    'Fetch compact log lines for a run (pass `level: "error"` to inspect failures first, `offset` to page, or `full: true` for raw metadata).',
   server: 'system',
   inputSchema: {
     type: 'object',

@@ -177,7 +177,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 const getRunTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'Fetch the full live state of a single run by id (status, output, current node, graph progress, errors). Use to poll for terminal status after triggering a run with wait:false, or to inspect recent run details. Returns 404 once the run state expires from Redis (1 hour after completion); use get_recent_runs for older archived runs.',
+    'Fetch a compact live state summary for a run with output preview and errors (pass `full: true` for full state, or get_recent_runs if expired).',
   server: 'system',
   inputSchema: {
     type: 'object',

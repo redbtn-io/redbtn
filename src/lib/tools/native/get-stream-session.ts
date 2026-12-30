@@ -294,7 +294,7 @@ async function findSessionByWalk(
 const getStreamSessionTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'Fetch the full doc for a single live stream session (status, timing, runIds, logs, error, end reason, etc.). Use to inspect what state a session is in before deciding whether to end it, or after invoking start_stream_session to verify warm-up succeeded.',
+    'Fetch a compact state summary for one stream session (pass `streamId` to skip discovery, and `fields` or `full: true` for logs/events).',
   server: 'stream',
   inputSchema: {
     type: 'object',
