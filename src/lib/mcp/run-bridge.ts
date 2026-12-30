@@ -110,6 +110,7 @@ import type { NativeToolContext } from '../tools/native-registry';
 import { coerceArgsToSchema } from '../tools/coerce-args';
 import { getDataToolRule } from '../permissions/tool-map';
 import { runControlRegistry } from '../run/RunControlRegistry';
+import { conversationOfCall } from '../run/pin-identity';
 import { endPrivateDesktopAgents } from '../run/private-desktops';
 import { awaitWithCancelGrace } from '../run/tool-cancel';
 import { callerIsTrusted } from '../tools/native/_outbound-url';
@@ -1420,8 +1421,8 @@ export async function startRunToolBridge(
             toolName,
             args,
             {
-              conversationId: (state as any).options?.conversationId
-                ?? (state as any).data?.options?.conversationId,
+              conversationId: conversationOfCall((state as any).options?.conversationId
+                ?? (state as any).data?.options?.conversationId),
               credentials,
             },
             abortSignal ?? undefined,

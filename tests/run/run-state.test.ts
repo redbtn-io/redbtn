@@ -3,7 +3,10 @@
  * what the run was started with. Real `run()`, compiler, nodes and tools; only
  * the hub, Redis and the model are stand-ins (`_real-run.ts`).
  */
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
+import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DIST, graph, loadEngine, memoryRedis, set, tool, type Step } from './_real-run';
 
@@ -101,5 +104,47 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
     ])]);
     expect(requests.map(({ headers }) => [headers.get('authorization'), headers.get('x-user-id'), headers.get('x-internal-key')])).toEqual([[null, 'owner', 'service-key'], [null, 'owner', 'service-key']]);
     expect(result.data.copy).toBe('theirs');
+  });
+
+  describe('the conversation of an MCP call', () => {
+    /** Runs `steps` after a step that wrote `field`, and returns what the MCP server was told. */
+    async function told(field: string, step: Step, options: object, red: object = {}) {
+      const conversations: unknown[] = [];
+      const callMcpTool = async (_tool: string, _args: object, meta: any) => { conversations.push(meta.conversationId); return { content: [{ type: 'text', text: 'ok' }] }; };
+      const result = await engine.run([graph('top', [[set(field, 'conv-other'), step]])], options, { message: 'hi' }, { callMcpTool, ...red });
+      expect(result.error).toBeUndefined();
+      return conversations;
+    }
+    const model = () => {
+      const turns = [{ content: '', tool_calls: [{ id: 'c1', name: 'find', args: {} }] }, { content: 'done', tool_calls: [] }];
+      return { getModel: async () => ({ bindTools: () => ({}) }), getConfig: async () => ({ model: 'm', provider: 'openai' }), callNeuron: async () => turns.shift() };
+    };
+    /** What a command line agent does: asks for the tool over the socket of its step. */
+    const askBridge = async ({ state }: any) => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'b-'));
+      const bridge = await engine.load('lib/mcp/run-bridge.js').startRunToolBridge({
+        runId: state.runId, state, publisher: null, environmentId: '', abortSignal: null, neuronStepId: 's', dir,
+        resolvedTools: [{ name: 'find', source: 'mcp', description: '', inputSchema: { type: 'object', properties: {} } }],
+      });
+      const socket = connect(bridge.socketPath);
+      const answered = new Promise((done) => socket.once('data', done));
+      socket.write(`${JSON.stringify({ redbtn: 'auth', nonce: bridge.nonce })}\n${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'find', arguments: {} } })}\n`);
+      await answered;
+      socket.destroy();
+      await bridge.close();
+    };
+    const ways: Array<[string, () => Step, () => object]> = [
+      ['a step', () => tool('find'), () => ({})],
+      ['a model', () => ({ type: 'neuron', config: { neuronId: 'm', userPrompt: 'go', outputField: 'data.response', tools: ['mcp:find'], toolStrategy: 'native' } }), () => ({ neuronRegistry: model() })],
+      ['a command line agent', () => { engine.probe('agent', askBridge); return tool('agent'); }, () => ({})],
+    ];
+
+    it.each(ways)('is that of the run, called by %s', async (_name, step, red) => {
+      for (const field of ['options.conversationId', 'data.options.conversationId']) {
+        expect(await told(field, step(), { conversationId: 'conv-own' }, red())).toEqual(['conv-own']);
+        expect(await told(field, step(), {}, red())).toEqual([undefined]);
+      }
+      expect(await told('data.x', step(), { conversationId: 'conv-own' }, red())).toEqual(['conv-own']);
+    });
   });
 });

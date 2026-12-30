@@ -14,6 +14,7 @@ import { getParserRegistry } from './parserRegistry';
 import { ParserExecutor } from './parserExecutor';
 import { getToolResultErrorMessage } from './toolResultError';
 import { runControlRegistry } from '../../../run/RunControlRegistry';
+import { conversationOfCall } from '../../../run/pin-identity';
 import { awaitWithCancelGrace } from '../../../run/tool-cancel';
 import { getRunPublisher, getMcpClient, getConnectionManager, getGraphRegistry, getMeteringClient } from '../../../run/contextLookup';
 import { ToolHangError, withToolIdleWatchdog, type ToolIdleWatchdogHandle } from '../../../tools/tool-idle-watchdog';
@@ -751,7 +752,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
         // In the run() path, state.messageId is undefined and MCP registry event
         // publishing is skipped. Tool events are published via RunPublisher instead.
         const meta: Record<string, any> = {
-            conversationId: state.options?.conversationId || state.data?.options?.conversationId,
+            conversationId: conversationOfCall(state.options?.conversationId || state.data?.options?.conversationId),
             generationId: state.options?.generationId || state.data?.options?.generationId,
             messageId: state.messageId || state.data?.messageId,
             credentials: resolvedCredentials,

@@ -47,3 +47,9 @@ export function stateForTool(state: any): any {
   if (!activeRunContext()?.identity || !(pinned?.authToken || pinned?.data?.authToken)) return pinned;
   return { ...pinned, authToken: undefined, data: { ...pinned.data, authToken: undefined } };
 }
+
+/** The conversation an MCP call belongs to: in a run the run's own, whatever `options` in its state names. */
+export function conversationOfCall(stated: string | undefined): string | undefined {
+  const identity = activeRunContext()?.identity;
+  return identity && stated ? identity.conversationId : stated;
+}
