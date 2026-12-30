@@ -41,7 +41,7 @@ describe('conversation:read gate for context loading', () => {
     const msg = (err as Error).message;
     expect(msg).toContain("agent profile 'exec-migration'");
     expect(msg).toContain('no conversation read grants');
-    expect(msg).toContain('{"resource":"conversation","actions":["read"],"selector":"*"}');
+    expect(msg).toContain('{"resource":"conversation","actions":["read"],"selector":"<specific address>"}');
   });
 
   it('adding conversation:read * (what the 2026-09-30 migration does) allows it', () => {

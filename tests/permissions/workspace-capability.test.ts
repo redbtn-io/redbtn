@@ -373,3 +373,97 @@ describe('constrainProfile (child-run ceiling)', () => {
     expect(selectorCovers('GitHub.com/A/*', 'github.com/a/b', true)).toBe(true);
   });
 });
+
+describe('workspaces with multiple repositories', () => {
+  const repos = [
+    { url: 'https://github.com/acme/app', branch: 'beta', path: 'web' },
+    { url: 'https://github.com/tools/api', branch: 'main', path: 'server' },
+  ];
+  const profile = (...selectors: string[]): CapabilityProfile => ({
+    name: 'scoped',
+    capabilities: selectors.map(selector => ({ resource: 'workspace', actions: ['read', 'execute', 'write'], selector })),
+  });
+  const ctx = (config: Any) => ({
+    runId: 'run_multi',
+    state: {
+      userId: 'u', data: { ws: { workspaceId: WS, environmentId: 'env_a' } },
+      workspaceDb: { collection: () => ({ findOne: async () => ({ workspaceId: WS, userId: 'u', config }) }) },
+    },
+  } as Any);
+  const args = { workspaceId: WS, name: 'test', runId: 'task' };
+
+  it.each(['workspace_get', 'workspace_task', 'workspace_by_name', 'get_workspace_task'])(
+    '%s accepts an id or coverage of every repository for the requested action', async tool => {
+      // A stale legacy field must never turn this into an app-only workspace.
+      const address = await resolveWorkspaceToolAddress(tool, args, ctx({ repos, gitRepoUrl: repos[0].url, gitBranch: 'beta' }));
+      for (const p of [profile('acme/app'), profile('tools/api'), profile('acme/app', 'tools/api@beta')]) {
+        expect(deniedBy(p, tool, args, address)).not.toBeNull();
+      }
+      for (const p of [profile(WS), profile('ACME/App@beta', 'tools/api'), profile('acme/*', 'github.com/tools/api@main')]) {
+        expect(deniedBy(p, tool, args, address)).toBeNull();
+      }
+    });
+
+  it('resolves a foreign workspace exactly like a missing id, including in denials', async () => {
+    const other = ctx({ repos });
+    other.state.data.callerUserId = 'other';
+    const missing = ctx({});
+    missing.state.workspaceDb.collection = () => ({ findOne: async () => null });
+    for (const tool of ['workspace_get', 'workspace_task', 'workspace_ship']) {
+      const address = await resolveWorkspaceToolAddress(tool, args, other);
+      expect(address).toEqual(await resolveWorkspaceToolAddress(tool, args, missing));
+      expect(deniedBy(profile(), tool, args, address)?.message).not.toContain('acme/app');
+    }
+  });
+
+  it('reports every uncovered repository in the refusal and audit address', async () => {
+    const address = await resolveWorkspaceToolAddress('workspace_get', args, ctx({ repos }));
+    const denial = deniedBy(profile(), 'workspace_get', args, address)!;
+    for (const slug of ['acme/app', 'tools/api']) {
+      expect(denial.message).toContain(slug);
+      expect(denial.address).toContain(slug);
+    }
+  });
+
+  it('uses only the id for scratch and retains one-repository access', async () => {
+    for (const config of [{ gitRepoUrl: repos[0].url, gitBranch: 'beta' }, { repos: [{ ...repos[0], path: '' }] }]) {
+      const address = await resolveWorkspaceToolAddress('workspace_get', args, ctx(config));
+      expect(deniedBy(profile('acme/app@beta'), 'workspace_get', args, address)).toBeNull();
+    }
+    const scratch = await resolveWorkspaceToolAddress('workspace_get', args, ctx({ repos: [], gitRepoUrl: repos[0].url }));
+    expect(deniedBy(profile('acme/app'), 'workspace_get', args, scratch)).not.toBeNull();
+    expect(deniedBy(profile(WS), 'workspace_get', args, scratch)).toBeNull();
+  });
+
+  it('binding an unused scratch workspace needs access to both it and the added repository', async () => {
+    const bind = { name: 'scratch', repo: 'tools/api', branch: 'main' };
+    const address = await resolveWorkspaceToolAddress('workspace_for_repo', bind, ctx({ repos: [] }));
+    for (const p of [profile(WS), profile('tools/api'), profile(WS, 'tools/api@beta')]) {
+      expect(deniedBy(p, 'workspace_for_repo', bind, address)).not.toBeNull();
+    }
+    expect(deniedBy(profile(WS, 'tools/api@main'), 'workspace_for_repo', bind, address)).toBeNull();
+  });
+
+  it('changing the list checks the old workspace plus each addition, including branch changes', async () => {
+    const { decideRepositoryChange } = await import('../../src/lib/permissions/workspace-grants');
+    const unknown = [{ ...repos[0], url: 'unreadable' }];
+    expect(decideRepositoryChange(profile(WS), WS, unknown, [{ ...unknown[0], url: 'unknown' }]).allowed).toBe(false);
+    const next = [{ ...repos[0], branch: 'release' }, { url: 'https://github.com/other/ui', branch: 'main', path: 'ui' }];
+    const check = (...selectors: string[]) => decideRepositoryChange(profile(...selectors), WS, repos, next).allowed;
+    expect(check(WS)).toBe(false);
+    expect(check(WS, 'other/ui')).toBe(false);
+    expect(check('acme/app', 'other/ui')).toBe(false);
+    expect(check(WS, 'acme/app@release', 'other/ui')).toBe(true);
+    expect(check('acme/app', 'tools/api', 'other/ui')).toBe(true);
+    expect(decideRepositoryChange(profile(WS), WS, repos, []).allowed).toBe(true);
+  });
+
+  it.each(['server', 'tools/API', 'https://github.com/tools/api.git', 'unknown', ''])('shipping %s needs write on the workspace or every repository', async repo => {
+    const address = await resolveWorkspaceToolAddress('workspace_ship', { repo }, ctx({ repos }));
+    expect(deniedBy(profile('tools/api@main'), 'workspace_ship', { repo }, address)).not.toBeNull();
+    expect(deniedBy(profile('tools/api@main', 'acme/app@beta'), 'workspace_ship', { repo }, address)).toBeNull();
+    expect(deniedBy(profile(WS), 'workspace_ship', { repo }, address)).toBeNull();
+    expect(deniedBy(profile('acme/app'), 'workspace_ship', { repo }, address)).not.toBeNull();
+    expect(deniedBy(profile('tools/api@beta'), 'workspace_ship', { repo }, address)).not.toBeNull();
+  });
+});

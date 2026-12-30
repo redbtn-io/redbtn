@@ -352,6 +352,7 @@ describe('run-agent.graph.json — workspace & library selection', () => {
     // Only what this run opened counts as its pull request, not one the agent mentions.
     // The library refuses any other kind (libraries/[libraryId]/documents route in the hub).
     expect(['file', 'url', 'text', 'api', 'conversation']).toContain(docCall.parameters.sourceType);
+    expect(docCall.parameters.metadata).not.toHaveProperty('prUrl');
     expect(docCall.parameters.metadata.prUrls).toEqual(['https://github.com/Acme/web/pull/42']);
     expect(docCall.parameters.content.split('## Report')[0]).not.toContain('pull/7');
     expect(docCall.parameters.content).toContain('trace.csv');
@@ -732,4 +733,30 @@ describe('run-agent.graph.json — truthful failures', () => {
     expect(r.state.data.error).toMatch(/Could not save report.*503/);
     expect(r.state.data.response).toBe('');
   });
+});
+
+it('opens a named multi-repository workspace in branch mode and reports PRs in ship order', async () => {
+  const repos = [
+    { url: 'https://github.com/a/app', branch: 'dev', path: 'app' },
+    { url: 'https://github.com/b/api', branch: 'main', path: 'api' },
+  ];
+  const prUrls = ['https://github.com/b/api/pull/2', 'https://github.com/a/app/pull/8'];
+  const result = await simulateRunAgent({
+    input: { where: 'workspace:team', task: 'Update both', openPullRequest: 'yes' },
+    workspaceByName: () => ({ workspaceId: 'ws_team', name: 'team', repos }),
+    agent: () => ({ output: 'Done', shippedPrs: prUrls }),
+  });
+  expect(result.neuronCalls[0].workspaceMode).toBe('branch');
+  expect(result.neuronCalls[0].tools).toContain('workspace_ship');
+  expect(result.neuronCalls[0].systemPrompt).toContain('mergeOrder');
+  expect(result.state.data.outcome).toMatchObject({ prUrls, prUrl: prUrls[0] });
+});
+
+it('keeps the original singleton task prompt and refers to the list only for multiple repositories', () => {
+  const prompt = WORKSPACE_TASK_GRAPH.nodes[0].config.steps.find((s: Any) => s.type === 'neuron').config.systemPrompt;
+  const input = { repo: 'https://github.com/a/app.git', baseBranch: 'beta' };
+  const single = renderTemplate(prompt, { data: { input } });
+  expect(single).toContain('Repository: https://github.com/a/app.git (base branch beta), checked out at /workspace on your own branch.');
+  expect(single).not.toContain('repository list');
+  expect(renderTemplate(prompt, { data: { input: { repos: [{}, {}] } } })).toContain('repository list');
 });

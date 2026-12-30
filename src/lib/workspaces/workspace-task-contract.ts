@@ -4,6 +4,7 @@
  * Kept out of the tool modules: those end in `module.exports = tool`, which
  * drops named exports in the compiled CommonJS build.
  */
+import type { WorkspaceRepo } from './types';
 import type { CapabilityProfile } from '../permissions/types';
 import { repoBaseAliases } from '../permissions/workspace-grants';
 import { getRunPublisher } from '../run/contextLookup';
@@ -30,18 +31,32 @@ export const WORKSPACE_TASK_DEFAULT_NEURON = 'isTFRza5QAZe';
 export function deriveWorkspaceTaskProfile(
   workspaceId: string,
   ship: boolean,
-  shipBase?: { repo: unknown; base: string } | null,
+  shipBase?: { repo: unknown; base: string } | Array<{ repo: unknown; base: string }> | null,
+  scoped: { execute?: WorkspaceRepo[]; write?: WorkspaceRepo[] } = {},
 ): CapabilityProfile {
-  const capabilities: CapabilityProfile['capabilities'] = [
-    { resource: 'workspace', actions: ship ? ['read', 'execute', 'write'] : ['read', 'execute'], selector: workspaceId },
-  ];
-  const baseSelector = ship && shipBase ? repoBaseAliases(shipBase.repo, shipBase.base)[1] : undefined;
-  if (baseSelector) capabilities.push({ resource: 'workspace', actions: ['write'], selector: baseSelector });
+  const capabilities: CapabilityProfile['capabilities'] = [];
+  const grant = (selector: string | undefined, actions: CapabilityProfile['capabilities'][number]['actions']) => {
+    if (!selector) return;
+    const existing = capabilities.find(c => c.selector === selector);
+    if (existing) existing.actions = [...new Set([...existing.actions, ...actions])];
+    else capabilities.push({ resource: 'workspace', actions, selector });
+  };
+  if (scoped.execute) {
+    for (const r of scoped.execute) grant(repoBaseAliases(r.url, r.branch)[1], ['read', 'execute']);
+  } else grant(workspaceId, ['read', 'execute']);
+  if (ship) {
+    if (scoped.write) {
+      for (const r of scoped.write) grant(repoBaseAliases(r.url, r.branch)[1], ['write']);
+    } else grant(workspaceId, ['write']);
+    for (const target of Array.isArray(shipBase) ? shipBase : shipBase ? [shipBase] : []) {
+      grant(repoBaseAliases(target.repo, target.base)[1], ['write']);
+    }
+  }
   return {
     name: `workspace-task:${workspaceId}`,
     description:
-      'Derived by workspace_task: this worker may check out and work in exactly one workspace' +
-      (ship ? `, and push its branch / open a pull request into ${baseSelector ? `'${shipBase!.base}'` : 'its base branch'}` : '') +
+      'Derived by workspace_task for the authorized checkout' +
+      (ship ? ' and its permitted pull request targets' : '') +
       '. No merge, no state or knowledge access, no exec outside its own checkout.',
     capabilities,
   };

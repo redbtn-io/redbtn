@@ -201,11 +201,16 @@ describe.skipIf(!available)('checkout history', () => {
     expect(shipped.prUrl).toBe(PUSHED_PR);
     expect(calls[0].queueName).toBe(workspaceNodeQueue(NODE));
 
-    const merged = parse(await merge.handler({ prUrl: PUSHED_PR, timeoutMs: 5000 }, ctx(state)));
+    await merge.handler({ prUrl: 'https://github.com/other/project/pull/42' }, ctx(state));
+    const before = (await repo.getWorkspace(ws.workspaceId))!.activeCheckouts[0];
+    expect(before.pr).toEqual({ url: PUSHED_PR });
+    expect(before.prUrls).toEqual([PUSHED_PR]);
+    const merged = parse(await merge.handler({ prUrl: PUSHED_PR.toLowerCase() + '/files', timeoutMs: 5000 }, ctx(state)));
     expect(merged.merged).toBe(true);
 
     // Parked on the LIVE checkout first — that is what the release copies.
     const live = await db!.collection('agentWorkspaces').findOne({ workspaceId: ws.workspaceId });
+    expect(live?.activeCheckouts?.[0]?.prUrls).toEqual([PUSHED_PR]);
     expect(live?.activeCheckouts?.[0]?.pr).toEqual({ url: PUSHED_PR, mergedSha: MERGED_SHA });
 
     await repo.releaseWorkspace({
@@ -218,6 +223,32 @@ describe.skipIf(!available)('checkout history', () => {
     const entries = await history(ws.workspaceId);
     expect(entries).toHaveLength(1);
     expect(entries[0].pr).toEqual({ url: PUSHED_PR, mergedSha: MERGED_SHA });
+  });
+
+  it('keeps a merge SHA only for the same PR', async () => {
+    const { workspaceId } = await mkWorkspace();
+    const { checkout } = await repo.checkoutWorkspace({ workspaceId, runId: 'run-sha', workerId: 'w1' });
+    const app = 'https://github.com/a/app/pull/1';
+    const api = 'https://github.com/b/api/pull/2';
+    const note = (prUrl: string, mergedSha?: string) => repo.noteCheckoutShip(workspaceId, checkout.checkoutId, { prUrl, mergedSha });
+    await note(app);
+    await note(app, MERGED_SHA);
+    await note(app);
+    expect((await repo.getWorkspace(workspaceId))?.activeCheckouts[0].pr).toEqual({ url: app, mergedSha: MERGED_SHA });
+    await note(api);
+    expect((await repo.getWorkspace(workspaceId))?.activeCheckouts[0].pr).toEqual({ url: api });
+  });
+
+  it('keeps all shipped URLs in checkout history in first-ship order', async () => {
+    const { workspaceId } = await mkWorkspace();
+    const runId = 'run-prs';
+    const { checkout } = await repo.checkoutWorkspace({ workspaceId, runId, workerId: 'w1' });
+    const prUrls = ['https://github.com/a/app/pull/1', 'https://github.com/b/api/pull/2'];
+    for (const prUrl of [...prUrls, prUrls[0]]) {
+      await repo.noteCheckoutShip(workspaceId, checkout.checkoutId, { prUrl });
+    }
+    await repo.releaseWorkspace({ workspaceId, checkoutId: checkout.checkoutId, runId });
+    expect((await history(workspaceId))[0].prUrls).toEqual(prUrls);
   });
 
   it('leaves `pr` off a checkout that never shipped', async () => {

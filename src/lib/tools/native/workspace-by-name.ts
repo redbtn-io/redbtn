@@ -12,6 +12,9 @@
  * comes from the owner's account (`resolveRunAccountTier`).
  */
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
+import { getCapabilityProfile } from '../../run/contextLookup';
+import { decideWorkspace, workspaceGroups } from '../../permissions/workspace-grants';
+import { workspaceRepos } from '../../workspaces/repositories';
 import { WorkspaceRepository } from '../../workspaces/WorkspaceRepository';
 import {
   toolOk,
@@ -90,11 +93,20 @@ const tool: NativeToolDefinition = {
           created = false;
         }
       }
+      const repos = workspaceRepos(ws.config);
+      // The list may have changed since dispatch resolved the address.
+      const profile = getCapabilityProfile(context.state);
+      if (profile && (repos.length > 1 || process.env.PERMISSIONS_SHADOW !== 'true')) {
+        const access = decideWorkspace(profile, 'execute', workspaceGroups(ws.workspaceId, repos));
+        if (!access.allowed) return toolError(access.reason ?? 'Workspace access denied', 'FORBIDDEN');
+      }
+      const single = repos.length === 1 ? repos[0] : undefined;
       return toolOk({
         workspaceId: ws.workspaceId,
         name: ws.name || name,
-        gitRepoUrl: ws.config?.gitRepoUrl || null,
-        gitBranch: ws.config?.gitBranch || null,
+        ...(repos.length > 1 ? { repos } : {}),
+        gitRepoUrl: single?.url ?? null,
+        gitBranch: single?.branch ?? (repos.length ? null : ws.config?.gitBranch || 'main'),
         created,
       });
     } catch (err: unknown) {

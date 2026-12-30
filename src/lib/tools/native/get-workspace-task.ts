@@ -18,8 +18,9 @@
  * anything else reads as not found.
  */
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
-import { toolOk, toolError, resolveWorkspaceDb } from './workspace-common';
+import { toolOk, toolError, resolveRunUserId, resolveWorkspaceDb } from './workspace-common';
 import { WORKSPACE_TASK_GRAPH_ID, readWorkspaceTaskState } from '../../workspaces/workspace-task-contract';
+import { runPullRequests } from '../../workspaces/workspace-pull-requests';
 import { isRunProgressStale } from '../../run/progress-heartbeat';
 
 type AnyObject = Record<string, any>;
@@ -39,10 +40,10 @@ function isoOf(v: unknown): string | undefined {
   return Number.isFinite(d.getTime()) ? d.toISOString() : undefined;
 }
 
-function prFromTools(tools: unknown): string | null {
-  if (!Array.isArray(tools)) return null;
-  for (let i = tools.length - 1; i >= 0; i--) {
-    const t = tools[i] as AnyObject;
+function prsFromTools(tools: unknown): string[] {
+  if (!Array.isArray(tools)) return [];
+  const urls: string[] = [];
+  for (const t of tools) {
     if (t?.toolName !== 'workspace_ship' && t?.name !== 'workspace_ship') continue;
     const raw = t.result ?? t.output;
     const text =
@@ -52,15 +53,15 @@ function prFromTools(tools: unknown): string | null {
           ? raw.content.map((c: AnyObject) => (typeof c?.text === 'string' ? c.text : '')).join('')
           : JSON.stringify(raw ?? '');
     const m = /https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+/.exec(text);
-    if (m) return m[0];
+    if (m) urls.push(m[0]);
   }
-  return null;
+  return urls;
 }
 
 const tool: NativeToolDefinition = {
   description:
     'Status of a worker run started by workspace_task: queued | working | shipped | completed | failed | interrupted | ' +
-    'unknown, with prUrl when it shipped and a short summary of what it reported. "interrupted" means the worker stopped ' +
+    'unknown, with prUrl when it shipped and prUrls for multi-repository tasks and a short summary of what it reported. "interrupted" means the worker stopped ' +
     '(e.g. a platform redeploy) and will not resume — start the task again with workspace_task if it still needs doing.',
   inputSchema: {
     type: 'object',
@@ -76,14 +77,21 @@ const tool: NativeToolDefinition = {
     const owner: string = (typeof state.userId === 'string' && state.userId) || str(state.data?.userId);
     if (!owner) return toolError('the run has no userId', 'NO_USER');
 
+    const caller = resolveRunUserId(context);
     const rs = await readWorkspaceTaskState(context, runId);
     if (rs) {
       if (rs.graphId !== WORKSPACE_TASK_GRAPH_ID || rs.userId !== owner) {
         return toolError(`workspace task ${runId} not found`, 'NOT_FOUND');
       }
       const workspaceId = str(rs.input?.workspaceId) || null;
-      let prUrl = prFromTools(rs.tools);
-      if (!prUrl && workspaceId) prUrl = await prFromWorkspace(context, workspaceId, runId);
+      const reported = rs.output?.data?.prUrls;
+      const tools = prsFromTools(rs.tools);
+      const { prUrls, prUrl, multiple, visible } = await runPullRequests(
+        workspaceId ? resolveWorkspaceDb(context) : null, runId, workspaceId,
+        [...(Array.isArray(reported) ? reported.filter(url => typeof url === 'string') : []), ...tools],
+        rs.input?.repos?.length > 1, caller,
+      );
+      if (!visible) return toolError(`workspace task ${runId} not found`, 'NOT_FOUND');
       const content = typeof rs.output?.content === 'string' ? rs.output.content : '';
       let status: string;
       switch (rs.status) {
@@ -111,6 +119,7 @@ const tool: NativeToolDefinition = {
         runId,
         workspaceId,
         status,
+        ...(multiple ? { prUrls } : {}),
         ...(prUrl ? { prUrl } : {}),
         summary: content ? content.slice(-SUMMARY_CHARS) : null,
         ...(rs.error ? { error: String(rs.error).slice(0, 500) } : {}),
@@ -131,7 +140,8 @@ const tool: NativeToolDefinition = {
       if (doc.graphId !== WORKSPACE_TASK_GRAPH_ID || doc.userId !== owner) {
         return toolError(`workspace task ${runId} not found`, 'NOT_FOUND');
       }
-      const prUrl = await prFromWorkspaceAnywhere(context, runId);
+      const { prUrls, prUrl, multiple, visible } = await runPullRequests(db, runId, null, [], false, caller);
+      if (!visible && caller !== owner) return toolError(`workspace task ${runId} not found`, 'NOT_FOUND');
       const status =
         doc.status === 'completed' ? (prUrl ? 'shipped' : 'completed')
           : doc.status === 'error' || doc.status === 'failed' ? 'failed'
@@ -139,6 +149,7 @@ const tool: NativeToolDefinition = {
       return toolOk({
         runId,
         status,
+        ...(multiple ? { prUrls } : {}),
         ...(prUrl ? { prUrl } : {}),
         startedAt: isoOf(doc.startedAt) ?? null,
         completedAt: isoOf(doc.completedAt) ?? null,
@@ -148,38 +159,6 @@ const tool: NativeToolDefinition = {
     }
   },
 };
-
-/** The PR a run's checkout of `workspaceId` recorded (active checkout or history). */
-async function prFromWorkspace(context: NativeToolContext, workspaceId: string, runId: string): Promise<string | null> {
-  const db = resolveWorkspaceDb(context);
-  if (!db) return null;
-  try {
-    const ws = await (db as any)
-      .collection('agentWorkspaces')
-      .findOne({ workspaceId }, { projection: { activeCheckouts: 1, checkoutHistory: 1 } });
-    const all = [...(ws?.activeCheckouts ?? []), ...(ws?.checkoutHistory ?? [])];
-    const hit = all.reverse().find((c: AnyObject) => c?.runId === runId && typeof c?.pr?.url === 'string');
-    return hit?.pr?.url ?? null;
-  } catch {
-    return null;
-  }
-}
-
-async function prFromWorkspaceAnywhere(context: NativeToolContext, runId: string): Promise<string | null> {
-  const db = resolveWorkspaceDb(context);
-  if (!db) return null;
-  try {
-    const ws = await (db as any)
-      .collection('agentWorkspaces')
-      .findOne(
-        { $or: [{ 'activeCheckouts.runId': runId }, { 'checkoutHistory.runId': runId }] },
-        { projection: { workspaceId: 1 } },
-      );
-    return ws?.workspaceId ? prFromWorkspace(context, ws.workspaceId, runId) : null;
-  } catch {
-    return null;
-  }
-}
 
 export default tool;
 module.exports = tool;

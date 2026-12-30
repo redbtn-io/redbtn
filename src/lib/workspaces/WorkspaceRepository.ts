@@ -1,3 +1,7 @@
+import { normalizeRepos, repositoryFields, workspaceRepos } from './repositories';
+import type { WorkspaceRepo, WorkspaceRepoStatus } from './types';
+import { decideRepositoryChange, normalizePullRequestUrl } from '../permissions/workspace-grants';
+import type { CapabilityProfile } from '../permissions/types';
 import type { Db, Collection, Filter } from 'mongodb';
 import { randomBytes } from 'node:crypto';
 import {
@@ -127,6 +131,12 @@ export class WorkspaceRepository {
       input.resticRepository ||
       `s3:${(process.env.WORKSPACE_S3_ENDPOINT || 's3-endpoint-unset').replace(/\/$/, '')}/${process.env.WORKSPACE_S3_BUCKET || 'workspaces'}/${workspaceId}`;
 
+    // The legacy single-remote API also accepts non-GitHub remotes and older
+    // branch names. Keep those in their original shape, outside the strict list.
+    const repos = workspaceRepos(input.config);
+    const fields = input.config?.repos === undefined && repos.length
+      ? { gitRepoUrl: input.config?.gitRepoUrl?.trim(), gitBranch: repos[0].branch }
+      : { ...repositoryFields(repos), ...(!repos.length ? { gitBranch: input.config?.gitBranch || 'main' } : {}) };
     const doc: IWorkspace = {
       workspaceId,
       userId: input.userId,
@@ -139,8 +149,7 @@ export class WorkspaceRepository {
         cpuLimit: input.config?.cpuLimit || '2.0',
         memLimit: input.config?.memLimit || '4096m',
         defaultCwd: '/workspace',
-        gitRepoUrl: input.config?.gitRepoUrl,
-        gitBranch: input.config?.gitBranch || 'main',
+        ...fields,
         warmTtlSeconds: tiered.warmTtlSeconds,
         hotIdleSeconds: tiered.hotIdleSeconds,
         snapshotRetention: tiered.snapshotRetention,
@@ -176,14 +185,17 @@ export class WorkspaceRepository {
    */
   async bindRepositoryIfUnused(
     workspaceId: string,
-    gitRepoUrl: string,
-    gitBranch: string
+    url: string,
+    branch: string
   ): Promise<IWorkspace | null> {
     const now = new Date();
     const filter: Record<string, any> = {
       workspaceId,
       $and: [
-        { $or: [{ 'config.gitRepoUrl': null }, { 'config.gitRepoUrl': /^\s*$/ }] },
+        { $or: [
+          { 'config.repos': { $size: 0 } },
+          { 'config.repos': { $exists: false }, $or: [{ 'config.gitRepoUrl': null }, { 'config.gitRepoUrl': /^\s*$/ }] },
+        ] },
         { $or: [{ currentSnapshotId: null }, { currentSnapshotId: /^\s*$/ }] },
         { 'activeCheckouts.0': { $exists: false } },
       ],
@@ -192,8 +204,9 @@ export class WorkspaceRepository {
       filter as Filter<IWorkspace>,
       {
         $set: {
-          'config.gitRepoUrl': gitRepoUrl,
-          'config.gitBranch': gitBranch,
+          'config.repos': normalizeRepos([{ url, branch, path: '' }]),
+          'config.gitRepoUrl': url,
+          'config.gitBranch': branch,
           updatedAt: now,
         },
         $inc: { version: 1 },
@@ -203,8 +216,38 @@ export class WorkspaceRepository {
     return (doc as IWorkspace | null) ?? null;
   }
 
+  /** Change only the configuration. redRun reconciles files at the next open. */
+  async updateRepositories(
+    workspaceId: string, userId: string, input: WorkspaceRepo[], profile: CapabilityProfile,
+  ): Promise<IWorkspace | null> {
+    const current = await this.getWorkspace(workspaceId);
+    if (!current || current.userId !== userId) return null;
+    const repos = normalizeRepos(input);
+    const decision = decideRepositoryChange(profile, workspaceId, workspaceRepos(current.config), repos);
+    if (!decision.allowed) throw new Error(decision.reason);
+    const fields = repositoryFields(repos);
+    // A concurrent edit or checkout invalidates the list we authorized.
+    return this.collection.findOneAndUpdate(
+      { workspaceId, userId, version: current.version, 'activeCheckouts.0': { $exists: false } },
+      {
+        $set: { ...Object.fromEntries(Object.entries(fields).map(([key, value]) => ['config.' + key, value])), updatedAt: new Date() },
+        // A parked container still has the previous folder layout.
+        $unset: { parkedCheckout: '', ...(repos.length === 1 ? {} : { 'config.gitRepoUrl': '', 'config.gitBranch': '' }) } as const,
+        $inc: { version: 1 },
+      },
+      { returnDocument: 'after' },
+    );
+  }
+
   async getWorkspace(workspaceId: string): Promise<IWorkspace | null> {
     return await this.collection.findOne({ workspaceId } as Filter<IWorkspace>);
+  }
+
+  /** Match the same principal used by findByName, including org:<id> runs. */
+  async getWorkspaceForUser(workspaceId: string, userId: string | null): Promise<IWorkspace | null> {
+    if (!userId) return null;
+    const workspace = await this.collection.findOne({ workspaceId, userId });
+    return workspace?.userId === userId ? workspace : null;
   }
 
   async checkoutWorkspace(
@@ -221,7 +264,7 @@ export class WorkspaceRepository {
     } = options;
 
     const existing = await this.getWorkspace(workspaceId);
-    if (!existing) {
+    if (!existing || (options.userId !== undefined && existing.userId !== options.userId)) {
       throw new WorkspaceNotFoundError(workspaceId);
     }
 
@@ -257,6 +300,7 @@ export class WorkspaceRepository {
     // checkouts: an expired lease holds nothing.
     const filter: Record<string, any> = {
       workspaceId,
+      ...(options.userId !== undefined ? { userId: options.userId } : {}),
       activeCheckouts: {
         $not: { $elemMatch: { checkoutKey, leaseExpiresAt: { $gt: now } } },
       },
@@ -314,7 +358,7 @@ export class WorkspaceRepository {
     workspaceId: string,
     checkoutId: string,
     runId: string,
-    runtime: { environmentId: string; nodeId: string; containerName?: string; volumeName?: string; installId?: string }
+    runtime: { environmentId: string; nodeId: string; containerName?: string; volumeName?: string; installId?: string; repos?: WorkspaceRepoStatus[] }
   ): Promise<void> {
     const now = new Date();
     const set: Record<string, any> = {
@@ -322,6 +366,7 @@ export class WorkspaceRepository {
       'activeCheckouts.$[elem].nodeId': runtime.nodeId,
       updatedAt: now,
     };
+    if (runtime.repos) set['activeCheckouts.$[elem].repos'] = runtime.repos;
     if (runtime.containerName) set['activeCheckouts.$[elem].containerName'] = runtime.containerName;
     if (runtime.volumeName) set['activeCheckouts.$[elem].volumeName'] = runtime.volumeName;
     // An ADOPTED checkout inherits the parked runner's install id: the
@@ -351,8 +396,8 @@ export class WorkspaceRepository {
    * checkout is what lets the release copy it across without the two tools
    * having to know a history exists.
    *
-   * The two fields are set through their own dot paths so a merge note cannot
-   * blank the url a ship note wrote, and a re-ship cannot blank a merged sha.
+   * A re-ship keeps the merge SHA only when it names the same PR. The
+   * filtered unset tests the previous URL in the same atomic update.
    * Returns whether it landed: a checkout that has already been released (or
    * reaped) is not an error worth failing a successful push over, and the
    * callers treat a false as "nothing to record it on".
@@ -362,18 +407,30 @@ export class WorkspaceRepository {
     checkoutId: string,
     pr: { prUrl?: string | null; mergedSha?: string | null }
   ): Promise<boolean> {
-    const set: Record<string, any> = {};
-    if (typeof pr.prUrl === 'string' && pr.prUrl) set['activeCheckouts.$[elem].pr.url'] = pr.prUrl;
-    if (typeof pr.mergedSha === 'string' && pr.mergedSha) {
-      set['activeCheckouts.$[elem].pr.mergedSha'] = pr.mergedSha;
+    if (!pr.prUrl) return false;
+    if (pr.mergedSha) {
+      // Merging is not shipping. Only annotate the PR this checkout actually
+      // opened, atomically, even if a newer push races the merge.
+      const url = normalizePullRequestUrl(pr.prUrl);
+      if (!url) return false;
+      const match = new RegExp('^' + url.replace(/\./g, '\\.') + '(?:[/?#]|$)', 'i');
+      const result = await this.collection.updateOne(
+        { workspaceId, activeCheckouts: { $elemMatch: { checkoutId, 'pr.url': match } } },
+        { $set: { 'activeCheckouts.$.pr.mergedSha': pr.mergedSha, updatedAt: new Date() } },
+      );
+      return result.matchedCount > 0;
     }
-    if (Object.keys(set).length === 0) return false;
-    set.updatedAt = new Date();
-
     const res = await this.collection.updateOne(
-      { workspaceId, activeCheckouts: { $elemMatch: { checkoutId } } } as Filter<IWorkspace>,
-      { $set: set },
-      { arrayFilters: [{ 'elem.checkoutId': checkoutId }] }
+      { workspaceId, activeCheckouts: { $elemMatch: { checkoutId } } },
+      {
+        $set: { 'activeCheckouts.$[elem].pr.url': pr.prUrl, updatedAt: new Date() },
+        $addToSet: { 'activeCheckouts.$[elem].prUrls': pr.prUrl },
+        $unset: { 'activeCheckouts.$[changed].pr.mergedSha': '' },
+      },
+      { arrayFilters: [
+        { 'elem.checkoutId': checkoutId },
+        { 'changed.checkoutId': checkoutId, 'changed.pr.url': { $ne: pr.prUrl } },
+      ] }
     );
     return res.matchedCount > 0;
   }
@@ -508,6 +565,7 @@ export class WorkspaceRepository {
       ...(options.volumeRemoved === true ? { volumeRemoved: true } : {}),
       ...(options.parked === true ? { parked: true } : {}),
       ...(snapshotId ? { snapshotId } : {}),
+      ...(checkout.prUrls?.length ? { prUrls: checkout.prUrls } : {}),
       ...(checkout.pr?.url ? { pr: { ...checkout.pr } } : {}),
     };
   }

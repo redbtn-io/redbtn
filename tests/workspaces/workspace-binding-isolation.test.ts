@@ -68,7 +68,7 @@ import { universalNode } from '../../src/lib/nodes/universal/universalNode.js';
 /** Mongo stand-in: the workspace exists and holds no checkout for this run. */
 const fakeWorkspaceDb = (workspaceId: string) => ({
   collection: () => ({
-    findOne: async () => ({ workspaceId, activeCheckouts: [], config: {} }),
+    findOne: async () => ({ workspaceId, userId: 'user-bind', activeCheckouts: [], config: {} }),
   }),
 });
 
@@ -246,7 +246,7 @@ describe('a step that acquired a workspace', () => {
 
   it('still acquires for a following step that names a workspace in its own parameters', async () => {
     // The error handler ran and wiped the inherited binding...
-    const state: any = { runId: 'run-own', data: { nextGraph: 'error_handler' } };
+    const state: any = { runId: 'run-own', userId: 'user-bind', data: { nextGraph: 'error_handler' } };
     stripWorkspaceBinding(state);
 
     // ...and the next node's own config names one, which universalNode installs

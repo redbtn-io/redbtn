@@ -7,6 +7,8 @@
  * after the agent has shipped, so no model is in the loop for the merge.
  */
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
+import { REPOSITORY_RENAMED } from '../../workspaces/repositories';
+import { repoSlugFromPullRequestUrl } from '../../permissions/workspace-grants';
 import { WORKSPACE_QUEUE } from '../../workspaces/WorkspaceLifecycle';
 import {
   toolOk,
@@ -68,12 +70,15 @@ const tool: NativeToolDefinition = {
         },
         timeoutMs + 60 * 1000
       );
+      if (result?.prUrl && repoSlugFromPullRequestUrl(result.prUrl) !== repoSlugFromPullRequestUrl(prUrl)) {
+        return toolError(REPOSITORY_RENAMED + ' Check the merge status on GitHub.', 'REPO_RENAMED');
+      }
       // A merge that happens inside a run still holding its workspace upgrades
       // that checkout's history entry from "opened a PR" to "merged, <sha>".
       // A merge step running without a checkout (the usual deterministic
       // graph step, after the agent's own run released) has nothing to write
       // to and skips — its ship already recorded the url.
-      if (result?.merged) {
+      if (result?.merged && result.mergedSha) {
         await noteShippedPullRequest(context, context?.state?.data?.ws, {
           prUrl: result?.prUrl ?? prUrl,
           mergedSha: result?.mergedSha,
