@@ -486,7 +486,7 @@ function addFanOutEdge(builder: any, edge: GraphEdgeConfig, config: GraphConfig)
   targetMap['error_handler'] = 'error_handler';
 
   builder.addConditionalEdges(edge.from, (state: any) => {
-    if (state.data?.nextGraph === 'error_handler') {
+    if (goesToErrorHandler(edge, state)) {
       return 'error_handler';
     }
     return actualTargets;
@@ -508,6 +508,16 @@ function addJoinEdge(builder: any, edge: GraphEdgeConfig): void {
 }
 
 /**
+ * Did a step just fail, so this edge leads to the error handler? Not on the edge
+ * that leaves the handler: `nextGraph` still names it there, and a graph with its
+ * own handler went around in it until the recursion limit (6,000 times in 30
+ * minutes, beta run_1798583778972_i2qugn, 2026-12-29).
+ */
+function goesToErrorHandler(edge: GraphEdgeConfig, state: any): boolean {
+  return edge.from !== 'error_handler' && state.data?.nextGraph === 'error_handler';
+}
+
+/**
  * Adds a simple edge to the graph builder.
  * Automatically upgrades to conditional edge to handle global error states.
  */
@@ -517,7 +527,7 @@ function addSimpleEdge(builder: any, edge: GraphEdgeConfig): void {
 
   // Upgrade to conditional edge to handle error_handler transition
   builder.addConditionalEdges(edge.from, (state: any) => {
-    if (state.data?.nextGraph === 'error_handler') {
+    if (goesToErrorHandler(edge, state)) {
       return 'error_handler';
     }
     return 'default';
@@ -544,7 +554,7 @@ function addConditionalEdge(builder: any, edge: GraphEdgeConfig, config: GraphCo
 
   // Wrap condition function to check for error state first
   const conditionFn = (state: any) => {
-    if (state.data?.nextGraph === 'error_handler') {
+    if (goesToErrorHandler(edge, state)) {
       return 'error_handler';
     }
     return originalConditionFn(state);
