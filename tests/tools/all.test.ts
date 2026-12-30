@@ -445,6 +445,41 @@ it('keeps distinct gateway desktop tools and routes machine, hiding settings and
   expect(JSON.parse(String(fetcher.mock.calls.at(-1)![1].body)).params.arguments.arguments).toEqual({ machine: 'env_A' });
 });
 
+it('gives up on a reply that stalls halfway and ignores the abort', async () => {
+  vi.useFakeTimers();
+  try {
+    const ctx = context(), fetcher = fakeGateway(), answer = fetcher.getMockImplementation()!;
+    let stuck = 'google/gmail';
+    fetcher.mockImplementation(async (url, init) => {
+      const response = await answer(url, init);
+      if (url.endsWith('/' + stuck)) response.json = () => new Promise(() => {});
+      return response;
+    });
+    const settled = vi.fn();
+    const first = search(ctx, { source: 'gateway' }).then(r => { settled(); return parse(r); });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(settled).toHaveBeenCalled();
+    const { areas, unavailable } = await first;
+    expect(areas['gateway:google/calendar']).toBe(3);
+    expect(areas['gateway:google/gmail']).toBeUndefined();
+    expect(unavailable).toMatch(/some gateway services/i);
+
+    // A partial list expires ten seconds after loading started.
+    stuck = '-';
+    await vi.advanceTimersByTimeAsync(5_001);
+    expect(parse(await search(ctx, { source: 'gateway' })).areas['gateway:google/gmail']).toBe(3);
+
+    stuck = 'all';
+    const controller = new AbortController();
+    const pending = call({ ...ctx, abortSignal: controller.signal }, { name: 'gmail_messages_list', args: {} });
+    await vi.advanceTimersByTimeAsync(1_000);
+    controller.abort();
+    expect((await pending).isError).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('bounds the per-user cache lifetime and shares it across voice token renewals', async () => {
   vi.useFakeTimers();
   try {
