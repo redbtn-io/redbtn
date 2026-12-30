@@ -36,6 +36,7 @@
  *     also tolerated.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -74,6 +75,7 @@ function validationError(message: string): NativeMcpResult {
 }
 
 const jsonQueryTool: NativeToolDefinition = {
+  annotations: reads({ openWorld: false }),
   description:
     'Evaluate a JSONPath-style expression against a JSON value. Use to extract a nested field without writing custom traversal code. Supports dot, bracket, quoted keys, and negative indexes (e.g. `$.users[0].name`, `$["full name"]`, `$.items[-1]`).',
   server: 'pattern',

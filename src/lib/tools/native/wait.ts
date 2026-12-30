@@ -23,6 +23,7 @@
  *     elapsed wait so the caller knows whether the sleep happened.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -89,6 +90,7 @@ function resolveAbortSignal(context: NativeToolContext): AbortSignal | undefined
 }
 
 const waitTool: NativeToolDefinition = {
+  annotations: reads({ openWorld: false }),
   description:
     'Sleep for a specified number of milliseconds (1 to 300000). Use to back off between polling attempts, throttle outbound requests, or insert deliberate timing into a graph. Respects run cancellation — an interrupted wait returns immediately with isError:true.',
   server: 'utility',

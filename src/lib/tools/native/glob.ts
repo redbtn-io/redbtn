@@ -23,6 +23,7 @@
  *   - Caps total at MAX_RESULTS so a `**` against /usr doesn't OOM the worker.
  */
 
+import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
@@ -58,6 +59,7 @@ function toolError(code: string, message: string, extra?: AnyObject): NativeMcpR
 }
 
 const globTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Find files on a managed Environment matching a shell glob pattern (supports `**` recursion, hidden files included). Returns up to 1000 paths. Optionally scope to a basePath. Requires environmentId.',
   server: 'fs',

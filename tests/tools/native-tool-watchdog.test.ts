@@ -1,3 +1,4 @@
+import { reads } from '../../src/lib/tools/tool-annotations';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { executeTool } from '../../src/lib/nodes/universal/executors/toolExecutor';
 import { getNativeRegistry } from '../../src/lib/tools/native-registry';
@@ -6,6 +7,7 @@ import createStateRecord from '../../src/lib/tools/native/create-state-record';
 
 function registerNativeTool(name: string, handler: any) {
   getNativeRegistry().register(name, {
+    annotations: reads(),
     description: name,
     inputSchema: { type: 'object' },
     handler,

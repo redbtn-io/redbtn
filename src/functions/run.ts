@@ -28,6 +28,7 @@ import { ConnectionManager, type UserConnection, type ConnectionProvider } from 
 import { createMongoCheckpointer } from '../lib/graphs/MongoCheckpointer';
 import { resolveRecursionLimit, isGraphRecursionError, formatRecursionLimitError } from '../lib/graphs/recursionLimit';
 import { SYSTEM_TEMPLATES } from '../lib/types/graph';
+import { isPlainObject } from '../lib/nodes/universal/scopePruning';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const IORedisModule = require('ioredis');
 const IORedis = IORedisModule.default || IORedisModule;
@@ -501,6 +502,13 @@ function stripNonSerializable(obj: Record<string, unknown>): Record<string, unkn
   return out;
 }
 
+/** The earlier run was handed its `_secrets` for itself: they stay out of the snapshot, at any depth. */
+function withoutSecrets<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(withoutSecrets) as T;
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => key !== '_secrets').map(([key, v]) => [key, withoutSecrets(v)])) as T;
+}
+
 function readPositiveMs(raw: unknown, fallback: number): number {
   const value = typeof raw === 'number' ? raw : Number(raw);
   if (Number.isFinite(value) && value > 0) return value;
@@ -923,6 +931,7 @@ async function loadPreviousRunSnapshot(
   newTrigger: Record<string, unknown> | undefined,
   reason?: string,
 ): Promise<PreviousRunSnapshot | null> {
+  newTrigger = withoutSecrets(newTrigger);
   try {
     const checkpointer = createMongoCheckpointer();
     // First try: lookup with the new conversation_id. If MongoCheckpointer
@@ -953,7 +962,7 @@ async function loadPreviousRunSnapshot(
       interruptedAt: Date.now(),
       reason,
       newTrigger,
-      state: stripped,
+      state: withoutSecrets(stripped),
     };
   } catch (err) {
     console.warn(`[run] loadPreviousRunSnapshot(${prevRunId}) failed:`, err);
@@ -2047,6 +2056,8 @@ export async function run(
       callerUserId: options.connectionIdentityUserId || undefined,
       secretsIdentity: options.connectionIdentityUserId ? options.secretsIdentity ?? 'caller' : undefined,
       accountTier: userSettings.accountTier,
+      previousRunId: options.resumeFromRunId,
+      conversationId: options.conversationId,
     }),
     elements: options.conversationId ? {
       userId: options.connectionIdentityUserId ?? userId,
@@ -2101,7 +2112,8 @@ export async function run(
     const nodeCount = compiledGraph.config?.nodes?.length || 0;
     const entryNodeId = compiledGraph.config?.nodes?.[0]?.id || 'entry';
     console.log(`[run] ${new Date().toISOString()} Publishing graph_start for run ${runId}`);
-    await publisher.graphStart(nodeCount, entryNodeId);
+    const caller = runCtx.identity?.callerUserId;
+    await publisher.graphStart(nodeCount, entryNodeId, !!caller && caller !== userId);
   } catch (err) {
     // Any failure here (state builder throws, graphStart publish fails) must
     // still emit a terminal error via the initialised publisher — and if that

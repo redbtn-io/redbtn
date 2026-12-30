@@ -27,6 +27,7 @@
  *     callers see them relative to the root they asked about.
  */
 
+import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
@@ -73,6 +74,7 @@ function toolError(code: string, message: string, extra?: AnyObject): NativeMcpR
 }
 
 const listDirTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List directory entries on a managed Environment via SFTP. Returns name, type (file/dir/link/other), size, and modifiedAt for each entry. Recursive mode walks subdirectories with sane defaults (.git/node_modules/.next/dist ignored). Capped at maxEntries (default 500). Requires environmentId.',
   server: 'fs',

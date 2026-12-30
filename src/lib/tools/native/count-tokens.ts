@@ -24,6 +24,7 @@
  *     rough token counting.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -87,6 +88,7 @@ async function countWithModel(text: string, model: string): Promise<number> {
 }
 
 const countTokensTool: NativeToolDefinition = {
+  annotations: reads({ openWorld: false }),
   description:
     'Count the number of tokens in a string for a given model tokenizer (default: gpt-4). Use to budget context windows or estimate API costs before issuing an LLM call.',
   server: 'pattern',

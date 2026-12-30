@@ -14,6 +14,7 @@
  * fields the route doesn't recognise are ignored server-side.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -54,6 +55,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const createLibraryTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Create a new Knowledge Library. Use to spin up a fresh document collection (e.g. for a project, agent, or topic) before adding documents.',
   server: 'library',

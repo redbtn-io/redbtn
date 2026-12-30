@@ -7,10 +7,12 @@
  * Can target the current run's conversation (default) or any conversation by ID.
  */
 
+import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { isUsableConversationId } from '../../conversation/conversation-id';
 
 const definition: NativeToolDefinition = {
+  annotations: destroys(),
   description: 'Push a message to a conversation. Appears instantly in the chat UI and is saved to the database. Can target any conversation by ID.',
   server: 'system',
   inputSchema: {

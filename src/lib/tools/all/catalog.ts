@@ -6,9 +6,15 @@ import { isFailClosedResource } from '../../permissions/enforce';
 import { getDataToolRule } from '../../permissions/tool-map';
 import type { CapabilityProfile } from '../../permissions/types';
 import { elementsAccess, elementsAvailable, isElementsTool } from '../elements-access';
-import { getNativeRegistry, type NativeToolContext } from '../native-registry';
+import { getNativeRegistry, type NativeToolContext, type NativeToolDefinition, type NativeToolInfo } from '../native-registry';
 import { isAllowed, META_TOOL_NAMES, readConfig } from '../native/list-available-tools';
 import { gatewayCatalog, type Catalog, type Tool } from './gateway';
+import { toolEffect } from './effect';
+
+export function nativeTool(name: string, definition: NativeToolDefinition | NativeToolInfo): Tool {
+  const { server, description, inputSchema, annotations } = definition;
+  return { name, source: 'native', namespace: server || 'system', description, inputSchema, effect: toolEffect(annotations) };
+}
 
 export function address(tool: Tool) {
   return tool.source === 'native' ? tool.name : 'gateway:' + tool.namespace + '/' + tool.name;
@@ -50,7 +56,7 @@ function canUseNative(name: string, profile?: CapabilityProfile) {
 
 export function allowed(context: NativeToolContext, tool: Tool, profile: CapabilityProfile | undefined) {
   if (META_TOOL_NAMES.has(tool.name) || !isAllowed(tool.name, readConfig(context.state))) return false;
-  if (context.meta && !context.meta.allow(tool.source, tool.namespace, tool.name)) return false;
+  if (context.meta && !context.meta.allow(tool.source, tool.namespace, tool.name, tool.effect)) return false;
   // Preserve invoke_tool's tool-name gate, even for natives outside the data map.
   if (profile && !decide(profile, 'tool', 'execute', address(tool)).allowed) return false;
   return tool.source === 'native' || !!profile;
@@ -72,7 +78,7 @@ export async function catalog(context: NativeToolContext, source?: string, names
   const { tools, unavailable } = await remote;
   const all: Tool[] = native.filter(t => t.server !== 'meta' && canUseNative(t.name, profile) &&
     (!isElementsTool(t.name) || elements))
-    .map(t => ({ name: t.name, source: 'native', namespace: t.server, description: t.description, inputSchema: t.inputSchema }));
+    .map(t => nativeTool(t.name, t));
   // Check against the whole registry, including denied and hidden tools.
   // A caller cannot bypass a denial by explicitly requesting its gateway copy.
   all.push(...tools.filter(t => !registry.has(t.name)));

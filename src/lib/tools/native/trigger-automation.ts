@@ -63,6 +63,7 @@
  * graph-authoring tools, which is a separate change.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -119,6 +120,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const triggerAutomationTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     "Manually trigger an automation by id. Returns the new runId and initial status. Set wait:true to block until the run reaches a terminal status (completed / failed / cancelled) — useful when an agent needs the result before proceeding. Stream-mode automations always return their session immediately.",
   server: 'automation',

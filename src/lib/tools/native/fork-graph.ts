@@ -15,6 +15,7 @@
  * owned by the caller.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -53,6 +54,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const forkGraphTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Fork a graph — create a personal mutable copy. Works for system, public, and shared graphs. Use before update_graph or delete_graph on system assets.',
   server: 'platform',

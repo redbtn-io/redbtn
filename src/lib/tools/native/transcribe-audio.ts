@@ -39,6 +39,7 @@
  *   OPENAI_API_KEY — required when `provider: 'openai'`
  */
 
+import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { safeFetch, SsrfBlockedError } from '../../net/ssrf-guard';
 import { callerIsTrusted, ssrfBlockedResult } from './_outbound-url';
@@ -185,6 +186,7 @@ function normaliseSegments(
 }
 
 const transcribeAudioTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Transcribe audio to text. Accepts base64 audio or a URL; supports per-segment timestamps when the upstream returns them. Recognises with a local Whisper service by default, or with Gemini or OpenAI when asked. ' +
     'When audioUrl is used it must be a public internet host: the request is refused when the host resolves to a private, loopback or link-local address at request time, and every redirect hop is re-checked.',

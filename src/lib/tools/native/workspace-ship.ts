@@ -9,6 +9,7 @@
  * (`workspace:write`, 0.0.296) addresses the call by the workspace whose
  * checkout runs in that environment — see permissions/workspace-address.ts.
  */
+import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { workerRemote, workspaceRepos, jobRepo, selectRepo, sameRepository, REPOSITORY_RENAMED } from '../../workspaces/repositories';
 import { WorkspaceRepository } from '../../workspaces/WorkspaceRepository';
@@ -72,6 +73,7 @@ async function changedRepos(
 }
 
 const tool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Push the committed work in /workspace to a branch on GitHub and open a pull request into the base branch. ' +
     'Commit first (git add / git commit); this pushes HEAD. Returns {prUrl, prNumber, branch, headSha, created}. ' +

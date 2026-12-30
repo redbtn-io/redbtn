@@ -24,6 +24,7 @@
  * workflows where an agent patches a step in two passes.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -84,6 +85,7 @@ function extractErrorMessage(data: AnyObject): string | null {
 }
 
 const nodePatchTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Apply a JSON-patch ops list to a universal-node config WITHOUT re-transmitting the full document. ' +
     "Use to mutate a small portion of a node (e.g. change one step's prompt, append a step, rename) " +

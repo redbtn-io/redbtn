@@ -9,6 +9,8 @@
  * is required downstream.
  */
 
+import type { ToolAnnotations } from './tool-annotations';
+import type { ToolEffect } from './all/effect';
 import { callTool, searchTools } from './all/meta';
 import { registerElements } from './native/elements';
 import { getCapabilityProfile } from '../run/contextLookup';
@@ -16,7 +18,7 @@ import { enforceToolCapability, isFailClosedResource } from '../permissions/enfo
 import { CapabilityDeniedError } from '../permissions/types';
 import { persistDenial } from '../permissions/persist-denial';
 import { activeRunContext, privateDesktopContext, type PrivateDesktopStream } from '../run/private-desktops';
-import { pinRunIdentity } from '../run/pin-identity';
+import { stateForTool } from '../run/pin-identity';
 import { isTargetError, withVisibility } from './native/_environment-target';
 import { isGuardedExecTool, runExecGuard, ExecBlockedError, auditAttempt } from '../permissions/exec-guard';
 import { getDataToolRule, isDataTool } from '../permissions/tool-map';
@@ -158,7 +160,7 @@ export interface NativeToolContext {
   /** Trusted hooks supplied by a live session, never read from model arguments. */
   meta?: {
     mintGatewayToken: () => string;
-    allow: (source: 'native' | 'gateway', namespace: string, name: string) => boolean;
+    allow: (source: 'native' | 'gateway', namespace: string, name: string, effect: ToolEffect) => boolean;
     prepareNative: (name: string, args: AnyObject) => Promise<AnyObject>;
     /** A voice session can join an existing request once the gateway target is known. */
     claimGatewayCall?: (namespace: string, name: string, args: AnyObject) => boolean;
@@ -206,6 +208,7 @@ export interface NativeMcpResult {
 }
 
 export interface NativeToolDefinition {
+  annotations: ToolAnnotations;
   /** Human-readable description shown in the UI */
   description: string;
   /** JSON Schema for input validation */
@@ -232,6 +235,7 @@ export interface NativeToolDefinition {
 }
 
 export interface NativeToolInfo {
+  annotations: ToolAnnotations;
   name: string;
   description: string;
   inputSchema: AnyObject;
@@ -457,6 +461,7 @@ export class NativeToolRegistry {
       out.push({
         name,
         description: def.description,
+        annotations: def.annotations,
         inputSchema: def.inputSchema,
         server: def.server || 'system',
         mcpExposed: def.mcpExposed === true,
@@ -495,7 +500,7 @@ export class NativeToolRegistry {
     if (!tool) throw new Error(`Native tool not found: ${name}`);
 
     if (context) {
-      const state = pinRunIdentity(context.state);
+      const state = stateForTool(context.state);
       const run = activeRunContext();
       const runId = run?.identity && context.runId ? run.runId : context.runId;
       if (state !== context.state || runId !== context.runId) context = { ...context, state, runId };

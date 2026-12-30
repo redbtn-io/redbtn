@@ -26,6 +26,7 @@
  * the readable text content for summarisation, RAG, or downstream prompting.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -103,6 +104,7 @@ function decodeBase64(raw: string): { ok: true; buffer: Buffer } | { ok: false; 
 }
 
 const parseDocumentTool: NativeToolDefinition = {
+  annotations: reads({ openWorld: false }),
   description:
     'Parse a base64-encoded document (PDF, DOCX, DOC, XLSX, CSV, JSON, TXT, MD) and extract its readable text content using the shared DocumentParser. ' +
     'Returns the extracted text plus a word count and (for paginated formats) a page count. ' +

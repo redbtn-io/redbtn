@@ -23,6 +23,7 @@
  * work without further parameter rewrites.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -99,6 +100,7 @@ async function finishIngestionResult(
 }
 
 const addDocument: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Add a document to a Knowledge Library. Supply `content` for plain text or `fileBase64` for binary files (pdf/docx/etc). The document is chunked, embedded, and indexed for semantic search. Replaces the legacy `library_write` tool.',
   server: 'library',

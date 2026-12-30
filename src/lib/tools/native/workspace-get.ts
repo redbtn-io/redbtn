@@ -8,6 +8,7 @@
  * CALLER on a delegated run) can see their own workspaces; anything else is
  * reported as not found, never as "forbidden", so ids cannot be probed.
  */
+import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { getCapabilityProfile } from '../../run/contextLookup';
 import { decideWorkspace, workspaceGroups } from '../../permissions/workspace-grants';
@@ -35,6 +36,7 @@ function prOf(entry: AnyObject | undefined): AnyObject | null {
 }
 
 const tool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Read one managed workspace: its configuration, the checkouts active right now ' +
     '(checkoutKey, branch, runId, environmentId, PR, lease expiry) and its recent ships. Changes nothing. ' +

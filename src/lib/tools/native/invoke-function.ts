@@ -30,6 +30,7 @@
  * then only for a trusted authored step — never for a model-chosen `url`.
  */
 
+import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry.js';
 import { safeFetch, SsrfBlockedError } from '../../net/ssrf-guard';
 import { callerIsTrusted, ssrfBlockedResult, PUBLIC_HOSTS_ONLY_NOTE } from './_outbound-url';
@@ -41,6 +42,7 @@ const SUBMIT_RETRIES = 3;
 const SUBMIT_BACKOFF = [2_000, 5_000, 10_000]; // 2s, 5s, 10s
 
 const definition: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Invoke a RedRun cloud function asynchronously. Submits the job, polls for completion, and returns the result. ' +
     PUBLIC_HOSTS_ONLY_NOTE,

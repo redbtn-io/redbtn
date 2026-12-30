@@ -12,6 +12,7 @@
  *   REDRUN_USER_ID   — scope to a specific user's workspaces (`x-user-id`)
  */
 
+import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -35,6 +36,7 @@ function buildRedrunHeaders(): Record<string, string> {
 }
 
 const redrunGetEnvTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Read all environment variables for a RedRun workspace. Returns the full env map from appConfig.env. Use redrun_set_env to add/update keys, redrun_delete_env to remove them.',
   inputSchema: {

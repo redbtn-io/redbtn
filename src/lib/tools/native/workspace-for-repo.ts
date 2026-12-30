@@ -1,3 +1,4 @@
+import { changes } from '../tool-annotations';
 import { decideRepositoryChange } from '../../permissions/workspace-grants';
 import { getCapabilityProfile } from '../../run/contextLookup';
 /**
@@ -92,6 +93,7 @@ function checkExistingWorkspace(
 }
 
 const tool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Find or create the managed workspace for a GitHub repository at a base branch. ' +
     'Returns {workspaceId, name, gitRepoUrl, gitBranch, created}. Put workspaceId on state.data.workspaceId ' +

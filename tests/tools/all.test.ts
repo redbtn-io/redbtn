@@ -1,9 +1,12 @@
+import { reads, destroys } from '../../src/lib/tools/tool-annotations';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getNativeRegistry, type NativeToolContext, type NativeMcpResult } from '../../src/lib/tools/native-registry';
 import { resolveTools, sanitizeSchemaForProvider } from '../../src/lib/tools/tool-resolver';
 import { toolLogInput } from '../../src/lib/tools/elements-access';
 import { rank } from '../../src/lib/tools/all/catalog';
-import type { Tool } from '../../src/lib/tools/all/gateway';
+import { setGatewaySigner, type GatewaySigner, type Tool } from '../../src/lib/tools/all/gateway';
+import { withPrivateDesktopRun, withPrivateDesktopScope } from '../../src/lib/run/private-desktops';
+import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { desktopList } from '../../src/lib/tools/native/desktop-computer';
 import { withVisibility } from '../../src/lib/tools/native/_environment-target';
 
@@ -29,7 +32,7 @@ const fixture: Tool[] = Object.entries({
   redbtn: 'get_global_state search_documents list_libraries task_create task_list send_email redrun_deploy',
 }).flatMap(([namespace, names]) => names.split(' ').map(name => ({
   name, namespace, source: namespace.includes('/') ? 'gateway' as const : 'native' as const,
-  inputSchema: { type: 'object' }, description: '',
+  inputSchema: { type: 'object' }, description: '', effect: 'destroy' as const,
 })));
 
 describe('everyday requests', () => {
@@ -93,9 +96,9 @@ beforeAll(() => {
   vi.spyOn(console, 'log').mockImplementation(() => {});
   const registry = getNativeRegistry();
   for (const name of ['send_email', 'fetch_url', 'demo', 'get_global_state', 'list_namespaces']) {
-    registry.register(name, { description: 'A demo', inputSchema: schema, handler });
+    registry.register(name, { annotations: reads(), description: 'A demo', inputSchema: schema, handler });
   }
-  registry.register('big', { description: 'A very big demo', handler, inputSchema: {
+  registry.register('big', { annotations: reads(), description: 'A very big demo', handler, inputSchema: {
     type: 'object', properties: Object.fromEntries(Array.from({ length: 200 }, (_, i) =>
       ['field' + i, { type: 'string', description: '👋'.repeat(90) }])),
   } });
@@ -305,6 +308,7 @@ it.each(['echo', 'escaped echo', 'redirect', 'throw'])('keeps credentials privat
   const result = await call(ctx, { name: 'gmail_messages_send', args: {} });
   expect(result.isError).toBe(true);
   expect(fetcher).toHaveBeenCalledTimes(before + 1);
+  expect(text(result)).toBe('Gateway unavailable. Outcome unknown. Check before retrying.');
   expect(JSON.stringify([result, logs.map(l => l.mock.calls)])).not.toContain(token);
 });
 
@@ -339,7 +343,7 @@ it('discovers a mixed browser tool for an execute grant and hides it for read al
   const ctx = context();
   const registry = getNativeRegistry();
   if (!registry.has('browser_input_script')) {
-    registry.register('browser_input_script', { description: 'Browser script', inputSchema: schema, handler });
+    registry.register('browser_input_script', { annotations: destroys(), description: 'Browser script', inputSchema: schema, handler });
   }
   const browser = { resource: 'browser', actions: ['execute'], selector: '*' };
   ctx.state.capabilityProfile.capabilities.push(browser);
@@ -530,6 +534,7 @@ it('runs the neuron loop with graph defaults, inner logging and the original fun
     runPublisher: { toolStart: vi.fn(), toolComplete: vi.fn(), toolError: vi.fn() },
   };
   getNativeRegistry().register('probe_graph', {
+    annotations: destroys(),
     description: 'probe', handler, inputSchema: {
       type: 'object', required: ['environmentId', 'workingDir'],
       properties: { environmentId: { type: 'string' }, workingDir: { type: 'string' } },
@@ -591,4 +596,210 @@ it.each([true, false])('uses only the configured graph caller credential when pr
     expect(fetcher).not.toHaveBeenCalled();
     expect(JSON.stringify(transcript)).toContain('Gateway unavailable');
   }
+});
+
+describe('host gateway signer', () => {
+  const signer = vi.fn<GatewaySigner>();
+  beforeAll(() => setGatewaySigner(signer));
+  afterEach(() => { signer.mockReset(); vi.useRealTimers(); });
+
+  async function inRun(
+    execute: (ctx: NativeToolContext) => Promise<void>,
+    callerUserId?: string,
+    selectors = ['*'],
+  ) {
+    const ctx = context();
+    const runId = 'run-' + serial;
+    const run = runControlRegistry.register(runId, 'worker', {
+      identity: Object.freeze({ userId: 'owner', callerUserId }),
+      capabilityProfile: { name: 'run', capabilities: selectors.map(grant) } as any,
+    });
+    // Deliberately conflicting graph fields, including a bearer and a broader profile.
+    ctx.state.data = { userId: 'graph', runId: 'other', authToken: token };
+    ctx.state.runId = ctx.runId = runId;
+    try {
+      await withPrivateDesktopRun(run, () => execute(ctx));
+    } finally {
+      runControlRegistry.unregister(runId);
+    }
+  }
+
+  it('does not accept a replacement signer or a run id from graph state alone', async () => {
+    expect(() => setGatewaySigner(vi.fn())).toThrow('already registered');
+    const ctx = context();
+    delete ctx.state.authToken;
+    ctx.state.runId = ctx.runId;
+    ctx.state.mintGatewayToken = signer;
+    expect(parse(await search(ctx)).unavailable).toMatch(/gateway unavailable/i);
+    expect(signer).not.toHaveBeenCalled();
+  });
+
+  it.each(['native-only', 'no-call', 'delegated', 'ended', 'missing-bearer'])('never signs for %s', async reason => {
+    const fetcher = fakeGateway();
+    const grants = reason === 'native-only' ? ['search_tools', 'call_tool', 'demo'] :
+      reason === 'no-call' ? ['search_tools', 'gateway:*'] : ['*'];
+    await inRun(async ctx => {
+      if (reason === 'ended') runControlRegistry.unregister(ctx.runId!);
+      if (reason === 'missing-bearer') ctx.requireToolAuthorization = true;
+      await search(ctx, { source: 'gateway' });
+      expect((await call(ctx, { name: fixture[0].name, args: {} })).isError).toBe(true);
+      expect(signer).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
+    }, reason === 'delegated' ? 'caller' : undefined, grants);
+  });
+
+  it('signs a chat with no caller using only the registered identity and host hook', async () => {
+    const fetcher = fakeGateway([fixture[0]]);
+    const forged = vi.fn();
+    const marker = 'owner.chat.fixture';
+    signer.mockResolvedValue(marker);
+    await inRun(async ctx => {
+      const pinnedRun = ctx.runId;
+      const injected = { userId: 'other', runId: 'other', mintGatewayToken: forged };
+      Object.assign(ctx.state, injected);
+      ctx.state.data.input = injected;
+      const result = await call(ctx, { name: fixture[0].name, args: {}, ...injected });
+      expect(parse(result)).toEqual({ ok: true });
+      expect(signer).toHaveBeenCalledWith({ userId: 'owner', runId: pinnedRun, subgraphs: [] });
+      expect(forged).not.toHaveBeenCalled();
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      expect(fetcher.mock.calls.every(([, init]) =>
+        new Headers(init.headers).get('authorization') === 'Bearer ' + marker)).toBe(true);
+      expect(JSON.stringify([ctx.state, result]).includes(marker)).toBe(false);
+    });
+  });
+
+  it.each(['cancelled', 'replaced'])('drops a late session if the run was %s during sign-in', async reason => {
+    const fetcher = fakeGateway();
+    await inRun(async ctx => {
+      signer.mockImplementationOnce(async ({ runId }) => {
+        if (reason === 'cancelled') runControlRegistry.get(runId)!.controller.abort();
+        else {
+          runControlRegistry.unregister(runId);
+          runControlRegistry.register(runId, 'new-worker', { identity: { userId: 'owner' } });
+        }
+        return 'late.session.fixture';
+      });
+      const result = parse(await search(ctx, { source: 'gateway' }));
+      expect(signer).toHaveBeenCalledTimes(1);
+      expect(result).toEqual({ areas: {}, unavailable: 'Gateway unavailable. Native tools still work.' });
+      expect(fetcher).not.toHaveBeenCalled();
+    });
+  });
+
+  it('reports sign-in failure after discovery without implying that a call was sent', async () => {
+    const marker = 'renewal.failure.fixture';
+    const fetcher = fakeGateway([fixture[0]]);
+    signer.mockResolvedValueOnce(marker).mockRejectedValueOnce(new Error(marker));
+    await inRun(async ctx => {
+      const result = await call(ctx, { name: fixture[0].name, args: {} });
+      expect(result.isError).toBe(true);
+      expect(text(result)).toBe('Gateway unavailable. Native tools still work.');
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(fetcher.mock.calls.some(([, init]) =>
+        JSON.parse(String(init.body)).params.name === 'call_tool')).toBe(false);
+      expect(parse(await call(ctx, { name: 'demo', args: { to: 'ok' } }))).toEqual({ ok: true });
+      expect(signer).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('tells the host every subgraph a call comes from, whatever the state claims', async () => {
+    fakeGateway([fixture[0]]);
+    signer.mockResolvedValue('owner.chat.fixture');
+    await inRun(async ctx => {
+      ctx.state.data.subgraphs = ctx.state.subgraphs = [];
+      const step = () => search(ctx, { source: 'gateway' });
+      await withPrivateDesktopScope(undefined, async () => {
+        await withPrivateDesktopScope('trusted', step, 'trusted', 'inner');
+        // A nested scope without a graph of its own must not lose the chain.
+        await withPrivateDesktopScope(undefined, step);
+      }, undefined, 'outer');
+      await step();
+      expect(signer.mock.calls.map(([run]) => run.subgraphs)).toEqual([['outer', 'inner'], ['outer'], []]);
+    });
+  });
+
+  it('gives a refused subgraph nothing from the session or list the run already has', async () => {
+    const fetcher = fakeGateway([fixture[0]]);
+    signer.mockImplementation(async ({ subgraphs }) => {
+      if (subgraphs.length) throw new Error('refused');
+      return 'owner.chat.fixture';
+    });
+    await inRun(async ctx => {
+      expect(parse(await call(ctx, { name: fixture[0].name, args: {} }))).toEqual({ ok: true });
+      const sent = fetcher.mock.calls.length;
+      await withPrivateDesktopScope(undefined, async () => {
+        expect(parse(await search(ctx, { source: 'gateway' })).areas).toEqual({});
+        expect((await call(ctx, { name: fixture[0].name, args: {} })).isError).toBe(true);
+      }, undefined, 'foreign');
+      expect(fetcher).toHaveBeenCalledTimes(sent);
+    });
+  });
+
+  it('keeps an explicit caller bearer in a delegated run', async () => {
+    const fetcher = fakeGateway([fixture[0]]);
+    await inRun(async ctx => {
+      ctx.credentials = { type: 'bearer', providerId: 'gateway', connectionId: 'caller',
+        headers: { authorization: 'Bearer rbt_fixture_explicit' } };
+      expect(parse(await call(ctx, { name: fixture[0].name, args: {} }))).toEqual({ ok: true });
+    }, 'caller');
+    expect(signer).not.toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(fetcher.mock.calls.every(([, init]) =>
+      new Headers(init.headers).get('authorization') === 'Bearer rbt_fixture_explicit')).toBe(true);
+  });
+
+  it.each(['success', 'echo', 'offline'])('keeps the owner session outside the neuron loop on %s', async mode => {
+    const { runNativeToolUseLoop } = await import('../../src/lib/nodes/universal/executors/neuronExecutor');
+    const logs = ['log', 'warn', 'error', 'info', 'debug'].map(key =>
+      vi.spyOn(console, key as 'log').mockImplementation(() => {}));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const marker = 'signed.test.marker_' + mode;
+    const fetcher = fakeGateway([fixture[0]], reply({ result: mode === 'echo' ? marker : 'mail' }));
+    if (mode === 'offline') signer.mockRejectedValue(new Error(marker));
+    else signer.mockResolvedValue(marker);
+    const redis = { hset: vi.fn(), expire: vi.fn(), hdel: vi.fn() };
+    const publisher = { getRedisClient: () => redis, toolStart: vi.fn(), toolComplete: vi.fn(), toolError: vi.fn() };
+    const callNeuron = vi.fn();
+    for (const tool of [
+      { id: 's', name: 'search_tools', args: { query: 'email' } },
+      { id: 'c', name: 'call_tool', args: { name: fixture[0].name, args: {} } },
+      { id: 'n', name: 'call_tool', args: { name: 'demo', args: { to: 'x' } } },
+    ]) {
+      callNeuron.mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + 61_000);
+        return { content: '', tool_calls: [tool] };
+      });
+    }
+    callNeuron.mockResolvedValueOnce({ content: 'done', tool_calls: [] });
+    await inRun(async ctx => {
+      const state = ctx.state;
+      state.runPublisher = publisher;
+      const output = await runNativeToolUseLoop({
+        state, config: { outputField: 'data.answer', toolStrategy: 'native' },
+        model: { bindTools: () => ({}) }, baseMessages: [{ role: 'user', content: 'list messages' }],
+        resolvedTools: await resolveTools(['search_tools', 'call_tool'], state),
+        neuronId: 'fake', userId: 'owner', neuronRegistry: { callNeuron },
+      } as any);
+      expect(signer).toHaveBeenCalledWith({ userId: 'owner', runId: ctx.runId, subgraphs: [] });
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(redis.hset.mock.calls.length).toBeGreaterThan(2);
+      expect(publisher.toolComplete).toHaveBeenCalled();
+      const observed = JSON.stringify([state, output, redis.hset.mock.calls, callNeuron.mock.calls,
+        publisher.toolStart.mock.calls, publisher.toolComplete.mock.calls, publisher.toolError.mock.calls,
+        handler.mock.calls, logs.map(log => log.mock.calls), fetcher.mock.calls.map(([, init]) => init.body)]);
+      expect(observed.includes(marker)).toBe(false);
+      const transcript = JSON.stringify(callNeuron.mock.calls[3][2]);
+      if (mode === 'success') {
+        expect(callNeuron.mock.calls[3][2]).toContainEqual(expect.objectContaining({ tool_call_id: 'c',
+          content: expect.stringContaining('"result":"mail"') }));
+      } else expect(transcript).toContain('Gateway unavailable');
+      if (mode === 'offline') expect(fetcher).not.toHaveBeenCalled();
+      else {
+        expect(fetcher).toHaveBeenCalledTimes(3);
+        expect(fetcher.mock.calls.every(([, init]) =>
+          new Headers(init.headers).get('authorization') === 'Bearer ' + marker)).toBe(true);
+      }
+    }, 'owner');
+  });
 });

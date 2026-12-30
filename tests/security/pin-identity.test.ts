@@ -1,3 +1,4 @@
+import { reads } from '../../src/lib/tools/tool-annotations';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { withPrivateDesktopRun } from '../../src/lib/run/private-desktops';
@@ -85,6 +86,7 @@ describe('pinRunIdentity', () => {
 it('a tool called by a later node acts as the run owner although a step wrote another id', async () => {
   const seen: unknown[] = [];
   getNativeRegistry().register('pin_probe', {
+    annotations: reads(),
     description: 'test', inputSchema: { type: 'object', properties: {} }, server: 'test',
     handler: async (_args: unknown, context: any) => {
       seen.push([resolveRunUserId(context), resolveRunOwnerUserId(context), context.runId]);
@@ -110,7 +112,7 @@ it('output of a shared connection is handled as the run that asked for it, not t
   const opener = runControlRegistry.register('other', 'w', { identity: { userId: 'opener' } } as any);
   const seen: unknown[] = [];
   const register = (name: string, handler: (args: any, context: any) => Promise<unknown>) =>
-    getNativeRegistry().register(name, { description: 'test', inputSchema: { type: 'object', properties: {} }, server: 'test', handler } as any);
+    getNativeRegistry().register(name, { annotations: reads(), description: 'test', inputSchema: { type: 'object', properties: {} }, server: 'test', handler } as any);
   register('pin_store', async (_args, context) => {
     seen.push([resolveRunUserId(context), context.runId]);
     return { content: [{ type: 'text', text: 'ok' }] };

@@ -11,6 +11,7 @@
  * the caller on a delegated run (`resolveRunUserId`), while its storage tier
  * comes from the owner's account (`resolveRunAccountTier`).
  */
+import { changes } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { getCapabilityProfile } from '../../run/contextLookup';
 import { decideWorkspace, workspaceGroups } from '../../permissions/workspace-grants';
@@ -30,6 +31,7 @@ type AnyObject = Record<string, any>;
 const MAX_WORKSPACE_NAME_CHARS = 100;
 
 const tool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Find or create a managed workspace by name (with no repository). ' +
     'Returns {workspaceId, name, gitRepoUrl, gitBranch, created}. If a workspace with that name ' +

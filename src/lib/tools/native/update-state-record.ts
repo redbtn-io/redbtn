@@ -11,6 +11,7 @@
  * Omitting `ttlSeconds` clears any existing expiry, for the same reason.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -28,6 +29,7 @@ import {
 type AnyObject = Record<string, any>;
 
 const updateStateRecordTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Replace an existing State Record. This overwrites the record body entirely — read it with get_state_record first if you only mean to change part of it. Common use: marking a record handled/resolved.',
   server: 'state',

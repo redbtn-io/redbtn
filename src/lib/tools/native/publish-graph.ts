@@ -13,6 +13,7 @@
  * graphs cannot be published via this endpoint.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -49,6 +50,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const publishGraphTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Publish a graph — promote its draft to the live, runnable version. Flattens inline node steps into standalone node documents and bumps the published version. Owner-only.',
   server: 'platform',

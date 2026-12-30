@@ -37,6 +37,7 @@
  * passes those through from the bound run state).
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -97,6 +98,7 @@ export function __getLogReaderForTest(): any {
 }
 
 const queryLogsTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     "Query structured log entries by runId or conversationId. At least one of (runId, conversationId) is required — this is a bounded scope query, not a global scan. Filters: level (minimum severity: debug/info/success/warn/error/fatal), category (exact match), limit (default 200, max 1000). Logs come back in ascending timestamp order matching the conversation and run log viewers.",
   server: 'system',

@@ -10,6 +10,7 @@
  *   - output: { nodeId, forkedFrom }
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -48,6 +49,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const forkNodeTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Fork a node — create a personal mutable copy. Works for system, public, and shared nodes. Use before update_node or delete_node on system assets.',
   server: 'platform',

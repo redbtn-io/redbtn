@@ -21,6 +21,7 @@
  * engine runs in (web worker, edge runtime, etc.).
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -199,6 +200,7 @@ function stripMarkdown(input: string): string {
 }
 
 const stripFormattingTool: NativeToolDefinition = {
+  annotations: reads({ openWorld: false }),
   description:
     'Strip Markdown or HTML formatting from a string and return the plain-text content. Use before sending text to a system that does not understand formatting (TTS, plain-text logs, embeddings).',
   server: 'pattern',

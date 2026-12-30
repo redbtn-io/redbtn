@@ -21,6 +21,7 @@
  * is also blocked one layer down).
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -70,6 +71,7 @@ function readConfig(state: AnyObject | null | undefined): ToolToolsConfig | null
 }
 
 const getToolSchemaTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Get the input schema for a specific tool. Call after list_available_tools when you know the tool name and need to construct args for invoke_tool.',
   server: 'meta',

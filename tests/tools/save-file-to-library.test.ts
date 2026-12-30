@@ -8,6 +8,7 @@
  *   - shared upload path & upload error handling (HTTP error, network error)
  *   - dual capability gate (exec:execute on pinned env AND knowledge:write on libraryId)
  */
+import { changes } from '../../src/lib/tools/tool-annotations';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -496,6 +497,7 @@ describe('save_file_to_library — dual capability & platform pin at dispatch', 
     const reg = new NativeToolRegistry();
     const handlerSpy = vi.fn(async () => ({ content: [{ type: 'text' as const, text: '{"ok":true}' }] }));
     reg.register('save_file_to_library', {
+      annotations: changes(),
       description: 'test',
       inputSchema: saveFileToLibrary.inputSchema,
       handler: handlerSpy,

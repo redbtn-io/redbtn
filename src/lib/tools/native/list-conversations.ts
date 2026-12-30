@@ -15,6 +15,7 @@
  * `includeArchived` query param.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -54,6 +55,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const listConversationsTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List conversations visible to the caller (owned and participated). Use to discover conversation IDs before reading messages or posting replies.',
   server: 'conversation',

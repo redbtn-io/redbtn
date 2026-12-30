@@ -14,6 +14,7 @@
  * The CLI executors are replaced with recorders (partial module mocks), so no
  * child process, slot queue or bridge socket is involved. No DB, no network.
  */
+import { reads } from '../../src/lib/tools/tool-annotations';
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 
 const cliCalls = vi.hoisted(() => ({
@@ -75,6 +76,7 @@ beforeAll(() => {
   for (const name of NATIVE_TEST_TOOLS) {
     if (!reg.has(name)) {
       reg.register(name, {
+        annotations: reads(),
         description: `test tool ${name}`,
         inputSchema: { type: 'object', properties: {} },
         handler: async () => ({ content: [{ type: 'text', text: name }] }),

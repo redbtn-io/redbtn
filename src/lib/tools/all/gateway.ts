@@ -1,13 +1,21 @@
 import { createHash } from 'node:crypto';
+import { activeRunContext, activeSubgraphs, isCurrentRun } from '../../run/private-desktops';
 import type { NativeMcpResult, NativeToolContext } from '../native-registry';
 import { resolveRunOwnerUserId, resolveRunUserId } from '../native/_run-identity';
+import type { ToolAnnotations } from '../tool-annotations';
+import { toolEffect, type ToolEffect } from './effect';
 
 export type Tool = {
   name: string;
   source: 'native' | 'gateway';
   namespace: string;
+  effect: ToolEffect;
   description: string;
   inputSchema: Record<string, any>;
+};
+
+type GatewayTool = Pick<Tool, 'name' | 'description' | 'inputSchema'> & {
+  annotations?: Partial<ToolAnnotations>;
 };
 
 export interface Catalog {
@@ -15,22 +23,46 @@ export interface Catalog {
   unavailable?: string;
 }
 
-// The hub supplies a signer, never a token in session or graph state.
-// Graph neurons already resolve toolCredentials per invocation.
-function bearer(context: NativeToolContext) {
+/**
+ * `subgraphs` names every subgraph the call is made from, outermost first. The
+ * host decides from who wrote them whether they may act as the run's owner.
+ */
+export type GatewaySigner = (run: { userId: string; runId: string; subgraphs: readonly string[] }) => Promise<string>;
+
+let signRun: GatewaySigner | undefined;
+
+/** Installed by the host at startup. Neither the signer nor its result is a tool context field. */
+export function setGatewaySigner(signer: GatewaySigner): void {
+  if (signRun && signRun !== signer) throw new Error('Gateway signer already registered.');
+  signRun = signer;
+}
+
+async function bearer(context: NativeToolContext) {
+  const run = activeRunContext();
   const headers = context.credentials?.headers ?? {};
   const auth = Object.entries(headers).find(([key]) => key.toLowerCase() === 'authorization')?.[1];
-  // A delegated run can carry the owner's authToken alongside a different
-  // callerUserId. Only a per-call bearer can select the caller's connections
-  // in that case. Check before cache lookup as well as before dispatch.
-  const delegated = !context.meta?.mintGatewayToken && resolveRunUserId(context) !== resolveRunOwnerUserId(context);
-  if (!auth && (delegated || context.requireToolAuthorization)) {
+  let token: unknown;
+  if (!run && context.meta?.mintGatewayToken) {
+    token = context.meta.mintGatewayToken();
+  } else if (auth !== undefined) {
+    token = /^Bearer +([^\s]+)$/i.exec(auth)?.[1];
+  } else if (context.requireToolAuthorization || resolveRunUserId(context) !== resolveRunOwnerUserId(context)) {
     throw new Error('Gateway caller sign-in unavailable.');
+  } else if (run) {
+    // Only the invocation pinned by run(), even if state names a different
+    // run or the registry has since reused the id. Never replace a credential.
+    const owner = run.identity;
+    if (!owner?.userId || (owner.callerUserId && owner.callerUserId !== owner.userId) ||
+        context.credentials || !signRun || !isCurrentRun(run) || run.controller.signal.aborted || context.abortSignal?.aborted) {
+      throw new Error('Gateway sign-in unavailable.');
+    }
+    token = await signRun({ userId: owner.userId, runId: run.runId, subgraphs: activeSubgraphs() });
+    if (!isCurrentRun(run) || run.controller.signal.aborted || context.abortSignal?.aborted) {
+      throw new Error('Gateway sign-in unavailable.');
+    }
+  } else {
+    token = context.state.authToken ?? context.state.data?.authToken;
   }
-  const token = context.meta?.mintGatewayToken
-    ? context.meta.mintGatewayToken()
-    : auth !== undefined ? /^Bearer +([^\s]+)$/i.exec(auth)?.[1]
-      : context.state.authToken ?? context.state.data?.authToken;
   if (typeof token !== 'string' || !/^(?:r(?:bt|pat)_[^\s{}]+|[\w-]+\.[\w-]+\.[\w-]+)$/.test(token)) throw new Error('Gateway sign-in unavailable.');
   return token;
 }
@@ -92,7 +124,8 @@ async function request(token: string, target: string, params: object, signal: Ab
   return body.result;
 }
 
-const unavailable: Catalog = { tools: [], unavailable: 'Gateway unavailable. Native tools still work.' };
+const unavailableMessage = 'Gateway unavailable. Native tools still work.';
+const unavailable: Catalog = { tools: [], unavailable: unavailableMessage };
 
 async function load(token: string): Promise<Catalog> {
   // /all tools/list only includes pins. Its search caps hits at 25, without
@@ -113,9 +146,10 @@ async function load(token: string): Promise<Catalog> {
       const namespace = namespaces[index];
       try {
         const { tools } = await rpc(token, namespace, {}, end - Date.now());
-        groups[index] = tools.filter((t: Tool) => typeof t.name === 'string' && /^[\w.-]+$/.test(t.name) &&
-          !(namespace === 'desktop/default' && desktopAliases.has(t.name))).map((t: Tool): Tool => ({
+        groups[index] = tools.filter((t: GatewayTool) => typeof t.name === 'string' && /^[\w.-]+$/.test(t.name) &&
+          !(namespace === 'desktop/default' && desktopAliases.has(t.name))).map((t: GatewayTool): Tool => ({
           name: t.name, namespace, source: 'gateway',
+          effect: toolEffect(t.annotations),
           description: typeof t.description === 'string' ? t.description : '',
           inputSchema: t.inputSchema ?? { type: 'object' },
         }));
@@ -139,31 +173,35 @@ async function load(token: string): Promise<Catalog> {
 type CacheEntry = { expires: number; value: Promise<Catalog> };
 const cache = new Map<string, CacheEntry>();
 
-export function gatewayCatalog(context: NativeToolContext): Promise<Catalog> {
+export async function gatewayCatalog(context: NativeToolContext): Promise<Catalog> {
   try {
     const user = resolveRunUserId(context);
-    if (!user) return Promise.resolve(unavailable);
+    if (!user) return unavailable;
     // Separate graph credentials, including different grants for the same user.
-    const token = context.meta?.mintGatewayToken ? undefined : bearer(context);
+    const token = !activeRunContext() && context.meta?.mintGatewayToken ? undefined : await bearer(context);
     const key = JSON.stringify([user, token ? createHash('sha256').update(token).digest('hex') : 'voice']);
     const now = Date.now();
     const hit = cache.get(key);
     if (hit && hit.expires > now) return hit.value;
     for (const [id, entry] of cache) if (entry.expires <= now || cache.size >= 24) cache.delete(id);
-    const entry = { expires: now + 180_000, value: load(token ?? bearer(context)).catch(() => unavailable) };
+    const entry = { expires: now + 180_000, value: (token ? load(token) : bearer(context).then(load)).catch(() => unavailable) };
     cache.set(key, entry);
     entry.value.then(catalog => {
       if (catalog.unavailable) entry.expires = now + 10_000;
     });
     return entry.value;
   } catch {
-    return Promise.resolve(unavailable);
+    return unavailable;
   }
 }
 
 export async function callGateway(context: NativeToolContext, tool: Tool, args: object): Promise<NativeMcpResult> {
+  // A session can expire between discovery and dispatch. No action has
+  // reached the gateway if renewal fails.
+  const token = await bearer(context).catch(() => undefined);
+  if (!token) return { isError: true, content: [{ type: 'text', text: unavailableMessage }] };
   try {
-    const result = await rpc(bearer(context), 'all', {
+    const result = await rpc(token, 'all', {
       name: 'call_tool', arguments: { name: tool.name, namespace: tool.namespace, arguments: args },
     }, 120_000, context.abortSignal);
     if (!Array.isArray(result.content)) throw new Error('Invalid response.');

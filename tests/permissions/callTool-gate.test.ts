@@ -13,6 +13,7 @@
  * HTTP/Chroma/Mongo while exercising the REAL gate code path.
  */
 
+import { changes, destroys } from '../../src/lib/tools/tool-annotations';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { NativeToolRegistry } from '../../src/lib/tools/native-registry';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
@@ -39,6 +40,7 @@ function makeRegistry(): { registry: NativeToolRegistry; ran: Record<string, boo
   // handler — the gate runs before the handler, so the handler only runs if
   // the call was allowed.
   registry.register('set_global_state', {
+    annotations: destroys(),
     description: 'stub',
     inputSchema: { type: 'object' },
     handler: async () => {
@@ -48,6 +50,7 @@ function makeRegistry(): { registry: NativeToolRegistry; ran: Record<string, boo
   });
 
   registry.register('delete_namespace', {
+    annotations: destroys(),
     description: 'stub',
     inputSchema: { type: 'object' },
     handler: async () => {
@@ -57,6 +60,7 @@ function makeRegistry(): { registry: NativeToolRegistry; ran: Record<string, boo
   });
 
   registry.register('add_document', {
+    annotations: changes(),
     description: 'stub',
     inputSchema: { type: 'object' },
     handler: async () => {
@@ -67,6 +71,7 @@ function makeRegistry(): { registry: NativeToolRegistry; ran: Record<string, boo
 
   // Non-data tool — should never be gated.
   registry.register('web_search', {
+    annotations: destroys(),
     description: 'stub',
     inputSchema: { type: 'object' },
     handler: async () => {

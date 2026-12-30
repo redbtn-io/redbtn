@@ -14,6 +14,7 @@
  * just need title / metadata / participants).
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -52,6 +53,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const getConversationTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Fetch a conversation document by id. Use to inspect title, participants, and metadata. Pass includeMessages=true to also receive the full message history.',
   server: 'conversation',

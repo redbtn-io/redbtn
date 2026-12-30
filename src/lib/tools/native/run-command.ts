@@ -55,6 +55,7 @@
  * `ssh_run_async`.
  */
 
+import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
@@ -123,6 +124,7 @@ function toolError(code: string, message: string, extra?: AnyObject): NativeMcpR
 }
 
 const runCommandTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Execute a shell command on the configured coding environment. SSH and connection details are handled automatically — just provide the command. ' +
     'Returns stdout, stderr, exit code, and duration. Use `cwd` to set working directory. ' +

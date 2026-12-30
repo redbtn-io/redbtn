@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tools, partsGuide, type ToolName } from '@redbtn/elements/agent';
+import { reads, changes, destroys, type ToolAnnotations } from '../tool-annotations';
 import { worked } from './elements-examples';
 import { fits, fittingKinds, fields, validId, credentialLike } from '@redbtn/elements';
 import { redactSensitive } from '../../utils/redact-sensitive';
@@ -297,7 +298,19 @@ async function execute(name: ToolName, args: Data, context: NativeToolContext): 
 }
 
 export function registerElements(registry: NativeToolRegistry) {
+  // Schemas and descriptions come from @redbtn/elements. Cover every
+  // handler here so a new upstream tool also requires an effect decision.
+  const annotations: Record<ToolName, ToolAnnotations> = {
+    elements_find: reads(),
+    elements_read: reads(),
+    elements_events: reads(),
+    elements_apply: destroys(), // Operations can remove elements.
+    elements_save: changes(), // Saves are versioned.
+  };
   for (const { name, description, inputSchema } of tools) {
-    registry.register(name, { server: 'elements', description, inputSchema, handler: (args, context) => execute(name, args, context) });
+    registry.register(name, {
+      server: 'elements', description, annotations: annotations[name], inputSchema,
+      handler: (args, context) => execute(name, args, context),
+    });
   }
 }

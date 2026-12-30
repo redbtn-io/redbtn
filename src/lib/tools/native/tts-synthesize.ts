@@ -15,6 +15,7 @@
  * Kokoro and supports both providers.
  */
 
+import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import synthesizeSpeechTool from './synthesize-speech';
 
@@ -22,6 +23,7 @@ import synthesizeSpeechTool from './synthesize-speech';
 type AnyObject = Record<string, any>;
 
 const ttsSynthesizeTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     '[DEPRECATED — use synthesize_speech] Synthesize speech from text using Google Gemini TTS. Returns base64-encoded PCM audio (24 kHz mono 16-bit).',
   server: 'voice',

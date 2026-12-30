@@ -23,6 +23,7 @@
  * separately under `draft`, and only when they differ from what runs.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -100,6 +101,7 @@ export function shapeGraphForAgent(graph: AnyObject): AnyObject {
 }
 
 const getGraphTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Fetch the full definition of a single graph (nodes, edges, layout, input schema, metadata). Use to inspect a graph\'s shape and required inputs before invoking it via invoke_graph. nodes/edges are the RUNTIME config: exactly what automation and chat runs execute (the published version of a published graph). `runtime.source` says which; unpublished Studio edits, when any exist, appear separately under `draft` (hasUnpublishedChanges: true) and do NOT run until publish_graph.',
   server: 'graph',

@@ -34,6 +34,7 @@
  * Auth: same Bearer / X-Internal-Key fallback pattern as the other state tools.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -87,6 +88,7 @@ function validationError(message: string): NativeMcpResult {
 }
 
 const stateAtomicTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Race-free atomic operations on ONE global-state key — use for locks/leases, one-time claims, exact ' +
     'counters, quotas and spend caps that parallel branches, concurrent runs or different graphs share. ' +

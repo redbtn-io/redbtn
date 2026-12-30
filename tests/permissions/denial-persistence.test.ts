@@ -11,6 +11,7 @@
  * context with a coder jail so a cross-prefix write is denied.
  */
 
+import { destroys } from '../../src/lib/tools/tool-annotations';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { NativeToolRegistry } from '../../src/lib/tools/native-registry';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
@@ -30,6 +31,7 @@ function makeRegistry(): NativeToolRegistry {
   // Real data-tool NAME with a stub handler. The gate runs before the handler,
   // so on a deny the handler never runs.
   registry.register('set_global_state', {
+    annotations: destroys(),
     description: 'stub',
     inputSchema: { type: 'object' },
     handler: async () => ({ content: [{ type: 'text', text: 'ok' }] }),

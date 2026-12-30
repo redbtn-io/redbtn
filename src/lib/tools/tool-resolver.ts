@@ -22,6 +22,7 @@ import type { ToolRef } from '../nodes/universal/types';
 import { getNativeRegistry } from './native-registry';
 import { markStateModelDriven } from './caller-trust';
 import { getMcpClient, getGraphRegistry } from '../run/contextLookup';
+import { conversationOfCall } from '../run/pin-identity';
 
 // =============================================================================
 // Public types
@@ -306,8 +307,8 @@ function resolveMcp(
       const result = await client.callTool(toolName, args, {
         // meta — best-effort; webapp passes proper conversation/message ids
         // when the surrounding flow is a chat run.
-        conversationId: (ctx.state as any).options?.conversationId
-          ?? (ctx.state as any).data?.options?.conversationId,
+        conversationId: conversationOfCall((ctx.state as any).options?.conversationId
+          ?? (ctx.state as any).data?.options?.conversationId),
         credentials: ctx.credentials,
       }, ctx.abortSignal ?? undefined, serverName);
       // Unwrap MCP shape (same as native path)

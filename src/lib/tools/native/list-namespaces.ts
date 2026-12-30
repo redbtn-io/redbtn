@@ -15,6 +15,7 @@
  *   API `lastUpdated`  → `lastModified`  (the API returns updatedAt as lastUpdated)
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -47,6 +48,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const listNamespacesTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List every global-state namespace the caller can access (owned or shared). Use to discover available namespaces before reading or writing values.',
   server: 'state',

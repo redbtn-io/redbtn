@@ -97,6 +97,8 @@ export type { ParserToolExecutor } from "./lib/nodes/universal/executors/parserE
 export { run, isStreamingResult } from "./functions/run";
 export type { RunOptions, RunResult, StreamingRunResult, ConnectionFetcher } from "./functions/run";
 
+export { setGatewaySigner, type GatewaySigner } from "./lib/tools/all/gateway";
+
 // Export run utilities (used by SSE stream endpoints)
 export { RunKeys } from "./lib/run/types";
 export type { AudioChunkEvent, AttachmentEvent, AttachmentKind } from "./lib/run/types";

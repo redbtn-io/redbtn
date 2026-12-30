@@ -46,6 +46,7 @@
  * pass `limit: 1000, maxValueBytes: 0, maxTotalBytes: 0` (0 = no budget).
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -197,6 +198,7 @@ function okResult(payload: AnyObject): NativeMcpResult {
 }
 
 const listGlobalStateTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List key/value pairs in a global-state namespace, one page at a time. ' +
     'Paginated by default (25 keys, values over 1KB replaced with a marker giving the size and a preview, 16KB page budget) ' +

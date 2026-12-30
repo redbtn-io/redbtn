@@ -28,6 +28,7 @@
  * ~2.5 MB budget so every provider accepts them (lib/media/image-prep).
  */
 
+import { changes } from '../tool-annotations';
 import * as path from 'path';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
@@ -82,6 +83,7 @@ export function downloadNameFor(url: string): string {
 export const viewImageDeps: { describe: DescribeImageFn } = { describe: describeImageWithGemini };
 
 const viewImageTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'LOOK at an image: returns the picture itself so you can see it (screenshots, UI mockups, photos, diagrams). ' +
     'Use it for every image you need to understand, including card attachments: pass `url` to fetch an attachment ' +
