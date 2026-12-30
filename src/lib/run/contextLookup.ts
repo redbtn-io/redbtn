@@ -1,4 +1,4 @@
-import { currentInvocation } from './identity';
+import { currentInvocation, registeredIdentity, RunAccessError, runIdentity } from './identity';
 /**
  * Run-context lookup helpers.
  *
@@ -17,8 +17,18 @@ import type { CapabilityProfile } from '../permissions/types';
 
 export function resolveRunId(state: any): string | undefined {
   const active = currentInvocation();
-  if (active && runControlRegistry.get(active.run.runId) !== active.run) throw new Error('Run is no longer active');
-  return active?.run.runId ?? (state?.runId || state?.data?.runId);
+  if (active && runControlRegistry.get(active.run.runId) !== active.run) throw new RunAccessError('Run is no longer active');
+  if (active) return active.run.runId;
+  const bound = runIdentity();
+  const id = bound?.runId ?? (state?.runId || state?.data?.runId);
+  // A standalone graph can carry an application runId. Never borrow
+  // infrastructure from another invocation via that field.
+  const target = runControlRegistry.get(id);
+  const owner = target && registeredIdentity(target);
+  if (owner && (bound?.runId !== id || bound?.userId !== owner.userId || bound.actor !== owner.actor)) {
+    throw new RunAccessError('Run is unavailable to this caller.');
+  }
+  return id;
 }
 
 export function getRunPublisher(state: any): any | undefined {

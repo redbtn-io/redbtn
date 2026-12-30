@@ -1,5 +1,5 @@
 import { checkpointScope } from '../../../run/run-state';
-import { stepUpdates } from '../../../run/state-updates';
+import { applicationFields, executorUpdates, stepUpdates } from '../../../run/state-updates';
 import { requireRunIdentity, withGraphScope } from '../../../run/identity';
 /**
  * Graph Step Executor
@@ -187,8 +187,7 @@ export async function executeGraph(
     // are visible via `getX(state)` helpers without being copied into state.
     // Keeping them out of state is what lets MongoCheckpointer serialize
     // checkpoints without hitting Mongoose-internal Symbols.
-    // We propagate runId/userId here so the registry lookups inside the
-    // subgraph resolve correctly.
+    // These are template defaults. The child inherits the bound invocation.
     const subInput: Record<string, any> = {
         runId: identity.runId,
         userId,
@@ -204,22 +203,22 @@ export async function executeGraph(
         // Apply explicit field mapping: subgraph field ← resolved parent path
         for (const [subKey, parentPath] of Object.entries(inputMapping)) {
             const value = resolveStatePath(parentPath, state);
-            if (subKey === 'input' && value !== undefined && value === state.data?.input) wholeInput = true;
-            // A list or scalar is itself the child input, not an input bag.
-            if (subKey === 'input' && (value === null || typeof value !== 'object' || Array.isArray(value))) {
+            if (subKey === 'input' && value !== undefined && value === state.data?.input) {
+                wholeInput = true;
+                // The engine rebuilds its own slots in a copied input bag below.
                 subInput.data.input = value;
                 continue;
             }
-            const mappedValue = stepUpdates({ [subKey]: value }, ['data']);
-            if (Object.prototype.hasOwnProperty.call(mappedValue, subKey)) setNestedPath(subInput.data, subKey, mappedValue[subKey]);
+            stepUpdates({ [subKey]: value }, ['data']);
+            setNestedPath(subInput.data, subKey, value);
         }
     } else {
         // Default: pass a shallow clone of the parent's data
         subInput.data = { ...(state.data || {}) };
     }
 
-    // Always propagate essential execution context
-    subInput.data.userId = userId;
+    // Supply defaults only when the graph did not provide application data.
+    if (!('userId' in subInput.data)) subInput.data.userId = userId;
     // SECURITY: the model-driven taint must survive EVERY subgraph hop.
     // `tool-resolver.resolveGraph` stamps it when a neuron invokes a graph as a
     // tool, and `toolExecutor` reads it to refuse internal auth to tool steps
@@ -230,11 +229,11 @@ export async function executeGraph(
         subInput[MODEL_DRIVEN_STATE_KEY] = true;
         subInput.data[MODEL_DRIVEN_STATE_KEY] = true;
     }
-    if (subInput.callerUserId) subInput.data.callerUserId = subInput.callerUserId;
-    subInput.data.accountTier = identity.accountTier;
-    subInput.data.defaultNeuronId = state.data?.defaultNeuronId;
-    subInput.data.defaultWorkerNeuronId = state.data?.defaultWorkerNeuronId;
-    subInput.data.systemMessage = state.data?.systemMessage;
+    if (subInput.callerUserId && !('callerUserId' in subInput.data)) subInput.data.callerUserId = subInput.callerUserId;
+    if (!('accountTier' in subInput.data)) subInput.data.accountTier = identity.accountTier;
+    for (const key of ['defaultNeuronId', 'defaultWorkerNeuronId', 'systemMessage']) {
+        if (!(key in subInput.data)) subInput.data[key] = state.data?.[key];
+    }
     // Carry conversation messages so subgraph nodes can use history
     if (!subInput.data.messages) {
         subInput.messages = state.messages || [];
@@ -243,13 +242,10 @@ export async function executeGraph(
     // Keep the parent's run id visible in templates after LangGraph
     // drops top-level fields that are not channels.
     const parentRunId = identity.runId;
-    subInput.data.conversationId = identity.conversationId;
+    if (!('conversationId' in subInput.data)) subInput.data.conversationId = identity.conversationId;
     if (parentRunId) {
-        subInput.data.runId = parentRunId;
-        subInput.data.options = {
-            ...(subInput.data.options || {}),
-            runId: parentRunId,
-        };
+        if (!('runId' in subInput.data)) subInput.data.runId = parentRunId;
+        if (!('options' in subInput.data)) subInput.data.options = { runId: parentRunId };
     }
 
     // Tag this execution as a subgraph invocation so graph nodes and logs can
@@ -443,7 +439,8 @@ export async function executeGraph(
     // Extract meaningful output — prefer result.data (standard graph output), fall back to root
     const output = result?.data ?? result;
 
-    return stepUpdates({ [outputField]: output });
+    return executorUpdates({ [outputField]: outputField === 'data' && output && typeof output === 'object'
+        ? applicationFields(output, ['data']) : output });
 }
 
 export default executeGraph;

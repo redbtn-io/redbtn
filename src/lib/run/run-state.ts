@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { RunIdentity } from './identity';
+import { createRunIdentity, type RunIdentity } from './identity';
 import type { Redis } from 'ioredis';
 import { createInitialRunState, RunConfig, RunKeys, type RunState } from './types';
 
@@ -38,13 +38,26 @@ export function checkpointScope(owner: RunOwner): { run_owner?: string } {
   return key === runOwnerKey({ userId: owner.userId }) ? {} : { run_owner: key };
 }
 
-// Never decode (or even fetch) the state to establish ownership. A heartbeat
-// additionally needs a CAS on the version it read to avoid undoing completion.
+// Normal writes compare the claim without loading the run envelope.
+// Heartbeats also match the revision to avoid undoing completion.
 const WRITE_STATE = `
   local owner = redis.call('GET', KEYS[2])
   local conflict = owner and string.sub(owner, 1, #ARGV[1]) ~= ARGV[1]
   local exists = redis.call('EXISTS', KEYS[1])
-  if conflict or (not owner and exists == 1) or (ARGV[6] and owner ~= ARGV[6]) then
+  -- A legacy error publisher resolves the owner from the Redis envelope.
+  -- Require that exact envelope to still exist when committing the error.
+  local prefix = ARGV[1]
+  if ARGV[4] == 'fail-saved' then
+    conflict = redis.call('GET', KEYS[1]) ~= ARGV[6]
+    if owner then
+      -- Preserve the existing delegation when only the saved user is known.
+      prefix = string.match(owner, '^(.*:)')
+      conflict = conflict or not prefix or string.sub(prefix, 1, #ARGV[7]) ~= ARGV[7]
+    end
+  else
+    conflict = conflict or (not owner and exists == 1) or (ARGV[6] and owner ~= ARGV[6])
+  end
+  if conflict then
     if KEYS[4] then redis.call('UNLINK', KEYS[4]) end
     return 0
   end
@@ -54,7 +67,7 @@ const WRITE_STATE = `
   else
     redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
   end
-  redis.call('SET', KEYS[2], ARGV[1] .. ARGV[5], 'EX', ARGV[3])
+  redis.call('SET', KEYS[2], prefix .. ARGV[5], 'EX', ARGV[3])
   if ARGV[4] == 'init' then redis.call('DEL', KEYS[3]) end
   return exists + 1
 `;
@@ -64,11 +77,16 @@ export async function writeRunState(
   state: RunState,
   ttl: number,
   owner: RunOwner = state,
-  mode: 'save' | 'init' = 'save',
+  mode: 'save' | 'init' | 'fail-saved' = 'save',
   expected?: string,
 ): Promise<InitializeRunStateResult['status']> {
   if (typeof state.userId !== 'string' || !state.userId.trim() || state.userId !== owner.userId ||
       typeof state.runId !== 'string' || !state.runId.trim()) return 'conflict';
+  if (mode === 'fail-saved') {
+    if (!expected || state.status !== 'error') return 'conflict';
+    const saved = JSON.parse(expected);
+    if (saved.runId !== state.runId || saved.userId !== owner.userId) return 'conflict';
+  }
   const raw = JSON.stringify(state);
   const revision = randomUUID();
   const keys = [RunKeys.state(state.runId), RunKeys.owner(state.runId), RunKeys.events(state.runId)];
@@ -83,7 +101,8 @@ export async function writeRunState(
   }
   const result = await redis.eval(WRITE_STATE, keys.length, ...keys,
     runOwnerKey(owner) + ':', stage ? '' : raw, ttl, mode, revision,
-    ...(expected === undefined ? [] : [expected]));
+    ...(expected === undefined ? [] : [expected]),
+    ...(mode === 'fail-saved' ? ['[' + JSON.stringify(owner.userId) + ','] : []));
   if (result === 1) return 'created';
   if (result === 2) return 'retry';
   return 'conflict';
@@ -95,6 +114,9 @@ export async function initializeRunState(
   params: Parameters<typeof createInitialRunState>[0] & RunOwner,
   ttl: number = RunConfig.STATE_TTL_SECONDS,
 ): Promise<InitializeRunStateResult> {
+  // Queue producers and workers must derive the same claim.
+  const { userId, connectionIdentityUserId } = createRunIdentity(params);
+  params = { ...params, userId, connectionIdentityUserId };
   const state = createInitialRunState(params);
   const status = await writeRunState(redis, state, ttl, params, 'init');
   return status === 'conflict' ? { status } : { status, state };

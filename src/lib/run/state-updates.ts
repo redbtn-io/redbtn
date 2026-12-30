@@ -2,51 +2,85 @@ import { currentInvocation } from './identity';
 
 type Fields = Record<string, any>;
 
-// Protect run mirrors at the state root and data root. A userId inside
-// ordinary application data (e.g. a returned document) is still legitimate.
-const reserved = new Set([
-  'userId', 'callerUserId', 'ownerUserId', 'accountId', 'accountTier', 'identity', 'identityId',
-  'connectionIdentityUserId', 'secretsIdentityUserId', 'executionIdentity', 'secretsIdentity',
-  'connectionOrgId', 'secretsOrgId', 'runsAsIdentityId', 'orgId', 'organizationId', 'actingOrgId', 'orgStamp',
-  'runId', 'threadId', 'conversationId', 'graphId', 'agentId', 'automationId', 'automationRunId',
-  'environmentId', 'workspaceId', 'checkoutId', 'ws', 'workspaceCheckout',
-  'token', 'tokens', 'authToken', 'accessToken', 'refreshToken', 'apiKey', 'internalKey', 'credentials',
-  'authorization', 'bearerToken', 'sessionToken', 'serviceToken', 'internalServiceKey', 'impersonateUserId',
-  'sessionId', 'streamId', 'messageId', 'generationId', 'resumeFromRunId', 'connectionFetcher',
-  'options', 'runPublisher', 'publisher', 'connectionManager', 'mcpClient', 'mcpRegistry',
-  'neuronRegistry', '_graphRegistry', 'memory', 'meteringClient', 'graphPublisher', 'logger',
-  '_capabilityScope', 'capabilityProfile', 'capabilityProfileOverride', 'authorizedAttachmentIds',
-  '_abortController', '_subgraphDepth', '_subgraph', '_parallelContext', '_nodeExecToken',
-  'previousRun', 'defaultNeuronId', 'defaultWorkerNeuronId',
+// Root-level infrastructure is read by contextLookup. Workspace clients
+// also support direct injection in neuronExecutor and workspace-common.
+// data.memory, data.logger etc. are ordinary application values.
+const services = new Set([
+  'runPublisher', 'publisher', 'graphPublisher', 'logger', 'neuronRegistry', 'graphRegistry',
+  'mcpRegistry', 'mcpClient', 'memory', 'meteringClient', 'connectionManager', 'connectionFetcher',
+  'workspaceRepository', 'workspaceDb', 'workspaceQueue',
+]);
+const engine = new Set([
+  '_graphRegistry', '_capabilityScope', '_abortController', '_subgraphDepth', '_subgraph',
+  '_parallelContext', '_nodeExecToken', '_currentGraphNodeId', '_currentStepIndex', '_currentStepStreamToUser',
 ]);
 const inputSlots = new Set([
   '_configOverrides', '_secrets', '_automation', '_trigger', '_state', '_modelDrivenArgs', '_invokeGraphDepth',
 ]);
+// Executors append these records to their own results. They can be copied
+// through a loop or checkpoint but cannot be selected as an output field.
+const records = new Set(['_cli', '_stepErrors', '_fallback', '_shippedPrs', '_savedFiles']);
 const unsafe = new Set(['__proto__', 'constructor', 'prototype']);
 const object = (v: unknown): v is Fields => !!v && typeof v === 'object' && !Array.isArray(v);
 
 function blocked(parts: string[]): boolean {
   if (parts.some(p => unsafe.has(p))) return true;
   const [root, child] = parts[0] === 'data' ? parts.slice(1) : parts;
-  return reserved.has(root) || inputSlots.has(root) ||
-    (root === 'input' && inputSlots.has(child)) ||
-    (root === 'parameters' && reserved.has(child));
+  return services.has(parts[0]) || engine.has(root) || inputSlots.has(root) ||
+    (['input', 'parameters'].includes(root) && (engine.has(child) || inputSlots.has(child)));
 }
 
-/** Filter before expansion of dotted paths and before any merge, including
- * multi-field transforms, entire data objects and parallel Redis overlays. */
+export class ReservedFieldError extends Error {
+  constructor(path: string) {
+    super(`A step cannot write to the reserved field "${path}".`);
+  }
+}
+
+export function checkOutputField(field: string): void {
+  const path = field.split('.');
+  if (blocked(path) || (path[0] === 'data' && records.has(path[1]))) {
+    throw new ReservedFieldError(field);
+  }
+}
+
+function validateKeys(value: unknown, path: string[], seen: WeakSet<object>) {
+  if ((!object(value) && !Array.isArray(value)) || seen.has(value) || ArrayBuffer.isView(value)) return;
+  seen.add(value);
+  for (const [key, child] of Object.entries(value)) {
+    if (unsafe.has(key)) throw new ReservedFieldError([...path, key].join('.'));
+    validateKeys(child, [...path, key], seen);
+  }
+}
+
+/** Validate the entire update before expanding dotted paths or merging any fields. */
 export function stepUpdates(update: Fields, prefix: string[] = []): Fields {
-  const clean: Fields = {};
+  return validateUpdate(update, prefix, false);
+}
+
+/** A validated destination plus the executor's own accounting records. */
+export function executorUpdates(update: Fields): Fields {
+  return validateUpdate(update, [], true);
+}
+
+function validateUpdate(update: Fields, prefix: string[], includeRecords: boolean): Fields {
   for (const [key, value] of Object.entries(update ?? {})) {
     const path = [...prefix, ...key.split('.')];
-    const container = ['data', 'input', 'data.input', 'parameters', 'data.parameters'].includes(path.join('.'));
-    if (blocked(path) || (container && !object(value))) {
-      console.warn('[run] Ignoring write to reserved field', path.join('.'));
-      continue;
+    if (blocked(path) || (!includeRecords && path[0] === 'data' && records.has(path[1]))) {
+      throw new ReservedFieldError(path.join('.'));
     }
-    clean[key] = container ? stepUpdates(value, path) : value;
+    if (object(value) && ['data', 'input', 'data.input', 'parameters', 'data.parameters'].includes(path.join('.'))) {
+      validateUpdate(value, path, includeRecords);
+    } else {
+      validateKeys(value, path, new WeakSet());
+    }
   }
-  return clean;
+  return update;
+}
+
+/** Loops, child graphs and snapshots include engine fields they inherited.
+ * Their actual step writes were validated separately, before merging. */
+export function applicationFields(fields: Fields, prefix: string[] = []): Fields {
+  return restoreFields(fields, {}, prefix);
 }
 
 // A checkpoint can predate the write filter. Retain application fields,
@@ -56,12 +90,9 @@ function restoreFields(fields: Fields, initial: Fields, prefix: string[]): Field
   for (const key of new Set([...Object.keys(fields), ...Object.keys(initial)])) {
     const path = [...prefix, ...key.split('.')];
     if (blocked(path)) {
-      if (Object.prototype.hasOwnProperty.call(fields, key) && JSON.stringify(fields[key]) !== JSON.stringify(initial[key])) {
-        console.warn('[run] Ignoring restored reserved field', path.join('.'));
-      }
       if (Object.prototype.hasOwnProperty.call(initial, key) && !unsafe.has(key)) restored[key] = initial[key];
       else delete restored[key];
-    } else if (['data', 'input', 'data.input', 'parameters', 'data.parameters'].includes(path.join('.'))) {
+    } else if ((object(fields[key]) || object(initial[key])) && ['data', 'input', 'data.input', 'parameters', 'data.parameters'].includes(path.join('.'))) {
       restored[key] = restoreFields(object(fields[key]) ? fields[key] : {}, initial[key] ?? {}, path);
     }
   }
@@ -84,9 +115,8 @@ export function restoreRunWrite(channel: string, value: unknown) {
   const initial = currentInvocation()?.initial;
   if (!initial) return value;
   if (channel === '__start__' && object(value)) return restoreRunChannels(value);
-  if (channel === 'data' && object(value)) return stepUpdates(value, ['data']);
+  if (channel === 'data' && object(value)) return applicationFields(value, ['data']);
   if (channel === 'data' || blocked(channel.split('.'))) {
-    console.warn('[run] Ignoring pending write to reserved field', channel);
     return channel === 'data' ? {} : initial[channel];
   }
   return value;

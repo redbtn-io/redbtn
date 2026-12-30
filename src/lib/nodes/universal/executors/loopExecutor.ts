@@ -1,3 +1,4 @@
+import { applicationFields } from '../../../run/state-updates';
 /**
  * Loop Step Executor
  *
@@ -314,13 +315,15 @@ export async function executeLoop(
     }
     if (DEBUG)
         console.log('[LoopExecutor] Returning fields:', Object.keys(result).join(', '));
-    // Add accumulator array if used
+    const updates = applicationFields(result);
+    // Accumulators are new writes, not inherited state. Return them for
+    // the same validation as any other step output.
     if (accumulatorField) {
         const accumulatorArrayField = `${accumulatorField}Array`;
-        result[accumulatorArrayField] = accumulatorArray;
-        result[`${accumulatorField}Count`] = accumulatorArray.length;
+        updates[accumulatorArrayField] = accumulatorArray;
+        updates[`${accumulatorField}Count`] = accumulatorArray.length;
     }
-    return result;
+    return updates;
 }
 
 /**

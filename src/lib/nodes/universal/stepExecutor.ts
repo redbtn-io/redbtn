@@ -1,5 +1,5 @@
 import { resolveRunId } from '../../run/contextLookup';
-import { stepUpdates } from '../../run/state-updates';
+import { checkOutputField, executorUpdates, stepUpdates } from '../../run/state-updates';
 /**
  * Step Executor Dispatcher
  *
@@ -72,19 +72,22 @@ export async function executeStep(
         }
         console.log(`[StepExecutor] Condition passed, executing step`);
     }
+    // Validate before the executor can perform any external action.
+    const field = (step.config as { outputField?: string })?.outputField;
+    if (typeof field === 'string') checkOutputField(field);
     console.log(`[StepExecutor] Dispatching to ${step.type} executor...`);
     const startTime = Date.now();
     switch (step.type) {
         case 'neuron': {
             const result = await executeNeuron(step.config as NeuronStepConfig, state);
             console.log(`[StepExecutor] executeNeuron completed in ${Date.now() - startTime}ms, result keys:`, Object.keys(result || {}));
-            return stepUpdates(result);
+            return executorUpdates(result);
         }
         case 'tool': {
             console.log(`[StepExecutor] Calling executeTool...`);
             const result = await executeTool(step.config as ToolStepConfig, state);
             console.log(`[StepExecutor] executeTool completed in ${Date.now() - startTime}ms, result keys:`, Object.keys(result || {}));
-            return stepUpdates(result);
+            return executorUpdates(result);
         }
         case 'transform': {
             console.log(`[StepExecutor] Calling executeTransform...`);
@@ -102,7 +105,7 @@ export async function executeStep(
             console.log(`[StepExecutor] Calling executeLoop...`);
             const result = await executeLoop(step.config as LoopStepConfig, state, parameters);
             console.log(`[StepExecutor] executeLoop completed in ${Date.now() - startTime}ms, result keys:`, Object.keys(result || {}));
-            return stepUpdates(result);
+            return executorUpdates(result);
         }
         case 'connection': {
             console.log(`[StepExecutor] Calling executeConnection...`);
@@ -152,7 +155,7 @@ export async function executeStep(
             console.log(`[StepExecutor] Calling executeGraph for subgraph: ${(step.config as GraphStepConfig).graphId}`);
             const result = await executeGraph(step.config as GraphStepConfig, state);
             console.log(`[StepExecutor] executeGraph completed in ${Date.now() - startTime}ms, result keys:`, Object.keys(result || {}));
-            return stepUpdates(result);
+            return executorUpdates(result);
         }
         default:
             console.log(`[StepExecutor] ERROR: Unknown step type: ${step.type}`);

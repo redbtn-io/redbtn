@@ -30,7 +30,7 @@ export function buildLibraryUploadHeaders(context: NativeToolContext): Record<st
   return buildHeaders(context, null);
 }
 
-/** Platform-pinned environment id from run state (never model-chosen). */
+/** Select the environment from state. The file reader checks the actor's access. */
 export function resolvePinnedEnvironmentId(state: AnyObject | undefined): string {
   const candidates = [
     state?.data?.ws?.environmentId,

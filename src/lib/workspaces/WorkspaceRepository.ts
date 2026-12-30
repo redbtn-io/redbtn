@@ -405,9 +405,12 @@ export class WorkspaceRepository {
   async noteCheckoutShip(
     workspaceId: string,
     checkoutId: string,
-    pr: { prUrl?: string | null; mergedSha?: string | null }
+    pr: { prUrl?: string | null; mergedSha?: string | null },
+    owner?: { userId: string; runId: string }
   ): Promise<boolean> {
     if (!pr.prUrl) return false;
+    const workspace = owner ? { workspaceId, userId: owner.userId } : { workspaceId };
+    const checkout = owner ? { checkoutId, runId: owner.runId } : { checkoutId };
     if (pr.mergedSha) {
       // Merging is not shipping. Only annotate the PR this checkout actually
       // opened, atomically, even if a newer push races the merge.
@@ -415,13 +418,13 @@ export class WorkspaceRepository {
       if (!url) return false;
       const match = new RegExp('^' + url.replace(/\./g, '\\.') + '(?:[/?#]|$)', 'i');
       const result = await this.collection.updateOne(
-        { workspaceId, activeCheckouts: { $elemMatch: { checkoutId, 'pr.url': match } } },
+        { ...workspace, activeCheckouts: { $elemMatch: { ...checkout, 'pr.url': match } } },
         { $set: { 'activeCheckouts.$.pr.mergedSha': pr.mergedSha, updatedAt: new Date() } },
       );
       return result.matchedCount > 0;
     }
     const res = await this.collection.updateOne(
-      { workspaceId, activeCheckouts: { $elemMatch: { checkoutId } } },
+      { ...workspace, activeCheckouts: { $elemMatch: checkout } },
       {
         $set: { 'activeCheckouts.$[elem].pr.url': pr.prUrl, updatedAt: new Date() },
         $addToSet: { 'activeCheckouts.$[elem].prUrls': pr.prUrl },

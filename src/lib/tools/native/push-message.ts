@@ -1,3 +1,6 @@
+import { checkConversationAccess } from './_conversation-access';
+import Redis from 'ioredis';
+import { createConversationPublisher } from '../../conversation';
 import { runIdentity } from '../../run/identity';
 /**
  * push_message -- native tool for sending messages to conversations
@@ -46,11 +49,18 @@ const definition: NativeToolDefinition = {
     const role = (args.role as string) || 'assistant';
 
     const identity = runIdentity(context);
-    const conversationId = identity?.conversationId;
-    if (!isUsableConversationId(conversationId) || (args.conversationId && args.conversationId !== conversationId)) {
+    const conversationId = args.conversationId ?? identity?.conversationId;
+    if (!identity || !isUsableConversationId(conversationId)) {
       return {
         content: [{ type: 'text', text: JSON.stringify({ error: 'No usable conversationId available for this run.' }) }],
         isError: true,
+      };
+    }
+
+    if (args.conversationId !== undefined) {
+      const access = await checkConversationAccess(conversationId, identity.userId, { allowRoles: ['owner', 'member'] });
+      if (!access.ok) return {
+        content: [{ type: 'text', text: JSON.stringify({ error: access.error }) }], isError: true,
       };
     }
 
@@ -58,15 +68,10 @@ const definition: NativeToolDefinition = {
     publisher?.emit?.('log', `push_message to ${conversationId}: ${content.substring(0, 50)}...`);
 
     try {
-      // Get Redis connection from environment
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const IORedis = require('ioredis');
       const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-      const redis = new IORedis(redisUrl);
+      const redis = new Redis(redisUrl);
 
       try {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const { createConversationPublisher } = require('../../conversation/index');
         const convPublisher = createConversationPublisher({
           redis,
           conversationId,

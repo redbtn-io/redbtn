@@ -95,9 +95,13 @@ describe('workspace_ship', () => {
   it.skipIf(!available)('sends a push job to the OWNING NODE with the working copy address and never a token', async () => {
     const repo = new WorkspaceRepository(db as any);
     const ws = await repo.createWorkspace({ userId: 'user-1', name: 'ship-test', config: { gitRepoUrl: 'https://github.com/redbtn-io/webapp.git', gitBranch: 'beta' } });
+    const { checkout } = await repo.checkoutWorkspace({
+      workspaceId: ws.workspaceId, runId: 'run-1', workerId: 'worker', mode: 'branch', checkoutKey: 'card-42',
+    });
+    await repo.bindCheckoutRuntime(ws.workspaceId, checkout.checkoutId, 'run-1', { nodeId: '10.100.0.8', environmentId: 'env_1' });
     const { queue, calls } = fakeQueue();
     const state = {
-      data: { userId: 'user-1', ws: { workspaceId: ws.workspaceId, checkoutId: 'chk_1', environmentId: 'env_1', nodeId: '10.100.0.8', mode: 'branch', checkoutKey: 'card-42' } },
+      data: { userId: 'user-1', ws: { workspaceId: ws.workspaceId, checkoutId: checkout.checkoutId, environmentId: 'env_1', nodeId: '10.100.0.8', mode: 'branch', checkoutKey: 'card-42' } },
       workspaceDb: db, workspaceQueue: queue,
     };
     const out = parse(await ship.handler({ branch: 'red/fix', title: 'fix: it', body: 'because', environmentId: 'env_1' }, ctx(state)));
@@ -105,7 +109,7 @@ describe('workspace_ship', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].queueName).toBe(workspaceNodeQueue('10.100.0.8'));
     expect(calls[0].jobName).toBe('push');
-    expect(calls[0].data).toMatchObject({ action: 'push', workspaceId: ws.workspaceId, checkoutId: 'chk_1', mode: 'branch', checkoutKey: 'card-42', branch: 'red/fix', title: 'fix: it', body: 'because', base: 'beta', gitRepoUrl: 'https://github.com/redbtn-io/webapp.git', ownerUserId: 'user-1' });
+    expect(calls[0].data).toMatchObject({ action: 'push', workspaceId: ws.workspaceId, checkoutId: checkout.checkoutId, mode: 'branch', checkoutKey: 'card-42', branch: 'red/fix', title: 'fix: it', body: 'because', base: 'beta', gitRepoUrl: 'https://github.com/redbtn-io/webapp.git', ownerUserId: 'user-1' });
     expect(JSON.stringify(calls[0].data)).not.toMatch(/ghs_|token/i);
   });
 });

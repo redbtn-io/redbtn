@@ -1,5 +1,5 @@
 import { checkpointScope, matchesRunOwner, type RunOwner } from '../lib/run/run-state';
-import { stepUpdates } from '../lib/run/state-updates';
+import { applicationFields } from '../lib/run/state-updates';
 import { createRunIdentity, outsideRun, requireRunIdentity, withRunContext } from '../lib/run/identity';
 /**
  * Graph Execution
@@ -955,7 +955,18 @@ export async function loadPreviousRunSnapshot(
     const previous = await redis.get(RunKeys.owner(prevRunId));
     if (previous !== null && !matchesRunOwner(previous, owner)) return null;
     const scope = checkpointScope(owner);
-    const checkpointer = createMongoCheckpointer();
+    // Pre-claim workers stored the owner in the run envelope. Never use
+    // checkpoint channel values as evidence and never infer a delegation.
+    let verified = previous !== null;
+    if (!verified && !scope.run_owner) {
+      const raw = await redis.get(RunKeys.state(prevRunId));
+      if (raw) {
+        const saved = JSON.parse(raw);
+        if (saved.runId !== prevRunId || saved.userId !== userId) return null;
+        verified = true;
+      }
+    }
+    const checkpointer = createMongoCheckpointer(verified && !scope.run_owner ? { userId, threadId: prevRunId } : undefined);
     // First try: lookup with the new conversation_id. If MongoCheckpointer
     // was using a composite key and the new run is in the same conversation,
     // the prior thread_id alone is enough.
@@ -971,7 +982,7 @@ export async function loadPreviousRunSnapshot(
       });
     }
     if (!tuple) {
-      if (!previous) return null;
+      if (!verified) return null;
       // Still surface WHICH run this continues: neuron steps continue from
       // their own per-step records (lib/run/step-resume.ts), which do not
       // depend on a graph checkpoint (an interrupt mid-first-node has none).
@@ -980,7 +991,7 @@ export async function loadPreviousRunSnapshot(
     }
     const channelValues = (tuple.checkpoint?.channel_values as Record<string, unknown>) || {};
     if (!checkpointBelongsTo(userId, tuple.userId) || tuple.runOwner !== scope.run_owner) return null;
-    const stripped = stripNonSerializable(stepUpdates(channelValues));
+    const stripped = stripNonSerializable(applicationFields(channelValues));
     // Rebuild engine input from this job. Checkpoints can also contain a
     // second input at __start__ and copies of enriched values in node output.
     delete stripped.__start__;
@@ -1108,7 +1119,7 @@ CRITICAL RULES:
   // `getRunPublisher(state)` etc. The registry attachment happens at the
   // `runControlRegistry.register()` site below.
   return {
-    // Read-only mirrors for prompts and templates. Authoritative subjects
+    // Initial values for prompts and templates. Authoritative subjects
     // are bound to the invocation by withRunContext.
     runId,
     userId: options.userId,
@@ -1852,8 +1863,8 @@ export async function run(
 async function startRun(
   red: Red, input: Record<string, unknown>, options: RunOptions,
 ): Promise<RunResult | StreamingRunResult> {
-  const { userId } = options;
-  if (!userId) throw new Error('[run] userId is required');
+  const { userId, connectionIdentityUserId } = createRunIdentity(options);
+  options = { ...options, userId, connectionIdentityUserId };
 
   const runId = options.runId || generateRunId();
   const stream = options.stream ?? true;
@@ -2071,7 +2082,7 @@ async function startRun(
   // is what keeps the Mongoose-internal `Symbol(@@mdb.bson.type)` out of
   // checkpoint payloads — that Symbol was what fast-safe-stringify silently
   // replaced with a 69-byte placeholder, breaking every checkpoint resume.
-  let runCtx: ReturnType<typeof runControlRegistry.register>;
+  let runCtx!: ReturnType<typeof runControlRegistry.register>;
   let abortController: AbortController;
   let interruptSub: { quit: () => Promise<void> } | null = null;
   let initialState: any;
@@ -2186,7 +2197,8 @@ async function startRun(
     }
     try { await lock.release(); } catch { /* ignore */ }
     if (interruptSub) { try { await interruptSub.quit(); } catch { /* ignore */ } }
-    runControlRegistry.unregister(runId);
+    // A duplicate delivery never acquired the original registration.
+    if (runCtx && runControlRegistry.get(runId) === runCtx) runControlRegistry.unregister(runId);
     throw err;
   }
 

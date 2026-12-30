@@ -1,14 +1,13 @@
 /**
  * Save File To Library — Native Workspace/Library Tool
  *
- * Reads a regular file from inside the platform-pinned workspace environment
+ * Reads a regular file from inside the selected workspace environment
  * (after resolving `..` and symlinks on the remote side) and uploads it to a
  * Knowledge Library via the shared multipart upload helper.
  *
  * Security invariants:
- *   - `environmentId` is pinned by the platform from run state; the model never
- *     chooses it (overwritten in NativeToolRegistry.callTool and read only from
- *     state here).
+ *   - The registry and handler select the environment from run state.
+ *     The file reader checks the actor's access before opening a session.
  *   - Only regular files under the workspace root after remote symlink and `..`
  *     resolution are allowed. Directories, pipes, sockets, devices, dangling
  *     symlinks, and paths escaping the workspace are refused.

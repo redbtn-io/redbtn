@@ -194,7 +194,9 @@ export function checkpointBelongsTo(userId: string, storedOwner: unknown): boole
 
 // Pre-owner checkpoints are usable only when a server-side run record
 // independently binds that exact thread to this account.
-async function ownsCheckpoint(doc: any, userId: string, threadId: string, runOwner?: string): Promise<boolean> {
+interface VerifiedThread { userId: string; threadId: string }
+
+async function ownsCheckpoint(doc: any, userId: string, threadId: string, runOwner?: string, verified?: VerifiedThread): Promise<boolean> {
   if (doc.runOwner !== runOwner) return false;
   if (doc.userId !== undefined) return checkpointBelongsTo(userId, doc.userId);
   if (runOwner) return false;
@@ -202,13 +204,14 @@ async function ownsCheckpoint(doc: any, userId: string, threadId: string, runOwn
   const record = await connection?.db?.collection('runEvents').findOne(
     { runId: threadId }, { projection: { userId: 1 } },
   );
+  if (!record && verified?.threadId === threadId && verified.userId === userId) return true;
   return checkpointBelongsTo(userId, record?.userId);
 }
 
 export class MongoCheckpointer extends BaseCheckpointSaver {
   private readonly blobStore: BlobStore;
 
-  constructor(serde?: any, blobStore?: BlobStore) {
+  constructor(serde?: any, blobStore?: BlobStore, private readonly verified?: VerifiedThread) {
     super(serde);
     this.blobStore = blobStore ?? defaultBlobStore();
   }
@@ -263,7 +266,7 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
           : CheckpointModel.findOne(query).sort({ checkpointId: -1 }).lean();
       };
       const doc = await find(userId) ?? (runOwner ? null : await find({ $exists: false }));
-      if (!doc || !(await ownsCheckpoint(doc, userId, threadId, runOwner))) return undefined;
+      if (!doc || !(await ownsCheckpoint(doc, userId, threadId, runOwner, this.verified))) return undefined;
       const checkpointBytes = Buffer.from(doc.checkpoint, 'base64');
       const metadataBytes = Buffer.from(doc.metadata, 'base64');
       const decoded = await this.serde.loadsTyped('json', checkpointBytes);
@@ -332,7 +335,7 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
         let deserializedCheckpoint: any;
         try {
           const decoded = await this.serde.loadsTyped('json', checkpointBytes);
-          if (!(await ownsCheckpoint(doc, userId, threadId, runOwner))) continue;
+          if (!(await ownsCheckpoint(doc, userId, threadId, runOwner, this.verified))) continue;
           deserializedCheckpoint = await this._restore(decoded);
         } catch (error) {
           console.error(`[MongoCheckpointer] Skipping checkpoint in list() for thread ${threadId} (checkpointId=${doc.checkpointId}): blob restore failed:`, error);
@@ -469,6 +472,6 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
   }
 }
 
-export function createMongoCheckpointer(): MongoCheckpointer {
-  return new MongoCheckpointer();
+export function createMongoCheckpointer(verified?: VerifiedThread): MongoCheckpointer {
+  return new MongoCheckpointer(undefined, undefined, verified);
 }

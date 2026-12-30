@@ -1,4 +1,4 @@
-import { stepUpdates } from '../../../run/state-updates';
+import { ReservedFieldError, stepUpdates } from '../../../run/state-updates';
 import { globalStateOptions } from '../../../run/identity';
 /**
  * Transform Step Executor
@@ -230,7 +230,6 @@ export async function executeTransform(config: TransformStepConfig, state: any):
         // above and dual-writing would just thrash Redis.
         const updates = stepUpdates(config.outputField ? { [config.outputField]: result }
             : result && typeof result === 'object' && !Array.isArray(result) ? result : { result });
-        if (config.outputField && !Object.prototype.hasOwnProperty.call(updates, config.outputField)) return {};
         const autoPublisher = getRunPublisher(state);
         if (
             config.outputField &&
@@ -249,6 +248,7 @@ export async function executeTransform(config: TransformStepConfig, state: any):
 
         return updates;
     } catch (error) {
+        if (error instanceof ReservedFieldError) throw error;
         throw new Error(`Transform step failed: ${error instanceof Error ? error.message : String(error)}`);
     }
 }

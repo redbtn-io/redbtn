@@ -1,4 +1,4 @@
-import { stepUpdates } from '../../../run/state-updates';
+import { ReservedFieldError, stepUpdates } from '../../../run/state-updates';
 /**
  * ParserExecutor -- processes streaming chunks through parser node steps.
  *
@@ -1212,10 +1212,11 @@ export class ParserExecutor {
                                 }
                                 cur[keys[keys.length - 1]] = val;
                             };
-                            const updates = stepUpdates({ [outputField]: extracted });
-                            if (Object.prototype.hasOwnProperty.call(updates, outputField)) setPath(this._parserState, outputField, updates[outputField]);
+                            stepUpdates({ [outputField]: extracted });
+                            setPath(this._parserState, outputField, extracted);
                             console.log(`[ParserExecutor] tool step ${toolName} → ${outputField}: ${JSON.stringify(extracted).substring(0, 200)}`);
                         } catch (err: any) {
+                            if (err instanceof ReservedFieldError) throw err;
                             console.warn(`[ParserExecutor] Tool step "${toolName}" failed:`, err.message);
                         }
                     } else {
@@ -1243,6 +1244,7 @@ export class ParserExecutor {
             // The toolExecutor handles routing based on type
             return output;
         } catch (err: any) {
+            if (err instanceof ReservedFieldError) throw err;
             console.warn(`[ParserExecutor] Step execution error: ${err.message || err}`);
             this._consecutiveErrors++;
             if (this._consecutiveErrors >= this._maxErrors) {

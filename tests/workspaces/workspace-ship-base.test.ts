@@ -31,6 +31,8 @@ type Any = any;
 const RUN = 'run_ship_base_test';
 const WS_DOC = {
   workspaceId: 'ws_b',
+  activeCheckouts: [{ runId: RUN, checkoutId: 'chk_b', environmentId: 'env_b', nodeId: '10.100.0.5',
+    mode: 'branch', checkoutKey: 'k', leaseExpiresAt: Date.now() + 60000 }],
   userId: 'user_b',
   name: 'github.com/Acme/app@beta',
   config: { gitRepoUrl: 'https://github.com/Acme/app.git', gitBranch: 'beta' },
@@ -74,6 +76,15 @@ afterEach(() => {
 });
 
 describe('workspace_ship PR base', () => {
+  it.each([{ nodeId: 'another' }, { environmentId: 'env_other' }, { checkoutId: 'chk_other' }])(
+    'refuses a checkout redirected by graph data (%j)', async changes => {
+      const { ctx, calls } = harness();
+      Object.assign(ctx.state.data.ws, changes);
+      const out = parse(await ship.handler({ branch: 'task/x', title: 't' }, ctx));
+      expect(out.code).toBe('NO_WORKSPACE');
+      expect(calls).toHaveLength(0);
+    });
+
   it('into the workspace base (default or explicit): ships under the workspace grant', async () => {
     runControlRegistry.register(RUN, 'w', { capabilityProfile: writeOn('ws_b') });
     for (const args of [{}, { base: 'beta' }]) {

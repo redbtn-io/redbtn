@@ -1,3 +1,4 @@
+import { ObjectId } from 'mongodb';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { runControlRegistry, type RunControlContext } from './RunControlRegistry';
 import type { RunOrgStamp } from './meteringClient';
@@ -32,13 +33,28 @@ function valid(id: unknown): id is string {
   return typeof id === 'string' && !!id && id === id.trim() && !/\p{Cc}/u.test(id);
 }
 
+function subjectId(value: unknown, field: string): string {
+  const id = value instanceof ObjectId ? value.toHexString() : typeof value === 'string' ? value.trim() : '';
+  if (!valid(id)) throw new Error('Invalid run identity field ' + field);
+  return id;
+}
+
+type SubjectInput = Omit<Subjects, 'userId' | 'connectionIdentityUserId'> & {
+  userId: string | ObjectId;
+  connectionIdentityUserId?: string | ObjectId;
+};
+
 /** Snapshot only server-supplied fields. Never spread RunOptions (it contains services). */
-export function createRunIdentity(s: Subjects): RunIdentity {
-  const { userId, connectionIdentityUserId, connectionOrgId, secretsOrgId, secretsIdentity,
+export function createRunIdentity(s: SubjectInput): RunIdentity {
+  const userId = subjectId(s.userId, 'userId');
+  const connectionIdentityUserId = s.connectionIdentityUserId == null ||
+    (typeof s.connectionIdentityUserId === 'string' && !s.connectionIdentityUserId.trim())
+    ? undefined : subjectId(s.connectionIdentityUserId, 'connectionIdentityUserId');
+  const { connectionOrgId, secretsOrgId, secretsIdentity,
     runsAsIdentityId, conversationId, threadId, messageId, generationId, graphId, runId, agentId, accountTier, authToken } = s;
   const actor = connectionIdentityUserId ?? (connectionOrgId ? 'org:' + connectionOrgId : userId);
-  if (!valid(userId) || !valid(actor) || (connectionOrgId && actor !== 'org:' + connectionOrgId)) {
-    throw new Error('Invalid run identity');
+  if (connectionOrgId && (!valid(connectionOrgId) || actor !== 'org:' + connectionOrgId)) {
+    throw new Error('Invalid run identity field connectionOrgId or connectionIdentityUserId');
   }
   return Object.freeze({ userId, actor, connectionIdentityUserId, connectionOrgId, secretsOrgId,
     secretsIdentity, runsAsIdentityId, conversationId, threadId, messageId, generationId, graphId, runId, agentId, accountTier, authToken,
@@ -47,6 +63,7 @@ export function createRunIdentity(s: Subjects): RunIdentity {
 
 interface Invocation {
   run: RunControlContext;
+  identity?: RunIdentity;
   owner: RunControlContext['privateDesktop'];
   scope?: string;
   initial?: Record<string, any>;
@@ -63,7 +80,8 @@ export function outsideRun<T>(execute: () => T): T {
 }
 
 export function withRunContext<T>(run: RunControlContext, execute: () => T, initial?: Invocation['initial']): T {
-  return invocation.run({ run, owner: run.privateDesktop, initial }, execute);
+  const identity = registeredIdentity(run);
+  return invocation.run({ run, identity, owner: run.privateDesktop, initial }, execute);
 }
 
 export function withGraphScope<T>(scope: string | undefined, execute: () => T, initial?: Invocation['initial']): T {
@@ -77,6 +95,25 @@ const standalone = new AsyncLocalStorage<{ identity: RunIdentity; publisher: Pub
 
 export function withRunPublisher<T>(publisher: Publisher, execute: () => T): T {
   return standalone.run({ identity: publisherIdentity(publisher), publisher }, execute);
+}
+
+/**
+ * Only the dispatcher's runId can re-enter a registered worker from a socket
+ * or direct tool call. Preserve an active scope (including stale bindings).
+ */
+export function withDispatcher<T>(context: RunIdentityContext, execute: () => T): T {
+  if (currentInvocation() || standalone.getStore()) return execute();
+  const run = runControlRegistry.get(context?.runId ?? undefined);
+  const publisher = context?.publisher;
+  if (run?.identity || run?.runPublisher?.user) {
+    if (publisher?.user && subjectId(publisher.user, 'userId') !== registeredIdentity(run)?.userId) {
+      throw new RunAccessError('Run is unavailable to this caller.');
+    }
+    return withRunContext(run, execute);
+  }
+  if (!publisher?.user) return execute();
+  const identity = publisherIdentity(publisher, context.runId ?? undefined);
+  return standalone.run({ identity, publisher }, execute);
 }
 
 export function boundPublisher() {
@@ -96,6 +133,13 @@ function publisherIdentity(publisher: Publisher, runId?: string): RunIdentity {
   });
 }
 
+export class RunAccessError extends Error {}
+
+export function registeredIdentity(run: RunControlContext): RunIdentity | undefined {
+  if (run.identity) return run.identity;
+  if (run.runPublisher?.user) return publisherIdentity(run.runPublisher, run.runId);
+}
+
 /** Native dispatch can suppress progress (publisher: null). Its runId is a
  * dispatcher field. Graph executors use the bound invocation directly. */
 export function runIdentity(context?: RunIdentityContext | null): RunIdentity | undefined {
@@ -104,11 +148,12 @@ export function runIdentity(context?: RunIdentityContext | null): RunIdentity | 
   if (!active && bound) return bound.identity;
   const run = active?.run ?? runControlRegistry.get(context?.runId ?? undefined);
   if (active && runControlRegistry.get(active.run.runId) !== active.run) return;
+  if (active?.identity) return active.identity;
   if (run?.identity) return run.identity;
   // Earlier workers register a publisher only. Direct hub / stream dispatch
   // can supply the same authenticated publisher without registering a graph.
   const publisher = run?.runPublisher ?? context?.publisher;
-  if (valid(publisher?.user)) return publisherIdentity(publisher, run?.runId ?? context?.runId ?? undefined);
+  if (publisher?.user) return publisherIdentity(publisher, run?.runId ?? context?.runId ?? undefined);
 }
 
 export function requireRunIdentity(context?: RunIdentityContext | null): RunIdentity {

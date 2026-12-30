@@ -9,6 +9,7 @@
  * (`workspace:write`, 0.0.296) addresses the call by the workspace whose
  * checkout runs in that environment — see permissions/workspace-address.ts.
  */
+import { runIdentity } from '../../run/identity';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { workerRemote, workspaceRepos, jobRepo, selectRepo, sameRepository, REPOSITORY_RENAMED } from '../../workspaces/repositories';
 import { WorkspaceRepository } from '../../workspaces/WorkspaceRepository';
@@ -39,10 +40,8 @@ const PUSH_TIMEOUT_MS = 5 * 60 * 1000;
 
 /** Probe only the pinned checkout. A failed probe must never count as clean. */
 async function changedRepos(
-  context: NativeToolContext, repos: WorkspaceRepo[], userId: string, checkout?: WorkspaceRepoStatus[],
+  context: NativeToolContext, repos: WorkspaceRepo[], userId: string, environmentId: string, checkout?: WorkspaceRepoStatus[],
 ): Promise<WorkspaceRepo[]> {
-  const ws = context.state.data.ws;
-  const environmentId = ws.environmentId;
   enforceToolCapability(getCapabilityProfile(context.state), 'run_command', { environmentId });
   const { env, sshKey } = await loadAndResolveEnvironment(environmentId, userId);
   const session = await environmentManager.acquire(env, sshKey, userId);
@@ -91,8 +90,8 @@ const tool: NativeToolDefinition = {
     required: ['branch', 'title'],
   },
   handler: async (args: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> => {
-    const ws = context?.state?.data?.ws;
-    if (!ws?.workspaceId || !ws?.checkoutId || !ws?.nodeId) {
+    const ws = { ...context?.state?.data?.ws };
+    if (typeof ws.workspaceId !== 'string' || !ws.workspaceId || !ws.checkoutId || !ws.nodeId) {
       return toolError('this run holds no managed workspace checkout (nothing to ship)', 'NO_WORKSPACE');
     }
     const branch = String(args?.branch || '').trim();
@@ -109,13 +108,20 @@ const tool: NativeToolDefinition = {
       if (!repos.length) return toolError('this workspace has no repository configured', 'NO_REPO');
       // Recheck the current list before even inspecting a checkout held by another scope.
       const profile = getCapabilityProfile(context.state);
-      const stored = workspace.activeCheckouts?.find(c => c.checkoutId === ws.checkoutId);
-      const groups = workspaceGroups(ws.workspaceId, repos, stored?.repos, ws.repos);
+      const runId = runIdentity(context)?.runId;
+      const stored = workspace.activeCheckouts?.find(c => c.checkoutId === ws.checkoutId && c.runId === runId);
+      if (!runId || !stored || !stored.nodeId || !stored.environmentId ||
+          !(new Date(stored.leaseExpiresAt).getTime() > Date.now()) ||
+          stored.nodeId !== ws.nodeId || (ws.environmentId && stored.environmentId !== ws.environmentId) ||
+          (args.environmentId && stored.environmentId !== args.environmentId)) {
+        return toolError('This run does not hold the requested workspace checkout.', 'NO_WORKSPACE');
+      }
+      const groups = workspaceGroups(ws.workspaceId, repos, stored.repos, ws.repos);
       if (profile && (groups.length > 1 || process.env.PERMISSIONS_SHADOW !== 'true')) {
         const write = decideWorkspace(profile, 'write', groups);
         if (!write.allowed) return toolError(write.reason ?? 'workspace:write is required', 'FORBIDDEN');
       }
-      for (const held of [stored?.repos, ws.repos]) {
+      for (const held of [stored.repos, ws.repos]) {
         if (!Array.isArray(held)) continue;
         for (const repo of repos) {
           const folder = held.find(r => r.path === repo.path);
@@ -130,7 +136,7 @@ const tool: NativeToolDefinition = {
       if (!selector && repos.length > 1) {
         let changed: WorkspaceRepo[];
         try {
-          changed = await changedRepos(context, repos, workspace.userId, stored?.repos ?? ws.repos);
+          changed = await changedRepos(context, repos, workspace.userId, stored.environmentId, stored.repos ?? ws.repos);
         } catch (err) {
           if (err instanceof CapabilityDeniedError) {
             return toolError('Specify repo. Checking for changes requires command access to this checkout.', 'REPO_REQUIRED');
@@ -197,14 +203,14 @@ const tool: NativeToolDefinition = {
       if (error) return error;
       const remote = workerRemote(workspace.config, target);
       const result = await resolveLifecycleQueue(context).runJob(
-        workspaceNodeQueue(String(ws.nodeId)),
+        workspaceNodeQueue(stored.nodeId),
         'push',
         {
           action: 'push',
           workspaceId: ws.workspaceId,
           checkoutId: ws.checkoutId,
-          mode: ws.mode || 'exclusive',
-          checkoutKey: ws.checkoutKey || 'trunk',
+          mode: stored.mode,
+          checkoutKey: stored.checkoutKey,
           branch,
           title,
           body,
@@ -234,7 +240,7 @@ const tool: NativeToolDefinition = {
       // covers merging what the run itself shipped into its base. See
       // permissions/workspace-address.ts.
       if (result?.prUrl) {
-        recordShippedPullRequest(context?.runId, result.prUrl, {
+        recordShippedPullRequest(runId, result.prUrl, {
           workspaceId: ws.workspaceId,
           aliases,
           repo: repoSlug(gitRepoUrl),

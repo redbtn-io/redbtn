@@ -249,6 +249,8 @@ describe('the lifecycle jobs a delegated run enqueues', () => {
     const { db, docs } = fakeDb();
     docs.push({
       workspaceId: 'ws_caller',
+      activeCheckouts: [{ runId: 'run-1', checkoutId: 'chk_1', environmentId: 'env_1', nodeId: '10.100.0.8',
+        mode: 'branch', checkoutKey: 'card-42', leaseExpiresAt: Date.now() + 60000 }],
       userId: CALLER,
       name: 'github.com/redbtn-io/webapp@beta',
       config: { gitRepoUrl: 'https://github.com/redbtn-io/webapp.git', gitBranch: 'beta' },
