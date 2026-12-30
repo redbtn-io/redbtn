@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { tools, buildGuidance } from '@redbtn/elements/agent';
+import { ApplyRequestSchema, catalog, complete, literalSource, validateDoc } from '@redbtn/elements/core';
 import { getNativeRegistry, type NativeToolContext } from '../../src/lib/tools/native-registry';
 import listTools from '../../src/lib/tools/native/list-available-tools';
 import getSchema from '../../src/lib/tools/native/get-tool-schema';
@@ -9,6 +10,7 @@ import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { normalizeProfile } from '../../src/lib/permissions/enforce';
 import { prepareElements, executeNeuron } from '../../src/lib/nodes/universal/executors/neuronExecutor';
 import { executeTool } from '../../src/lib/nodes/universal/executors/toolExecutor';
+import { worked } from '../../src/lib/tools/native/elements-examples';
 import { toolLogInput } from '../../src/lib/tools/elements-access';
 
 type Data = Record<string, any>;
@@ -417,4 +419,15 @@ test('graph tool step retries keep the generated key and no request body goes to
   expect(hub.revisions.get('cn_thread1')).toBe(1);
   expect(run().runPublisher.toolStart.mock.calls[0][3].input).toBeUndefined();
   expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toContain('Hello');
+});
+
+test('every kind an agent can fill itself comes with an example that is accepted as it is', () => {
+  const live = ['citations', 'approval', 'feed', 'tail', 'captions', 'screen', 'file', 'audio', 'transcript', 'image', 'sketch'];
+  expect(Object.keys(catalog).filter(kind => !worked(kind))).toEqual(live);
+  for (const kind of Object.keys(catalog).filter(k => !live.includes(k))) {
+    const { ops } = ApplyRequestSchema.parse({ base: 0, key: 'k', ops: worked(kind)!.ops }) as Data;
+    const from = literalSource(ops[0].literal, 'lit_1');
+    const doc = complete({ ...ops[1].doc, data: { ref: 'lit_1' } }, from);
+    expect(() => validateDoc(doc, from), kind).not.toThrow();
+  }
 });
