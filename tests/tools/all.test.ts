@@ -30,7 +30,7 @@ const fixture: Tool[] = Object.entries({
   redbtn: 'get_global_state search_documents list_libraries task_create task_list send_email redrun_deploy',
 }).flatMap(([namespace, names]) => names.split(' ').map(name => ({
   name, namespace, source: namespace.includes('/') ? 'gateway' as const : 'native' as const,
-  inputSchema: { type: 'object' }, description: '',
+  inputSchema: { type: 'object' }, description: '', effect: 'destroy' as const,
 })));
 
 describe('everyday requests', () => {

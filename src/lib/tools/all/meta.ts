@@ -5,7 +5,7 @@ import { getNativeRegistry, type NativeToolDefinition } from '../native-registry
 import { META_TOOL_NAMES } from '../native/list-available-tools';
 import { coerceArgsToSchema } from '../coerce-args';
 import { callGateway, type Tool } from './gateway';
-import { address, allowed, catalog, closest, rank } from './catalog';
+import { address, allowed, catalog, closest, nativeTool, rank } from './catalog';
 import { bytes, inputs, json, MAX_BYTES, readPage, schemaPage, shortResult } from './results';
 
 const namespace = { type: 'string', description: 'Native server or gateway namespace, e.g. google/gmail.' };
@@ -55,6 +55,7 @@ export const searchTools: NativeToolDefinition = {
     for (const t of hits.slice(0, limit)) {
       const row = {
         name: t.name, source: t.source, namespace: t.namespace,
+        effect: t.effect === 'read' ? undefined : t.effect,
         description: t.description.replace(/\s+/g, ' ').trim().slice(0, 136),
         inputs: inputs(t, Math.min(1200, Math.floor(5400 / limit) - 210)),
       };
@@ -100,7 +101,7 @@ export const callTool: NativeToolDefinition = {
     const native = registry.get(name);
     let tool: Tool;
     if (native) {
-      tool = { name, source: 'native', namespace: native.server || 'system', description: native.description, inputSchema: native.inputSchema };
+      tool = nativeTool(name, native);
       if (native.server === 'meta' || (ns && ns !== tool.namespace) ||
           !allowed(context, tool, getCapabilityProfile(context.state))) {
         return json({ error: 'Unknown tool or permission denied.' }, true);
