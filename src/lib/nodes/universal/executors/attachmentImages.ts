@@ -26,6 +26,7 @@ const FETCH_TIMEOUT_MS = 20_000;
 export interface ResolveImageAttachmentsOptions {
   /** The run's user; the hub only serves attachments this user may read. */
   userId?: string;
+  authorizedAttachmentIds?: ReadonlySet<string>;
   fetchFn?: typeof fetch;
   baseUrl?: string;
   serviceKey?: string;
@@ -62,15 +63,19 @@ export async function resolveImageAttachments(
       out.push(a);
       continue;
     }
+    if (!opts.userId || !opts.authorizedAttachmentIds?.has(id)) {
+      console.warn('[NeuronExecutor] Hub image omitted without server attachment authorization');
+      continue;
+    }
     if (!serviceKey) {
       console.warn(`[NeuronExecutor] image attachment ${id} dropped: INTERNAL_SERVICE_KEY is not set`);
       continue;
     }
     try {
-      const headers: Record<string, string> = { 'x-internal-key': serviceKey };
-      if (opts.userId) headers['x-on-behalf-of-user'] = String(opts.userId);
+      const headers = { 'x-internal-key': serviceKey, 'x-on-behalf-of-user': opts.userId };
       const res = await fetchFn(`${baseUrl}/api/v1/attachments/${encodeURIComponent(id)}`, {
         headers,
+        redirect: 'error',
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
       if (!res.ok) throw new Error(`hub returned HTTP ${res.status}`);

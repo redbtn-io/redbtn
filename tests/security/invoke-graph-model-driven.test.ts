@@ -149,11 +149,14 @@ describe('invoke_graph — the model-driven taint crosses into the child run', (
 
   test('the linkage metadata the tool already carried is untouched', async () => {
     await invokeGraphTool.handler(
-      { graphId: 'g-child', input: { q: 1 } },
+      { graphId: 'g-child', input: { q: 1, _configOverrides: { n: {} }, _secrets: {}, task: '{{secret:KEY}}' } },
       makeContext({ untrustedCaller: true }),
     );
     const input = childInput();
     expect(input.q).toBe(1);
+    expect(input.task).toBe('{{secret:KEY}}');
+    expect(input._configOverrides).toBeUndefined();
+    expect(input._secrets).toBeUndefined();
     expect(input.parentRunId).toBe('parent-run');
     expect(input._invokeGraphDepth).toBe(1);
     expect((input._trigger as { type: string }).type).toBe('invoke_graph');

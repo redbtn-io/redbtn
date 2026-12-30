@@ -34,6 +34,7 @@
  * // Returns: "API Key: sk-xxx..." (fetched from persistent storage)
  */
 
+import { randomUUID } from 'node:crypto';
 import { getGlobalStateClient } from '../../globalState';
 import { evaluateExpression } from './safeExpression';
 
@@ -163,7 +164,7 @@ function renderTemplateExpressions(template: string, state: any, data: (value: s
             out += renderPaths(literal, state, 0, data);
             continue;
         }
-        out += typeof value === 'string' && isParameterValue(value, state.parameters)
+        out += typeof value === 'string' && isParameterValue(expression, value, state.parameters)
             ? renderNested(value, state, 0, data)
             : data(asText(value));
     }
@@ -172,10 +173,27 @@ function renderTemplateExpressions(template: string, state: any, data: (value: s
 
 const asText = (value: any): string => (typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value));
 
-/** Is this exact text one of the graph's parameters (`{{parameters.prompt || '…'}}`)? */
-function isParameterValue(value: string, parameters: any): boolean {
-    if (!value.includes('{{') || typeof parameters !== 'object' || parameters === null) return false;
-    return Object.values(parameters).some((v) => v === value || (typeof v === 'object' && isParameterValue(value, v)));
+// Only a parameter selected directly by the author can carry nested paths.
+// Matching the text of some unrelated parameter is not proof of origin.
+function isParameterValue(expression: string, value: string, parameters: any): boolean {
+    if (!value.includes('{{')) return false;
+    const match = /^parameters\.(\w+(?:\.\w+)*)\s*(?:\|\||\?\?|$)/.exec(expression);
+    return !!match && getNestedProperty(parameters, match[1]) === value;
+}
+
+/**
+ * For consumers that still have syntax to parse, keep substitutions opaque
+ * until the last operation. Adjacent values cannot assemble new syntax.
+ */
+export function renderWithOperands(template: string, state: any) {
+    const prefix = randomUUID();
+    const values: string[] = [];
+    const source = renderTemplateExpressions(template, state, value => {
+        values.push(value);
+        return prefix + ':' + values.length + ':';
+    });
+    const marker = new RegExp(prefix + ':(\\d+):', 'g');
+    return { source, restore: (text: string) => text.replace(marker, (_, i) => values[Number(i) - 1]) };
 }
 
 /** A parameter's own `{{state.Y}}` / `{{parameters.Y}}`, paths only. Bounded, so two that name each other cannot spin. */
@@ -460,39 +478,17 @@ export function extractTemplateVariables(template: string): Array<{ type: 'state
  * @returns Promise resolving to rendered string with variables replaced
  */
 export async function renderTemplateAsync(template: string, state: any): Promise<string> {
-    // First, do synchronous replacements for state and parameters. A
-    // `{{globalState.x}}` that arrives inside a value (a chat message, a tool
-    // result) is text, not a reference, so it is masked until the end.
-    const MASK = '{{\u0000globalState.';
-    const unmask = (text: string) => text.split(MASK).join('{{globalState.');
-    let result = renderTemplateExpressions(template, state, (value) => value.split('{{globalState.').join(MASK));
-    // Check if there are any globalState variables to resolve
-    if (!hasGlobalStateVariables(result)) {
-        return unmask(result);
-    }
-    // Find all globalState references
-    const globalStateMatches = Array.from(result.matchAll(/\{\{globalState\.(\w+(?:\.\w+)*)\}\}/g));
-    if (globalStateMatches.length === 0) {
-        return unmask(result);
-    }
-    // Fetch all values in parallel — scoped to this run's user (see
-    // getTemplateGlobalStateClient).
+    const { source, restore } = renderWithOperands(template, state);
+    const pattern = /\{\{globalState\.(\w+(?:\.\w+)*)\}\}/g;
+    const refs = Array.from(source.matchAll(pattern));
+    if (!refs.length) return restore(source);
     const client = getTemplateGlobalStateClient(state);
-    const replacements = await Promise.all(globalStateMatches.map(async (match) => {
-        const fullMatch = match[0];
-        const path = match[1];
-        const value = await client.resolveTemplatePath(path);
-        return { fullMatch, value };
+    const values = await Promise.all(refs.map(match => client.resolveTemplatePath(match[1])));
+    let index = 0;
+    return restore(source.replace(pattern, match => {
+        const value = values[index++];
+        return value === undefined ? match : asText(value);
     }));
-    // Apply replacements
-    for (const { fullMatch, value } of replacements) {
-        if (value !== undefined) {
-            const stringValue = typeof value === 'object' ? JSON.stringify(value) : String(value);
-            result = result.replace(fullMatch, () => stringValue);
-        }
-        // Leave as-is if undefined (original behavior)
-    }
-    return unmask(result);
 }
 
 /**

@@ -1,3 +1,4 @@
+import { runStateEval } from '../setup/run-state-redis';
 /**
  * Phase 2 of `chat-interactive-widgets` — locks in `RunPublisher.publishComponent`:
  *
@@ -30,6 +31,7 @@ function makeRedis() {
 
   const redis = {
     get: vi.fn(async (key: string) => values.get(key) ?? null),
+    eval: runStateEval(values),
     set: vi.fn(async (key: string, value: string) => {
       values.set(key, value);
       return 'OK';

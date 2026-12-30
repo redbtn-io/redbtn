@@ -136,6 +136,8 @@ export type {
   RunProgressStalenessOptions,
   RunProgressStalenessResult,
 } from "./lib/run";
+export { initializeRunState, RunStateConflictError, type InitializeRunStateResult } from './lib/run/run-state';
+
 export {
   getRunState,
   getActiveRunForConversation,

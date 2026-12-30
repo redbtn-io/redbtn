@@ -6,7 +6,7 @@
  * appends that message and reruns."
  *
  * The interrupted run (A) keeps a per-step record of its in-flight work in
- * Redis (`run:step-resume:{runA}`, field = step key):
+ * Redis (`run:step-resume:{runA}`, field = owner and step key):
  *   - API neurons: the tool-loop transcript (system/user/assistant tool_calls/
  *     tool results), written after every iteration and on abort, with a
  *     synthetic "interrupted before completion" result for any call that never
@@ -51,6 +51,7 @@ export interface StoredMessage {
 }
 
 export interface StepResumeRecord {
+  userId: string;
   v: 1;
   stepKey: string;
   kind: 'api' | 'cli';
@@ -117,24 +118,27 @@ export async function saveStepResume(
     // resume then starts a fresh session with the notice (logged by caller).
     body = JSON.stringify({ ...record, files: undefined, messages: undefined, tooLarge: true });
   }
-  await redis.hset(key, record.stepKey, body);
+  // Step records may outlive run state. Scope deletion and replacement too.
+  await redis.hset(key, JSON.stringify([record.userId, record.stepKey]), body);
   await redis.expire(key, stepResumeTtlSeconds());
 }
 
-export async function deleteStepResume(redis: StepResumeRedis, runId: string, stepKey: string): Promise<void> {
-  await redis.hdel(RunKeys.stepResume(runId), stepKey);
+export async function deleteStepResume(redis: StepResumeRedis, runId: string, stepKey: string, userId: string): Promise<void> {
+  await redis.hdel(RunKeys.stepResume(runId), JSON.stringify([userId, stepKey]));
 }
 
 export async function loadStepResume(
   redis: StepResumeRedis,
   runId: string,
   stepKey: string,
+  userId: string,
 ): Promise<StepResumeRecord | null> {
-  const raw = await redis.hget(RunKeys.stepResume(runId), stepKey);
+  if (!userId) return null;
+  const raw = await redis.hget(RunKeys.stepResume(runId), JSON.stringify([userId, stepKey]));
   if (!raw) return null;
   try {
     const rec = JSON.parse(raw) as StepResumeRecord;
-    return rec && rec.v === 1 ? rec : null;
+    return rec && rec.v === 1 && rec.userId === userId ? rec : null;
   } catch {
     return null;
   }
@@ -150,15 +154,16 @@ export async function awaitStepResume(
   redis: StepResumeRedis,
   runId: string,
   stepKey: string,
+  userId: string,
   opts: { kind?: 'api' | 'cli'; maxWaitMs?: number; pollMs?: number } = {},
 ): Promise<StepResumeRecord | null> {
   const maxWait = opts.maxWaitMs ?? 15_000;
   const poll = opts.pollMs ?? 500;
   const deadline = Date.now() + maxWait;
-  let rec = await loadStepResume(redis, runId, stepKey);
+  let rec = await loadStepResume(redis, runId, stepKey, userId);
   while (rec && rec.status === 'in-progress' && (opts.kind ?? rec.kind) === 'cli' && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, poll));
-    rec = await loadStepResume(redis, runId, stepKey);
+    rec = await loadStepResume(redis, runId, stepKey, userId);
   }
   return rec;
 }
@@ -439,6 +444,7 @@ export class StepResumeTracker {
     readonly kind: 'api' | 'cli',
     readonly neuronId: string | undefined,
     readonly previousRunId: string | undefined,
+    private readonly userId: string | undefined,
   ) {}
 
   static async create(
@@ -464,15 +470,16 @@ export class StepResumeTracker {
       kind,
       neuronId,
       previousRunIdFor(state, config),
+      getRunPublisher(state)?.user,
     );
-    if (redis && tracker.previousRunId && tracker.previousRunId !== runId) {
+    if (redis && tracker.userId && tracker.previousRunId && tracker.previousRunId !== runId) {
       try {
-        const rec = await awaitStepResume(redis, tracker.previousRunId, tracker.stepKey, { kind });
+        const rec = await awaitStepResume(redis, tracker.previousRunId, tracker.stepKey, tracker.userId, { kind });
         if (rec && rec.kind === kind) {
           tracker.resumed = rec;
           // Consumed: a second execution of this step in THIS run (a loop)
           // must not be seeded again.
-          await deleteStepResume(redis, tracker.previousRunId, tracker.stepKey);
+          await deleteStepResume(redis, tracker.previousRunId, tracker.stepKey, tracker.userId);
           (deps?.log ?? console.log)(
             `[StepResume] ${tracker.stepKey}: continuing interrupted run ${tracker.previousRunId} ` +
               `(${kind}${rec.messages ? `, ${rec.messages.length} messages` : ''}${rec.sessionId ? `, session ${rec.sessionId}` : ''})`,
@@ -486,7 +493,7 @@ export class StepResumeTracker {
   }
 
   get enabled(): boolean {
-    return !!this.redis && !!this.runId;
+    return !!this.redis && !!this.runId && !!this.userId;
   }
 
   /** API: the opening messages for this step (seeded when continuing). */
@@ -528,7 +535,7 @@ export class StepResumeTracker {
   async complete(): Promise<void> {
     if (!this.enabled) return;
     try {
-      await deleteStepResume(this.redis!, this.runId!, this.stepKey);
+      await deleteStepResume(this.redis!, this.runId!, this.stepKey, this.userId!);
     } catch {
       /* best-effort */
     }
@@ -549,6 +556,7 @@ export class StepResumeTracker {
     try {
       await saveStepResume(this.redis!, this.runId!, {
         v: 1,
+        userId: this.userId,
         stepKey: this.stepKey,
         kind: this.kind,
         status: 'in-progress',

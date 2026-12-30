@@ -153,12 +153,14 @@ export interface TriggeredRun {
 
   // ── Input ─────────────────────────────────────────────────────────────────
 
-  /**
-   * Raw input passed to the graph. The enrich-input pipeline transforms
-   * this before the graph sees it — secrets + state refs are resolved,
-   * automation configOverrides and conversation graphInputs are merged in.
-   */
+  /** Runtime data. Wins on duplicate keys and is always literal. */
   input: Record<string, unknown>;
+
+  /**
+   * Server-only sibling of input. Only original, owner-authored configuration,
+   * before interpolation or merging with request/event data. Omit if uncertain.
+   */
+  storedInput?: Record<string, unknown>;
 
   // ── Trigger ───────────────────────────────────────────────────────────────
 
@@ -184,6 +186,9 @@ export interface TriggeredRun {
   automationId?: string;
 
   // ── Execution options ──────────────────────────────────────────────────────
+
+  /** Hub attachment IDs verified by the producer for this run. Forward to RunOptions. */
+  authorizedAttachmentIds?: readonly string[];
 
   /** Publish SSE events via Redis pub/sub during execution. Default true. */
   stream?: boolean;

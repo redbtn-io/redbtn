@@ -56,6 +56,7 @@
  *   and `get_recent_runs` both find invoked runs correctly.
  */
 
+import { inputData } from '../../run/input-data';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -397,7 +398,7 @@ const invokeGraphTool: NativeToolDefinition = {
       context?.untrustedCaller === true || isModelDrivenState(context?.state);
 
     const enrichedInput: Record<string, unknown> = {
-      ...childInput,
+      ...inputData(childInput),
       parentRunId,
       _invokeGraphDepth: childDepth,
       ...(childIsModelDriven ? { [MODEL_DRIVEN_STATE_KEY]: true } : {}),

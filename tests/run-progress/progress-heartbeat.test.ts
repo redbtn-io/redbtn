@@ -1,3 +1,4 @@
+import { runStateEval } from '../setup/run-state-redis';
 import { describe, expect, it, vi } from 'vitest';
 import {
   isRunProgressStale,
@@ -16,10 +17,8 @@ function makeRedis(initialState: Record<string, unknown>) {
     setCalls,
     redis: {
       get: vi.fn(async (key: string) => values.get(key) ?? null),
-      set: vi.fn(async (key: string, value: string, mode: string, ttl: number) => {
-        values.set(key, value);
-        setCalls.push({ key, value, mode, ttl });
-        return 'OK';
+      eval: runStateEval(values, (key, value, ttl) => {
+        setCalls.push({ key, value, mode: 'EX', ttl });
       }),
     },
   };

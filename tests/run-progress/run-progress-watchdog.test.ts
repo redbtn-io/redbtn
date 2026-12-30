@@ -1,3 +1,4 @@
+import { runStateEval } from '../setup/run-state-redis';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RunKeys } from '../../src/lib/run/types';
 
@@ -49,7 +50,8 @@ function makeRedis() {
       }
       return deleted;
     }),
-    eval: vi.fn(async (_script: string, _keyCount: number, key: string, token: string) => {
+    eval: vi.fn(async (script: string, _keyCount: number, key: string, token: string, ...args: [string, number, string?]) => {
+      if (script.includes('cjson.decode')) return runStateEval(values)(script, _keyCount, key, token, ...args);
       if (values.get(key) === token) {
         values.delete(key);
         return 1;

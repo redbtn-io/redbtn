@@ -5,7 +5,7 @@
  * Used for routing logic, validation checks, and conditional field setting.
  */
 import type { ConditionalStepConfig } from '../types';
-import { renderTemplate } from '../templateRenderer';
+import { renderTemplate, renderWithOperands } from '../templateRenderer';
 import { evaluateBoolean, evaluateExpression } from '../safeExpression';
 
 // Debug logging - set to true to enable verbose logs
@@ -39,7 +39,6 @@ export function executeConditional(config: ConditionalStepConfig, state: any): P
     console.log('[ConditionalExecutor] FalseValue:', config.falseValue);
     try {
         // Check if condition is a JavaScript expression (wrapped in {{ }})
-        let conditionStr: string;
         let result: boolean;
         const trimmedCondition = config.condition.trim();
         // DEBUG: Log what we're checking
@@ -92,7 +91,6 @@ export function executeConditional(config: ConditionalStepConfig, state: any): P
                         value = value?.[part];
                     }
                     result = value !== undefined && value !== null;
-                    conditionStr = trimmedCondition;
                     if (DEBUG)
                         console.log('[ConditionalExecutor] Fast existence check:', { path: matchedPath, result });
                 }
@@ -105,7 +103,6 @@ export function executeConditional(config: ConditionalStepConfig, state: any): P
                     } catch {
                         result = false;
                     }
-                    conditionStr = trimmedCondition; // Keep original for logging
                 }
                 if (DEBUG)
                     console.log('[ConditionalExecutor] Evaluated JS condition:', {
@@ -116,15 +113,12 @@ export function executeConditional(config: ConditionalStepConfig, state: any): P
             catch (error) {
                 console.error('[ConditionalExecutor] Failed to evaluate JS condition:', expression, error);
                 // Fall back to template rendering
-                conditionStr = renderTemplate(config.condition, state);
-                result = evaluateCondition(conditionStr);
+                result = evaluateCondition(renderWithOperands(config.condition, state));
             }
         }
         else {
             // Render condition template with current state
-            conditionStr = renderTemplate(config.condition, state);
-            // Evaluate condition
-            result = evaluateCondition(conditionStr);
+            result = evaluateCondition(renderWithOperands(config.condition, state));
         }
         // Evaluate or render true/false values (they might contain JavaScript expressions or templates)
         const trueValue = typeof config.trueValue === 'string'
@@ -207,8 +201,8 @@ function stripQuotes(str: string): string {
  * @param conditionStr - Condition string to evaluate
  * @returns Boolean result
  */
-function evaluateCondition(conditionStr: string): boolean {
-    const trimmed = conditionStr.trim();
+function evaluateCondition({ source, restore }: ReturnType<typeof renderWithOperands>): boolean {
+    const trimmed = source.trim();
     // Boolean literals
     if (trimmed === 'true')
         return true;
@@ -225,18 +219,20 @@ function evaluateCondition(conditionStr: string): boolean {
     // and not embedded in a JSON string (check for balanced quotes)
     if (trimmed.includes(' || ') && !looksLikeJson(trimmed)) {
         const parts = trimmed.split(' || ');
-        return parts.some(part => evaluateCondition(part.trim()));
+        return parts.some(part => evaluateCondition({ source: part, restore }));
     }
     // Handle logical AND (&&) - same safety check
     if (trimmed.includes(' && ') && !looksLikeJson(trimmed)) {
         const parts = trimmed.split(' && ');
-        return parts.every(part => evaluateCondition(part.trim()));
+        return parts.every(part => evaluateCondition({ source: part, restore }));
     }
     // Comparison operators (supports ==, !=, ===, !==, <, >, <=, >=)
     const comparisonRegex = /^(.+?)\s*([<>]=?|[!=]==?)\s*(.+)$/;
     const match = trimmed.match(comparisonRegex);
     if (match) {
-        const [, left, operator, right] = match;
+        const left = restore(match[1]);
+        const operator = match[2];
+        const right = restore(match[3]);
         // Quotes are stripped before the numeric parse so a quoted template
         // such as `"{{state.items.length}}" > "0"` compares as numbers
         // ("12" > "0"), not as raw strings. Unquoted operands parse exactly as
@@ -280,7 +276,8 @@ function evaluateCondition(conditionStr: string): boolean {
         }
     }
     // Existence check: non-empty string is truthy
-    return trimmed.length > 0 && trimmed !== '0' && trimmed !== 'null' && trimmed !== 'undefined';
+    const value = restore(trimmed).trim();
+    return value.length > 0 && !['false', '0', 'null', 'undefined'].includes(value);
 }
 
 /**

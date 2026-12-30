@@ -1,0 +1,53 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { loadPreviousRunSnapshot } from '../../src/functions/run';
+import { MongoCheckpointer } from '../../src/lib/graphs/MongoCheckpointer';
+import { StepResumeTracker } from '../../src/lib/run/step-resume';
+
+const prior = (userId?: string) => ({
+  get: vi.fn(async () => userId ? JSON.stringify({ runId: 'prev', userId }) : null),
+});
+const checkpoint = (userId?: string) => ({
+  checkpoint: { channel_values: { data: { userId, task: 'continue' } } },
+});
+
+afterEach(() => vi.restoreAllMocks());
+
+describe('resume ownership', () => {
+  it('ignores a different Redis owner before any checkpoint lookup', async () => {
+    const get = vi.spyOn(MongoCheckpointer.prototype, 'getTuple');
+    expect(await loadPreviousRunSnapshot('prev', 'owner', prior('another') as any, 'chat', {})).toBeNull();
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it.each(['another', undefined])('ignores a checkpoint without matching ownership (%s)', async userId => {
+    vi.spyOn(MongoCheckpointer.prototype, 'getTuple').mockResolvedValue(checkpoint(userId));
+    expect(await loadPreviousRunSnapshot('prev', 'owner', prior() as any, 'chat', {})).toBeNull();
+  });
+
+  it('scopes both composite and legacy flat lookups and restores same-user data after Redis expiry', async () => {
+    const get = vi.spyOn(MongoCheckpointer.prototype, 'getTuple')
+      .mockResolvedValueOnce(undefined).mockResolvedValueOnce(checkpoint('owner'));
+    const result = await loadPreviousRunSnapshot('prev', 'owner', prior() as any, 'chat', {});
+    expect(result?.state).toMatchObject({ data: { task: 'continue' } });
+    expect(get.mock.calls.map(([config]) => config.configurable)).toEqual([
+      { conversation_id: 'chat', thread_id: 'prev', user_id: 'owner' },
+      { conversation_id: 'prev', thread_id: 'prev', user_id: 'owner' },
+    ]);
+  });
+
+  it('only enables checkpoint-free continuation for verified runs', async () => {
+    vi.spyOn(MongoCheckpointer.prototype, 'getTuple').mockResolvedValue(undefined);
+    expect(await loadPreviousRunSnapshot('prev', 'owner', prior() as any, undefined, {})).toBeNull();
+    expect(await loadPreviousRunSnapshot('prev', 'owner', prior('owner') as any, undefined, {}))
+      .toMatchObject({ runId: 'prev', state: {} });
+  });
+
+  it.each(['another', undefined])('keeps an unverified step record private and unconsumed (%s)', async userId => {
+    const redis = { hget: async () => JSON.stringify({ v: 1, userId, kind: 'api', status: 'interrupted' }), hdel: vi.fn() };
+    const tracker = await StepResumeTracker.create({
+      runId: 'r', runPublisher: { user: 'owner' }, data: { previousRun: { runId: 'prev' } },
+    }, {}, 'api', undefined, { redis: redis as any });
+    expect(tracker.resumed).toBeNull();
+    expect(redis.hdel).not.toHaveBeenCalled();
+  });
+});

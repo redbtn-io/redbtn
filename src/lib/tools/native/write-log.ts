@@ -196,6 +196,7 @@ const writeLogTool: NativeToolDefinition = {
 
     const userId =
       pickString(
+        context?.publisher?.user,
         (context?.state as AnyObject | undefined)?.userId,
         (context?.state as AnyObject | undefined)?.data?.userId,
       ) ?? undefined;

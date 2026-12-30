@@ -988,8 +988,12 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
 
     // Prompt attachments as the model will see them: hub-stored chat images
     // (relative, auth-gated urls) become data: urls. Resolved once per call.
+    const attachmentRun = callRunId ? runControlRegistry.get(callRunId) : undefined;
     const promptAttachments =
-      config.multimodal === false ? [] : await resolveImageAttachments(resolveAttachmentSource(state), { userId });
+      config.multimodal === false ? [] : await resolveImageAttachments(resolveAttachmentSource(state), {
+        userId: attachmentRun?.runPublisher?.user,
+        authorizedAttachmentIds: attachmentRun?.authorizedAttachmentIds,
+      });
 
     // redToken usage metering (shadow mode) — see emitNeuronUsage(). Thin
     // closure binding the common per-execution args; each call path passes its

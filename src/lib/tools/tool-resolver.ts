@@ -18,6 +18,7 @@
  * @module lib/tools/tool-resolver
  */
 
+import { inputData } from '../run/input-data';
 import type { ToolRef } from '../nodes/universal/types';
 import { getNativeRegistry } from './native-registry';
 import { markStateModelDriven } from './caller-trust';
@@ -420,7 +421,7 @@ async function resolveGraph(
             ...((ctx.state as any).data || {}),
             input: {
               ...(((ctx.state as any).data?.input as Record<string, unknown>) || {}),
-              ...args,
+              ...inputData(args),
             },
           },
         }),

@@ -104,7 +104,7 @@ describe('API tool loop: interrupt, then continue', () => {
     runId,
     _currentGraphNodeId: 'operator',
     _currentStepIndex: 2,
-    runPublisher: { chunk: async () => {}, toolStart: async () => {}, toolComplete: async () => {}, toolError: async () => {}, getRedisClient: () => redis },
+    runPublisher: { user: 'u', chunk: async () => {}, toolStart: async () => {}, toolComplete: async () => {}, toolError: async () => {}, getRedisClient: () => redis },
     data: { ...extra },
   });
 
@@ -129,7 +129,7 @@ describe('API tool loop: interrupt, then continue', () => {
     } as Any)).rejects.toThrow();
     expect(log).toEqual(['step1', 'step2', 'step3']);
 
-    const saved = await loadStepResume(redis as Any, 'runA', 'operator#2');
+    const saved = await loadStepResume(redis as Any, 'runA', 'operator#2', 'u');
     expect(saved?.status).toBe('interrupted');
     const roles = saved!.messages!.map((m) => m.role);
     expect(roles).toEqual(['system', 'user', 'assistant', 'tool', 'assistant', 'tool', 'assistant', 'tool']);
@@ -156,13 +156,13 @@ describe('API tool loop: interrupt, then continue', () => {
     expect(seen[8].content).toContain(INTERRUPT_NOTICE_TAG);
     expect(seen[8].content).toContain('What is the weather?');
     // A's record was consumed, B completed and left none.
-    expect(await loadStepResume(redis as Any, 'runA', 'operator#2')).toBeNull();
-    expect(await loadStepResume(redis as Any, 'runB', 'operator#2')).toBeNull();
+    expect(await loadStepResume(redis as Any, 'runA', 'operator#2', 'u')).toBeNull();
+    expect(await loadStepResume(redis as Any, 'runB', 'operator#2', 'u')).toBeNull();
   });
 
   it('continueInterrupted:false opts a step out; no redis = today\'s behaviour', async () => {
     const redis = fakeRedis();
-    await saveStepResume(redis as Any, 'runA', { v: 1, stepKey: 'operator#2', kind: 'api', status: 'interrupted', updatedAt: 1, messages: [{ role: 'user', content: 'old' }] });
+    await saveStepResume(redis as Any, 'runA', { v: 1, userId: 'u', stepKey: 'operator#2', kind: 'api', status: 'interrupted', updatedAt: 1, messages: [{ role: 'user', content: 'old' }] });
     const t = await StepResumeTracker.create({ ...runState(redis, 'runB', { previousRun: { runId: 'runA' } }) }, { outputField: 'data.r', continueInterrupted: false }, 'api');
     expect(t.resumed).toBeNull();
     const t2 = await StepResumeTracker.create({ data: { previousRun: { runId: 'runA' } } }, { outputField: 'x' }, 'api');
@@ -174,11 +174,11 @@ describe('API tool loop: interrupt, then continue', () => {
 describe('CLI records', () => {
   it('a continuing run waits for the interrupted CLI step to finish saving its transcript', async () => {
     const redis = fakeRedis();
-    await saveStepResume(redis as Any, 'runA', { v: 1, stepKey: 'k', kind: 'cli', status: 'in-progress', updatedAt: 1, cli: 'claude-code', sessionId: 's' });
+    await saveStepResume(redis as Any, 'runA', { v: 1, userId: 'u', stepKey: 'k', kind: 'cli', status: 'in-progress', updatedAt: 1, cli: 'claude-code', sessionId: 's' });
     setTimeout(() => {
-      void saveStepResume(redis as Any, 'runA', { v: 1, stepKey: 'k', kind: 'cli', status: 'interrupted', updatedAt: 2, cli: 'claude-code', sessionId: 's', files: { 's.jsonl': packFile(Buffer.from('{}\n')) } });
+      void saveStepResume(redis as Any, 'runA', { v: 1, userId: 'u', stepKey: 'k', kind: 'cli', status: 'interrupted', updatedAt: 2, cli: 'claude-code', sessionId: 's', files: { 's.jsonl': packFile(Buffer.from('{}\n')) } });
     }, 50);
-    const rec = await awaitStepResume(redis as Any, 'runA', 'k', { kind: 'cli', pollMs: 10, maxWaitMs: 2000 });
+    const rec = await awaitStepResume(redis as Any, 'runA', 'k', 'u', { kind: 'cli', pollMs: 10, maxWaitMs: 2000 });
     expect(rec?.status).toBe('interrupted');
     expect(unpackFile(rec!.files!['s.jsonl']).toString()).toBe('{}\n');
   });

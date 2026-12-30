@@ -4,7 +4,7 @@
  * Executes data transformations on arrays and objects.
  * Supports map, filter, and select operations with template rendering.
  */
-import { renderTemplate, resolveValue } from '../templateRenderer';
+import { renderTemplate, renderWithOperands, resolveValue } from '../templateRenderer';
 import { extractJSON } from '../../../utils/json-extractor';
 // `../../../globalState` is a plain re-export of the GlobalStateClient class —
 // no module-level side effects, so a static import is safe. It used to be a
@@ -318,7 +318,7 @@ function executeFilterOperation(config: TransformStepConfig, inputData: any, sta
         const itemState = { ...state, item, index };
         // Render condition template
         // Template can use {{state.item.xxx}} or {{state.index}}
-        const conditionStr = renderTemplate(config.filterCondition!, itemState);
+        const conditionStr = renderWithOperands(config.filterCondition!, itemState);
         // Evaluate condition (basic evaluation)
         return evaluateCondition(conditionStr);
     });
@@ -373,8 +373,8 @@ function getNestedProperty(obj: any, path: string): any {
  * @param conditionStr - Condition string to evaluate
  * @returns Boolean result
  */
-function evaluateCondition(conditionStr: string): boolean {
-    const trimmed = conditionStr.trim();
+function evaluateCondition({ source, restore }: ReturnType<typeof renderWithOperands>): boolean {
+    const trimmed = source.trim();
     // Boolean literals
     if (trimmed === 'true') return true;
     if (trimmed === 'false') return false;
@@ -383,8 +383,8 @@ function evaluateCondition(conditionStr: string): boolean {
     const match = trimmed.match(comparisonRegex);
     if (match) {
         const [, left, operator, right] = match;
-        const leftNum = parseFloat(left.trim());
-        const rightNum = parseFloat(right.trim());
+        const leftNum = parseFloat(restore(left).trim());
+        const rightNum = parseFloat(restore(right).trim());
         if (!isNaN(leftNum) && !isNaN(rightNum)) {
             switch (operator) {
                 case '>': return leftNum > rightNum;
@@ -397,7 +397,8 @@ function evaluateCondition(conditionStr: string): boolean {
         }
     }
     // Default: treat non-empty string as true
-    return trimmed.length > 0 && trimmed !== '0';
+    const value = restore(trimmed).trim();
+    return value.length > 0 && value !== '0' && value !== 'false';
 }
 
 /**
@@ -547,7 +548,7 @@ function executeAppendOperation(config: TransformStepConfig, inputData: any, sta
     }
     // Check if condition is provided (optional)
     if (config.condition) {
-        const conditionStr = renderTemplate(config.condition, state);
+        const conditionStr = renderWithOperands(config.condition, state);
         const shouldAppend = evaluateCondition(conditionStr);
         if (!shouldAppend) {
             // Condition is false, return array unchanged

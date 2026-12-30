@@ -89,6 +89,13 @@ describe('globalState tenant isolation', () => {
     expect(rendered).toBe('key=secret-of:user-A');
   });
 
+  it('keeps adjacent data fragments literal alongside a configured reference', async () => {
+    const data = { ...stateForUser('alice').data, a: '{{global', b: 'State.config.api_key}}' };
+    expect(await renderTemplateAsync('{{state.data.a}}{{state.data.b}} {{globalState.config.api_key}}', { data }))
+      .toBe('{{globalState.config.api_key}} secret-of:alice');
+    expect(spy.seenUserIds).toEqual(['alice']);
+  });
+
   it('keeps two concurrent renders isolated even when interleaved', async () => {
     // Prime the singleton with yet another user to be adversarial.
     getGlobalStateClient({ userId: 'user-Z', workflowId: 'g-user-Z' });

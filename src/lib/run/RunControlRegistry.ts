@@ -170,6 +170,7 @@ export interface RunControlContext {
    * `contextLookup.ts` which fall back to `state.X` for direct/test callers.
    */
   runPublisher?: any;
+  authorizedAttachmentIds?: ReadonlySet<string>;
   neuronRegistry?: any;
   mcpClient?: any;
   memory?: any;
@@ -301,6 +302,7 @@ export class RunControlRegistry {
     infra?: Partial<Pick<
       RunControlContext,
       | 'runPublisher'
+      | 'authorizedAttachmentIds'
       | 'neuronRegistry'
       | 'mcpClient'
       | 'memory'
@@ -344,6 +346,7 @@ export class RunControlRegistry {
     infra: Partial<Pick<
       RunControlContext,
       | 'runPublisher'
+      | 'authorizedAttachmentIds'
       | 'neuronRegistry'
       | 'mcpClient'
       | 'memory'

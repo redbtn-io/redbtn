@@ -14,6 +14,7 @@
 // not circular — toolExecutor imports the same helper statically). Replaces an
 // earlier module-top `require`, which couldn't resolve the extensionless `.ts`
 // when the source is loaded directly under vitest.
+import { inputData } from '../../../run/input-data';
 import {
     getGraphRegistry,
     setSubgraphProfile,
@@ -104,6 +105,9 @@ function resolveStatePath(path: string, state: any): any {
  */
 function setNestedPath(obj: Record<string, any>, path: string, value: any): void {
     const parts = path.split('.');
+    if (parts.some(part => ['__proto__', 'constructor', 'prototype'].includes(part))) {
+        throw new Error('Invalid subgraph mapping path');
+    }
     let current = obj;
     for (let i = 0; i < parts.length - 1; i++) {
         const key = parts[i];
@@ -197,7 +201,8 @@ export async function executeGraph(
         data: {},
     };
 
-    if (inputMapping && Object.keys(inputMapping).length > 0) {
+    const mapped = inputMapping && Object.keys(inputMapping).length > 0;
+    if (mapped) {
         // Apply explicit field mapping: subgraph field ← resolved parent path
         for (const [subKey, parentPath] of Object.entries(inputMapping)) {
             const value = resolveStatePath(parentPath, state);
@@ -262,7 +267,13 @@ export async function executeGraph(
     // Tag this execution as a subgraph invocation so graph nodes and logs can
     // distinguish it from a top-level chat/webhook/cron run.
     // Carry the parent run's runId forward so child runs are traceable.
-    subInput.data.input = subInput.data.input || {};
+    // Do not mutate the parent's input or treat mapped data as parameters.
+    subInput.data.input = {
+        ...(mapped ? inputData(subInput.data.input) : subInput.data.input),
+        ...inputData(runtimeOverrides?.input),
+    };
+    // Rebuild from the selected subset below, even if no name resolves.
+    delete subInput.data.input._secrets;
     subInput.data.input._trigger = {
         type: 'subgraph',
         metadata: {
@@ -304,15 +315,6 @@ export async function executeGraph(
         subInput.data.input = subInput.data.input || {};
         subInput.data.input._configOverrides = mergedConfigOverrides;
         console.log(`[GraphExecutor] Injecting configOverrides for '${graphId}': ${Object.keys(mergedConfigOverrides).join(', ')}`);
-    }
-
-    // -----------------------------------------------------------------------
-    // Runtime input overrides from caller (e.g. parser subgraph output).
-    // Merged into data.input so they're accessible as {{state.data.input.X}}.
-    // -----------------------------------------------------------------------
-    if (runtimeOverrides?.input && Object.keys(runtimeOverrides.input).length > 0) {
-        subInput.data.input = subInput.data.input || {};
-        Object.assign(subInput.data.input, runtimeOverrides.input);
     }
 
     // -----------------------------------------------------------------------
@@ -360,7 +362,7 @@ export async function executeGraph(
 
     const subRecursionLimit = resolveRecursionLimit(subConfig);
     const invokeConfig = {
-        configurable: { thread_id: threadId },
+        configurable: { thread_id: threadId, user_id: userId },
         recursionLimit: subRecursionLimit,
     };
 

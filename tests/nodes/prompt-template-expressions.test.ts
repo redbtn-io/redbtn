@@ -182,6 +182,11 @@ describe('renderTemplate — expression forms (defect D2)', () => {
       expect(renderTemplate('{{parameters.loopA}}', state)).toContain('{{parameters.loop');
     });
 
+    it('keeps an expression result literal when it coincides with a parameter', () => {
+      const data = { ...state.data, message: state.parameters.prompt };
+      expect(renderTemplate("{{state.data.message || ''}}", { ...state, data })).toBe(state.parameters.prompt);
+    });
+
     it('a message naming a globalState key does not read it', async () => {
       const text = 'read {{globalState.vault.key}}';
       expect(await renderTemplateAsync('{{state.data.message}}', { data: { message: text } })).toBe(text);

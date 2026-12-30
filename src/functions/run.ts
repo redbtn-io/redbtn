@@ -15,7 +15,7 @@
 import { loadAccountDoc } from '../lib/accounts/account-doc';
 import type { Red } from '../index';
 import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
-import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
+import { RunPublisher, RunStateConflictError, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
 import { endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/private-desktops';
 import { runControlRegistry, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
@@ -25,7 +25,7 @@ import { normalizeProfile } from '../lib/permissions/enforce';
 import { constrainProfile } from '../lib/permissions/constrain';
 import type { CapabilityProfile } from '../lib/permissions/types';
 import { ConnectionManager, type UserConnection, type ConnectionProvider } from '../lib/connections';
-import { createMongoCheckpointer } from '../lib/graphs/MongoCheckpointer';
+import { checkpointBelongsTo, createMongoCheckpointer } from '../lib/graphs/MongoCheckpointer';
 import { resolveRecursionLimit, isGraphRecursionError, formatRecursionLimitError } from '../lib/graphs/recursionLimit';
 import { SYSTEM_TEMPLATES } from '../lib/types/graph';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -124,6 +124,8 @@ export interface ConnectionFetcher {
 
 export interface RunOptions {
   userId: string;
+  /** Server-verified hub attachments available to this run. Never copy IDs from raw input. */
+  authorizedAttachmentIds?: readonly string[];
   /**
    * Run-as-caller delegation (docs/RUN-AS-CALLER-DELEGATION-SPEC.md). When set,
    * user OAuth CONNECTIONS resolve against THIS user (the triggering caller)
@@ -908,38 +910,44 @@ async function executeWithRunProgressWatchdog(
  * Load the most-recent checkpoint for a prior run and assemble a
  * PreviousRunSnapshot suitable for embedding on the new run's initial state.
  *
- * Returns null when no checkpoint exists (prior run never reached its first
- * `on_chain_end`) or when MongoCheckpointer fails — the new run still starts,
- * just without prior context.
+ * Without a checkpoint only verified Redis state permits step continuation.
+ * On missing proof of ownership the new run starts without prior context.
  *
  * @param prevRunId - Source run to replay (used as both thread_id and conversation_id fallback)
  * @param conversationId - New run's conversation (also used as conversation_id for checkpoint lookup when matching)
  * @param newTrigger - The new triggering input (just for metadata on the snapshot)
  * @param reason - Optional reason from the interrupt event
  */
-async function loadPreviousRunSnapshot(
+export async function loadPreviousRunSnapshot(
   prevRunId: string,
+  userId: string,
+  redis: Pick<import('ioredis').Redis, 'get'>,
   conversationId: string | undefined,
   newTrigger: Record<string, unknown> | undefined,
   reason?: string,
 ): Promise<PreviousRunSnapshot | null> {
   try {
+    if (typeof prevRunId !== 'string' || !prevRunId.trim() || typeof userId !== 'string' || !userId.trim()) return null;
+    const raw = await redis.get(RunKeys.state(prevRunId));
+    const previous = raw === null ? null : JSON.parse(raw);
+    if (raw !== null && (previous?.userId !== userId || previous.runId !== prevRunId)) return null;
     const checkpointer = createMongoCheckpointer();
     // First try: lookup with the new conversation_id. If MongoCheckpointer
     // was using a composite key and the new run is in the same conversation,
     // the prior thread_id alone is enough.
     let tuple = conversationId
       ? await checkpointer.getTuple({
-          configurable: { conversation_id: conversationId, thread_id: prevRunId },
+          configurable: { conversation_id: conversationId, thread_id: prevRunId, user_id: userId },
         })
       : null;
     // Fallback: legacy callers that flat-stored conversation_id == thread_id.
     if (!tuple) {
       tuple = await checkpointer.getTuple({
-        configurable: { conversation_id: prevRunId, thread_id: prevRunId },
+        configurable: { conversation_id: prevRunId, thread_id: prevRunId, user_id: userId },
       });
     }
     if (!tuple) {
+      if (!previous) return null;
       // Still surface WHICH run this continues: neuron steps continue from
       // their own per-step records (lib/run/step-resume.ts), which do not
       // depend on a graph checkpoint (an interrupt mid-first-node has none).
@@ -947,6 +955,7 @@ async function loadPreviousRunSnapshot(
       return { runId: prevRunId, interruptedAt: Date.now(), reason, newTrigger, state: {} };
     }
     const channelValues = (tuple.checkpoint?.channel_values as Record<string, unknown>) || {};
+    if (!checkpointBelongsTo(userId, tuple.userId, channelValues)) return null;
     const stripped = stripNonSerializable(channelValues);
     return {
       runId: prevRunId,
@@ -1144,7 +1153,8 @@ async function executeNonStreaming(
     const invokeConfig = { 
       configurable: { 
         conversation_id: conversationId,
-        thread_id: threadId 
+        thread_id: threadId,
+        user_id: publisher.user,
       },
       recursionLimit,
     };
@@ -1338,7 +1348,8 @@ async function executeStreaming(
       version: 'v1' as const, 
       configurable: { 
         conversation_id: conversationId,
-        thread_id: threadId 
+        thread_id: threadId,
+        user_id: publisher.user,
       },
       recursionLimit,
     };
@@ -1927,7 +1938,7 @@ export async function run(
     // publisher.init() bootstraps Redis state + emits run_start. If it fails,
     // the publisher isn't usable for `fail()` — emit a terminal error via the
     // bare helper and release the lock before rethrowing.
-    await publishFallbackError(err, 'publisher-init');
+    if (!(err instanceof RunStateConflictError)) await publishFallbackError(err, 'publisher-init');
     try { await lock.release(); } catch { /* ignore */ }
     throw err;
   }
@@ -1940,7 +1951,8 @@ export async function run(
     const existingCheckpoint = await checkpointer.getTuple({
       configurable: {
         conversation_id: options.conversationId,
-        thread_id: threadIdForRecovery
+        thread_id: threadIdForRecovery,
+        user_id: userId,
       }
     });
     if (existingCheckpoint) {
@@ -1966,6 +1978,8 @@ export async function run(
     console.log(`[run] Resuming context from prior run ${options.resumeFromRunId}`);
     previousRun = await loadPreviousRunSnapshot(
       options.resumeFromRunId,
+      userId,
+      redis,
       options.conversationId,
       input,
       // We don't carry the prior interrupt's reason here — the caller (worker
@@ -2032,6 +2046,7 @@ export async function run(
     : declaredProfile;
   const runCtx = runControlRegistry.register(runId, WORKER_ID, {
     runPublisher: publisher,
+    authorizedAttachmentIds: new Set(options.authorizedAttachmentIds ?? []),
     neuronRegistry: red.neuronRegistry,
     mcpClient: runCtxMcpClient,
     memory: red.memory,

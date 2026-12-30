@@ -26,15 +26,11 @@
  *   2. There is no webapp endpoint that supports both scopes with one tool
  *      handler — implementing this directly avoids the URL-routing
  *      branch.
- *   3. Worker / engine processes already share the Redis + Mongo connection
- *      strings, so no auth hop is needed; any tool already inside the
- *      engine that has the runId/conversationId in its context has, by
- *      definition, been authorized to be in that run.
+ *   3. Bind every query to the execution owner. The model can choose
+ *      either identifier, so the identifier alone grants no access.
  *
- * If running outside an engine context (e.g. from a webapp route), the
- * caller's auth was checked at HTTP boundary; tools never receive a
- * conversationId or runId they aren't entitled to (the universalNode
- * passes those through from the bound run state).
+ * Outside a publisher context the caller must supply an authenticated
+ * owner in the execution state, independently of tool arguments.
  */
 
 import type {
@@ -135,7 +131,7 @@ const queryLogsTool: NativeToolDefinition = {
     anyOf: [{ required: ['runId'] }, { required: ['conversationId'] }],
   },
 
-  async handler(rawArgs: AnyObject, _context: NativeToolContext): Promise<NativeMcpResult> {
+  async handler(rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
     const args = rawArgs as Partial<QueryLogsArgs>;
 
     // --- Validation -----------------------------------------------------------
@@ -191,9 +187,17 @@ const queryLogsTool: NativeToolDefinition = {
     // --- Build scope ---------------------------------------------------------
     // runId maps to generationId (redlog indexing convention — see RunPublisher
     // and the /api/v1/runs/:runId/logs route, both of which use generationId).
+    const userId = context.publisher?.user ?? context.state?.userId ?? context.state?.data?.userId;
+    if (typeof userId !== 'string' || !userId.trim()) {
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ error: 'Run owner required', code: 'AUTH' }) }],
+        isError: true,
+      };
+    }
     const scope: Record<string, string> = {};
     if (runId) scope.generationId = runId;
     if (conversationId) scope.conversationId = conversationId;
+    scope.userId = userId;
 
     // --- Query ----------------------------------------------------------------
     let reader: { query: (q: AnyObject) => Promise<AnyObject[]> };
@@ -240,7 +244,7 @@ const queryLogsTool: NativeToolDefinition = {
       };
     }
 
-    const safeLogs = Array.isArray(logs) ? logs : [];
+    const safeLogs = Array.isArray(logs) ? logs.filter(row => row?.scope?.userId === userId) : [];
 
     return {
       content: [

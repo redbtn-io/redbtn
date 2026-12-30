@@ -20,6 +20,7 @@
  * @module lib/run/run-publisher
  */
 import { resolveResponseKind } from '../conversation/response-kind';
+import { initializeRunState, RunStateConflictError, writeRunState } from './run-state';
 import type { Redis } from 'ioredis';
 import {
   readSharedState,
@@ -56,7 +57,6 @@ import {
   type AttachmentKind,
   RunKeys,
   RunConfig,
-  createInitialRunState,
   createNodeProgress,
   createToolExecution,
 } from './types';
@@ -406,6 +406,7 @@ export class RunPublisher {
         message: params.message,
         category: params.category,
         scope: {
+          userId: this.userId,
           conversationId: this.state?.conversationId,
           generationId: this.runId,
         },
@@ -475,15 +476,16 @@ export class RunPublisher {
     if (triggerType && !(input as Record<string, any>)._trigger) {
       resolvedInput = { ...input, _trigger: { type: triggerType } };
     }
-    this.state = createInitialRunState({
+    const initial = await initializeRunState(this.redis, {
       runId: this.runId,
       userId: this.userId,
       graphId,
       graphName,
       input: resolvedInput,
       conversationId,
-    });
-    await this.saveState();
+    }, this.stateTtl);
+    if (initial.status === 'conflict') throw new RunStateConflictError();
+    this.state = initial.state;
     if (isUsableConversationId(conversationId)) {
       await this.redis.set(RunKeys.conversationRun(conversationId), this.runId, 'EX', this.stateTtl);
       // Create ConversationPublisher for forwarding events to the chat UI
@@ -1594,7 +1596,8 @@ export class RunPublisher {
   async getState(): Promise<RunState | null> {
     const data = await this.redis.get(RunKeys.state(this.runId));
     if (!data) return null;
-    return JSON.parse(data);
+    const state = JSON.parse(data);
+    return state?.userId === this.userId ? state : null;
   }
 
   getCachedState(): RunState | null {
@@ -1646,7 +1649,10 @@ export class RunPublisher {
 
   private async saveState(): Promise<void> {
     if (!this.state) return;
-    await this.redis.set(RunKeys.state(this.runId), JSON.stringify(this.state), 'EX', this.stateTtl);
+    if (this.state.userId !== this.userId || this.state.runId !== this.runId ||
+        await writeRunState(this.redis, this.state, this.stateTtl) === 'conflict') {
+      throw new RunStateConflictError();
+    }
   }
 
   async publish(event: RunEvent): Promise<void> {
@@ -1658,6 +1664,7 @@ export class RunPublisher {
       const heartbeat = await touchRunProgress({
         redis: this.redis,
         runId: this.runId,
+        userId: this.userId,
         automationRunId: this.automationRunId,
         automationRunsCollection: this.automationRunsCollection,
         generationId: this.generationId,
@@ -1876,7 +1883,8 @@ function stripNonSerialisableStateFields(
 
 /**
  * Publish a terminal `run_error` + `run_failed` event WITHOUT a RunPublisher
- * instance.
+ * instance. Pass the execution owner in options.userId. Missing or
+ * conflicting ownership suppresses both the write and the events.
  *
  * Use this from callers that may fail BEFORE they manage to initialise a
  * RunPublisher (e.g. the engine's `run()` entry point throwing from
@@ -1911,13 +1919,15 @@ export async function publishRunError(
       : options?.errorStack;
   const ts = Date.now();
 
-  // Best-effort: update run state so status probes observe `error`.
+  // Pre-init failures also need a successful claim before publishing events.
+  if (!options?.userId) return;
   try {
     const existingRaw = await redis.get(RunKeys.state(runId));
     const existing = existingRaw ? (JSON.parse(existingRaw) as RunState) : null;
-    const errorState: Partial<RunState> = {
+    if (existing && existing.userId !== options.userId) return;
+    const errorState: RunState = {
       runId,
-      userId: options?.userId ?? existing?.userId ?? 'unknown',
+      userId: options.userId,
       graphId: options?.graphId ?? existing?.graphId ?? 'unknown',
       graphName: existing?.graphName ?? options?.graphId ?? 'unknown',
       conversationId: options?.conversationId ?? existing?.conversationId,
@@ -1930,7 +1940,7 @@ export async function publishRunError(
       graph: existing?.graph ?? { executionPath: [], nodesExecuted: 0, nodeProgress: {} },
       tools: existing?.tools ?? [],
     };
-    await redis.set(RunKeys.state(runId), JSON.stringify(errorState), 'EX', ttl);
+    if (await writeRunState(redis, errorState, ttl) === 'conflict') return;
     const convId = options?.conversationId ?? existing?.conversationId;
     if (convId) {
       // Compare-and-delete: only clear the pointer while it still names this run,
@@ -1938,7 +1948,7 @@ export async function publishRunError(
       await releaseConversationPointerIfOwner(redis, convId, runId);
     }
   } catch {
-    // non-fatal — the pub/sub terminal event is what unblocks consumers
+    return; // Cannot establish ownership.
   }
 
   // Publish BOTH terminal events through StreamPublisher (keeps events log

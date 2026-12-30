@@ -1,3 +1,4 @@
+import { writeRunState } from './run-state';
 import type { Redis } from 'ioredis';
 import { RunConfig, RunKeys, type RunState } from './types';
 import { classifyRunProgressStaleness } from './progress-contract';
@@ -17,7 +18,8 @@ export interface GenerationsCollection {
 }
 
 export interface TouchRunProgressOptions {
-  redis: Pick<Redis, 'get' | 'set'>;
+  redis: Pick<Redis, 'get' | 'eval'>;
+  userId?: string;
   runId: string;
   /**
    * Identifier for the AutomationRun document. In current worker paths this is
@@ -139,14 +141,13 @@ export async function touchRunProgress(
   if (rawState) {
     try {
       const state = JSON.parse(rawState) as RunState;
+      if (state.runId !== options.runId || (options.userId && state.userId !== options.userId)) {
+        return { lastProgressAt, redisUpdated: false, automationRunUpdated: false, generationUpdated: false };
+      }
       state.lastProgressAt = lastProgressAt;
-      await options.redis.set(
-        stateKey,
-        JSON.stringify(state),
-        'EX',
-        options.stateTtlSeconds ?? RunConfig.STATE_TTL_SECONDS,
-      );
-      redisUpdated = true;
+      redisUpdated = await writeRunState(
+        options.redis, state, options.stateTtlSeconds ?? RunConfig.STATE_TTL_SECONDS, rawState,
+      ) === 'retry';
     } catch (error) {
       console.warn(`[run-progress] Failed to update Redis heartbeat for ${options.runId}:`, error);
     }

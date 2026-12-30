@@ -53,6 +53,8 @@ export {
   createToolExecution,
 } from './types';
 
+export { initializeRunState, RunStateConflictError, type InitializeRunStateResult } from './run-state';
+
 export {
   RunPublisher,
   type RunPublisherOptions,

@@ -392,8 +392,10 @@ const CLAIM_TERMINAL_STATE_SCRIPT = `
   local current = redis.call("get", KEYS[1])
   if current then
     local ok, state = pcall(cjson.decode, current)
-    if ok and type(state) == "table" and
-      (state.status == "completed" or state.status == "error" or state.status == "interrupted") then
+    if not ok or type(state) ~= "table" or (state.userId or "") ~= ARGV[3] then
+      return redis.error_reply("run state ownership changed")
+    end
+    if (state.status == "completed" or state.status == "error" or state.status == "interrupted") then
       redis.call("expire", KEYS[1], tonumber(ARGV[2]))
       return current
     end
@@ -474,6 +476,7 @@ export async function markRunTerminal(options: MarkRunTerminalOptions): Promise<
         stateKey,
         JSON.stringify(proposedState),
         String(RunConfig.STATE_TTL_SECONDS),
+        existing?.userId ?? '',
       );
       if (typeof selected === 'string') {
         const parsed = JSON.parse(selected) as Record<string, any>;
