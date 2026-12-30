@@ -59,6 +59,8 @@ export interface ToolInvocationContext {
   privateDesktopAgentId?: string;
   /** Tool execution id — generated per-call by the executor */
   toolId: string;
+  callId?: string;
+  nodeId?: string;
   /** AbortSignal from RunControlRegistry */
   abortSignal: AbortSignal | null;
   /** Optional resolved credentials (when the neuron step references a connection) */
@@ -185,6 +187,7 @@ export function hasImageBlock(result: unknown): boolean {
 function resolveNative(
   name: string,
   descriptionOverride: string | undefined,
+  listedTools: readonly string[],
 ): ResolvedTool {
   const registry = getNativeRegistry();
   const def = registry.get(name);
@@ -203,7 +206,9 @@ function resolveNative(
         state: ctx.state,
         runId: ctx.runId,
         privateDesktopAgentId: ctx.privateDesktopAgentId,
-        nodeId: null,
+        nodeId: ctx.nodeId ?? null,
+        callId: ctx.callId,
+        listedTools,
         toolId: ctx.toolId,
         abortSignal: ctx.abortSignal,
         // SECURITY: this is the neuron tool-use loop — the LLM emitted the
@@ -233,6 +238,9 @@ function resolveNative(
       // carries an image: neuronExecutor.formatToolResultForModel turns the
       // raw {content:[{type:'image'}]} shape into a vision message, and the
       // text-only unwrap would drop the pixels.
+      if (def.server === 'elements' && result.isError && result.content[0]?.type === 'text') {
+        return result.content[0].text;
+      }
       if (result && !result.isError && Array.isArray(result.content)) {
         if (hasImageBlock(result)) return result;
         const text = result.content.find((c) => c?.type === 'text');
@@ -444,11 +452,12 @@ export async function resolveTools(
   state: Record<string, unknown>,
 ): Promise<ResolvedTool[]> {
   const out: ResolvedTool[] = [];
-  for (const ref of refs) {
-    const norm = normalise(ref);
+  const normalized = refs.map(normalise);
+  const listedTools = normalized.filter(t => t.source === 'native').map(t => t.name);
+  for (const norm of normalized) {
     switch (norm.source) {
       case 'native':
-        out.push(resolveNative(norm.name, norm.descriptionOverride));
+        out.push(resolveNative(norm.name, norm.descriptionOverride, listedTools));
         break;
       case 'mcp':
         out.push(resolveMcp(norm.name, norm.descriptionOverride, state));

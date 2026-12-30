@@ -227,6 +227,11 @@ function toolNameAddress(args: Record<string, unknown>): ExtractedAddress {
   return { addresses: [name] };
 }
 
+function elementsTarget(host: unknown): ExtractedAddress {
+  const canvas = typeof host === 'string' && (host === 'canvas' || host.startsWith('cv_'));
+  return { addresses: canvas ? ['chat', 'canvas'] : ['chat'] };
+}
+
 function automationId(args: Record<string, unknown>): ExtractedAddress {
   const id = str(args.automationId);
   if (!id) return { addresses: [], unscoped: true };
@@ -294,6 +299,13 @@ function taskAddress(args: Record<string, unknown>): ExtractedAddress {
  * Grouped + commented by domain so the audit is legible.
  */
 export const DATA_TOOL_RULES: Record<string, DataToolRule> = {
+  // The handler also requires a listed tool or an attachment on a live run.
+  elements_find: { resource: 'elements', action: 'execute', extract: () => ({ addresses: ['chat'] }) },
+  elements_read: { resource: 'elements', action: 'execute', extract: a => elementsTarget(a.id) },
+  elements_apply: { resource: 'elements', action: 'execute', extract: a => elementsTarget(a.host) },
+  elements_save: { resource: 'elements', action: 'execute', extract: a => elementsTarget(a.host) },
+  elements_events: { resource: 'elements', action: 'execute', extract: a => elementsTarget(a.host) },
+
   // ── State: reads ──────────────────────────────────────────────────────────
   get_global_state: { resource: 'state', action: 'read', extract: stateNamespace },
   list_global_state: { resource: 'state', action: 'read', extract: stateNamespace },

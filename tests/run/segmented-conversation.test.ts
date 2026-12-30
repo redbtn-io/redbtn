@@ -54,6 +54,8 @@ describe('RunPublisher turn-by-turn segmentation', () => {
     await p.toolStart('t1', 'ssh_shell', 'remote');    // content → tool → new turn
     await p.chunk('more');                             // tool → content → new turn
 
+    expect(p.messageForTool('t1')).toBe('msg_base-s2');
+    expect(p.messageForTool()).toBe('msg_base-s3');
     const ms = starts(convPublished);
     expect(ms.map((m) => m.messageId)).toEqual(['msg_base', 'msg_base-s1', 'msg_base-s2', 'msg_base-s3']);
     expect(ms.map((m) => m.metadata.kind)).toEqual(['thinking', 'content', 'tool', 'content']);

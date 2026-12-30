@@ -51,6 +51,7 @@
 export type CapabilityResource =
   | 'state'
   | 'knowledge'
+  | 'elements'     // execute on chat, plus canvas when granted
   | 'exec'         // run commands / file I/O via an env session (run_command, ssh_shell, read_file, ssh_copy, desktop_exec)
   | 'workspace'    // managed agent workspaces (FAIL-CLOSED): workspace_get / get_workspace_task (read); workspace_for_repo / workspace_by_name / workspace_task / checkout (execute); workspace_ship (write); workspace_merge (control) — keyed by ws_ id / owner/repo[@branch]; see workspace-grants.ts
   | 'computer'     // screen/mouse/keyboard (desktop_* computer-use tools)

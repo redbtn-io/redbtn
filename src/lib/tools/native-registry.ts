@@ -9,6 +9,7 @@
  * is required downstream.
  */
 
+import { registerElements } from './native/elements';
 import { getCapabilityProfile } from '../run/contextLookup';
 import { enforceToolCapability, isFailClosedResource } from '../permissions/enforce';
 import { CapabilityDeniedError } from '../permissions/types';
@@ -37,6 +38,10 @@ export interface NativeToolContext {
   nodeId: string | null;
   /** Unique tool execution ID — use with publisher.toolProgress(toolId, ...) */
   toolId: string | null;
+  /** Set only by the node dispatcher. Meta calls retain the outer name. */
+  listedTools?: readonly string[];
+  /** Stable provider or step call id, independent of the event id. */
+  callId?: string;
   /** AbortSignal for cancellation support */
   abortSignal: AbortSignal | null;
   /**
@@ -534,6 +539,9 @@ export class NativeToolRegistry {
       enforceToolCapability(profile ?? null, name, args ?? {}, resolved ?? undefined);
     } catch (err) {
       if (err instanceof CapabilityDeniedError) {
+        if (err.resource === 'elements') {
+          return { isError: true, content: [{ type: 'text', text: 'Use only the Elements mode granted to this conversation.' }] };
+        }
         // SHADOW (Goal 3): during migration, a would-be exec/computer DENY is
         // logged + audited but NOT enforced (the tool runs), so previously-ungated
         // exec users aren't broken while we enumerate + grant them. Data denials
@@ -557,6 +565,9 @@ export class NativeToolRegistry {
         void auditAttempt(context, name, err.resource, err.action, err.address, 'blocked', 'shadow_capability');
       }
       else {
+        if (tool.server === 'elements') {
+          return { isError: true, content: [{ type: 'text', text: 'Check the Elements grant before trying again.' }] };
+        }
         if (name === 'private_desktop') {
           return { content: [{ type: 'text', text: 'Could not verify the private desktop grant.' }], isError: true };
         }
@@ -639,6 +650,7 @@ export function getNativeRegistry(): NativeToolRegistry {
  * Add new tools here as they are implemented.
  */
 function registerBuiltinTools(registry: NativeToolRegistry): void {
+  registerElements(registry);
   try {
     // SSH Shell — requires ssh2 package
     // eslint-disable-next-line @typescript-eslint/no-require-imports

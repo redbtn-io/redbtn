@@ -15,7 +15,7 @@
 import { StepResumeTracker, INTERRUPTED_TOOL_RESULT } from '../../../run/step-resume';
 import { describeToolResultImages } from '../../../media/describe-image';
 import { stripImageDataForRecord } from '../../../media/image-prep';
-import type { NeuronStepConfig } from '../types';
+import type { NeuronStepConfig, ToolRef } from '../types';
 import { renderTemplate, getNestedProperty } from '../templateRenderer';
 import { executeWithErrorHandlingDetailed, recordStepError, clearStepError, buildContinueValue } from './errorHandler';
 import { AudioStreamPipeline } from '../../../tts/audio-stream';
@@ -44,7 +44,8 @@ import {
   resolveMaxRepeatedToolCalls,
   resolveToolIterationLimit,
 } from '../../../neurons/run-limits';
-import { resolveTools, toBindToolsPayload, partitionToolRefs, type ResolvedTool } from '../../../tools/tool-resolver';
+import { elementsAccess, elementsAvailable, elementsPrompt, isElementsTool, toolLogInput } from '../../../tools/elements-access';
+import { resolveTools, toolRefKey, toBindToolsPayload, partitionToolRefs, type ResolvedTool } from '../../../tools/tool-resolver';
 import { coerceArgsToSchema } from '../../../tools/coerce-args';
 import { runClaudeCodeStep } from './claudeCodeExecutor';
 import { runAgyCliStep } from './agyCliExecutor';
@@ -595,7 +596,8 @@ export async function executeNeuron(rawConfig: NeuronStepConfig, state: any): Pr
   // every path below — the API tool loop, every CLI executor's run bridge,
   // retries and the fallback neuron — reads `config.tools`, so they all get
   // the same merged list from the same moment of run state.
-  const config = await applyToolsFrom(rawConfig, state);
+  const merged = await applyToolsFrom(rawConfig, state);
+  const config = await prepareElements(merged, rawConfig, state);
 
   // If error handling configured, wrap execution
   if (config.errorHandling) {
@@ -665,6 +667,35 @@ export async function executeNeuron(rawConfig: NeuronStepConfig, state: any): Pr
     state,
     clearStepError(state, config.outputField, await executeNeuronWithFallback(config, state)),
   );
+}
+
+// Runtime tool names alone never create an Elements grant.
+export async function prepareElements(config: NeuronStepConfig, raw: NeuronStepConfig, state: any): Promise<NeuronStepConfig> {
+  const key = (ref: ToolRef) => {
+    const name = toolRefKey(ref);
+    return name.startsWith('native:') && isElementsTool(name.slice(7)) ? name : undefined;
+  };
+  if (!Array.isArray(config.tools) || !config.tools.some(key)) return config;
+  const listed = new Set((raw.tools ?? []).map(key).filter(Boolean));
+  const attached = elementsAccess(state, false);
+  const access = attached ?? elementsAccess(state, listed.size > 0);
+  const enabled = access && config.toolStrategy !== 'none' && config.toolStrategy !== 'structured-output'
+    && await elementsAvailable(access);
+  const tools = config.tools.filter(ref => {
+    const name = key(ref);
+    return !name || (enabled && (attached || listed.has(name)));
+  });
+  if (!enabled || !access) return { ...config, tools };
+  const guide = elementsPrompt(access);
+  let prompt = config.systemPrompt ?? '';
+  const path = config.userPrompt?.match(/^\{\{state\.([\w.]+)\}\}$/)?.[1];
+  if (path && !prompt && !state.systemPrefix) {
+    const first = getNestedProperty(state, path)?.[0];
+    // Carried text must not become executable template syntax.
+    if (first?.role === 'system' && typeof first.content === 'string') prompt = first.content.replace(/\{(?=\{)/g, '{ ');
+  }
+  const systemPrompt = prompt.includes(guide) ? prompt : [prompt, guide].filter(Boolean).join('\n\n');
+  return { ...config, tools, systemPrompt };
 }
 
 /**
@@ -2631,7 +2662,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       if (runPublisher) {
         const subgraphTag = resolveSubgraphTag(state);
         await runPublisher.toolStart(toolId, toolName, resolved?.source ?? 'native', {
-          input: dispatchArgs,
+          input: toolLogInput(toolName, dispatchArgs),
           triggeredBy: 'neuron',
           neuronStepId,
           ...(subgraphTag ? { subgraph: subgraphTag } : {}),
@@ -2648,6 +2679,8 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
           state,
           runId: ctxRunId,
           privateDesktopAgentId,
+          nodeId: state.nodeConfig?.graphNodeId || state.nodeConfig?.nodeId || state.nodeId || neuronStepId,
+          callId: toolCallId || `${neuronStepId}:${iteration}:${toolCalls.indexOf(toolCall)}`,
           toolId,
           abortSignal: localAbort.signal ?? null,
           // Per-run credentials (templated from state) so MCP tool calls

@@ -34,7 +34,7 @@ export function getBaseUrl(): string {
  * Auth headers — mirrors `GlobalStateClient.getHeaders()` and every existing
  * state tool: Bearer first, then internal-key + user-id, then anonymous.
  */
-export function buildHeaders(context: NativeToolContext): Record<string, string> {
+export function buildHeaders(context: Pick<NativeToolContext, 'state'>): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
 
   const authToken =
