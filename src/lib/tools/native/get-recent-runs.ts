@@ -33,6 +33,7 @@
  * forbidden.
  */
 
+import { reads } from '../tool-annotations';
 import mongoose from 'mongoose';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { isSystemResource } from '../../system-resource';
@@ -133,6 +134,7 @@ function runOwnerFilter(resource: AnyObject, userId: string): AnyObject {
 }
 
 const getRecentRuns: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Fetch recent run history for a graph OR a stream. Returns metadata + optionally final output state. Use this to read prior outputs as context for a new run, alongside Global State, conversation history, and Knowledge Library RAG. Provide exactly one of graphId or streamId — graphId returns BullMQ-archived graph executions, streamId returns assistant turns synthesised from stream parser output (Discord voice, Zoom, etc.).',
   server: 'system',

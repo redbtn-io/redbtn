@@ -14,6 +14,7 @@
  *   REDRUN_USER_ID   — scope to a specific user's workspaces (`x-user-id`)
  */
 
+import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -38,6 +39,7 @@ function buildRedrunHeaders(): Record<string, string> {
 }
 
 const redrunDeleteEnvTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Remove one or more environment variable keys from a RedRun workspace. Other env keys are preserved. The keys are fully deleted (not set to empty string).',
   inputSchema: {

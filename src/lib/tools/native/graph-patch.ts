@@ -26,6 +26,7 @@
  * other state/graph proxy tools. Caller must have OWNER role on the graph.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -88,6 +89,7 @@ function extractErrorMessage(data: AnyObject): string | null {
 }
 
 const graphPatchTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Apply a JSON-patch ops list to a graph config WITHOUT re-transmitting the full document. Use to ' +
     'mutate a small portion of a large graph (e.g. change one node\'s parameters, add an edge, rename) ' +

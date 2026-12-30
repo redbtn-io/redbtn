@@ -37,6 +37,7 @@
  * Spec ref: chat-epic-4-interactive-signoff.md §3 (frozen ChatComponentSpec).
  */
 
+import { destroys } from '../tool-annotations';
 import { randomBytes } from 'crypto';
 
 import type {
@@ -87,6 +88,7 @@ interface EmitComponentArgs {
 }
 
 const emitComponentTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Emit a chat-component spec to the active run stream. The component renders inline on the agent message via the chat-components catalog (button-group, info-panel, form). The tool injects componentId, runId, messageId, surfaces, and emittedAt — the caller only supplies type + config + optional binding/interaction. Returns the minted componentId.',
   server: 'chat-components',

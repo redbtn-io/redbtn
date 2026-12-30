@@ -13,6 +13,7 @@
  * server side; non-owners get a 403 surfaced as `isError: true`.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -52,6 +53,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const addParticipantTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Add a participant (member or viewer) to a conversation by user id. Owner-only — the calling user must be the conversation owner. Use to grant another user access before broadcasting or sharing.',
   server: 'conversation',

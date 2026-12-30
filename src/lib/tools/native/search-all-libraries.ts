@@ -15,6 +15,7 @@
  * the caller can read.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -58,6 +59,7 @@ function buildHeaders(
 }
 
 const searchAllLibrariesTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Search every Knowledge Library the caller can access. Returns the top-scoring results across libraries, optionally narrowed to a specific subset via `libraryIds`.',
   server: 'library',

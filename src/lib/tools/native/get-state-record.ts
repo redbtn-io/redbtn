@@ -8,6 +8,7 @@
  * would make an agent treat an ordinary miss as something to recover from.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -26,6 +27,7 @@ import { redactSensitive } from '../../utils/redact-sensitive';
 type AnyObject = Record<string, any>;
 
 const getStateRecordTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Read a single State Record by its recordId. Returns { found: false } if it does not exist in this namespace.',
   server: 'state',

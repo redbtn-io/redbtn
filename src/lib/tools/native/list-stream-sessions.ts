@@ -29,6 +29,7 @@
  * Auth follows the standard Bearer / X-User-Id / X-Internal-Key fallback.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -124,6 +125,7 @@ function parseSortKey(s: AnyObject): number {
 }
 
 const listStreamSessionsTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List stream sessions, optionally filtered by stream and status. Use to enumerate active or recent sessions across one or all of the caller\'s streams (e.g. "show me every active voice session" or "show me the last 20 ended sessions for stream X"). When streamId is omitted the search fans out across every stream the caller can access.',
   server: 'stream',

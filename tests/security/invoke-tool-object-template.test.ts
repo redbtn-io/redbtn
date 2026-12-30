@@ -38,6 +38,7 @@
  * ships.
  */
 
+import { destroys } from '../../src/lib/tools/tool-annotations';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { executeTool } from '../../src/lib/nodes/universal/executors/toolExecutor';
 import { getNativeRegistry } from '../../src/lib/tools/native-registry';
@@ -206,6 +207,7 @@ describe('the invoke_tool object-template hole — end to end through executeToo
     // assertion above depends on it.
     const seen: unknown[] = [];
     getNativeRegistry().register('fetch_url', {
+      annotations: destroys(),
       description: 'probe',
       inputSchema: { type: 'object' },
       handler: async (args: Record<string, unknown>, context: Record<string, unknown>) => {

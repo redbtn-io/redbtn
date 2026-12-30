@@ -30,6 +30,7 @@
  * The inner call goes through the registry's capability and runtime gates.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -79,6 +80,7 @@ function readConfig(state: AnyObject | null | undefined): ToolToolsConfig | null
 }
 
 const invokeToolTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Invoke a native tool by name with the given args. Use list_available_tools + get_tool_schema first to discover the tool and construct args correctly. Returns whatever the underlying tool returns.',
   server: 'meta',

@@ -14,6 +14,7 @@
  * action surface is consistent.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -52,6 +53,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const deleteDocumentTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Delete a document from a Knowledge Library. By default this ARCHIVES it (vectors removed from search, raw source retained — reversible with restore_document). Pass permanent: true to destroy it for good.',
   server: 'library',

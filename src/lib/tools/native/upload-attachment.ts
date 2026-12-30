@@ -35,6 +35,7 @@
  *     never on the caller's.
  */
 
+import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import * as path from 'path';
 import { safeFetch, SsrfBlockedError } from '../../net/ssrf-guard';
@@ -76,6 +77,7 @@ function guessKind(mimeType: string): 'image' | 'video' | 'audio' | 'document' |
 // ---------------------------------------------------------------------------
 
 const uploadAttachmentTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Upload a file to the redbtn attachment store and publish it to the run stream. ' +
     'Accepts base64-encoded data or a remote URL to download. ' +

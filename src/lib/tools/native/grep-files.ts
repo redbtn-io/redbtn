@@ -21,6 +21,7 @@
  *     parse for safety.
  */
 
+import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
@@ -198,6 +199,7 @@ function parseGrepOutput(stdout: string, contextLines: number, maxResults: numbe
 }
 
 const grepFilesTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Search file contents on a managed Environment for a regex pattern. Uses ripgrep when available (much faster) and falls back to grep -rn. Returns up to maxResults matches with optional surrounding context lines. Requires environmentId.',
   server: 'fs',

@@ -72,6 +72,7 @@
  * of ANY size comes back bare — the explicit opt-out.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -437,6 +438,7 @@ function normalisePathRoot(rawPath: string): string {
 }
 
 const getGlobalStateTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Read a single value from a global-state namespace. Use to fetch persistent data shared across workflow runs (e.g. counters, config, last-seen markers). ' +
     'Bounded by default: a value over 16KB comes back one page at a time, with members over 1KB replaced by a marker giving the size, shape and a preview, ' +

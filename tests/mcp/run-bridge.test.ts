@@ -24,6 +24,7 @@
  * NOTE: never run this on a fleet box by hand — CI (org runners) runs it.
  */
 
+import { reads, changes, destroys } from '../../src/lib/tools/tool-annotations';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { spawn } from 'child_process';
 import { EventEmitter } from 'events';
@@ -337,6 +338,7 @@ beforeEach(() => {
   // the exec guard and the audit still run — only the SSH relay is stubbed.
   const registry = getNativeRegistry();
   registry.register('bridge_probe', {
+    annotations: reads(),
     description: 'ungated probe',
     inputSchema: PROBE_SCHEMA,
     handler: async (args: any) => {
@@ -346,6 +348,7 @@ beforeEach(() => {
   });
   // Parks in its handler until `releaseGate()`, so concurrency is observable.
   registry.register('bridge_slow', {
+    annotations: reads(),
     description: 'blocks until released',
     inputSchema: PROBE_SCHEMA,
     handler: async (args: any) => {
@@ -357,6 +360,7 @@ beforeEach(() => {
 
   // Records the run state a tool would resolve its own environmentId from.
   registry.register('bridge_state_probe', {
+    annotations: reads(),
     description: 'records context.state',
     inputSchema: PROBE_SCHEMA,
     handler: async (args: any, context: any) => {
@@ -371,6 +375,7 @@ beforeEach(() => {
   // optional imports having registered in whatever environment CI runs in.
   originalReadFile = registry.get('read_file');
   registry.register('read_file', {
+    annotations: reads(),
     description: 'read a file',
     inputSchema: READ_FILE_SCHEMA,
     handler: async (args: any) => {
@@ -384,6 +389,7 @@ beforeEach(() => {
     const previous = registry.get(name);
     if (previous) originalForbidden.set(name, previous);
     registry.register(name, {
+      annotations: reads(),
       description: `forbidden stub: ${name}`,
       inputSchema: schema as any,
       handler: async (args: any) => {
@@ -394,6 +400,7 @@ beforeEach(() => {
   }
   originalRunCommand = registry.get('run_command');
   registry.register('run_command', {
+    annotations: destroys(),
     description: 'run a command',
     inputSchema: RUN_COMMAND_SCHEMA,
     handler: async (args: any) => {
@@ -405,6 +412,7 @@ beforeEach(() => {
   const previousScreenshot = registry.get('desktop_screenshot');
   if (previousScreenshot) originalForbidden.set('desktop_screenshot', previousScreenshot);
   registry.register('desktop_screenshot', {
+    annotations: changes(),
     description: 'capture desktop screen',
     inputSchema: { type: 'object', properties: { environmentId: { type: 'string' } } },
     handler: async (args: any) => {
@@ -416,6 +424,7 @@ beforeEach(() => {
   const previousFindText = registry.get('desktop_find_text');
   if (previousFindText) originalForbidden.set('desktop_find_text', previousFindText);
   registry.register('desktop_find_text', {
+    annotations: changes(),
     description: 'find text on screen',
     inputSchema: { type: 'object', properties: { text: { type: 'string' }, environmentId: { type: 'string' } }, required: ['text'] },
     handler: async (args: any) => {
@@ -427,6 +436,7 @@ beforeEach(() => {
   const previousCreateNeuron = registry.get('create_neuron');
   if (previousCreateNeuron) originalForbidden.set('create_neuron', previousCreateNeuron);
   registry.register('create_neuron', {
+    annotations: changes(),
     description: 'create a neuron',
     inputSchema: { type: 'object', properties: { name: { type: 'string' } } },
     handler: async (args: any) => {
@@ -1280,7 +1290,7 @@ describe('hard call cap', () => {
     const ship = { name: 'workspace_ship', description: 'x', inputSchema: { type: 'object', properties: {} }, source: 'native' };
     const registry = getNativeRegistry();
     if (!registry.has('workspace_ship')) {
-      registry.register('workspace_ship', { description: 'x', inputSchema: ship.inputSchema as any, handler: async () => ({ content: [{ type: 'text', text: 'shipped' }] }) });
+      registry.register('workspace_ship', { annotations: destroys(), description: 'x', inputSchema: ship.inputSchema as any, handler: async () => ({ content: [{ type: 'text', text: 'shipped' }] }) });
     }
     const { bridge: b } = await start({ maxToolIterations: 1, resolvedTools: [...nodeTools(), ship] });
     const c = await client(b);
@@ -1474,6 +1484,7 @@ describe('secret scrub', () => {
 
   it('scrubs what is PUBLISHED and not what is RETURNED', async () => {
     getNativeRegistry().register('run_command', {
+      annotations: destroys(),
       description: 'run a command',
       inputSchema: RUN_COMMAND_SCHEMA,
       handler: async () => ({ content: [{ type: 'text', text: 'token=rpat_abcdefghijklmnop done' }] }),
@@ -1924,6 +1935,7 @@ describe('caller trust', () => {
     const registry = getNativeRegistry();
     const previous = registry.get('fetch_url');
     registry.register('fetch_url', {
+      annotations: destroys(),
       description: 'fetch a url',
       inputSchema: { type: 'object', properties: { url: { type: 'string' } } },
       handler: async () => ({ content: [{ type: 'text', text: 'fetched' }] }),
@@ -2021,6 +2033,7 @@ describe('published result', () => {
   it('scrubs fields the content-shape scrub never looked at', async () => {
     const registry = getNativeRegistry();
     registry.register('bridge_leaky', {
+      annotations: reads(),
       description: 'returns a secret outside content[].text',
       inputSchema: PROBE_SCHEMA,
       handler: async () => ({
@@ -2049,6 +2062,7 @@ describe('published result', () => {
   it('bounds a giant result instead of writing it whole to the archive', async () => {
     const registry = getNativeRegistry();
     registry.register('bridge_firehose', {
+      annotations: reads(),
       description: 'returns a lot',
       inputSchema: PROBE_SCHEMA,
       handler: async () => ({ content: [{ type: 'text', text: 'F'.repeat(1024 * 1024) }] }),

@@ -16,6 +16,7 @@
  * (automationId, userId, graphId) are ignored or rejected by the API.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -104,6 +105,7 @@ function validateConcurrency(value: unknown, label: string): string | null {
 }
 
 const updateAutomationTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     "Surgically update an existing automation's configuration (name, description, tags, triggers, defaultInput, inputMapping, configOverrides, concurrency, scheduleMode, status). Owner-only. Pass `status: 'paused'` to pause or `status: 'active'` to resume — this is the single canonical knob for pause/resume.",
   server: 'automation',

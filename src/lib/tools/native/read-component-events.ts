@@ -25,6 +25,7 @@
  * worker-local with no webapp around. Both paths are equivalent.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -62,6 +63,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const readComponentEventsTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Drain the per-run component-event inbox. Returns the queued ComponentInteractionEvent payloads published by clients via POST /api/v1/runs/:runId/component-event. Pass peek:true to read without clearing. RunId defaults to the active run.',
   server: 'system',

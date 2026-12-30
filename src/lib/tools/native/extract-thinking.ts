@@ -21,6 +21,7 @@
  *   - Empty input is allowed — returns `{ thinking: '', content: '' }`.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -48,6 +49,7 @@ function validationError(message: string): NativeMcpResult {
 }
 
 const extractThinkingTool: NativeToolDefinition = {
+  annotations: reads({ openWorld: false }),
   description:
     'Strip <think>...</think> reasoning tags from text and return the thinking and clean content separately. Use to post-process raw LLM output from reasoning models (DeepSeek-R1, Qwen-thinking, etc.).',
   server: 'pattern',

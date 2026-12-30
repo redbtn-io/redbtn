@@ -23,6 +23,7 @@
  *   GOOGLE_API_KEY — required when `provider: 'gemini'`
  */
 
+import { destroys } from '../tool-annotations';
 import { loadModelConfig } from '../../config/model-config';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { KOKORO_DEFAULT_VOICE } from '../../tts/synthesizer';
@@ -322,6 +323,7 @@ async function synthesizeWithGemini(args: {
 }
 
 const synthesizeSpeechTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Synthesize speech from text. Default provider is Kokoro (high-quality OSS TTS); Gemini is also available. Use to generate voice output for chat replies, audio messages, or read-aloud features.',
   server: 'voice',

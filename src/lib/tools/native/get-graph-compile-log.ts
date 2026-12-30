@@ -27,6 +27,7 @@
  * NOT_IMPLEMENTED).
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -64,6 +65,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const getGraphCompileLogTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     "Fetch the most recent compile-attempt diagnostics for a graph (errors + warnings + lastCompiledAt). Use to debug a failing graph in the closed-loop iteration recipe — call this AFTER create_graph / update_graph to inspect what the validator flagged. Returns { logs[], lastCompiledAt }; each log entry has { compiledAt, status, errors[], warnings[], durationMs?, trigger? }.",
   server: 'platform',

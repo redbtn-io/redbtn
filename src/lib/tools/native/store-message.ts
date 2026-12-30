@@ -8,6 +8,7 @@
  * Ported from: src/lib/mcp/servers/context-sse.ts → store_message
  */
 
+import { changes } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { MemoryManager, ConversationMessage } from '../../memory/memory';
 import { resolveCallerUserId, checkConversationAccess } from './_conversation-access';
@@ -36,6 +37,7 @@ function getMemoryManager(): MemoryManager {
 }
 
 const storeMessage: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Store a message in conversation history. Persists to both Redis cache and MongoDB.',
   server: 'context',

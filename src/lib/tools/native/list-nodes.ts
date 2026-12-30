@@ -7,6 +7,7 @@
  * full step-level detail on a specific node.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -45,6 +46,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const listNodesTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List nodes the caller can access (owned, shared, public, and system). ' +
     'Returns nodeId/name/description/tags/isOwned/isSystem for each. ' +

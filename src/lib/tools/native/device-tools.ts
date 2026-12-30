@@ -10,6 +10,7 @@
  * Errors come back as { ok:false, error:{ code, message } } with isError; nothing throws
  * into the run.
  */
+import { reads, destroys, type ToolAnnotations } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { visibleToAgent } from './_environment-target';
 import { resolveRunUserId } from './_run-identity';
@@ -69,6 +70,7 @@ export function pickDevice(devices: DeviceRow[], wanted: unknown): DeviceRow {
 
 const TARGET = Symbol('selected device');
 function makeTool(
+  annotations: ToolAnnotations,
   description: string,
   properties: AnyObject,
   required: string[],
@@ -76,6 +78,7 @@ function makeTool(
 ): NativeToolDefinition {
   return {
     description,
+    annotations,
     server: 'device',
     inputSchema: {
       type: 'object',
@@ -127,6 +130,7 @@ async function guarded(context: NativeToolContext, act: (userId: string) => Prom
 export const DEVICE_TOOLS: Record<string, NativeToolDefinition> = {
   device_list: {
     description: TEXT.list,
+    annotations: reads(),
     server: 'device',
     inputSchema: { type: 'object', properties: {}, required: [] },
     handler: (_args, context) =>
@@ -134,8 +138,10 @@ export const DEVICE_TOOLS: Record<string, NativeToolDefinition> = {
         devices: (await listDevices(userId)).filter((d) => visibleToAgent(_args, d.environmentId)).map(({ environmentId, name, online }) => ({ environmentId, name, online })),
       })),
   },
-  device_describe: makeTool(TEXT.describe, {}, [], (send) => describe(send)),
+  // Asking the device can confirm a pending firmware update.
+  device_describe: makeTool(destroys(), TEXT.describe, {}, [], (send) => describe(send)),
   device_run: makeTool(
+    destroys(),
     TEXT.run,
     {
       command: { type: 'string', description: 'Command name from device_describe, for example "sys.status".' },
@@ -145,13 +151,15 @@ export const DEVICE_TOOLS: Record<string, NativeToolDefinition> = {
     async (send, a) => ({ result: await run(send, a.command, a.args) }),
   ),
   device_install: makeTool(
+    destroys(),
     TEXT.install,
     { function: { type: 'string', description: 'Function name, from `installable` in device_describe.' } },
     ['function'],
     (send, a) => install(send, a.function),
   ),
-  device_type: makeTool(TEXT.type, { text: { type: 'string', description: 'What to type.' } }, ['text'], (send, a) => type(send, a.text)),
+  device_type: makeTool(destroys(), TEXT.type, { text: { type: 'string', description: 'What to type.' } }, ['text'], (send, a) => type(send, a.text)),
   device_key: makeTool(
+    destroys(),
     TEXT.key,
     { keys: { type: 'array', items: { type: 'string' }, description: 'Modifiers (ctrl, shift, alt, win/cmd) plus at most one key.' } },
     ['keys'],

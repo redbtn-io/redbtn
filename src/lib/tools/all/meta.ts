@@ -1,4 +1,5 @@
 import Ajv from 'ajv';
+import { reads, destroys } from '../tool-annotations';
 import { getCapabilityProfile } from '../../run/contextLookup';
 import { getNativeRegistry, type NativeToolDefinition } from '../native-registry';
 import { META_TOOL_NAMES } from '../native/list-available-tools';
@@ -12,6 +13,7 @@ const hint = '* required. For full inputs use search_tools with query set to the
 const string = (value: unknown) => typeof value === 'string' ? value.trim() : '';
 
 export const searchTools: NativeToolDefinition = {
+  annotations: reads(),
   server: 'meta',
   description: 'Find native and gateway tools by task. Omit query for areas and counts. Call a match with call_tool.',
   inputSchema: {
@@ -80,6 +82,7 @@ function problems(tool: Tool, args: Record<string, unknown>) {
 }
 
 export const callTool: NativeToolDefinition = {
+  annotations: destroys(),
   server: 'meta',
   description: 'Run a tool from search_tools. Pass inputs in args. To continue a large result pass its cursor with empty args.',
   inputSchema: {

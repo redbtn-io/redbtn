@@ -13,6 +13,7 @@
  * stable when fields evolve.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -34,6 +35,7 @@ interface TaskGetArgs {
 }
 
 const taskGetTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Read a single agent task by ID. Returns the full task document, or { task: null } when no task with that ID exists in the chosen scope.',
   server: 'task',

@@ -5,6 +5,7 @@
  * allow + audit logging + glob pattern matching + error pass-through.
  */
 
+import { reads } from '../../src/lib/tools/tool-annotations';
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
 import type {
   NativeToolContext,
@@ -75,6 +76,7 @@ function setMockTools(entries: Array<[string, Partial<NativeToolDefinition>]>): 
   mockRegistry.clear();
   for (const [name, def] of entries) {
     mockRegistry.set(name, {
+      annotations: def.annotations ?? reads(),
       description: def.description ?? 'A test tool',
       inputSchema: def.inputSchema ?? { type: 'object', properties: {} },
       server: def.server ?? 'test',

@@ -9,6 +9,7 @@
  * 5. Injected transcript instructions cannot escape the jail.
  * 6. Subgraph scoping resolves correctly and restores parent context without mutating the stream.
  */
+import { destroys } from '../../src/lib/tools/tool-annotations';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -225,6 +226,7 @@ describe('NativeToolRegistry.callTool integration with registered run', () => {
     ranHandler = false;
     registry = new NativeToolRegistry();
     registry.register('set_global_state', {
+      annotations: destroys(),
       description: 'stub',
       inputSchema: { type: 'object' },
       handler: async () => {

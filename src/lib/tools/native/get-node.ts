@@ -10,6 +10,7 @@
  * whether to invoke a graph that contains it.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -46,6 +47,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const getNodeTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Fetch the full definition of a single node (steps, parameters, metadata). ' +
     'The `fullConfig` field contains the raw step array — every neuron prompt, tool name, ' +

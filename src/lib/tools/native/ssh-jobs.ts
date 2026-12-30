@@ -45,6 +45,7 @@
  * @module lib/tools/native/ssh-jobs
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeMcpResult,
@@ -84,6 +85,7 @@ function resolveUserId(context: NativeToolContext): string {
 }
 
 const sshJobs: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List all jobs the engine knows about for a managed Environment. Reads the Redis-backed per-environment job index; does NOT issue any SSH commands. For up-to-the-second job status, follow up with ssh_tail. Jobs older than 24h with no activity are auto-pruned.',
   server: 'system',

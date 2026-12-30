@@ -74,6 +74,7 @@
  */
 
 import { bindConnector, lookupError, mongooseConnection, pinnedInstall, TargetError, visibleToAgent } from './_environment-target';
+import { reads, changes, destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { resolveRunUserId } from './_run-identity';
@@ -698,6 +699,7 @@ async function runAction(
 // ─── desktop_screenshot ──────────────────────────────────────────────────────
 
 const desktopScreenshotTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     "Capture a screenshot of the current user's connected desktop (redAgent) and return it as an image the model can see, plus geometry. YOU CAN ZOOM: pass `region` to get a native-resolution crop of part of the screen (use it whenever text or detail is too small to read in the default view), or `fullRes` for the whole screen at native resolution. Round-trips over Redis to the /ws/desktop gateway; fails safe with a computer_failed error if no desktop is connected.",
   server: 'system',
@@ -859,6 +861,7 @@ const desktopScreenshotTool: NativeToolDefinition = {
 // ─── desktop_click ───────────────────────────────────────────────────────────
 
 const desktopClickTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     "Click the mouse in the CLICK SPACE reported by desktop_screenshot on the current user's connected desktop (redAgent). Supports window targeting, normalized coordinates (nx, ny), display targeting, left/right/middle button, double-click, and smooth movement.",
   server: 'system',
@@ -955,6 +958,7 @@ const desktopClickTool: NativeToolDefinition = {
 // ─── desktop_move ────────────────────────────────────────────────────────────
 
 const desktopMoveTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     "Move the mouse pointer in the CLICK SPACE reported by desktop_screenshot on the current user's connected desktop (redAgent). Supports absolute or relative moves, window targeting, normalized coordinates (nx, ny), virtual-hid or injected transport, smooth interpolation, and speed presets.",
   server: 'system',
@@ -1050,6 +1054,7 @@ const desktopMoveTool: NativeToolDefinition = {
 // ─── desktop_type ────────────────────────────────────────────────────────────
 
 const desktopTypeTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     "Type literal text into whatever currently has keyboard focus on the current user's connected desktop (redAgent). Returns { ok, result } where `result` reports what was actually typed and into which focused window (`typed`, `text`, `foregroundWindow`). If real control is off, NO keystroke is synthesized and this comes back as an error — do not report the text as entered.",
   server: 'system',
@@ -1091,6 +1096,7 @@ const desktopTypeTool: NativeToolDefinition = {
 // ─── desktop_key ─────────────────────────────────────────────────────────────
 
 const desktopKeyTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     "Tap a key or key-chord (e.g. ['ctrl','c'], ['enter'], ['alt','tab']) on the current user's connected desktop (redAgent). Supports opMode: tap (default), down (hold), or up (release), and hold durationMs.",
   server: 'system',
@@ -1154,6 +1160,7 @@ const desktopKeyTool: NativeToolDefinition = {
 // ─── desktop_scroll ──────────────────────────────────────────────────────────
 
 const desktopScrollTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     "Scroll the mouse wheel on the current user's connected desktop (redAgent). Positive dy scrolls down, positive dx scrolls right. Supports window targeting and normalized coordinates. Returns { ok, result } with the desktop's evidence for what it actually did; if real control is off nothing scrolls and this comes back as an error.",
   server: 'system',
@@ -1210,6 +1217,7 @@ const desktopScrollTool: NativeToolDefinition = {
 // ─── desktop_screen_info ─────────────────────────────────────────────────────
 
 const desktopScreenInfoTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     "Enumerate the displays + geometry of the current user's connected desktop (redAgent). No capture, no input — returns each display's id, size, origin, scaleFactor, and primary flag.",
   server: 'system',
@@ -1244,6 +1252,7 @@ const desktopScreenInfoTool: NativeToolDefinition = {
 // ─── desktop_list ────────────────────────────────────────────────────────────
 
 const desktopListTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     "List the registered desktop/CLI connector environments (redAgent desktop + redbtn CLI) for the current user, showing their environmentId, name, installId, machineId, connection status (online/offline), and capabilities.",
   server: 'system',
@@ -1339,6 +1348,7 @@ const desktopListTool: NativeToolDefinition = {
 // ─── desktop_read_text ───────────────────────────────────────────────────────
 
 const desktopReadTextTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Read on-screen text using on-device OCR (Windows.Media.Ocr / macOS Vision). Supports window targeting and returns detected lines and words with bounding boxes in CLICK SPACE coords.',
   server: 'system',
@@ -1426,6 +1436,7 @@ const desktopReadTextTool: NativeToolDefinition = {
 // ─── desktop_find_text ───────────────────────────────────────────────────────
 
 const desktopFindTextTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Find text on screen using on-device OCR. Supports window targeting and returns matching occurrences with bounding boxes and click-center coordinates in CLICK SPACE.',
   server: 'system',
@@ -1526,6 +1537,7 @@ const desktopFindTextTool: NativeToolDefinition = {
 // ─── desktop_click_text ──────────────────────────────────────────────────────
 
 const desktopClickTextTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Find text on screen using OCR and click it. Supports window targeting and solves UI automation without hardcoded pixel coordinates.',
   server: 'system',
@@ -1621,6 +1633,7 @@ const desktopClickTextTool: NativeToolDefinition = {
 // ─── desktop_find_image ──────────────────────────────────────────────────────
 
 const desktopFindImageTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Find a template image on screen using pure TypeScript template matching (NCC). Supports window targeting and returns matching occurrences with bounding boxes and click-center coordinates in CLICK SPACE.',
   server: 'system',
@@ -1720,6 +1733,7 @@ const desktopFindImageTool: NativeToolDefinition = {
 // ─── desktop_wait_for ────────────────────────────────────────────────────────
 
 const desktopWaitForTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Poll until text or an image template appears on screen (or disappears, with gone: true). Supports window targeting. When timeout occurs, returns error evidence screenshot crop.',
   server: 'system',
@@ -1838,6 +1852,7 @@ const desktopWaitForTool: NativeToolDefinition = {
 // ─── desktop_hover ───────────────────────────────────────────────────────────
 
 const desktopHoverTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Hover the mouse at coordinates with an optional dwell time (default 300ms) and micro-wiggle (1px) to trigger tooltip/hover effects. Supports window targeting and normalized coordinates. Optionally captures a screenshot of the region.',
   server: 'system',
@@ -1937,6 +1952,7 @@ const desktopHoverTool: NativeToolDefinition = {
 // ─── desktop_drag ────────────────────────────────────────────────────────────
 
 const desktopDragTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Drag from one position to another in click space. If `from` is omitted, drags from the current mouse position. Supports window targeting. Returns { ok, result }.',
   server: 'system',
@@ -2037,6 +2053,7 @@ const desktopDragTool: NativeToolDefinition = {
 // ─── desktop_batch ───────────────────────────────────────────────────────────
 
 const desktopBatchTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Execute an atomic batch of input actions and perceptual checkpoints in sequence. Supports window targeting. Returns array of step results. If any step fails and abortOnError is true (default), execution stops.',
   server: 'system',
@@ -2165,6 +2182,7 @@ const desktopBatchTool: NativeToolDefinition = {
 // ─── desktop_list_windows ───────────────────────────────────────────────────
 
 const desktopListWindowsTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List open application windows on the connected desktop (redAgent), including title, id, bounds, display, focused, and minimized states.',
   server: 'system',
@@ -2224,6 +2242,7 @@ export const desktopBatch = desktopBatchTool;
 // ─── desktop_exec ────────────────────────────────────────────────────────────
 
 const desktopExecTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     "Run a shell command on the current user's connected desktop (redAgent). Returns { ok, result:{ stdout, stderr, exitCode, durationMs, truncated, failed } }. `ok` only says an exit status came back; `failed` (or a non-zero `exitCode`) says the command RAN AND DID NOT WORK, and that case is returned to you as an ERROR — never report it as done. Round-trips over Redis to the /ws/desktop gateway; gated by the desktop's exec settings. Fails safe with a desktop_failed error if no desktop is connected, exec is disabled, or the command timed out.",
   server: 'system',
@@ -2301,6 +2320,7 @@ const desktopExecTool: NativeToolDefinition = {
 // ─── desktop_settings ────────────────────────────────────────────────────────
 
 const desktopSettingsTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     "Read or update the current user's desktop (redAgent) local settings — TTS provider/voice/speed, computer-use & exec toggles, launch-at-login, etc. op:'get' returns current settings (secrets redacted); op:'set' shallow-merges `patch` and returns the updated settings. Round-trips over Redis to the /ws/desktop gateway.",
   server: 'system',
@@ -2368,6 +2388,7 @@ const desktopSettingsTool: NativeToolDefinition = {
 };
 
 const desktopPingTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     "Ping a specific desktop agent environment (redAgent) to verify that it is online, actively processing commands, and measure the round-trip latency.",
   server: 'system',

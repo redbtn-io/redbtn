@@ -18,6 +18,7 @@
  * silently coerces to isPublic: true for FREE/BASIC users.
  */
 
+import { changes } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -55,6 +56,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const createNodeTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Create a new universal node configuration. A node is a sequence of steps (neuron/tool/transform/conditional/loop/connection/delay/graph) executed by the universal node runtime. Use this to build reusable workflow building blocks.',
   server: 'platform',

@@ -2,6 +2,7 @@
  * Exec-guard runtime gates (exec-binding Goal 2): kill switch, rate limit,
  * fail-closed-on-audit. Mocks ioredis + fetch.
  */
+import { destroys } from '../../src/lib/tools/tool-annotations';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { runExecGuard, ExecBlockedError, isGuardedExecTool, auditAttempt, AUDIT_EXEMPT_TOOLS, __setRedisForTest } from '../../src/lib/permissions/exec-guard';
 
@@ -256,7 +257,7 @@ describe('guarded registry dispatch', () => {
     const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
     const registry = new NativeToolRegistry();
     const handler = vi.fn(async () => ({ content: [] }));
-    registry.register(name, { description: 'test', inputSchema: {}, handler });
+    registry.register(name, { annotations: destroys(), description: 'test', inputSchema: {}, handler });
     runControlRegistry.register('r1', 'worker', {
       capabilityProfile: { name: 'only this machine', capabilities: [{ resource: 'exec', actions: ['execute'], selector: 'env-default' }] },
     });

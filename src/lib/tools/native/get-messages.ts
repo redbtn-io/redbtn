@@ -14,6 +14,7 @@
  * with iterative pagination from the tail.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -53,6 +54,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const getMessagesTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'Read messages from a conversation, newest first when paginated. Use to fetch chat history before composing a reply or summarising past discussion.',
   server: 'conversation',

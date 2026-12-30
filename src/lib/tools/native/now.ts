@@ -27,6 +27,7 @@
  *     erroring — matches the documented default behaviour.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -103,6 +104,7 @@ function formatHuman(date: Date, timezone: string): string {
 }
 
 const nowTool: NativeToolDefinition = {
+  annotations: reads({ openWorld: false }),
   description:
     'Return the current time in a requested timezone and format. Use to stamp logs, schedule branches on time-of-day, or include the current moment in prompts. Defaults: timezone="UTC", format="iso".',
   server: 'utility',

@@ -7,6 +7,7 @@
  * inputSchema, invoke fn presence).
  */
 
+import { reads } from '../../src/lib/tools/tool-annotations';
 import { describe, it, expect, beforeAll, vi } from 'vitest';
 import {
   resolveTools,
@@ -22,6 +23,7 @@ describe('resolveTools', () => {
     const reg = getNativeRegistry();
     if (!reg.has('test_echo_tool')) {
       reg.register('test_echo_tool', {
+        annotations: reads(),
         description: 'Echo the input back as a string',
         inputSchema: {
           type: 'object',

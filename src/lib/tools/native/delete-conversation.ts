@@ -18,6 +18,7 @@
  * permanently destroy data must opt in explicitly.
  */
 
+import { destroys } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -56,6 +57,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const deleteConversationTool: NativeToolDefinition = {
+  annotations: destroys(),
   description:
     'Archive or permanently delete a conversation. Defaults to archive (recoverable). Pass archive=false to hard-delete.',
   server: 'conversation',

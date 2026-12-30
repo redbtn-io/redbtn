@@ -17,6 +17,7 @@
  * on the response and stay forward-compatible.
  */
 
+import { reads } from '../tool-annotations';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -55,6 +56,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 }
 
 const listAutomationsTool: NativeToolDefinition = {
+  annotations: reads(),
   description:
     'List automations the caller can access (owned and participated). Optionally filter by enabled state or search by name/description/tags. Use to discover automations before triggering one.',
   server: 'automation',

@@ -21,6 +21,7 @@
  * acceptable since each agent typically owns its own task list".
  */
 
+import { changes } from '../tool-annotations';
 import { randomBytes } from 'crypto';
 import type {
   NativeToolDefinition,
@@ -62,6 +63,7 @@ function nanoid8(): string {
 }
 
 const taskCreateTool: NativeToolDefinition = {
+  annotations: changes(),
   description:
     'Create a new agent task with TODO-style tracking. Tasks persist for the lifetime of the run (default) or the conversation (scope: "conversation"). Returns a taskId that can be used with task_update / task_complete / task_get.',
   server: 'task',
