@@ -5,8 +5,9 @@
  * Supports any registered MCP tool (web_search, scrape_url, run_command, etc.)
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { toolLogInput } from '../../../tools/elements-access';
+import { toolLogInput, toolLogName } from '../../../tools/elements-access';
 import { renderParameters, renderTemplate } from '../templateRenderer';
 import { executeWithErrorHandlingDetailed, recordStepError, clearStepError, buildContinueValue } from './errorHandler';
 import { getParserRegistry } from './parserRegistry';
@@ -501,9 +502,10 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
         // -------------------------------------------------------------------------
         const nativeRegistry = getNativeRegistryLazy();
         if (nativeRegistry.has(config.toolName)) {
-            console.log(`[ToolExecutor] Routing to native tool: ${config.toolName}`);
+            const displayName = toolLogName(config.toolName, renderedParams);
+            console.log(`[ToolExecutor] Routing to native tool: ${displayName}`);
             if (runPublisher) {
-                await runPublisher.toolStart(toolId, config.toolName, 'native', {
+                await runPublisher.toolStart(toolId, displayName, 'native', {
                     input: toolLogInput(config.toolName, renderedParams),
                     ...(subgraphTag ? { subgraph: subgraphTag } : {}),
                 });
@@ -593,9 +595,10 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                     }
                 }
                 : undefined;
-            const onChunk = (chunk: any, streamType: string) => {
+            // An SSH or desktop session is shared and calls back from the run that opened it.
+            const onChunk = AsyncLocalStorage.bind((chunk: any, streamType: string) => {
                 if (parserOnChunk) return parserOnChunk(chunk, streamType);
-            };
+            });
 
             // SECURITY: a graph `tool` step is only a trusted caller while the
             // destination is the literal one its author typed. `renderedParams`
@@ -664,9 +667,9 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                             resolveNativeToolIdleTimeoutMs(config),
                         ),
                         getRunSignal(state),
-                        { toolName: config.toolName },
+                        { toolName: displayName },
                     );
-                    const nativeError = getToolResultErrorMessage(nativeResult, config.toolName, 'Native');
+                    const nativeError = getToolResultErrorMessage(nativeResult, displayName, 'Native');
                     if (nativeError) {
                         throw new Error(nativeError);
                     }
@@ -977,7 +980,7 @@ async function callNativeToolWithIdleWatchdog(
             ),
             {
                 idleTimeoutMs,
-                toolName,
+                toolName: toolLogName(toolName, renderedParams),
                 abortController: localAbortController,
             },
         );

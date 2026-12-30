@@ -9,12 +9,14 @@
  * is required downstream.
  */
 
+import { callTool, searchTools } from './all/meta';
 import { registerElements } from './native/elements';
 import { getCapabilityProfile } from '../run/contextLookup';
 import { enforceToolCapability, isFailClosedResource } from '../permissions/enforce';
 import { CapabilityDeniedError } from '../permissions/types';
 import { persistDenial } from '../permissions/persist-denial';
-import { privateDesktopContext, type PrivateDesktopStream } from '../run/private-desktops';
+import { activeRunContext, privateDesktopContext, type PrivateDesktopStream } from '../run/private-desktops';
+import { pinRunIdentity } from '../run/pin-identity';
 import { isTargetError, withVisibility } from './native/_environment-target';
 import { isGuardedExecTool, runExecGuard, ExecBlockedError, auditAttempt } from '../permissions/exec-guard';
 import { getDataToolRule, isDataTool } from '../permissions/tool-map';
@@ -153,6 +155,17 @@ export interface NativeToolContext {
    * `REDRUN_URL`, `STT_URL`, ...) is deliberately not on it.
    */
   untrustedCaller?: boolean;
+  /** Trusted hooks supplied by a live session, never read from model arguments. */
+  meta?: {
+    mintGatewayToken: () => string;
+    allow: (source: 'native' | 'gateway', namespace: string, name: string) => boolean;
+    prepareNative: (name: string, args: AnyObject) => Promise<AnyObject>;
+    /** A voice session can join an existing request once the gateway target is known. */
+    claimGatewayCall?: (namespace: string, name: string, args: AnyObject) => boolean;
+  };
+  listComputers?: () => Promise<Array<{ environmentId: string; name: string; online: boolean }>>;
+  /** A graph author chose a caller bearer. Never substitute the run token if it is missing. */
+  requireToolAuthorization?: boolean;
   /** Callback for real-time chunk interception (used by stream parsers) */
   onChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void;
   /**
@@ -481,6 +494,13 @@ export class NativeToolRegistry {
     const tool = this.tools.get(name);
     if (!tool) throw new Error(`Native tool not found: ${name}`);
 
+    if (context) {
+      const state = pinRunIdentity(context.state);
+      const run = activeRunContext();
+      const runId = run?.identity && context.runId ? run.runId : context.runId;
+      if (state !== context.state || runId !== context.runId) context = { ...context, state, runId };
+    }
+
     if (name === 'private_desktop') {
       const verified = privateDesktopContext(context);
       if (!verified) {
@@ -651,6 +671,8 @@ export function getNativeRegistry(): NativeToolRegistry {
  */
 function registerBuiltinTools(registry: NativeToolRegistry): void {
   registerElements(registry);
+  registry.register('search_tools', searchTools);
+  registry.register('call_tool', callTool);
   try {
     // SSH Shell — requires ssh2 package
     // eslint-disable-next-line @typescript-eslint/no-require-imports
