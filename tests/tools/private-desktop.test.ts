@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runControlRegistry, type RunControlContext } from '../../src/lib/run/RunControlRegistry';
 import { setSubgraphProfile, clearSubgraphProfile } from '../../src/lib/run/contextLookup';
 import { endPrivateDesktopAgents, withPrivateDesktopRun, withPrivateDesktopScope } from '../../src/lib/run/private-desktops';
-import { NativeToolRegistry, type NativeToolContext } from '../../src/lib/tools/native-registry';
+import { getNativeRegistry, NativeToolRegistry, type NativeToolContext } from '../../src/lib/tools/native-registry';
 import privateDesktop from '../../src/lib/tools/native/private-desktop';
 import { __setRedisForTest } from '../../src/lib/permissions/exec-guard';
 import { enforceToolCapability } from '../../src/lib/permissions/enforce';
@@ -298,4 +298,24 @@ describe('private desktop protocol', () => {
       expect((await call({ action: 'screenshot' })).isError).toBe(true);
     }
   });
+});
+
+it('call_tool preserves the verified voice identity and real private desktop gates', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const ctx = stream();
+    ctx.state.capabilityProfile = { name: 'voice', capabilities: [
+      ...profile.capabilities, { resource: 'tool', actions: ['execute'], selector: '*' },
+    ] };
+    const shared = getNativeRegistry();
+    shared.register('private_desktop', privateDesktop);
+    const result = await shared.callTool('call_tool', { name: 'private_desktop', args: { action: 'screenshot' } }, ctx);
+    expect(result.isError).toBeFalsy();
+    expect(result.content[1]).toEqual({ type: 'image', mimeType: image.mimeType, data: image.base64 });
+    expect(requests.map(r => r.path)).toEqual([audit, target]);
+    expect(posts()[0].identity).toEqual({ kind: 'stream', ...ctx.privateDesktopStream });
+  } finally {
+    vi.restoreAllMocks();
+  }
 });

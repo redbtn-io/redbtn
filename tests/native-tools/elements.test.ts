@@ -389,3 +389,17 @@ test('graph tool step retries keep the generated key and no request body goes to
   expect(run().runPublisher.toolStart.mock.calls[0][3].input).toBeUndefined();
   expect(JSON.stringify(vi.mocked(console.log).mock.calls)).not.toContain('Hello');
 });
+
+test('search_tools and call_tool respect the actual Elements mode and hide nested inputs', async () => {
+  run().capabilityProfile.capabilities.push({ resource: 'tool', selector: '*', actions: ['execute', 'read'] });
+  const args = { name: 'elements_find', args: { q: 'note', scope: 'kinds' } };
+  const lookup = () => call('search_tools', { query: 'elements_find', source: 'native', namespace: 'elements' });
+  expect((await lookup()).json().results[0].name).toBe('elements_find');
+  expect((await call('call_tool', args)).failed).toBe(false);
+  expect(toolLogInput('call_tool', args)).toBeUndefined();
+  run().elements!.mode = 'off';
+  const count = hub.calls.length;
+  expect((await lookup()).json().results).toHaveLength(0);
+  expect((await call('call_tool', args)).failed).toBe(true);
+  expect(hub.calls.length).toBe(count);
+});
