@@ -29,6 +29,8 @@ const CHANGED: Record<string, { why: string; at: RegExp; now?: (outcome: any) =>
   'job: a graph that stores a card in data.runId': { why: 'tools are counted for the run, not for the card', at: /^\/sent\/\d+\/2\/(runId|idempotencyKey): "card-7/ },
   'job: a private desktop and a card in data.runId': { why: 'the second call works too', at: /./, now: ({ result }) => result.status === 'completed' && result.data.later.status === 'ready' },
   'private_desktop in a run whose steps wrote other ids': { why: 'the same', at: /./, now: ({ answer }) => answer.content[0].status === 'ready' },
+  'job: loops and branches': { why: 'a loop does not report the run id as written by it', at: /\/updatedFields: without runId$/ },
+  'job: a loop of a run for its caller': { why: 'nor the caller', at: /\/updatedFields: without (runId|callerUserId)$/ },
   'job: a list in data.options': { why: 'a subgraph gets the list, not an object made of it', at: /\/(options|resultLength): / },
 };
 

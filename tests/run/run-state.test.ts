@@ -184,4 +184,14 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
     expect(result.error).toBeUndefined();
     expect([result.data.before.status, result.data.after.status]).toEqual(['ready', 'ready']);
   });
+
+  it('a loop reports the fields its steps wrote, not whom the run is for', async () => {
+    const loop: Step = { type: 'loop', config: { maxIterations: 1, exitCondition: 'true', steps: [set('data.n', 1), set('got', 2)] } };
+    for (const before of [set('data.x', 1), set('data.runId', 'card-7')]) {
+      const { events } = await engine.run([graph('top', [[before], [loop]])], { connectionIdentityUserId: 'caller' });
+      const fields = events.filter((e: any) => e.type === 'node_progress' && e.data?.stepType === 'loop' && e.data.phase === 'complete').flatMap((e: any) => e.data.updatedFields);
+      expect(fields).toEqual(expect.arrayContaining(['loopIterations', 'got', 'data.n']));
+      expect(fields.filter((field: string) => ['runId', 'userId', 'callerUserId'].includes(field))).toEqual([]);
+    }
+  });
 });
