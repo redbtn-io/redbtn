@@ -189,3 +189,55 @@ it('supplies the repository locations, commits and stale checkout note to the ag
   expect(h.prompt).toContain('/workspace/web (branch beta, commit abcdef)');
   expect(h.prompt).toContain('/workspace/api (branch main, commit 123456) — Fetch failed. Files may be old.');
 });
+
+const pair = [
+  { url: 'https://github.com/acme/app', path: 'web', branch: 'beta', updated: true, commit: 'abc1234' },
+  { url: 'https://github.com/tools/api', path: 'api', branch: 'main', updated: true, commit: 'def1234' },
+];
+
+it.each([0, 1, 2])('preserves a carried system message with %i repositories', async count => {
+  const state = makeState();
+  h.repos = pair.slice(0, count);
+  const instruction = 'You are the coder. NEVER push to main.';
+  state.messages = [{ role: 'system', content: instruction }, { role: 'user', content: 'hello' }];
+  state.neuronRegistry.getConfig.mockResolvedValue({ provider: 'openai', model: 'example' });
+  state.neuronRegistry.callNeuron.mockResolvedValue([{ content: 'ok' }]);
+  await executeNeuron({ ...step, userPrompt: '{{state.messages}}' }, state);
+  const message = state.neuronRegistry.callNeuron.mock.calls[0][2][0];
+  expect(message.content).toContain(instruction);
+  if (count < 2) expect(message.content).toBe(instruction);
+  else expect(message.content).toContain('## Workspace repositories');
+  expect(state.messages[0].content).toBe(instruction);
+});
+
+it('combines stored and current PRs when a new worker resumes the checkout', async () => {
+  const { recordShippedPullRequest } = await import('../../src/lib/permissions/workspace-grants');
+  runControlRegistry.register(RUN, 'test');
+  const state = makeState();
+  const prUrls = ['https://github.com/acme/app/pull/9', 'https://github.com/tools/api/pull/12'];
+  const doc = {
+    workspaceId: 'ws_cap', config: { repos: pair },
+    activeCheckouts: [{ runId: RUN, checkoutId: 'chk_cap', environmentId: 'env_ws_checkout',
+      leaseExpiresAt: new Date(Date.now() + 60000), repos: pair, prUrls: [prUrls[0]] }],
+  };
+  state.workspaceDb.collection = () => ({ findOne: async () => doc });
+  recordShippedPullRequest(RUN, prUrls[1], { workspaceId: 'ws_cap', aliases: [], repo: 'tools/api' });
+  const result = await executeNeuron(step, state);
+  expect(result['data._shippedPrs']).toEqual(prUrls);
+  expect(result['data.prUrls']).toEqual(prUrls);
+  expect(result['data.prUrl']).toBe(prUrls[0]);
+});
+
+it('leaves a graph-owned data.prUrl alone after shipping a single repository', async () => {
+  const { recordShippedPullRequest } = await import('../../src/lib/permissions/workspace-grants');
+  runControlRegistry.register(RUN, 'test');
+  const state = makeState();
+  h.repos = [pair[0]];
+  state.data.prUrl = 'graph-value';
+  const url = 'https://github.com/acme/app/pull/9';
+  recordShippedPullRequest(RUN, url, { workspaceId: 'ws_cap', aliases: [], repo: 'acme/app' });
+  const result = await executeNeuron(step, state);
+  expect(result['data._shippedPrs']).toEqual([url]);
+  expect(result).not.toHaveProperty('data.prUrl');
+  expect(result).not.toHaveProperty('data.prUrls');
+});

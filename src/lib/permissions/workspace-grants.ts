@@ -44,6 +44,7 @@
  * @module lib/permissions/workspace-grants
  */
 
+import { githubSlug } from '../workspaces/repositories';
 import type { WorkspaceRepo } from '../workspaces/types';
 import { runControlRegistry } from '../run/RunControlRegistry';
 import { selectorMatches } from './matcher';
@@ -73,16 +74,7 @@ export const RUN_SCOPE = 'run';
  * remote; null when the input is not a GitHub repository.
  */
 export function repoSlug(input: unknown): string | null {
-  const raw = String(input ?? '').trim();
-  if (!raw) return null;
-  const m =
-    /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(raw) ||
-    /^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?$/.exec(raw) ||
-    /^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(raw);
-  if (!m) return null;
-  const [, owner, repo] = m;
-  if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return null;
-  return `${owner}/${repo}`.toLowerCase();
+  return githubSlug(input)?.toLowerCase() ?? null;
 }
 
 /** `owner/repo` (lower-cased) of a pull request URL, or null. */
@@ -129,7 +121,8 @@ export function workspaceGroups(workspaceId: string, repos: WorkspaceRepo[]): st
 export function repositoryChangeGroups(workspaceId: string, before: WorkspaceRepo[], after: WorkspaceRepo[]): string[][] {
   const groups = workspaceGroups(workspaceId, before);
   for (const { url, branch } of after) {
-    if (!before.some(r => repoSlug(r.url) === repoSlug(url) && r.branch === branch)) {
+    const slug = repoSlug(url);
+    if (!slug || !before.some(r => repoSlug(r.url) === slug && r.branch === branch)) {
       groups.push(workspaceAliases({ repo: url, branch }));
     }
   }

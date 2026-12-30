@@ -3,11 +3,32 @@ import type { IWorkspaceConfig, WorkspaceRepo, WorkspaceRepoStatus } from './typ
 export const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$/;
 const GITHUB_URL = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i;
 
+/** One parser for permission identities, checkout comparisons and installation lookups. */
+export function githubSlug(input: unknown): string | null {
+  if (typeof input !== 'string') return null;
+  const raw = input.trim();
+  const match =
+    /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/i.exec(raw) ||
+    /^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(raw) ||
+    /^(?:git@github\.com:|ssh:\/\/git@github\.com\/)([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/i.exec(raw);
+  if (!match || match.slice(1).some(s => s === '.' || s === '..')) return null;
+  return match[1] + '/' + match[2];
+}
+
+export function sameRepository(expected: string, actual: string): boolean {
+  if (expected === actual) return true;
+  const slug = githubSlug(expected);
+  return !!slug && slug.toLowerCase() === githubSlug(actual)?.toLowerCase();
+}
+
+export const REPOSITORY_RENAMED =
+  'The repository name no longer matches. If it was renamed on GitHub, update the workspace and its grants, then retry.';
+
 /** Only absent lists use the pre-repos document shape. An explicit [] wins. */
 export function workspaceRepos(config?: Partial<IWorkspaceConfig> | null): WorkspaceRepo[] {
   if (config?.repos !== undefined) return normalizeRepos(config.repos);
   const url = config?.gitRepoUrl?.trim();
-  if (url && /:\/\/[^/]*@/.test(url)) throw new Error('Workspace URLs cannot contain credentials');
+  if (url && /:\/\/[^/]*@/.test(url) && !/^ssh:\/\/git@github\.com\//i.test(url)) throw new Error('Workspace URLs cannot contain credentials');
   return url ? [{ url, branch: config?.gitBranch?.trim() || 'main', path: '' }] : [];
 }
 
@@ -33,7 +54,8 @@ export function normalizeRepos(input: Array<Omit<WorkspaceRepo, 'path'> & { path
   });
   const paths = new Set<string>();
   return parsed.map(({ entry, owner, name }) => {
-    const { url, branch } = entry;
+    const { branch } = entry;
+    const url = entry.url.replace(/^https:\/\/github\.com\//i, 'https://github.com/');
     const defaultPath = names.get(name.toLowerCase())! > 1 ? owner + '-' + name : name;
     const path = entry.path === undefined ? (input.length === 1 ? '' : defaultPath) : entry.path;
     if (typeof path !== 'string' || (input.length === 1 ? path !== '' :
@@ -59,10 +81,21 @@ export function selectRepo(repos: WorkspaceRepo[], selector: string): WorkspaceR
   });
 }
 
+// The installation belongs only to a worker job. Never enrich the
+// configuration or the statuses copied into Mongo and the model context.
+export function jobRepo(
+  repo: WorkspaceRepo, githubInstallationId: number | null,
+): WorkspaceRepo & { githubInstallationId?: number } {
+  return githubInstallationId == null ? repo : { ...repo, githubInstallationId };
+}
+
 /** Keep configuration authoritative even if a worker omits or reorders its results. */
 export function checkoutRepos(repos: WorkspaceRepo[], spawn: { repos?: WorkspaceRepoStatus[]; commit?: string }): WorkspaceRepoStatus[] {
   return repos.map(repo => {
     const status = Array.isArray(spawn.repos) ? spawn.repos.find(r => r?.path === repo.path) : undefined;
+    if (status?.url && !sameRepository(repo.url, status.url)) {
+      throw new Error(REPOSITORY_RENAMED);
+    }
     const commit = status?.commit ?? (repos.length === 1 ? spawn.commit : undefined);
     return {
       ...repo, commit: typeof commit === 'string' ? commit : '',
@@ -75,7 +108,7 @@ export function checkoutRepos(repos: WorkspaceRepo[], spawn: { repos?: Workspace
 }
 
 export function repositoryPrompt(repos: WorkspaceRepoStatus[]): string {
-  if (!repos.length) return '';
+  if (repos.length < 2 && !repos.some(repo => repo.note)) return '';
   const rows = repos.map(r => {
     const folder = r.path ? '/workspace/' + r.path : '/workspace';
     return '- ' + r.url + ' in ' + folder + ' (branch ' + r.branch + ', commit ' + (r.commit || 'unknown') + ')' +

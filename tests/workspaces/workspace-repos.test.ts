@@ -51,6 +51,7 @@ describe('workspace repository contract', () => {
     const prompt = repositoryPrompt(statuses);
     expect(prompt).toContain(app.url + ' in /workspace/app (branch beta, commit beef)');
     expect(prompt).toContain(api.url + ' in /workspace/api (branch main, commit cafe) — Fetch failed. Files may be old.');
-    expect(repositoryPrompt(checkoutRepos(normalizeRepos([app]), {}))).toContain('in /workspace (branch beta, commit unknown)');
+    expect(repositoryPrompt(checkoutRepos(normalizeRepos([app]), {}))).toBe('');
+    expect(repositoryPrompt([{ ...statuses[1], path: '' }])).toContain('Files may be old.');
   });
 });

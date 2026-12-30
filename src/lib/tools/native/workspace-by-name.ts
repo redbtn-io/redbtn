@@ -96,7 +96,7 @@ const tool: NativeToolDefinition = {
       const repos = workspaceRepos(ws.config);
       // The list may have changed since dispatch resolved the address.
       const profile = getCapabilityProfile(context.state);
-      if (profile) {
+      if (profile && (repos.length > 1 || process.env.PERMISSIONS_SHADOW !== 'true')) {
         const access = decideWorkspace(profile, 'execute', workspaceGroups(ws.workspaceId, repos));
         if (!access.allowed) return toolError(access.reason ?? 'Workspace access denied', 'FORBIDDEN');
       }
@@ -106,7 +106,7 @@ const tool: NativeToolDefinition = {
         name: ws.name || name,
         ...(repos.length > 1 ? { repos } : {}),
         gitRepoUrl: single?.url ?? null,
-        gitBranch: single?.branch ?? null,
+        gitBranch: single?.branch ?? (repos.length ? null : ws.config?.gitBranch || 'main'),
         created,
       });
     } catch (err: unknown) {

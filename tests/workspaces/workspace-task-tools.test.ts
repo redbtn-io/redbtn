@@ -82,11 +82,28 @@ beforeEach(() => {
 afterEach(() => runControlRegistry.unregister(RUN));
 
 describe('workspace_get', () => {
+  it('respects shadow mode and preserves the scratch response', async () => {
+    runControlRegistry.register(RUN, 'w', { capabilityProfile: { name: 'empty', capabilities: [] } });
+    const c = ctx();
+    c.state.workspaceDb.collection = () => ({ findOne: async () => ({ ...WS_DOC, config: { repos: [] } }) });
+    vi.stubEnv('PERMISSIONS_SHADOW', 'true');
+    try {
+      const result = body(await workspaceGet.handler({ workspaceId: 'ws_1' }, c));
+      expect(result).toMatchObject({ repo: null, baseBranch: 'main' });
+      expect(result).not.toHaveProperty('repos');
+      expect(result.activeCheckouts[0]).not.toHaveProperty('prUrls');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('returns config, live checkouts (expired ones dropped) and recent ships', async () => {
     const res = await workspaceGet.handler({ workspaceId: 'ws_1' }, ctx());
     expect(res.isError).toBeFalsy();
     const b = body(res);
     expect(b).toMatchObject({ workspaceId: 'ws_1', repo: 'https://github.com/Acme/app.git', baseBranch: 'beta' });
+    expect(b).not.toHaveProperty('repos');
+    expect(b.recentShips[0]).not.toHaveProperty('prUrls');
     expect(b.activeCheckouts).toHaveLength(1);
     expect(b.activeCheckouts[0]).toMatchObject({ checkoutKey: 'task-1', runId: 'run_child_1', environmentId: 'env_1', pr: { url: 'https://github.com/Acme/app/pull/5' } });
     expect(b.recentShips[0].pr).toEqual({ url: 'https://github.com/Acme/app/pull/4', mergedSha: 'abc' });
@@ -118,6 +135,8 @@ describe('workspace_task', () => {
     expect(h.runCalls).toHaveLength(1);
     const { input, options } = h.runCalls[0];
     expect(options).toMatchObject({ userId: OWNER, graphId: WORKSPACE_TASK_GRAPH_ID, runId: b.runId, stream: false });
+    expect(input).not.toHaveProperty('repos');
+    expect(input).not.toHaveProperty('shipRepos');
     expect(options.connectionIdentityUserId).toBeUndefined();
     expect(options.capabilityProfileOverride).toEqual(deriveWorkspaceTaskProfile('ws_1', false));
     expect(input).toMatchObject({ workspaceId: 'ws_1', brief: 'Fix the login redirect', ship: false, base: 'beta', checkoutKey: b.checkoutKey, parentRunId: RUN });
@@ -267,12 +286,21 @@ it('exposes all repositories, delegates only authorized pushes and preserves eve
     ],
   } });
   expect(body(await workspaceGet.handler({ workspaceId: 'ws_1' }, c))).toMatchObject({ repos, repo: null, baseBranch: null });
-  const res = await workspaceTask.handler({ workspaceId: 'ws_1', brief: 'Update both', ship: true }, c);
+  const request = { workspaceId: 'ws_1', brief: 'Update both', ship: true };
+  expect(body(await workspaceTask.handler(request, c)).code).toBe('FORBIDDEN');
+  expect(h.runCalls).toHaveLength(0);
+  runControlRegistry.unregister(RUN);
+  runControlRegistry.register(RUN, 'w', { capabilityProfile: {
+    name: 'full', capabilities: ['a/app', 'b/api'].map(selector => ({
+      resource: 'workspace', actions: ['read', 'execute', 'write'], selector,
+    })),
+  } });
+  const res = await workspaceTask.handler(request, c);
   expect(body(res).status).toBe('queued');
   const { input, options } = h.runCalls[0];
-  expect(input).toMatchObject({ repos, base: null, shipRepos: ['b/api'] });
+  expect(input).toMatchObject({ repos, base: null, shipRepos: ['a/app', 'b/api'] });
   expect(options.capabilityProfileOverride.capabilities).toEqual([
-    { resource: 'workspace', actions: ['read', 'execute'], selector: 'a/app@beta' },
+    { resource: 'workspace', actions: ['read', 'execute', 'write'], selector: 'a/app@beta' },
     { resource: 'workspace', actions: ['read', 'execute', 'write'], selector: 'b/api@main' },
   ]);
 
@@ -284,4 +312,30 @@ it('exposes all repositories, delegates only authorized pushes and preserves eve
     },
   }));
   expect(body(status)).toMatchObject({ status: 'shipped', prUrls, prUrl: prUrls[0] });
+});
+
+it('reports the newest singleton PR after two pushes', async () => {
+  const tools = [9, 12].map(number => ({
+    toolName: 'workspace_ship', result: { prUrl: 'https://github.com/a/app/pull/' + number },
+  }));
+  const c = ctx({ 'run:run_twice': {
+    graphId: WORKSPACE_TASK_GRAPH_ID, userId: OWNER, status: 'completed', input: { workspaceId: 'ws_1' }, tools,
+  } });
+  const result = body(await getWorkspaceTask.handler({ runId: 'run_twice' }, c));
+  expect(result.prUrl).toBe(tools[1].result.prUrl);
+  expect(result).not.toHaveProperty('prUrls');
+});
+
+it('reports stored checkout PRs first after retry, including archived runs', async () => {
+  const runId = 'run_retry';
+  const prUrls = ['https://github.com/a/app/pull/9', 'https://github.com/b/api/pull/12'];
+  const run = { graphId: WORKSPACE_TASK_GRAPH_ID, userId: OWNER, status: 'completed',
+    input: { workspaceId: 'ws_1' }, output: { data: { prUrls: [prUrls[1]] } } };
+  for (const archived of [false, true]) {
+    const c = ctx(archived ? {} : { 'run:run_retry': run });
+    c.state.workspaceDb.collection = (name: string) => ({ findOne: async () => name === 'runEvents' ? run : {
+      ...WS_DOC, [archived ? 'checkoutHistory' : 'activeCheckouts']: [{ runId, prUrls, pr: { url: prUrls[1] } }],
+    } });
+    expect(body(await getWorkspaceTask.handler({ runId }, c))).toMatchObject({ prUrls, prUrl: prUrls[0] });
+  }
 });

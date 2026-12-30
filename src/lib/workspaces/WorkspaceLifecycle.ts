@@ -1,4 +1,4 @@
-import { checkoutRepos, repositoryFields, workspaceRepos } from './repositories';
+import { checkoutRepos, jobRepo, REPOSITORY_RENAMED, repositoryFields, workspaceRepos } from './repositories';
 import type { WorkspaceRepo, WorkspaceRepoStatus } from './types';
 /**
  * The workspace PRODUCER.
@@ -784,11 +784,11 @@ export async function acquireWorkspace(
     // holding it. Branch checkouts start clean and never adopt a parked runner.
     const parked = checkout.mode === 'exclusive' ? activeParkedCheckout(workspace, now()) : null;
     preferParked = !!parked && spawnQueue === workspaceNodeQueue(parked.nodeId);
-    // Keep the list portable across redRun releases. Installation ids travel
-    // alongside it, keyed by checkout folder. Only redRun mints credentials.
-    const installations = await Promise.all(repos.map(async ({ url, path }) =>
-      [path, (await resolveGithubInstallation(workspace.userId, url)).installationId] as const,
-    ));
+    const jobRepos = await Promise.all(repos.map(async repo => {
+      const installation = await resolveGithubInstallation(workspace.userId, repo.url);
+      if (installation.code === 'repository_renamed') throw new WorkspaceSpawnError(REPOSITORY_RENAMED);
+      return jobRepo(repo, installation.installationId);
+    }));
     const spawnData = {
       action: 'spawn',
       workspaceId: workspace.workspaceId,
@@ -799,12 +799,12 @@ export async function acquireWorkspace(
       checkoutKey: checkout.checkoutKey,
       branch: checkout.branch,
       apiUrl: options.apiUrl ?? process.env.WEBAPP_PUBLIC_URL ?? 'https://app.redbtn.io',
-      ...repositoryFields(repos),
+      ...repositoryFields(jobRepos),
+      ...(!repos.length ? { gitBranch: workspace.config?.gitBranch || 'main' } : {}),
       // The workspace's own user: the caller on a delegated run, and the
       // only identity the worker resolves credentials against.
       ownerUserId: workspace.userId,
-      githubInstallationId: repos.length === 1 ? installations[0][1] : null,
-      ...(repos.length > 1 ? { githubInstallationIds: Object.fromEntries(installations) } : {}),
+      githubInstallationId: jobRepos.length === 1 ? jobRepos[0].githubInstallationId ?? null : null,
       // Audit only (see AcquireOptions.delegatedFromUserId).
       ...(options.delegatedFromUserId ? { delegatedFromUserId: options.delegatedFromUserId } : {}),
       ...(preferParked ? { preferParked: true } : {}),

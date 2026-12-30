@@ -29,6 +29,7 @@
  *
  * @module lib/workspaces/github-installations
  */
+import { githubSlug as repoSlug } from './repositories';
 import { resolveWebappBase } from '../permissions/persist-denial.js';
 
 /** Where a user installs the App. Shown verbatim in the tools' error message. */
@@ -38,6 +39,7 @@ export const GITHUB_APP_INSTALL_URL = 'https://github.com/apps/red-by-redbtn/ins
 export type GithubInstallationCode =
   | 'not_installed'
   | 'not_authorized'
+  | 'repository_renamed'
   | 'github_app_not_configured'
   | 'resolver_unavailable';
 
@@ -53,23 +55,7 @@ export interface GithubInstallationResolution {
 /** The hub must answer quickly; a slow hub must not hold a run's ship open. */
 const RESOLVE_TIMEOUT_MS = 5000;
 
-/**
- * `owner/name` for the resolver query, from any form a workspace records.
- *
- * Deliberately local: `normalizeGithubRepo` lives in the tool layer, and
- * importing it here would close a cycle back through `WorkspaceLifecycle`.
- */
-export function repoSlug(input: unknown): string | null {
-  const raw = String(input ?? '').trim();
-  const m =
-    /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(raw) ||
-    /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?$/.exec(raw) ||
-    /^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(raw);
-  if (!m) return null;
-  const [, owner, repo] = m;
-  if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return null;
-  return `${owner}/${repo}`;
-}
+export { repoSlug };
 
 /**
  * The error a shipping tool returns when the user has no installation that can
@@ -122,13 +108,20 @@ export async function resolveGithubInstallation(
       headers: { Accept: 'application/json', 'x-service-key': serviceKey },
       signal: controller.signal,
     });
-    if (!res.ok) return { installationId: null, code: 'resolver_unavailable' };
     const body = (await res.json()) as {
       ok?: boolean;
       installationId?: number | string;
       account?: { login: string; type: string };
       code?: GithubInstallationCode;
+      repository?: { full_name?: string };
     };
+    // A redirect or a different canonical name must never transfer a grant.
+    // An installation id alone cannot establish repository identity.
+    const fullName = body?.repository?.full_name;
+    if (body?.code === 'repository_renamed' || (fullName && fullName.toLowerCase() !== repo.toLowerCase())) {
+      return { installationId: null, code: 'repository_renamed' };
+    }
+    if (!res.ok) return { installationId: null, code: 'resolver_unavailable' };
     if (body?.ok === true) {
       const id = Number(body.installationId);
       // An `ok:true` with no usable id is a broken answer, not an answer.

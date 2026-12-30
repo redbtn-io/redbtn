@@ -220,6 +220,20 @@ describe.skipIf(!available)('checkout history', () => {
     expect(entries[0].pr).toEqual({ url: PUSHED_PR, mergedSha: MERGED_SHA });
   });
 
+  it('keeps a merge SHA only for the same PR', async () => {
+    const { workspaceId } = await mkWorkspace();
+    const { checkout } = await repo.checkoutWorkspace({ workspaceId, runId: 'run-sha', workerId: 'w1' });
+    const app = 'https://github.com/a/app/pull/1';
+    const api = 'https://github.com/b/api/pull/2';
+    const note = (prUrl: string, mergedSha?: string) => repo.noteCheckoutShip(workspaceId, checkout.checkoutId, { prUrl, mergedSha });
+    await note(app);
+    await note(app, MERGED_SHA);
+    await note(app);
+    expect((await repo.getWorkspace(workspaceId))?.activeCheckouts[0].pr).toEqual({ url: app, mergedSha: MERGED_SHA });
+    await note(api);
+    expect((await repo.getWorkspace(workspaceId))?.activeCheckouts[0].pr).toEqual({ url: api });
+  });
+
   it('keeps all shipped URLs in checkout history in first-ship order', async () => {
     const { workspaceId } = await mkWorkspace();
     const runId = 'run-prs';

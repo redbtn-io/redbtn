@@ -125,15 +125,15 @@ const tool: NativeToolDefinition = {
     if (!profile) {
       return toolError('workspace_task needs a capability profile granting workspace:execute on the workspace', 'FORBIDDEN');
     }
-    const access = decideWorkspace(profile, 'execute', workspaceGroups(workspaceId, repos));
+    const groups = workspaceGroups(workspaceId, repos);
+    const access = decideWorkspace(profile, 'execute', groups);
     if (!access.allowed) return toolError(access.reason ?? 'workspace:execute is required', 'FORBIDDEN');
 
-    // A parent can authorize shipping a subset without giving its child the
-    // right to push the other repositories.
-    const writable = ship ? repos.filter(repo =>
-      decideWorkspace(profile, 'write', workspaceGroups(workspaceId, [repo])).allowed,
-    ) : [];
-    if (ship && !writable.length) return toolError('workspace:write is required for ship:true', 'FORBIDDEN');
+    const writable = ship ? repos : [];
+    if (ship) {
+      const write = decideWorkspace(profile, 'write', groups);
+      if (!write.allowed) return toolError(write.reason ?? 'workspace:write is required for ship:true', 'FORBIDDEN');
+    }
     const alternateBases: Array<{ repo: string; base: string }> = [];
     for (const repo of writable) {
       if (!base || base === repo.branch) continue;
@@ -183,8 +183,7 @@ const tool: NativeToolDefinition = {
       base: base || single?.branch || null,
       neuronId,
       checkoutKey,
-      repos,
-      shipRepos: writable.map(r => repoSlug(r.url)),
+      ...(repos.length > 1 ? { repos, shipRepos: writable.map(r => repoSlug(r.url)) } : {}),
       repo: single?.url ?? null,
       baseBranch: single?.branch ?? null,
       workspaceName: ws.name ?? null,

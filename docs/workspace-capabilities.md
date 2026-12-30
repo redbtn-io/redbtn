@@ -59,7 +59,7 @@ Selector syntax is the usual one: exact, `p*` (prefix), `p/*` (prefix jail), `*`
 | `workspace_for_repo {repo, branch?, name?}` | the workspace it finds (judged by its id and its REAL repo/branch, whatever `name` says); if none exists yet, the repo/branch it would be created with: `github.com/<o>/<r>@<branch>`, `github.com/<o>/<r>`, `<o>/<r>`, `<o>/<r>@<branch>` |
 | `workspace_by_name {name}` | the workspace it finds (judged by its `ws_` id and its REAL configured repo/branch, never by `name`); if none exists yet, unscoped (needs `workspace:execute@*` or `exec:execute@*`) |
 | checkout (producer) | the workspace doc (id + configured repo forms) |
-| `workspace_task {workspaceId, …}` | the workspace. With `ship:true`, the child can ship only repositories for which the parent has `write` |
+| `workspace_task {workspaceId, …}` | the workspace. With `ship:true`, the parent also needs `write` on the entire workspace |
 | `workspace_ship` | the workspace whose checkout THIS RUN holds in the bridge-pinned `environmentId` — recorded by the producer, or verified in Mongo (`activeCheckouts.$elemMatch {environmentId, runId}`). If `state.data.ws.workspaceId` names a different workspace, or no such checkout exists, the call is unscoped (needs `workspace:write@*`) |
 | `save_file_to_library {path, libraryId, title?}` | dual check: `exec:execute` on the platform-pinned `environmentId` (never model-chosen; satisfied inside a checkout by §4's derived grant) **and** `knowledge:write` on `libraryId`. Only regular files inside the workspace directory (after remote `..` and symlink resolution) up to 25 MB by default |
 | `workspace_merge {prUrl}` | `github.com/<o>/<r>` + `<o>/<r>` of the PR; if THIS run shipped the PR, also `<o>/<r>@<PR base>`, and — only when the PR targets the workspace's own base — the workspace's identities. So `workspace:control@ws_x` merges what the run shipped into ws_x's base; any other PR needs a repo-level selector |
@@ -90,10 +90,18 @@ state merely claims. Derived state is per worker process and per run.
 
 With multiple repositories, pass `repo` as a folder or `owner/name` to
 `workspace_ship`. If omitted, the tool checks every folder and can proceed only
-when exactly one has changes. It checks write permission for that repository
-before pushing. Call once per repository and pass the same `mergeOrder` array of
+when exactly one has changes since checkout. The starting commit takes precedence
+over the remote tracking branch in a kept working copy. It checks write permission for the whole workspace
+before inspecting any folder or pushing. Call once per repository and pass the same `mergeOrder` array of
 repository names on each call to include the set and merge order in every PR.
 A merge uses the shipped repository's identities and base.
+
+Changing the repository list clears the parked runner reference. Shipping refuses
+a folder that no longer matches the checkout. An explicit rename from the hub,
+a different GitHub repository name in a checkout, or a PR for a different
+repository requires manual review. Installation ids alone do not identify
+repositories. They travel on the corresponding entries of the worker job only,
+with the existing top-level id retained for single-repository operations.
 
 ## 5. `workspace_task` / `get_workspace_task`
 
@@ -123,7 +131,10 @@ system graph `workspace-task` (`ops/workspace-task/`, seeded with `seed.mjs`) an
   `parent_state_incomplete` and only worked from graph tool steps.
 
 `get_workspace_task {runId}` → `queued | working | shipped | completed | failed |
-interrupted | unknown`, `prUrls` in ship order, `prUrl` for the first PR, `summary` (tail of the worker's report), timestamps.
+interrupted | unknown`, the worker's summary and timestamps. A single-repository
+task reports its newest pull request in `prUrl`. A multi-repository task returns
+`prUrls` in ship order and the first PR in `prUrl`. Both the step and the status
+tool read the stored checkout so earlier attempts survive a worker restart.
 `interrupted` = the run was interrupted, or made no progress for 15 minutes (none since it
 started, or since its last heartbeat: a killed worker): start the task again. Only
 `workspace-task` runs of the same owner are visible.

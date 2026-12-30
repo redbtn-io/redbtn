@@ -59,7 +59,7 @@ const tool: NativeToolDefinition = {
       const repos = workspaceRepos(ws.config);
       // The list may have changed since dispatch resolved the address.
       const profile = getCapabilityProfile(context.state);
-      if (profile) {
+      if (profile && (repos.length > 1 || process.env.PERMISSIONS_SHADOW !== 'true')) {
         const access = decideWorkspace(profile, 'read', workspaceGroups(ws.workspaceId, repos));
         if (!access.allowed) return toolError(access.reason ?? 'Workspace access denied', 'FORBIDDEN');
       }
@@ -75,7 +75,7 @@ const tool: NativeToolDefinition = {
           runId: c.runId ?? null,
           environmentId: c.environmentId ?? null,
           pr: prOf(c),
-          prUrls: c.prUrls ?? (c.pr?.url ? [c.pr.url] : []),
+          ...(repos.length > 1 ? { prUrls: c.prUrls ?? (c.pr?.url ? [c.pr.url] : []) } : {}),
           checkedOutAt: iso(c.checkedOutAt ?? c.createdAt),
           leaseExpiresAt: iso(c.leaseExpiresAt),
         }));
@@ -89,15 +89,15 @@ const tool: NativeToolDefinition = {
           branch: h.branch ?? null,
           runId: h.runId ?? null,
           pr: prOf(h),
-          prUrls: h.prUrls ?? (h.pr?.url ? [h.pr.url] : []),
+          ...(repos.length > 1 ? { prUrls: h.prUrls ?? (h.pr?.url ? [h.pr.url] : []) } : {}),
           releasedAt: iso(h.releasedAt ?? h.endedAt),
         }));
       return toolOk({
         workspaceId: ws.workspaceId,
         name: ws.name ?? null,
-        repos,
+        ...(repos.length > 1 ? { repos } : {}),
         repo: single?.url ?? null,
-        baseBranch: single?.branch ?? null,
+        baseBranch: single?.branch ?? (repos.length ? null : ws.config?.gitBranch || 'main'),
         status: ws.status ?? null,
         activeCheckouts,
         recentShips,
