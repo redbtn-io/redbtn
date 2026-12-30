@@ -394,6 +394,20 @@ it('preserves a private desktop image as an attachment, outside the text budget'
   expect(text(result)).not.toContain(image.data);
 });
 
+it('removes duplicate desktop screenshot data URLs without leaving a bogus image frame', async () => {
+  const ctx = context();
+  const image = { type: 'image' as const, data: 'AAAA'.repeat(4096), mimeType: 'image/png' };
+  handler.mockResolvedValueOnce({ content: [image, ...reply({
+    width: 1280, height: 720, mimeType: image.mimeType,
+    dataUrl: 'data:image/png;base64,' + image.data, base64: image.data,
+  }).content] });
+  const result = await call(ctx, { name: 'demo', args: { to: 'x' } });
+  expect(result.content[1]).toEqual(image);
+  expect(parse(result)).toMatchObject({ width: 1280, height: 720 });
+  expect(text(result)).not.toContain('data:image/');
+  expect(text(result)).not.toContain(image.data);
+});
+
 it('runs the neuron loop with graph defaults, inner logging and the original function response name', async () => {
   const { runNativeToolUseLoop } = await import('../../src/lib/nodes/universal/executors/neuronExecutor');
   const ctx = context();

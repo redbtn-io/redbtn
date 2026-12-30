@@ -90,7 +90,13 @@ export function shortResult(context: NativeToolContext, tool: Tool, result: Nati
   let text = result.content.filter(c => c.type === 'text').map(c => c.text).join('\n');
   if (images.length) {
     // Keep pixels in MCP image blocks, outside the model's text budget.
-    for (const image of images) text = text.split(image.data).join('[see attached image]');
+    for (const image of images) {
+      if (!image.data) continue;
+      // The voice transport looks for a data URL before an image block.
+      // Replace the whole URL so the marker never passes as image bytes.
+      text = text.split(`data:${image.mimeType};base64,${image.data}`).join('[see attached image]')
+        .split(image.data).join('[see attached image]');
+    }
   }
   if (Buffer.byteLength(text) <= MAX_BYTES) {
     return { content: [{ type: 'text' as const, text }, ...images], isError: result.isError };
