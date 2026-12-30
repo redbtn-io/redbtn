@@ -216,6 +216,16 @@ describe('get_recent_runs — recent activity', () => {
     expect(body.runs[2]).toMatchObject({ streamId: 's', graphName: null, durationMs: null, summary: null });
   });
 
+  test('includes a reaped lane rescue in the owner activity view even without a terminal event', async () => {
+    const rescue = [{ repository: 'ws_1', branch: 'red/rescue-r', status: 'saved' }];
+    const db = activity([{ runId: 'r', status: 'interrupted', rescue }]);
+    const result = await getRecentRunsTool.handler({}, ctx);
+    expect(db.find).toHaveBeenCalledWith({ userId: 'me' }, expect.objectContaining({
+      projection: expect.objectContaining({ rescue: 1 }),
+    }));
+    expect(JSON.parse(result.content[0].text).runs[0]).toMatchObject({ runId: 'r', rescue });
+  });
+
   test('filters before limiting and falls back to state.data.userId', async () => {
     const db = activity([]);
     const since = row.startedAt.toISOString();

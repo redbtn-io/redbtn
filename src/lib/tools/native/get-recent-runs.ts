@@ -188,6 +188,8 @@ async function resourceNames(db: Db, runs: AnyObject[], kind: 'graph' | 'automat
 async function recentActivity(
   db: Db, query: AnyObject, limit: number, includeOutput: boolean, maxOutputBytes: number,
 ) {
+  // Recovery details belong in this owner-only view. Graph and stream
+  // listings below can include runs belonging to other participants.
   // Bring back only the last terminal event, even for runs with long traces.
   // Consume the cursor incrementally so we don't retain a page of final states.
   const projection = {
@@ -456,7 +458,6 @@ const getRecentRuns: NativeToolDefinition = {
       // Project only what we need. Pull `events` only when output requested.
       const projection: AnyObject = {
         runId: 1,
-        rescue: 1,
         status: 1,
         startedAt: 1,
         completedAt: 1,
@@ -482,7 +483,6 @@ const getRecentRuns: NativeToolDefinition = {
       const runs = docs.map((d: AnyObject) => {
         const base: AnyObject = {
           runId: d.runId,
-          ...(d.rescue ? { rescue: d.rescue } : {}),
           status: d.status,
           startedAt: d.startedAt,
           completedAt: d.completedAt ?? null,

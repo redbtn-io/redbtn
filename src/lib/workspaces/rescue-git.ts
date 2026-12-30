@@ -16,7 +16,7 @@ export type RescueStatus = 'saved' | 'clean' | 'pushed' | 'secret' | 'exists' | 
 
 function secret(text: string): boolean {
   return redactSensitive(text) !== text ||
-    /(?:password|passwd|api[_-]?key|secret|token)["']?\s*[:=]\s*["']?[a-zA-Z0-9_+.\/-]{8,}/i.test(text) ||
+    /(?:password|passwd|api[_-]?key|secret|token)["']?\s*[:=]\s*["']?[a-zA-Z0-9_+./-]{8,}/i.test(text) ||
     /\b(?:xox[baprs]-|AIza|sk_live_)[\w-]{12,}/.test(text);
 }
 
