@@ -73,6 +73,8 @@ import {
 } from '../../../neurons/prompt-cache';
 import { runPullRequests } from '../../../workspaces/workspace-pull-requests';
 import { workspaceRepos, repositoryPrompt, checkoutRepos } from '../../../workspaces/repositories';
+import { resolveRunUserId } from '../../../tools/native/_run-identity';
+import { WorkspaceNotFoundError, type IWorkspace, type IWorkspaceCheckout } from '../../../workspaces/types';
 import { WorkspaceRepository } from '../../../workspaces/WorkspaceRepository';
 import { acquireWorkspace, WorkspaceSession } from '../../../workspaces/WorkspaceLifecycle';
 import {
@@ -132,7 +134,7 @@ const DEFAULT_STREAM_INACTIVITY_TIMEOUT = 120000;
 // Multimodal-safe message normalization. Extracted to a standalone module
 // so it can be unit-tested without dragging in templateRenderer's runtime-
 // only require graph. The named re-export keeps the public surface.
-import { mergeMessageContent, normalizeMessages } from './normalizeMessages';
+import { flattenSystemContent, mergeMessageContent, normalizeMessages } from './normalizeMessages';
 export { mergeMessageContent, normalizeMessages };
 
 /**
@@ -232,6 +234,39 @@ export class WorkspaceEnvironmentUnavailableError extends Error {
   }
 }
 
+// Check identity before parsing configuration or reporting any repository
+// aliases. Org runs carry the hub's org:<id> principal as their userId.
+function authorizeCheckout(state: any, workspaceId: string, workspace: IWorkspace, held?: IWorkspaceCheckout): void {
+  const userId = resolveRunUserId({ state });
+  if (!userId || workspace.userId !== userId || workspace.workspaceId !== workspaceId) throw new WorkspaceNotFoundError(workspaceId);
+  const profile = getCapabilityProfile(state);
+  if (!profile) return;
+  const groups = workspaceGroups(workspaceId, workspaceRepos(workspace.config), held?.repos);
+  const decision = decideWorkspace(profile, 'execute', groups);
+  if (!decision.allowed) {
+    throw new CapabilityDeniedError({
+      resource: 'workspace', action: 'execute', address: decision.address ?? workspaceId,
+      profileName: profile.name ?? 'unnamed-profile', message: decision.reason ?? 'Workspace access denied',
+    });
+  }
+}
+
+function bindExistingCheckout(state: any, workspace: IWorkspace, checkout: IWorkspaceCheckout): string {
+  const { workspaceId } = workspace;
+  const { environmentId, checkoutId } = checkout;
+  authorizeCheckout(state, workspaceId, workspace, checkout);
+  const repos = checkoutRepos(checkout.repos ?? workspaceRepos(workspace.config), checkout);
+  state.data ??= {};
+  state.data.environmentId = environmentId;
+  state.data.workspaceId = workspaceId;
+  state.data.checkoutId = checkoutId;
+  state.data.ws = { ...checkout, workspaceId, repos };
+  setWorkspaceWorkingDir(state, workspace.config?.defaultCwd || '/workspace');
+  if (state.parameters) state.parameters.environmentId = environmentId;
+  deriveCheckoutGrants(state, getCapabilityProfile(state), checkout.runId, { workspaceId, environmentId, checkoutId, workspace });
+  return environmentId;
+}
+
 /**
  * Resolves workspace context (environmentId and workingDir) for a run.
  *
@@ -253,86 +288,38 @@ export async function resolveWorkspaceEnvironment(state: any): Promise<string | 
     state.parameters?.workspaceId ||
     state.data?.workspaceId ||
     state.data?.ws?.workspaceId ||
-    state.data?.workspaceCheckout?.workspaceId;
+    state.data?.workspaceCheckout?.workspaceId ||
+    state.parameters?.workspaceCheckout?.workspaceId;
 
-  // 1. Explicit environmentId already present. Checked BEFORE workingDir is
-  //    rewritten: an explicit environment is the caller pinning the target, and
-  //    mutating workingDir for a workspace that then fails to resolve is what
-  //    made the fail-open silent.
+  // A pinned non-workspace environment is independent of the checkout
+  // producer. Embedded checkout fields, on the other hand, are lookup hints.
   const explicitEnv = state.parameters?.environmentId || state.data?.environmentId;
-  if (explicitEnv) {
+  const embedded = state.data?.ws ?? state.data?.workspaceCheckout ?? state.parameters?.workspaceCheckout;
+  const checkoutId = state.parameters?.checkoutId || state.data?.checkoutId || embedded?.checkoutId;
+  if (explicitEnv && !embedded?.environmentId && !checkoutId) {
     if (workspaceId) setWorkspaceWorkingDir(state);
     return explicitEnv;
   }
 
-  // 2. Embedded checkout / ws context on state
-  const fromWs =
-    state.data?.ws?.environmentId ||
-    state.data?.workspaceCheckout?.environmentId ||
-    state.parameters?.workspaceCheckout?.environmentId;
-  if (fromWs) {
-    if (!state.data) state.data = {};
-    state.data.environmentId = fromWs;
-    if (state.parameters) state.parameters.environmentId = fromWs;
-    setWorkspaceWorkingDir(state);
-    return fromWs;
-  }
-
-  // 3. Resolve active checkout from WorkspaceRepository if workspaceId is present
   if (workspaceId) {
     const runId = state.runId || state.data?.runId;
-    const checkoutId =
-      state.parameters?.checkoutId ||
-      state.data?.checkoutId ||
-      state.data?.ws?.checkoutId;
-
-    let repo = state.workspaceRepository;
-    if (!repo && state.workspaceDb) repo = new WorkspaceRepository(state.workspaceDb);
-    if (!repo) {
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        const mongoose = require('mongoose');
-        if (mongoose?.connection?.readyState === 1 && mongoose.connection.db) {
-          repo = new WorkspaceRepository(mongoose.connection.db);
-        }
-      } catch {
-        // Mongoose or DB unavailable in current environment
-      }
-    }
-
+    const db = getWorkspaceDb(state);
+    const repo = state.workspaceRepository ?? (db && new WorkspaceRepository(db));
     if (repo && typeof repo.getWorkspace === 'function') {
       try {
         const ws = await repo.getWorkspace(workspaceId);
-        if (ws && Array.isArray(ws.activeCheckouts) && ws.activeCheckouts.length > 0) {
-          let checkout = checkoutId
-            ? ws.activeCheckouts.find((c: any) => c.checkoutId === checkoutId)
-            : undefined;
-          if (!checkout && runId) {
-            checkout = ws.activeCheckouts.find((c: any) => c.runId === runId);
-          }
-          // NO "last element" fallback. With maxConcurrentCheckouts defaulting
-          // to 8 and branch mode designed for parallel cards, guessing bound the
-          // run's tools to ANOTHER run's container, on another card's branch,
-          // writing into another run's volume (48a P0-6).
-          if (checkout?.environmentId) {
-            if (!state.data) state.data = {};
-            state.data.environmentId = checkout.environmentId;
-            state.data.workspaceId = workspaceId;
-            state.data.checkoutId = checkout.checkoutId;
-            state.data.ws = {
-              ...checkout, workspaceId,
-              repos: checkoutRepos(workspaceRepos(ws.config), checkout),
-            };
-            state.data.workingDir = state.data.workingDir || ws.config?.defaultCwd || '/workspace';
-            if (state.parameters) {
-              state.parameters.environmentId = checkout.environmentId;
-              state.parameters.workingDir = state.data.workingDir;
-            }
-            return checkout.environmentId;
-          }
+        if (!ws || !ws.userId || ws.userId !== resolveRunUserId({ state })) throw new WorkspaceNotFoundError(workspaceId);
+        if (runId) {
+          const checkout = ws.activeCheckouts?.find((c: IWorkspaceCheckout) =>
+            c.runId === runId && (!checkoutId || c.checkoutId === checkoutId) &&
+            (!embedded?.environmentId || c.environmentId === embedded.environmentId) &&
+            (!explicitEnv || c.environmentId === explicitEnv) &&
+            c.environmentId && new Date(c.leaseExpiresAt).getTime() > Date.now());
+          if (checkout) return bindExistingCheckout(state, ws, checkout);
         }
       } catch (err) {
-        if (err instanceof WorkspaceEnvironmentUnavailableError) throw err;
+        if (err instanceof WorkspaceEnvironmentUnavailableError || err instanceof CapabilityDeniedError ||
+            err instanceof WorkspaceNotFoundError) throw err;
         console.warn('[NeuronExecutor] Failed to resolve workspace checkout from repository:', err);
         throw new WorkspaceEnvironmentUnavailableError(
           workspaceId,
@@ -404,13 +391,16 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
     state.parameters?.workspaceId ||
     state.data?.workspaceId ||
     state.data?.ws?.workspaceId ||
-    state.data?.workspaceCheckout?.workspaceId;
+    state.data?.workspaceCheckout?.workspaceId ||
+    state.parameters?.workspaceCheckout?.workspaceId;
   if (!workspaceId) return null;
 
-  // Someone already pinned an environment, or an outer owner holds a checkout.
+  const embedded = state.data?.ws ?? state.data?.workspaceCheckout ?? state.parameters?.workspaceCheckout;
+  if (embedded?.environmentId || embedded?.checkoutId || state.data?.checkoutId || state.parameters?.checkoutId) {
+    await resolveWorkspaceEnvironment(state);
+    return null;
+  }
   if (state.parameters?.environmentId || state.data?.environmentId) return null;
-  if (state.data?.ws?.environmentId || state.data?.workspaceCheckout?.environmentId) return null;
-
   const db = getWorkspaceDb(state);
   if (!db) return null;
 
@@ -419,54 +409,21 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
     throw new WorkspaceEnvironmentUnavailableError(workspaceId, 'the run has no runId to hold a checkout with');
   }
 
-  let existing: any = null;
-  try {
-    existing = await new WorkspaceRepository(db).getWorkspace(workspaceId);
-  } catch {
-    /* fall through to acquire; acquire's own errors are surfaced */
-  }
-
-  // Capability gate (permissions/workspace-grants.ts). A PROFILED run may only
-  // check out a workspace its profile allows `workspace:execute` on (or holds
-  // the legacy `exec:execute@*`), and is refused BEFORE any container spawns.
-  // An unprofiled run is unchanged: the checkout proceeds and exec stays
-  // fail-closed for it, exactly as before.
-  const profile = getCapabilityProfile(state);
-  const authorize = (workspace: any) => {
-    if (!profile) return;
-    const decision = decideWorkspace(profile, 'execute', workspaceGroups(workspaceId, workspaceRepos(workspace?.config)));
-    if (!decision.allowed) {
-      throw new CapabilityDeniedError({
-        resource: 'workspace',
-        action: 'execute',
-        address: decision.address ?? workspaceId,
-        profileName: profile.name ?? 'unnamed-profile',
-        message: decision.reason ?? `Permission denied: workspace ${workspaceId} may not be checked out by this agent.`,
-      });
-    }
-  };
-  authorize(existing);
-
-  // An active checkout for this run already exists (a retry, or a sibling step
-  // in the same run) — bind to it rather than spawning a second container.
-  const mine = existing?.activeCheckouts?.find(
-    (c: any) => c.runId === runId && c.environmentId && new Date(c.leaseExpiresAt).getTime() > Date.now()
-  );
+  const existing = await new WorkspaceRepository(db).getWorkspaceForUser(workspaceId, resolveRunUserId({ state }));
+  if (!existing) throw new WorkspaceNotFoundError(workspaceId);
+  const mine = existing.activeCheckouts?.find(c =>
+    c.runId === runId && c.environmentId && new Date(c.leaseExpiresAt).getTime() > Date.now());
   if (mine) {
-    // Mongo says THIS run holds it, so it may derive (e.g. a retried step,
-    // possibly on another worker where the earlier derivation never happened).
-    deriveCheckoutGrants(state, profile, runId, {
-      workspaceId,
-      environmentId: mine.environmentId,
-      checkoutId: mine.checkoutId,
-      workspace: existing,
-    });
+    bindExistingCheckout(state, existing, mine);
     return null;
   }
+  authorizeCheckout(state, workspaceId, existing);
 
+  const profile = getCapabilityProfile(state);
   const delegatedFrom = delegatedFromUserId(state);
   const session = await acquireWorkspace(db, {
-    authorize,
+    authorize: workspace => authorizeCheckout(state, workspaceId, workspace),
+    userId: existing.userId,
     workspaceId,
     runId,
     workerId: process.env.HOSTNAME || process.env.WORKER_NODE_IP || 'engine',
@@ -530,7 +487,7 @@ function deriveCheckoutGrants(
   if (!profile || !checkout.environmentId) return;
   const scopeKey = getCapabilityScopeKey(state);
   const ws = checkout.workspace;
-  const repos = workspaceRepos(ws?.config);
+  const repos = state.data?.ws?.repos ?? workspaceRepos(ws?.config);
   const single = repos.length === 1 ? repos[0] : undefined;
   const aliases = single ? workspaceGroups(checkout.workspaceId, repos)[0] : [checkout.workspaceId];
   addDerivedGrant(runId, scopeKey, { resource: 'exec', actions: ['execute'], selector: checkout.environmentId });
@@ -577,7 +534,7 @@ async function attachRunArtifacts(state: any, partial: Partial<any>): Promise<Pa
   const workspaceId = state.parameters?.workspaceId || state.data?.workspaceId || state.data?.ws?.workspaceId;
   const { prUrls: shippedPrs, prUrl, multiple } = await runPullRequests(
     workspaceId ? getWorkspaceDb(state) : null, runId, workspaceId, listShippedPullRequests(runId),
-    state.data?.ws?.repos?.length > 1,
+    state.data?.ws?.repos?.length > 1, resolveRunUserId({ state }),
   );
   const savedFiles = listSavedLibraryFiles(runId);
   if (shippedPrs.length === 0 && savedFiles.length === 0) return partial;
@@ -961,14 +918,16 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     // then resolve the environmentId + workingDir before the bridge and tools
     // are initialised.
     workspaceSession = await acquireWorkspaceForStep(state);
-    await resolveWorkspaceEnvironment(state);
+    // The producer binds both new and already-held checkouts. Only a
+    // standalone environment or a missing binding still needs resolution.
+    if (!state.data?.ws?.environmentId) await resolveWorkspaceEnvironment(state);
     const repos = state.data?.ws?.repos;
     const block = Array.isArray(repos) ? repositoryPrompt(repos) : '';
     if (block) {
       // Insert as a template value so a worker note cannot introduce template expressions.
       const field = !config.systemPrompt && config.userPrompt.match(/^\{\{state\.([\w.]+)\}\}$/)?.[1];
       const first = field ? getNestedProperty(state, field)?.[0] : undefined;
-      const carried = first?.role === 'system' ? first.content : '';
+      const carried = first?.role === 'system' ? flattenSystemContent(first.content) : '';
       state.data.ws.repositoryPrompt = [carried, block].filter(Boolean).join('\n\n');
       config = { ...config, systemPrompt: [config.systemPrompt, '{{state.data.ws.repositoryPrompt}}'].filter(Boolean).join('\n\n') };
     }

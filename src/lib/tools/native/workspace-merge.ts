@@ -78,7 +78,7 @@ const tool: NativeToolDefinition = {
       // A merge step running without a checkout (the usual deterministic
       // graph step, after the agent's own run released) has nothing to write
       // to and skips — its ship already recorded the url.
-      if (result?.merged) {
+      if (result?.merged && result.mergedSha) {
         await noteShippedPullRequest(context, context?.state?.data?.ws, {
           prUrl: result?.prUrl ?? prUrl,
           mergedSha: result?.mergedSha,

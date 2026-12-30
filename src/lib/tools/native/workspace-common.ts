@@ -5,7 +5,7 @@
 import type { Db } from 'mongodb';
 import type { NativeToolContext, NativeMcpResult } from '../native-registry';
 import { bullLifecycleQueue, type LifecycleQueue } from '../../workspaces/WorkspaceLifecycle';
-import { REPOSITORY_RENAMED } from '../../workspaces/repositories';
+import { REPOSITORY_RENAMED, stripRepoCredentials } from '../../workspaces/repositories';
 import { WorkspaceRepository } from '../../workspaces/WorkspaceRepository';
 import {
   resolveGithubInstallation,
@@ -21,11 +21,11 @@ import {
 type AnyObject = Record<string, any>;
 
 export function toolOk(payload: AnyObject): NativeMcpResult {
-  return { content: [{ type: 'text', text: JSON.stringify(payload) }] };
+  return { content: [{ type: 'text', text: stripRepoCredentials(JSON.stringify(payload)) }] };
 }
 
 export function toolError(message: string, code = 'VALIDATION'): NativeMcpResult {
-  return { content: [{ type: 'text', text: JSON.stringify({ error: message, code }) }], isError: true };
+  return { content: [{ type: 'text', text: JSON.stringify({ error: stripRepoCredentials(message), code }) }], isError: true };
 }
 
 /** True when a MongoDB write failed on a unique index collision (E11000). */

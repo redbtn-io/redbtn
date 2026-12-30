@@ -29,7 +29,7 @@
  * it again.
  */
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
-import { workspaceRepos } from '../../workspaces/repositories';
+import { stripRepoCredentials, workspaceRepos } from '../../workspaces/repositories';
 import { WorkspaceRepository } from '../../workspaces/WorkspaceRepository';
 import { toolOk, toolError, resolveWorkspaceDb, resolveRunUserId, BRANCH_RE } from './workspace-common';
 import { getCapabilityProfile, getGraphRegistry, getNeuronRegistry, getMemory, getMcpClient, getRunPublisher } from '../../run/contextLookup';
@@ -108,13 +108,14 @@ const tool: NativeToolDefinition = {
     // The workspace must be the caller's (the producer would refuse anyway,
     // but only after a run had been started for nothing).
     let ws: AnyObject | null = null;
+    let repos: ReturnType<typeof workspaceRepos>;
     try {
-      ws = await new WorkspaceRepository(db as any).getWorkspace(workspaceId);
+      ws = await new WorkspaceRepository(db as any).getWorkspaceForUser(workspaceId, caller);
+      if (!ws) return toolError(`workspace ${workspaceId} not found`, 'NOT_FOUND');
+      repos = workspaceRepos(ws.config);
     } catch (err) {
       return toolError(`workspace lookup failed: ${err instanceof Error ? err.message : String(err)}`, 'FAILED');
     }
-    if (!ws || ws.userId !== caller) return toolError(`workspace ${workspaceId} not found`, 'NOT_FOUND');
-    const repos = workspaceRepos(ws.config);
     const single = repos.length === 1 ? repos[0] : undefined;
     if (!repos.length) return toolError('this workspace has no repository configured', 'NO_REPO');
 
@@ -126,8 +127,10 @@ const tool: NativeToolDefinition = {
       return toolError('workspace_task needs a capability profile granting workspace:execute on the workspace', 'FORBIDDEN');
     }
     const groups = workspaceGroups(workspaceId, repos);
-    const access = decideWorkspace(profile, 'execute', groups);
-    if (!access.allowed) return toolError(access.reason ?? 'workspace:execute is required', 'FORBIDDEN');
+    if (repos.length > 1 || process.env.PERMISSIONS_SHADOW !== 'true') {
+      const access = decideWorkspace(profile, 'execute', groups);
+      if (!access.allowed) return toolError(access.reason ?? 'workspace:execute is required', 'FORBIDDEN');
+    }
 
     const writable = ship ? repos : [];
     if (ship) {
@@ -186,13 +189,13 @@ const tool: NativeToolDefinition = {
       ...(repos.length > 1 ? { repos, shipRepos: writable.map(r => repoSlug(r.url)) } : {}),
       repo: single?.url ?? null,
       baseBranch: single?.branch ?? null,
-      workspaceName: ws.name ?? null,
+      workspaceName: ws.name ? stripRepoCredentials(ws.name) : null,
       parentRunId,
       _invokeGraphDepth: parentDepth + 1,
       ...(childIsModelDriven ? { [MODEL_DRIVEN_STATE_KEY]: true } : {}),
       _trigger: { type: 'workspace_task', metadata: { parentRunId, workspaceId, ship } },
     };
-    const callerUserId = typeof state.callerUserId === 'string' && state.callerUserId !== owner ? state.callerUserId : undefined;
+    const callerUserId = caller !== owner ? caller : undefined;
     const secretsIdentity = state.data?.secretsIdentity;
 
     const runModule = await import('../../../functions/run');

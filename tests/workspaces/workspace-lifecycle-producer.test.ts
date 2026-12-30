@@ -81,6 +81,60 @@ describe('acquireWorkspace (producer)', () => {
 
   const mk = () => repo.createWorkspace({ userId: 'user-1', name: `p-${Math.random().toString(36).slice(2)}` } as any);
 
+  it.skipIf(!available)('checks both the held and current repositories on a real retry', async () => {
+    const { acquireWorkspaceForStep } = await import('../../src/lib/nodes/universal/executors/neuronExecutor');
+    const { resolveWorkspaceToolAddress } = await import('../../src/lib/permissions/workspace-address');
+    const { enforceToolCapability } = await import('../../src/lib/permissions/enforce');
+    const repos = ['app', 'api', 'secret'].map(path => ({ path, branch: 'main', url: 'https://github.com/team/' + path }));
+    const userId = 'org:team';
+    const { workspaceId } = await repo.createWorkspace({ userId, name: 'project', config: { repos } });
+    const runId = 'run_retry';
+    const { queue, jobs } = fakeQueue({ spawn: SPAWN_OK });
+    const environments = { findByInstallId: async () => ({ environmentId: 'env_retry' }) };
+    await expect(acquireWorkspace(db!, { workspaceId, userId: 'another-user', runId, workerId: 'w' }, { queue, environments }))
+      .rejects.toThrow(/not found/i);
+    expect(jobs).toHaveLength(0);
+    const session = await acquireWorkspace(db!, { workspaceId, userId, runId, workerId: 'w' }, { queue, environments });
+    try {
+      const replacement = { path: 'new', branch: 'main', url: 'https://github.com/team/new' };
+      await db!.collection('agentWorkspaces').updateOne({ workspaceId }, {
+        $set: { 'config.repos': [...repos.slice(0, 2), replacement] },
+      });
+      const state = {
+        runId, userId, data: { workspaceId, ws: { workspaceId, environmentId: 'env_retry' } }, workspaceDb: db,
+        capabilityProfile: { name: 'partial', capabilities: ['team/app', 'team/api'].map(selector => ({
+          resource: 'workspace' as const, selector, actions: ['execute' as const, 'write' as const],
+        })) },
+      };
+      await expect(acquireWorkspaceForStep(state)).rejects.toThrow(/team\/new.*team\/secret/);
+      const address = await resolveWorkspaceToolAddress('workspace_ship', {}, { runId, state } as any);
+      expect(() => enforceToolCapability(state.capabilityProfile, 'workspace_ship', {}, address!))
+        .toThrow(/team\/new.*team\/secret/);
+      state.userId = 'other';
+      await expect(acquireWorkspaceForStep(state)).rejects.toThrow(/not found/i);
+    } finally {
+      await session.release({ skipSnapshot: true });
+    }
+  });
+
+  it.skipIf(!available)('passes a legacy token only to the clone worker and strips worker echoes', async () => {
+    const gitRepoUrl = 'https://secret-value@github.com/team/app.git';
+    const { workspaceId } = await repo.createWorkspace({ userId: 'u', name: 'legacy', config: { gitRepoUrl } });
+    const { queue, jobs } = fakeQueue({ spawn: { ...SPAWN_OK, repos: [
+      { path: '', url: gitRepoUrl, note: 'Could not refresh ' + gitRepoUrl },
+    ] } });
+    const environments = { findByInstallId: async () => ({ environmentId: 'env_legacy' }) };
+    const options = { workspaceId, userId: 'u', runId: 'run_clone', workerId: 'w' };
+    const session = await acquireWorkspace(db!, options, { queue, environments });
+    expect(jobs[0].data.gitRepoUrl).toBe(gitRepoUrl);
+    expect(JSON.stringify(session.acquired.repos)).not.toContain('secret-value');
+    expect(JSON.stringify((await repo.getWorkspace(workspaceId))?.activeCheckouts)).not.toContain('secret-value');
+    await session.release({ skipSnapshot: true });
+    const failed = fakeQueue({}, { spawn: 'Failed to clone ' + gitRepoUrl });
+    await expect(acquireWorkspace(db!, options, { queue: failed.queue, environments }))
+      .rejects.toThrow(/^Failed to clone https:\/\/github.com\/team\/app.git$/);
+  });
+
   it.skipIf(!available)('enqueues a spawn carrying an rreg_ token bound to THIS checkout and no other secret', async () => {
     const ws = await mk();
     const { queue, jobs } = fakeQueue({ spawn: SPAWN_OK });

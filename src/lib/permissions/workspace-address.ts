@@ -33,8 +33,7 @@ import {
   workspaceGroups,
   repositoryChangeGroups,
 } from './workspace-grants';
-import { selectRepo, workspaceRepos } from '../workspaces/repositories';
-import type { WorkspaceRepo } from '../workspaces/types';
+import { workspaceRepos } from '../workspaces/repositories';
 import { WorkspaceRepository } from '../workspaces/WorkspaceRepository';
 import { resolveWorkspaceDb, resolveRunUserId, normalizeGithubRepo } from '../tools/native/workspace-common';
 import { readWorkspaceTaskState } from '../workspaces/workspace-task-contract';
@@ -53,11 +52,6 @@ function str(v: unknown): string {
 function groupedAddress(groups: string[][]): ExtractedAddress {
   const addresses = [groups[0][0]];
   return groups.length === 1 ? { addresses, anyOf: groups[0] } : { addresses, workspaceGroups: groups };
-}
-
-function shipAddress(workspaceId: string, repos: WorkspaceRepo[], selector: string): ExtractedAddress {
-  if (selector && !selectRepo(repos, selector)) return { addresses: [], unscoped: true };
-  return groupedAddress(workspaceGroups(workspaceId, repos));
 }
 
 async function forRepo(base: ExtractedAddress, args: AnyObject, context: NativeToolContext): Promise<ExtractedAddress> {
@@ -118,6 +112,8 @@ async function forShip(args: AnyObject, context: NativeToolContext): Promise<Ext
   const environmentId = str(args.environmentId) || str(stateWs?.environmentId);
   if (!runId || !environmentId) return { addresses: [], unscoped: true };
 
+  const db = resolveWorkspaceDb(context);
+  const userId = resolveRunUserId(context);
   const recorded = findWorkspaceCheckoutByEnv(runId, environmentId);
   if (recorded) {
     // The handler pushes the checkout named on state.data.ws; it must be the
@@ -125,24 +121,27 @@ async function forShip(args: AnyObject, context: NativeToolContext): Promise<Ext
     if (stateWs?.workspaceId && stateWs.workspaceId !== recorded.workspaceId) {
       return { addresses: [], unscoped: true };
     }
-    if (recorded.repos) return shipAddress(recorded.workspaceId, recorded.repos, str(args.repo));
-    return { addresses: [recorded.aliases[0]], anyOf: recorded.aliases };
+    if (!db) {
+      return recorded.repos
+        ? groupedAddress(workspaceGroups(recorded.workspaceId, recorded.repos))
+        : { addresses: [recorded.aliases[0]], anyOf: recorded.aliases };
+    }
   }
 
-  // Not recorded in this process (e.g. a retried step on another worker):
-  // trust only a checkout Mongo says THIS run holds in that environment.
+  // The selector is validated by the handler. Always check the whole
+  // workspace, including both the current list and the pinned checkout.
   try {
-    const db = resolveWorkspaceDb(context);
-    if (db) {
-      const doc = await (db as any)
+    if (db && userId) {
+      const doc = await db
         .collection('agentWorkspaces')
         .findOne(
-          { activeCheckouts: { $elemMatch: { environmentId, runId } } },
-          { projection: { workspaceId: 1, config: 1 } },
+          { userId, activeCheckouts: { $elemMatch: { environmentId, runId } } },
+          { projection: { workspaceId: 1, userId: 1, config: 1, 'activeCheckouts.$': 1 } },
         );
-      if (doc?.workspaceId) {
+      if (doc?.workspaceId && doc.userId === userId) {
         if (stateWs?.workspaceId && stateWs.workspaceId !== doc.workspaceId) return { addresses: [], unscoped: true };
-        return shipAddress(doc.workspaceId, workspaceRepos(doc.config), str(args.repo));
+        return groupedAddress(workspaceGroups(doc.workspaceId, workspaceRepos(doc.config),
+          doc.activeCheckouts?.[0]?.repos, recorded?.repos));
       }
     }
   } catch {
@@ -174,7 +173,7 @@ async function forWorkspaceId(base: ExtractedAddress, context: NativeToolContext
   try {
     const db = resolveWorkspaceDb(context);
     if (db) {
-      const ws = await new WorkspaceRepository(db as any).getWorkspace(workspaceId);
+      const ws = await new WorkspaceRepository(db as any).getWorkspaceForUser(workspaceId, resolveRunUserId(context));
       if (ws?.workspaceId === workspaceId) {
         return groupedAddress(workspaceGroups(workspaceId, workspaceRepos(ws.config)));
       }
@@ -188,28 +187,24 @@ async function forWorkspaceId(base: ExtractedAddress, context: NativeToolContext
 /** get_workspace_task: the workspace the task run works in (from its run state, else its checkout record). */
 async function forTaskRun(args: AnyObject, context: NativeToolContext): Promise<ExtractedAddress> {
   const runId = str(args.runId);
-  if (!runId) return { addresses: [], unscoped: true };
-  let workspaceId = '';
-  const rs = await readWorkspaceTaskState(context, runId);
-  if (rs) workspaceId = str(rs.input?.workspaceId);
-  if (!workspaceId) {
-    try {
-      const db = resolveWorkspaceDb(context);
-      const ws = db
-        ? await (db as any)
-            .collection('agentWorkspaces')
-            .findOne(
-              { $or: [{ 'activeCheckouts.runId': runId }, { 'checkoutHistory.runId': runId }] },
-              { projection: { workspaceId: 1 } },
-            )
-        : null;
-      workspaceId = str(ws?.workspaceId);
-    } catch {
-      /* unscoped */
-    }
+  const userId = resolveRunUserId(context);
+  const db = resolveWorkspaceDb(context);
+  const unknown = { addresses: [], unscoped: true };
+  if (!runId || !userId || !db) return unknown;
+  try {
+    const rs = await readWorkspaceTaskState(context, runId);
+    const workspaceId = str(rs?.input?.workspaceId);
+    const ws = await db.collection('agentWorkspaces').findOne(
+      workspaceId ? { userId, workspaceId } : {
+        userId, $or: [{ 'activeCheckouts.runId': runId }, { 'checkoutHistory.runId': runId }],
+      },
+      { projection: { workspaceId: 1, userId: 1, config: 1 } },
+    );
+    if (!ws?.workspaceId || ws.userId !== userId) return unknown;
+    return groupedAddress(workspaceGroups(ws.workspaceId, workspaceRepos(ws.config)));
+  } catch {
+    return unknown;
   }
-  if (!workspaceId) return { addresses: [], unscoped: true };
-  return forWorkspaceId({ addresses: [workspaceId], anyOf: [workspaceId] }, context);
 }
 
 /**

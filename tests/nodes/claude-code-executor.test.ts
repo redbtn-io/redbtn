@@ -697,7 +697,9 @@ describe('helpers', () => {
     // The end-to-end consequence of the check above: ensureCwd() creates the
     // cwd, so an unvalidated tree was a "create any directory as root's
     // neighbour" primitive.
-    const forbidden = path.join(tmpRoot, 'should-never-exist');
+    // The fake CLI needs an executable TMPDIR, which can itself be under
+    // /workspace. Keep the negative test path outside either allowed mount.
+    const forbidden = path.join('/tmp', path.basename(tmpRoot) + '-should-never-exist');
     process.env.CLAUDE_CODE_BIN = writeFakeCli(
       `${EMIT_INIT} emit(${JSON.stringify(RESULT_EVENT)}); process.exit(0);`,
     );

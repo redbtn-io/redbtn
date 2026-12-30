@@ -404,3 +404,21 @@ describe('workspace_for_repo matching and concurrency', () => {
     });
   });
 });
+
+it.skipIf(!mongoAvailable)('binds an unused workspace in shadow mode', async () => {
+  const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
+  const runId = 'run-shadow-bind';
+  const userId = 'shadow';
+  const ws = await new WorkspaceRepository(db!).createWorkspace({ userId, name: 'unused' });
+  runControlRegistry.register(runId, 'test', { capabilityProfile: { name: 'empty', capabilities: [] } });
+  const before = process.env.PERMISSIONS_SHADOW;
+  process.env.PERMISSIONS_SHADOW = 'true';
+  try {
+    const out = await forRepo.handler({ repo: 'acme/app', name: ws.name }, ctx({ runId, userId, workspaceDb: db }));
+    expect(parse(out).workspaceId).toBe(ws.workspaceId);
+  } finally {
+    if (before === undefined) delete process.env.PERMISSIONS_SHADOW;
+    else process.env.PERMISSIONS_SHADOW = before;
+    runControlRegistry.unregister(runId);
+  }
+});

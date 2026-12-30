@@ -10,13 +10,14 @@
  * checkout runs in that environment — see permissions/workspace-address.ts.
  */
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
-import { workspaceRepos, jobRepo, selectRepo, sameRepository, REPOSITORY_RENAMED } from '../../workspaces/repositories';
+import { workerRemote, workspaceRepos, jobRepo, selectRepo, sameRepository, REPOSITORY_RENAMED } from '../../workspaces/repositories';
 import { WorkspaceRepository } from '../../workspaces/WorkspaceRepository';
 import { workspaceNodeQueue } from '../../workspaces/WorkspaceLifecycle';
 import {
   toolOk,
   toolError,
   resolveWorkspaceDb,
+  resolveRunUserId,
   resolveLifecycleQueue,
   resolveJobInstallation,
   resolveDelegatedFromUserId,
@@ -79,7 +80,7 @@ const tool: NativeToolDefinition = {
   inputSchema: {
     type: 'object',
     properties: {
-      repo: { type: 'string', description: 'owner/name or checkout folder. Omit for a single repository or one changed repository.' },
+      repo: { type: 'string', description: 'Repository URL, owner/name[@branch] or checkout folder. Omit for a single repository or one changed repository.' },
       mergeOrder: { type: 'array', items: { type: 'string' }, description: 'Repositories in this PR set, in merge order (owner/name or folder).' },
       branch: { type: 'string', description: 'Remote branch name to push HEAD to (e.g. red/fix-login-redirect)' },
       title: { type: 'string', description: 'Pull request title' },
@@ -102,45 +103,55 @@ const tool: NativeToolDefinition = {
     if (!db) return toolError('workspace database unavailable', 'UNAVAILABLE');
     const delegatedFromUserId = resolveDelegatedFromUserId(context);
     try {
-      const workspace = await new WorkspaceRepository(db as any).getWorkspace(ws.workspaceId);
+      const workspace = await new WorkspaceRepository(db as any).getWorkspaceForUser(ws.workspaceId, resolveRunUserId(context));
       if (!workspace) return toolError(`workspace ${ws.workspaceId} not found`, 'NOT_FOUND');
       const repos = workspaceRepos(workspace.config);
       if (!repos.length) return toolError('this workspace has no repository configured', 'NO_REPO');
       // Recheck the current list before even inspecting a checkout held by another scope.
       const profile = getCapabilityProfile(context.state);
-      if (profile && (repos.length > 1 || process.env.PERMISSIONS_SHADOW !== 'true')) {
-        const write = decideWorkspace(profile, 'write', workspaceGroups(ws.workspaceId, repos));
+      const stored = workspace.activeCheckouts?.find(c => c.checkoutId === ws.checkoutId);
+      const groups = workspaceGroups(ws.workspaceId, repos, stored?.repos, ws.repos);
+      if (profile && (groups.length > 1 || process.env.PERMISSIONS_SHADOW !== 'true')) {
+        const write = decideWorkspace(profile, 'write', groups);
         if (!write.allowed) return toolError(write.reason ?? 'workspace:write is required', 'FORBIDDEN');
       }
-      const stored = workspace.activeCheckouts?.find(c => c.checkoutId === ws.checkoutId);
       for (const held of [stored?.repos, ws.repos]) {
         if (!Array.isArray(held)) continue;
         for (const repo of repos) {
           const folder = held.find(r => r.path === repo.path);
-          if (!folder || !sameRepository(repo.url, folder.url) || folder.branch !== repo.branch) {
-            return toolError('The checkout in /workspace/' + repo.path + ' no longer matches the configured repository. ' +
+          if (!folder || !sameRepository(repo.url, folder.url) || (repos.length > 1 && folder.branch !== repo.branch)) {
+            return toolError('The checkout in /workspace/' + repo.path + ' no longer matches the configured repository or base branch. ' +
               'If it was renamed on GitHub, update the workspace and open a new checkout.', 'CHECKOUT_MISMATCH');
           }
         }
       }
-      const selector = String(args.repo ?? '').trim();
+      const selector = repos.length > 1 ? String(args.repo ?? '').trim() : '';
       let target = selectRepo(repos, selector);
       if (!selector && repos.length > 1) {
-        const changed = await changedRepos(context, repos, workspace.userId, stored?.repos ?? ws.repos);
+        let changed: WorkspaceRepo[];
+        try {
+          changed = await changedRepos(context, repos, workspace.userId, stored?.repos ?? ws.repos);
+        } catch (err) {
+          if (err instanceof CapabilityDeniedError) {
+            return toolError('Specify repo. Checking for changes requires command access to this checkout.', 'REPO_REQUIRED');
+          }
+          throw err;
+        }
         if (changed.length !== 1) {
           const names = changed.map(r => repoSlug(r.url)).join(', ') || 'none';
           return toolError('Specify repo. Repositories with changes: ' + names, 'REPO_REQUIRED');
         }
         target = changed[0];
       }
-      if (!target) return toolError('Unknown repository or folder: ' + selector, 'NO_REPO');
+      if (!target) return toolError('Unknown repository or folder', 'NO_REPO');
       const { url: gitRepoUrl, branch: configuredBase, path: repoPath } = target;
       const aliases = workspaceAliases({ workspaceId: ws.workspaceId, repo: gitRepoUrl, branch: configuredBase });
       let body = typeof args.body === 'string' ? args.body : '';
-      if (args.mergeOrder !== undefined) {
-        if (!Array.isArray(args.mergeOrder)) return toolError('mergeOrder must be a list of repositories');
+      const mergeOrder = repos.length > 1 ? args.mergeOrder : undefined;
+      if (mergeOrder !== undefined && !Array.isArray(mergeOrder)) return toolError('mergeOrder must be a list of repositories');
+      if (mergeOrder?.length) {
         const order: WorkspaceRepo[] = [];
-        for (const name of args.mergeOrder) {
+        for (const name of mergeOrder) {
           const member = typeof name === 'string' && name.trim() && selectRepo(repos, name.trim());
           if (!member || order.includes(member)) return toolError('Unknown or duplicate repository in mergeOrder');
           order.push(member);
@@ -184,6 +195,7 @@ const tool: NativeToolDefinition = {
       // second identity decision to get wrong here.
       const { githubInstallationId, error } = await resolveJobInstallation(workspace.userId, gitRepoUrl);
       if (error) return error;
+      const remote = workerRemote(workspace.config, target);
       const result = await resolveLifecycleQueue(context).runJob(
         workspaceNodeQueue(String(ws.nodeId)),
         'push',
@@ -197,8 +209,8 @@ const tool: NativeToolDefinition = {
           title,
           body,
           base,
-          repos: repos.map(repo => repo === target ? jobRepo(repo, githubInstallationId) : repo),
-          ...(repos.length === 1 ? { gitRepoUrl } : { repoPath }),
+          repos: repos.map(repo => repo === target ? jobRepo(remote, githubInstallationId) : repo),
+          ...(repos.length === 1 ? { gitRepoUrl: remote.url } : { repoPath }),
           ownerUserId: workspace.userId,
           githubInstallationId,
           // Audit only — whose automation delegated this run, when it was

@@ -20,6 +20,8 @@ vi.mock('../../src/functions/run', async (orig) => {
   };
 });
 
+import { StateGraph, START, END } from '@langchain/langgraph';
+import { RedGraphState } from '../../src/lib/graphs/state';
 import workspaceTask from '../../src/lib/tools/native/workspace-task';
 import getWorkspaceTask from '../../src/lib/tools/native/get-workspace-task';
 import workspaceGet from '../../src/lib/tools/native/workspace-get';
@@ -216,6 +218,30 @@ describe('workspace_task', () => {
     }
   });
 
+  it('propagates the caller that survives a compiled graph state round trip', async () => {
+    runControlRegistry.register(RUN, 'w', { capabilityProfile: work });
+    const c = ctx();
+    const callerUserId = 'delegated-user';
+    c.state.workspaceDb.collection = () => ({ findOne: async () => ({ ...WS_DOC, userId: callerUserId }) });
+    const graph = new StateGraph(RedGraphState)
+      .addNode('task', async (state: Any) => {
+        expect(state.callerUserId).toBeUndefined();
+        expect(state.data.callerUserId).toBe(callerUserId);
+        const result = await workspaceTask.handler({ workspaceId: 'ws_1', brief: 'fix' }, {
+          ...c, state: { ...c.state, data: state.data },
+        });
+        return { data: { taskStatus: body(result).status } };
+      })
+      .addEdge(START, 'task').addEdge('task', END).compile();
+    const result = await graph.invoke({
+      callerUserId, data: { runId: RUN, userId: OWNER, callerUserId, secretsIdentity: 'owner' },
+    } as Any);
+    expect(result.data.taskStatus).toBe('queued');
+    expect(h.runCalls[0].options).toMatchObject({
+      userId: OWNER, connectionIdentityUserId: callerUserId, secretsIdentity: 'owner',
+    });
+  });
+
   it('refuses unprofiled parents, foreign workspaces and bad input', async () => {
     runControlRegistry.register(RUN, 'w');
     expect(body(await workspaceTask.handler({ workspaceId: 'ws_1', brief: 'x' }, ctx())).code).toBe('FORBIDDEN');
@@ -259,6 +285,14 @@ describe('get_workspace_task', () => {
     expect((await status('run_interrupt1')).status).toBe('interrupted');
     expect((await status('run_foreign')).code).toBe('NOT_FOUND');
     expect((await status('run_othergraph')).code).toBe('NOT_FOUND');
+  });
+
+  it('hides another delegated caller’s task even under the same automation owner', async () => {
+    const c = ctx({ 'run:run_child_1': mk({ status: 'completed' }) });
+    c.state.data.callerUserId = 'different_caller';
+    const result = body(await getWorkspaceTask.handler({ runId: 'run_child_1' }, c));
+    expect(result.code).toBe('NOT_FOUND');
+    expect(result).not.toHaveProperty('prUrl');
   });
 
   it('falls back to the PR recorded on the workspace checkout', async () => {
@@ -338,4 +372,30 @@ it('reports stored checkout PRs first after retry, including archived runs', asy
     } });
     expect(body(await getWorkspaceTask.handler({ runId }, c))).toMatchObject({ prUrls, prUrl: prUrls[0] });
   }
+});
+
+it('starts a singleton task in permission shadow mode', async () => {
+  runControlRegistry.register(RUN, 'w', { capabilityProfile: { name: 'empty', capabilities: [] } });
+  vi.stubEnv('PERMISSIONS_SHADOW', 'true');
+  try {
+    expect(body(await workspaceTask.handler({ workspaceId: 'ws_1', brief: 'fix' }, ctx())).status).toBe('queued');
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it('keeps credentials out of workspace reads and child input, and returns validation errors', async () => {
+  runControlRegistry.register(RUN, 'w', { capabilityProfile: {
+    name: 'work', capabilities: [{ resource: 'workspace', selector: 'ws_1', actions: ['execute', 'read'] }],
+  } });
+  const c = ctx();
+  const config: Any = { gitRepoUrl: 'https://user:secret-value@github.com/Acme/app.git' };
+  c.state.workspaceDb.collection = () => ({ findOne: async () => ({ ...WS_DOC, config }) });
+  const task = () => workspaceTask.handler({ workspaceId: 'ws_1', brief: 'fix' }, c);
+  const read = body(await workspaceGet.handler({ workspaceId: 'ws_1' }, c));
+  expect(read.repo).toBe('https://github.com/Acme/app.git');
+  expect(body(await task()).status).toBe('queued');
+  expect(JSON.stringify(h.runCalls)).not.toContain('secret-value');
+  config.repos = [{ url: 'invalid' }];
+  expect((await task()).isError).toBe(true);
 });
