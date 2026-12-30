@@ -191,7 +191,7 @@ async function recentActivity(
   // Bring back only the last terminal event, even for runs with long traces.
   // Consume the cursor incrementally so we don't retain a page of final states.
   const projection = {
-    _id: 0, runId: 1, graphId: 1, graphName: 1, automationId: 1, automationName: 1,
+    _id: 0, runId: 1, rescue: 1, graphId: 1, graphName: 1, automationId: 1, automationName: 1,
     streamId: 1, trigger: 1, status: 1, startedAt: 1, completedAt: 1,
     terminal: {
       $arrayElemAt: [
@@ -218,6 +218,7 @@ async function recentActivity(
     const output = data?.output ?? null;
     const run: AnyObject = {
       runId: doc.runId,
+      ...(doc.rescue ? { rescue: doc.rescue } : {}),
       graphId: doc.graphId ?? null,
       graphName: doc.graphName ?? null,
       automationId: doc.automationId ?? null,
@@ -455,6 +456,7 @@ const getRecentRuns: NativeToolDefinition = {
       // Project only what we need. Pull `events` only when output requested.
       const projection: AnyObject = {
         runId: 1,
+        rescue: 1,
         status: 1,
         startedAt: 1,
         completedAt: 1,
@@ -480,6 +482,7 @@ const getRecentRuns: NativeToolDefinition = {
       const runs = docs.map((d: AnyObject) => {
         const base: AnyObject = {
           runId: d.runId,
+          ...(d.rescue ? { rescue: d.rescue } : {}),
           status: d.status,
           startedAt: d.startedAt,
           completedAt: d.completedAt ?? null,

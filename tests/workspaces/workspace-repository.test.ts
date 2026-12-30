@@ -268,6 +268,38 @@ describe('WorkspaceRepository (real MongoDB CAS engine)', () => {
     ).rejects.toThrow(WorkspaceLeaseLostError);
   });
 
+  it.skipIf(!available)('claims a dead lane once and records the pinned volume rescue in the run archive', async () => {
+    const target = { url: 'https://github.com/org/repo', path: '', branch: 'main' };
+    const { workspaceId } = await mkWorkspace({ config: { repos: [target] } });
+    const runId = 'lost';
+    const { checkout } = await repo.checkoutWorkspace({
+      workspaceId, runId, workerId: 'w', mode: 'branch', leaseDurationMs: 1, rescueOnRelease: true,
+    });
+    await repo.bindCheckoutRuntime(workspaceId, checkout.checkoutId, runId, {
+      environmentId: 'env', nodeId: 'dead', volumeName: 'actual', repos: [{ ...target, commit: '' }],
+    });
+    await db!.collection('runEvents').insertOne({ runId, userId: 'user-1', status: 'interrupted' });
+    await new Promise(r => setTimeout(r, 25));
+    const jobs: unknown[] = [];
+    const queue = {
+      async hasWorkers() { return false; },
+      async runJob() { throw new Error('offline'); },
+      async enqueue(name: string, action: string, data: Record<string, unknown>) {
+        jobs.push({ name, action, data });
+      },
+    };
+    const sweep = () => repo.reapStaleCheckouts(undefined, { lanesOnly: true, queue });
+    const results = await Promise.all([sweep(), sweep()]);
+    expect(results.reduce((count, r) => count + r.reapedCount, 0)).toBe(1);
+    expect(jobs).toMatchObject([{ name: 'workspace-lifecycle--dead', action: 'rescue',
+      data: { volumeName: 'actual', branch: 'red/rescue-lost' } }]);
+    const archived = await db!.collection('runEvents').findOne({ runId });
+    expect(archived).toMatchObject({ status: 'interrupted', rescue: [{ branch: 'red/rescue-lost', status: 'pending' }] });
+    const ws = await repo.getWorkspace(workspaceId);
+    expect(ws!.activeCheckouts).toHaveLength(0);
+    expect(ws!.checkoutHistory![0].rescue).toEqual(archived!.rescue);
+  });
+
   it.skipIf(!available)('reaps only expired checkouts', async () => {
     const ws = await mkWorkspace({ maxConcurrentCheckouts: 4 } as any);
     await repo.checkoutWorkspace({ workspaceId: ws.workspaceId, runId: 'dead', workerId: 'w', mode: 'branch', checkoutKey: 'dead', leaseDurationMs: 1 });

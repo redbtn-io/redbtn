@@ -1,4 +1,5 @@
 import { normalizeRepos, repositoryFields, workspaceRepos } from './repositories';
+import type { LifecycleQueue } from './WorkspaceLifecycle';
 import type { WorkspaceRepo, WorkspaceRepoStatus } from './types';
 import { decideRepositoryChange, normalizePullRequestUrl } from '../permissions/workspace-grants';
 import type { CapabilityProfile } from '../permissions/types';
@@ -505,7 +506,7 @@ export class WorkspaceRepository {
       {
         workspaceId,
         activeCheckouts: {
-          $elemMatch: { checkoutId, runId },
+          $elemMatch: { checkoutId, runId, rescueClaimed: { $ne: true } },
         },
       } as Filter<IWorkspace>,
       {
@@ -662,15 +663,17 @@ export class WorkspaceRepository {
   }
 
   async reapStaleCheckouts(
-    workspaceId?: string
+    workspaceId?: string,
+    options: { lanesOnly?: boolean; queue?: LifecycleQueue } = {},
   ): Promise<{ reapedCount: number }> {
     const now = new Date();
     const query: Record<string, any> = {
       'activeCheckouts.leaseExpiresAt': { $lt: now },
     };
-    if (workspaceId) {
-      query.workspaceId = workspaceId;
-    }
+    if (workspaceId) query.workspaceId = workspaceId;
+    if (options.lanesOnly) query.activeCheckouts = {
+      $elemMatch: { leaseExpiresAt: { $lt: now }, rescueOnRelease: { $exists: true } },
+    };
 
     const workspacesWithExpired = await this.collection
       .find(query)
@@ -681,7 +684,7 @@ export class WorkspaceRepository {
 
     for (const ws of workspacesWithExpired) {
       const expiredCheckouts = ws.activeCheckouts.filter(
-        (c) => c.leaseExpiresAt < now
+        (c) => c.leaseExpiresAt < now && (!options.lanesOnly || c.rescueOnRelease)
       );
       if (expiredCheckouts.length === 0) continue;
 
@@ -693,12 +696,21 @@ export class WorkspaceRepository {
             { workspaceId: ws.workspaceId, activeCheckouts: { $elemMatch: {
               checkoutId: checkout.checkoutId, runId: checkout.runId, leaseExpiresAt: { $lt: now },
             } } } as Filter<IWorkspace>,
-            { $set: { 'activeCheckouts.$.leaseExpiresAt': new Date(Date.now() + DEFAULT_LEASE_DURATION_MS) } },
+            { $set: {
+              'activeCheckouts.$.leaseExpiresAt': new Date(Date.now() + DEFAULT_LEASE_DURATION_MS),
+              'activeCheckouts.$.rescueClaimed': true,
+            } },
           );
           if (claimed.modifiedCount !== 1) continue;
           const { rescueCheckout } = await import('./rescue');
           const { bullLifecycleQueue, workspaceNodeQueue } = await import('./WorkspaceLifecycle');
-          const rescue = await rescueCheckout(bullLifecycleQueue, workspaceNodeQueue(checkout.nodeId), ws, checkout);
+          const rescue = await rescueCheckout(options.queue ?? bullLifecycleQueue, workspaceNodeQueue(checkout.nodeId), ws, checkout);
+          // An orphan's publisher has gone. Preserve the branch or skip reason
+          // on the archived result without changing its terminal verdict.
+          await this.db.collection('runEvents').updateOne(
+            { runId: checkout.runId, userId: ws.userId },
+            { $set: { rescue } },
+          ).catch(() => console.warn('[WorkspaceRepository] could not annotate rescued run', checkout.runId));
           await this.releaseWorkspace({ workspaceId: ws.workspaceId, checkoutId: checkout.checkoutId,
             runId: checkout.runId, outcome: 'error', rescue });
           reapedCount++;
@@ -709,7 +721,7 @@ export class WorkspaceRepository {
         { workspaceId: ws.workspaceId, version: ws.version },
         {
           $pull: {
-            activeCheckouts: { checkoutId: { $in: expiredIds } },
+            activeCheckouts: { checkoutId: { $in: expiredIds }, leaseExpiresAt: { $lt: now } },
           } as any,
           $inc: { version: 1 },
           $set: { updatedAt: now },

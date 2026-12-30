@@ -876,6 +876,8 @@ export interface OrphanReaperDeps {
   redis: ReaperRedis;
   /** Resolves the Mongo db handle (bundled mongoose connection). May return null pre-connect. */
   getDb: ReaperDbProvider;
+  /** Separate from the run verdict. A workspace lease can expire much later. */
+  reapLanes?: (db: ReaperDb) => Promise<unknown>;
   nodeId?: string;
   staleAfterMs?: number;
   intervalMs?: number;
@@ -892,6 +894,7 @@ export class OrphanReaper {
   private readonly deps: OrphanReaperDeps;
   private timer: ReturnType<typeof setInterval> | null = null;
   private sweeping = false;
+  private rescuing = false;
   private indexesEnsured = false;
   /** Runs a durable store refused to mark, and when to try each one again. */
   private readonly putOff = new Map<string, { tries: number; until: number }>();
@@ -959,6 +962,13 @@ export class OrphanReaper {
       if (!db) {
         console.warn(`[orphan-reaper] ${kind} sweep skipped — Mongo not available`);
         return null;
+      }
+      if (this.deps.reapLanes && !this.rescuing) {
+        // An offline node must not hold up run reconciliation or engine boot.
+        this.rescuing = true;
+        void this.deps.reapLanes(db)
+          .catch(() => console.warn('[orphan-reaper] lane recovery failed, will retry'))
+          .finally(() => { this.rescuing = false; });
       }
       await this.ensureIndexes(db);
       const now = this.now();

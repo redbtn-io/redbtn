@@ -18,6 +18,8 @@ export type WorkspaceStatus =
   | 'error';
 
 export interface IWorkspaceCheckout {
+  /** The orphan reaper has taken ownership after lease expiry. */
+  rescueClaimed?: boolean;
   /** A lane without a write grant must retain the volume instead of pushing. */
   rescueOnRelease?: boolean | 'retain';
   repos?: WorkspaceRepoStatus[];
