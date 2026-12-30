@@ -56,6 +56,41 @@ describe('lane rescue on a real bare remote', () => {
     expect(git('ls-remote', remote, branch)).toBe('');
   });
 
+  it('rescues a shallow checkout after the base moves on the remote', async () => {
+    const base = git('rev-parse', 'HEAD');
+    const initial = cwd;
+    git('clone', '-q', '-b', 'main', '--depth=1', 'file://' + remote, join(root, 'lane'));
+    write('file', 'upstream');
+    git('commit', '-qam', 'upstream');
+    git('push', '-q', remote, 'HEAD');
+    cwd = join(root, 'lane');
+    write('file', 'unpublished');
+    expect(await rescueGit(cwd, remote, 'run_1', base)).toBe('saved');
+    expect(read('file')).toBe('unpublished');
+    cwd = initial;
+    expect(git('--git-dir=' + remote, 'show', 'main:file')).toBe('upstream');
+  });
+
+  it('saves an unshipped commit even when the working tree is clean', async () => {
+    write('file', 'commit only');
+    git('commit', '-qam', 'local');
+    expect(await rescue()).toBe('saved');
+    expect(read('file')).toBe('commit only');
+    expect(await rescue()).toBe('clean');
+  });
+
+  it('rejects a credential in a file name and never pushes a forced ignored commit', async () => {
+    const name = 'ghp_' + 'B'.repeat(36);
+    write(name, 'plain');
+    expect(await rescue()).toBe('secret');
+    rmSync(join(cwd, name));
+    write('forced.ignored', 'private');
+    git('add', '-f', 'forced.ignored');
+    git('commit', '-qm', 'forced');
+    expect(await rescue()).toBe('failed');
+    expect(git('ls-remote', remote, branch)).toBe('');
+  });
+
   it('does not advance an existing ref, even by fast forward', async () => {
     git('push', '-q', remote, 'HEAD:' + branch);
     write('file', 'new');

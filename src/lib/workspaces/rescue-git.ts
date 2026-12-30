@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, copyFile } from 'node:fs/promises';
+import { mkdtemp, rm, copyFile, writeFile, lstat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -27,7 +27,9 @@ function secret(text: string): boolean {
  * A temporary index preserves both staged and working versions. No checkout,
  * ref update or change to the user's index, including on a rejected push.
  */
-export async function rescueGit(cwd: string, remote: string, runId: string): Promise<RescueStatus> {
+export async function rescueGit(
+  cwd: string, remote: string, runId: string, verifiedBase?: string,
+): Promise<RescueStatus> {
   const ref = 'refs/heads/' + rescueBranch(runId);
   const temp = await mkdtemp(join(tmpdir(), 'lane-rescue-'));
   try {
@@ -36,10 +38,15 @@ export async function rescueGit(cwd: string, remote: string, runId: string): Pro
       GIT_AUTHOR_NAME: 'Workspace rescue', GIT_AUTHOR_EMAIL: 'rescue@redbtn.io',
       GIT_COMMITTER_NAME: 'Workspace rescue', GIT_COMMITTER_EMAIL: 'rescue@redbtn.io',
     };
-    const run = async (args: string[], local = false) => {
-      const { stdout } = await exec('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
-        cwd: local ? cwd : temp, env, maxBuffer: 64 * 1024 * 1024,
+    // Run in the worker's isolated Git environment, with only the verified
+    // volume mounted. Do not follow redirected Git directories or indexes.
+    if (!(await lstat(join(cwd, '.git'))).isDirectory()) return 'failed';
+    const run = async (args: string[], local = false, input?: string) => {
+      const result = exec('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], {
+        cwd: local ? cwd : temp, env, maxBuffer: 64 * 1024 * 1024, timeout: 90_000,
       });
+      result.child.stdin?.on('error', () => { /* exec reports an early exit */ }).end(input);
+      const { stdout } = await result;
       return stdout;
     };
     const git = (...args: string[]) => run(args);
@@ -54,18 +61,28 @@ export async function rescueGit(cwd: string, remote: string, runId: string): Pro
       GIT_LITERAL_PATHSPECS: '1',
     });
     const copy = async (path: string) => {
-      try { await copyFile(join(cwd, '.git', path), join(temp, '.git', path)); }
+      try {
+        const from = join(cwd, '.git', path);
+        if (!(await lstat(from)).isFile()) throw new Error('Invalid Git metadata');
+        await copyFile(from, join(temp, '.git', path));
+      }
       catch (error: any) { if (error.code !== 'ENOENT') throw error; }
     };
     await copy('info/exclude');
     const refs = (await git('ls-remote', '--heads', '--', remote)).trim().split('\n').map(line => line.split('\t'));
-    const known: string[] = [];
-    for (const [sha] of refs) {
-      if (!/^[a-f0-9]{40}$/.test(sha)) continue;
-      try { await git('cat-file', '-e', sha + '^{commit}'); known.push(sha); }
-      catch { /* unrelated tip not in this clone */ }
+    // A shallow lane often lacks every current remote tip once the base
+    // advances. Only the node's verified spawn SHA may augment advertised
+    // refs. Never take boundaries from the checkout's editable shallow file.
+    const candidates = new Set(refs.map(([sha]) => sha).filter(sha => /^[a-f0-9]{40}$/.test(sha)));
+    if (verifiedBase && /^[a-f0-9]{40}$/.test(verifiedBase)) candidates.add(verifiedBase);
+    if (!candidates.size) return 'failed';
+    const types = await run(['cat-file', '--batch-check=%(objectname) %(objecttype)'], false,
+      [...candidates].join('\n') + '\n');
+    const known = types.split('\n').filter(line => line.endsWith(' commit')).map(line => line.split(' ')[0]);
+    if (!known.length) return 'failed';
+    if (verifiedBase && known.includes(verifiedBase)) {
+      await writeFile(join(temp, '.git/shallow'), verifiedBase + '\n');
     }
-    if (!known.length) return 'failed'; // cannot establish a trusted baseline
     const excludes = ['--not', ...known];
     const outgoing = (await git('rev-list', head, ...excludes)).trim();
     const prior = refs.find(([, name]) => name === ref);
@@ -95,7 +112,8 @@ export async function rescueGit(cwd: string, remote: string, runId: string): Pro
     const objects = (await git('rev-list', '--objects', '--no-object-names', tip, ...excludes)).trim();
     for (const oid of objects.split('\n').filter(Boolean)) {
       const kind = (await git('cat-file', '-t', oid)).trim();
-      if ((kind === 'blob' || kind === 'commit') && secret(await git('cat-file', kind, oid))) return 'secret';
+      // Tree entries can themselves contain credentials in file names.
+      if (secret(await git('cat-file', kind, oid))) return 'secret';
     }
     for (const oid of outgoing.split('\n').filter(Boolean)) {
       await git('read-tree', oid);
@@ -104,11 +122,11 @@ export async function rescueGit(cwd: string, remote: string, runId: string): Pro
       if (files.split('\0').some(path => excluded.has(path))) return 'failed';
     }
     // An empty expected value means the remote must still have NO such ref.
-    await git('push', '--force-with-lease=' + ref + ':', '--', remote, tip + ':' + ref);
+    await git('push', '--no-follow-tags', '--force-with-lease=' + ref + ':', '--', remote, tip + ':' + ref);
     return 'saved';
   } catch {
     return 'failed';
   } finally {
-    await rm(temp, { recursive: true, force: true });
+    await rm(temp, { recursive: true, force: true }).catch(() => {});
   }
 }
