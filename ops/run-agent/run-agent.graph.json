@@ -271,7 +271,7 @@
               "tools": [],
               "toolsFrom": "data.agentTools",
               "toolStrategy": "native",
-              "maxToolIterations": 250,
+              "maxToolIterations": 0,
               "temperature": 0.3,
               "timeoutMs": "{{parameters.timeoutMs}}",
               "inactivityTimeout": 900000,

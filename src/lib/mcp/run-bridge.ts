@@ -258,6 +258,10 @@ const PROTOCOL_VERSION_PATTERN = /^[A-Za-z0-9._:-]+$/;
  */
 const PUBLISHER_TIMEOUT_MS = 15_000;
 
+/** The tool that keeps an agent's work, and how many calls to it a used-up budget still allows. */
+const SAVE_TOOL = 'workspace_ship';
+const RESERVED_SAVES = 5;
+
 /**
  * Ceiling on an explicit numeric `maxCalls` (was 2,000; raised 2026-10-13).
  * The node config is not model-chosen, so this bounds operator error rather
@@ -938,6 +942,7 @@ export async function startRunToolBridge(
   // Budget and runaway guard: lib/neurons/run-limits (unlimited = Infinity).
   const maxCalls = bridgeCallBudget(maxToolIterations);
   const repeatGuard = new RepeatedCallGuard(resolveMaxRepeatedToolCalls(maxRepeatedToolCalls));
+  let savesLeft = RESERVED_SAVES;
 
   // The step directory is the access control: 0700 there makes 0600 on the
   // socket. We deliberately do NOT flip the process-global umask around
@@ -1248,7 +1253,12 @@ export async function startRunToolBridge(
     // after them made the denial path the one path in this bridge with no
     // budget and no bound: a loop of `{"name":"nope","arguments":{"pad":<7MB>}}`
     // bought two concurrent archive writes per frame, forever.
-    if (stats.callsTotal >= maxCalls) {
+    // Saving is the exception: on 2026-12-30 an agent finished its work with the
+    // last call and could not commit it. A few calls stay reserved for that, for
+    // a name this step may use and nothing larger than a pull request text.
+    const saving = params?.name === SAVE_TOOL && savesLeft > 0 && toolsByName.has(SAVE_TOOL);
+    if (stats.callsTotal >= maxCalls && saving) savesLeft -= 1;
+    else if (stats.callsTotal >= maxCalls) {
       stats.capped += 1;
       return {
         content: [
@@ -1256,7 +1266,9 @@ export async function startRunToolBridge(
             type: 'text',
             text:
               `Error: tool budget exhausted for this step (${maxCalls} calls). ` +
-              'Summarise what you have and finish without further tool calls.',
+              'Summarise what you have and finish without further tool calls.' +
+              (savesLeft > 0 && toolsByName.has(SAVE_TOOL)
+                ? ` Only ${SAVE_TOOL} still works: save unfinished work with it first.` : ''),
           },
         ],
         isError: true,
