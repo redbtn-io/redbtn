@@ -78,13 +78,11 @@ describe('spawn budget', () => {
     expect(jobs[0].data.deadlineAt).toBeUndefined();
   });
 
-  it('lets the fleet choose when the pinned machine cannot start it', async () => {
-    const { jobs, run } = setup({ pinned: true, pinFails: true });
+  it('lets the fleet choose for a branch checkout, wherever the repository ran last', async () => {
+    const { jobs, run } = setup({ pinned: true });
     await run();
-    expect(jobs.map((j) => j.queueName)).toEqual([workspaceNodeQueue(NODE), WORKSPACE_QUEUE]);
-    expect(jobs[0].timeoutMs).toBe(300_000);
-    expect(jobs[0].data.deadlineAt).toBeLessThan(Date.now() + 300_000);
-    expect(jobs[1].data.checkoutId).toBe('chk1');
+    expect(jobs.map((j) => j.queueName)).toEqual([WORKSPACE_QUEUE]);
+    expect(jobs[0].data.deadlineAt).toBeUndefined();
   });
 
   it('never moves the trunk or a machine the caller named', async () => {
