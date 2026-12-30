@@ -31,6 +31,7 @@ const CHANGED: Record<string, { why: string; at: RegExp; now?: (outcome: any) =>
   'private_desktop in a run whose steps wrote other ids': { why: 'the same', at: /./, now: ({ answer }) => answer.content[0].status === 'ready' },
   'job: loops and branches': { why: 'a loop does not report the run id as written by it', at: /\/updatedFields: without runId$/ },
   'job: a loop of a run for its caller': { why: 'nor the caller', at: /\/updatedFields: without (runId|callerUserId)$/ },
+  'job: a run that continues another': { why: 'the snapshot of the earlier run leaves its _secrets out', at: /\/previousRun\/(newTrigger|state\/data\/input)\/_secrets: .* -> undefined$/ },
   'job: a list in data.options': { why: 'a subgraph gets the list, not an object made of it', at: /\/(options|resultLength): / },
 };
 

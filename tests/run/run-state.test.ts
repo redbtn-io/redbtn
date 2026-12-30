@@ -214,4 +214,19 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
       expect(keys[0].flat()).not.toEqual(expect.arrayContaining(['secretsIdentity']));
     });
   });
+
+  it('a continued run sees what the earlier one did, without its secrets', async () => {
+    const seen = watch();
+    const first = [graph('top', [[set('data.plan', ['step 1'])], [subgraph('part')]]), graph('part', [[set('data.done', true)]])];
+    await engine.run(first, { runId: 'first', conversationId: 'c' }, { message: 'one', topic: 't', _secrets: { KEY: 'sk-first' } });
+    const again = { conversationId: 'c', resumeFromRunId: 'first' };
+    await engine.run([graph('next', [[tool('look')]])], { ...again, runId: 'second' }, { message: 'two', _secrets: { KEY: 'sk-second' } });
+    await engine.run([graph('next', [[tool('look')]])], { ...again, runId: 'third', resumeFromRunId: 'second' }, { message: 'three' });
+
+    const [second, third] = seen.map(({ state }) => state.data);
+    expect(second.previousRun).toMatchObject({ runId: 'first', newTrigger: { message: 'two' }, state: { data: { plan: ['step 1'], input: { topic: 't' }, sub: { done: true } } } });
+    expect(second.input._secrets).toEqual({ KEY: 'sk-second' }); // its own it keeps
+    expect(third.previousRun.state.data.previousRun.runId).toBe('first');
+    for (const { previousRun } of [second, third]) expect(JSON.stringify(previousRun)).not.toMatch(/_secrets|sk-/);
+  });
 });
