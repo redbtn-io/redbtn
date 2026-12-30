@@ -23,10 +23,12 @@ const RECORD = process.env.COMPAT_RECORD;
 const FILE = path.resolve(__dirname, 'recorded.json');
 const dist = RECORD || process.env.COMPAT_DIST || DIST;
 
-/** Cases that answer differently on purpose: the places that differ, and why. */
-const CHANGED: Record<string, { why: string; at: RegExp }> = {
+/** Cases that answer differently on purpose: why, the places that differ, and what must be true now. */
+const CHANGED: Record<string, { why: string; at: RegExp; now?: (outcome: any) => boolean }> = {
   'job: a graph that uses names of its own': { why: 'no tool signs in with, or sees, a field the graph calls authToken', at: /\/(authToken|authorization|resultLength): / },
   'job: a graph that stores a card in data.runId': { why: 'tools are counted for the run, not for the card', at: /^\/sent\/\d+\/2\/(runId|idempotencyKey): "card-7/ },
+  'job: a private desktop and a card in data.runId': { why: 'the second call works too', at: /./, now: ({ result }) => result.status === 'completed' && result.data.later.status === 'ready' },
+  'private_desktop in a run whose steps wrote other ids': { why: 'the same', at: /./, now: ({ answer }) => answer.content[0].status === 'ready' },
   'job: a list in data.options': { why: 'a subgraph gets the list, not an object made of it', at: /\/(options|resultLength): / },
 };
 
@@ -67,6 +69,7 @@ function complaints(name: string): string[] {
   const found = differences(recorded[name], current[name]);
   const change = CHANGED[name];
   if (change && !found.length) return [`${name}: is listed as changed (${change.why}) but is the same`];
+  if (change?.now && !change.now(current[name])) return [`${name}: ${change.why}, but it does not`, ...found];
   return found.filter((d) => !change?.at.test(d)).map((d) => `${name} ${d}`);
 }
 

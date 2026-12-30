@@ -176,4 +176,12 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
     expect(seen[0].state.data.runId).toBe('card-7');
     expect(result.data.runId).toBe('card-7');
   });
+
+  it('a private desktop stays with the run when a step writes data.runId', async () => {
+    const capabilities = { name: 'desk', capabilities: [{ resource: 'computer', actions: ['control'], selector: 'private-desktop' }] };
+    const start = (outputField: string) => tool('private_desktop', { action: 'start' }, outputField);
+    const result = await engine.run([graph('top', [[start('data.before')], [set('data.runId', 'card-7')], [start('data.after')]], { capabilities })]);
+    expect(result.error).toBeUndefined();
+    expect([result.data.before.status, result.data.after.status]).toEqual(['ready', 'ready']);
+  });
 });

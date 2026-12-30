@@ -77,7 +77,8 @@ export function privateDesktopContext(context: NativeToolContext): NativeToolCon
     const { streamId, sessionId, agentId } = stream;
     caller = { userId: state.userId, identity: { kind: 'stream', streamId, sessionId, agentId } };
   } else {
-    if (!valid(runId) || [state.runId, state.data?.runId].some(id => id != null && id !== runId)) return null;
+    // `data.runId` may be a graph's own field. It counts only without a top-level one.
+    if (!valid(runId) || (state.runId ?? state.data?.runId ?? runId) !== runId) return null;
     const scope = activeRun.getStore()?.scope;
     if (scope !== state.data?._capabilityScope || (scope && getCapabilityScopeKey(state) !== scope)) return null;
     const run = runControlRegistry.get(runId);
