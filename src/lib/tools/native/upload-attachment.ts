@@ -5,8 +5,7 @@ import { attachmentHeaders, requireRunIdentity } from '../../run/identity';
  * Uploads a file to the redbtn attachment store (webapp GridFS bucket) and
  * publishes an `attachment` event to the run stream so the UI can display it.
  *
- * Input accepts one of three source modes:
- *   - filePath   — read a local file from disk (worker side only)
+ * Input accepts one of two source modes:
  *   - base64     — inline base64-encoded data (any environment)
  *   - url        — download from a remote URL and re-upload
  *
@@ -38,7 +37,6 @@ import { attachmentHeaders, requireRunIdentity } from '../../run/identity';
  */
 
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
-import * as fs from 'fs';
 import * as path from 'path';
 import { safeFetch, SsrfBlockedError } from '../../net/ssrf-guard';
 import { callerIsTrusted, ssrfBlockedResult, PUBLIC_HOSTS_ONLY_NOTE } from './_outbound-url';
@@ -81,17 +79,13 @@ function guessKind(mimeType: string): 'image' | 'video' | 'audio' | 'document' |
 const uploadAttachmentTool: NativeToolDefinition = {
   description:
     'Upload a file to the redbtn attachment store and publish it to the run stream. ' +
-    'Accepts a local file path, base64-encoded data, or a remote URL to download. ' +
+    'Accepts base64-encoded data or a remote URL to download. ' +
     'Returns attachmentId, fileId, and a download URL. ' +
     `When downloading from a URL: ${PUBLIC_HOSTS_ONLY_NOTE}`,
   server: 'system',
   inputSchema: {
     type: 'object',
     properties: {
-      filePath: {
-        type: 'string',
-        description: 'Absolute path to a local file to upload (worker-side only)',
-      },
       base64: {
         type: 'string',
         description: 'Base64-encoded file content',
@@ -120,8 +114,7 @@ const uploadAttachmentTool: NativeToolDefinition = {
   },
 
   async handler(args: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
-    const { filePath, base64: base64Data, url: sourceUrl, mimeType: mimeTypeHint, caption } = args as {
-      filePath?: string;
+    const { base64: base64Data, url: sourceUrl, mimeType: mimeTypeHint, caption } = args as {
       base64?: string;
       url?: string;
       filename?: string;
@@ -149,22 +142,16 @@ const uploadAttachmentTool: NativeToolDefinition = {
     let buffer: Buffer;
     let resolvedMimeType: string;
 
-    // ── Source: local file ───────────────────────────────────────────────────
-    if (filePath) {
-      try {
-        buffer = fs.readFileSync(filePath as string);
-        if (!filename) filename = path.basename(filePath as string);
-        resolvedMimeType = guessMimeType(filename, mimeTypeHint);
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ error: `Failed to read file: ${msg}` }) }],
-          isError: true,
-        };
-      }
+    // The disk here is the server's own, never the run's: a file of a workspace
+    // or a machine is read there first (read_file, view_image).
+    if (args.filePath) {
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ error: 'filePath is not supported. Read the file where it is and pass base64, or give a url.' }) }],
+        isError: true,
+      };
     }
     // ── Source: base64 ───────────────────────────────────────────────────────
-    else if (base64Data) {
+    if (base64Data) {
       if (!filename) {
         return {
           content: [{ type: 'text', text: JSON.stringify({ error: 'filename is required when using base64 input' }) }],
@@ -223,7 +210,7 @@ const uploadAttachmentTool: NativeToolDefinition = {
       }
     } else {
       return {
-        content: [{ type: 'text', text: JSON.stringify({ error: 'Provide one of: filePath, base64, or url' }) }],
+        content: [{ type: 'text', text: JSON.stringify({ error: 'Provide one of: base64 or url' }) }],
         isError: true,
       };
     }

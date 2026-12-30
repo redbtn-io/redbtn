@@ -9,6 +9,7 @@
  * is required downstream.
  */
 
+import { callTool, searchTools } from './all/meta';
 import { registerElements } from './native/elements';
 import { RunAccessError, withDispatcher } from '../run/identity';
 import { getCapabilityProfile } from '../run/contextLookup';
@@ -154,6 +155,17 @@ export interface NativeToolContext {
    * `REDRUN_URL`, `STT_URL`, ...) is deliberately not on it.
    */
   untrustedCaller?: boolean;
+  /** Trusted hooks supplied by a live session, never read from model arguments. */
+  meta?: {
+    mintGatewayToken: () => string;
+    allow: (source: 'native' | 'gateway', namespace: string, name: string) => boolean;
+    prepareNative: (name: string, args: AnyObject) => Promise<AnyObject>;
+    /** A voice session can join an existing request once the gateway target is known. */
+    claimGatewayCall?: (namespace: string, name: string, args: AnyObject) => boolean;
+  };
+  listComputers?: () => Promise<Array<{ environmentId: string; name: string; online: boolean }>>;
+  /** A graph author chose a caller bearer. Never substitute the run token if it is missing. */
+  requireToolAuthorization?: boolean;
   /** Callback for real-time chunk interception (used by stream parsers) */
   onChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void;
   /**
@@ -664,6 +676,8 @@ export function getNativeRegistry(): NativeToolRegistry {
  */
 function registerBuiltinTools(registry: NativeToolRegistry): void {
   registerElements(registry);
+  registry.register('search_tools', searchTools);
+  registry.register('call_tool', callTool);
   try {
     // SSH Shell — requires ssh2 package
     // eslint-disable-next-line @typescript-eslint/no-require-imports

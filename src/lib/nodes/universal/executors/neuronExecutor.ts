@@ -45,7 +45,7 @@ import {
   resolveMaxRepeatedToolCalls,
   resolveToolIterationLimit,
 } from '../../../neurons/run-limits';
-import { elementsAccess, elementsAvailable, elementsPrompt, isElementsTool, toolLogInput } from '../../../tools/elements-access';
+import { elementsAccess, elementsAvailable, elementsPrompt, isElementsTool, toolLogInput, toolLogName } from '../../../tools/elements-access';
 import { resolveTools, toolRefKey, toBindToolsPayload, partitionToolRefs, type ResolvedTool } from '../../../tools/tool-resolver';
 import { coerceArgsToSchema } from '../../../tools/coerce-args';
 import { runClaudeCodeStep } from './claudeCodeExecutor';
@@ -2325,6 +2325,8 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
   // state.data.input.userToken) and injected into every model-driven tool
   // call's _meta.credentials so MCP servers (via the gateway) authenticate AS
   // THE USER, not as the graph owner. Headers that render empty are dropped.
+  const requireToolAuthorization = Object.keys(config.toolCredentials?.headers ?? {})
+    .some(key => key.toLowerCase() === 'authorization');
   const toolCredentials: { type: string; headers: Record<string, string> } | undefined = (() => {
     const cfgCreds = config.toolCredentials;
     if (!cfgCreds || !cfgCreds.headers) return undefined;
@@ -2552,27 +2554,8 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       }
 
       const resolved = resolvedTools.find((t) => t.name === toolName);
-      const toolId = generateToolId(toolName, iteration);
-
-      // Auto-inject environment context from node parameters so the LLM
-      // does not need to supply environmentId / workingDir explicitly.
-      // Only injects when: (1) the parameter is set on the node/graph,
-      // (2) the tool schema declares that property, and (3) the LLM did
-      // not already provide a value (LLM-supplied values always win).
-      if (resolved) {
-        const stateParams = (state as any)?.parameters;
-        const stateData = (state as any)?.data;
-        const schemaProps = (resolved.inputSchema as any)?.properties as Record<string, unknown> | undefined;
-        // Auto-inject environmentId: check state.parameters first, then state.data
-        const envId = stateParams?.environmentId || stateData?.environmentId;
-        if (envId && schemaProps?.environmentId && !parsedArgs.environmentId) {
-          parsedArgs.environmentId = envId;
-        }
-        const workDir = stateParams?.workingDir || stateData?.workingDir;
-        if (workDir && schemaProps?.workingDir && !parsedArgs.workingDir) {
-          parsedArgs.workingDir = workDir;
-        }
-      }
+      const displayName = resolved?.source === 'native' ? toolLogName(toolName, parsedArgs) : toolName;
+      const toolId = generateToolId(displayName, iteration);
 
       // Schema-aware argument coercion. Some models emit a structured field as
       // a STRING (e.g. config: "{\"x\":1}" instead of config: {x:1}); parse it
@@ -2598,6 +2581,22 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
             coerceErr?.message ?? coerceErr,
           );
           dispatchArgs = parsedArgs;
+        }
+      }
+
+      // Supply the same graph defaults for a direct call and a native
+      // call_tool target. Gateway arguments must never inherit local paths.
+      if (resolved) {
+        const nested = resolved.source === 'native' && toolName === 'call_tool';
+        const schema = nested ? getNativeRegistry().get(displayName)?.inputSchema : resolved.inputSchema;
+        const target = nested ? dispatchArgs.args : dispatchArgs;
+        if (target && typeof target === 'object' && !Array.isArray(target)) {
+          const props = (schema as Record<string, any> | undefined)?.properties;
+          const inputs = target as Record<string, unknown>;
+          for (const key of ['environmentId', 'workingDir']) {
+            const value = state?.parameters?.[key] || state?.data?.[key];
+            if (value && props?.[key] && !inputs[key]) inputs[key] = value;
+          }
         }
       }
 
@@ -2643,7 +2642,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       // Emit tool_start
       if (runPublisher) {
         const subgraphTag = resolveSubgraphTag(state);
-        await runPublisher.toolStart(toolId, toolName, resolved?.source ?? 'native', {
+        await runPublisher.toolStart(toolId, displayName, resolved?.source ?? 'native', {
           input: toolLogInput(toolName, dispatchArgs),
           triggeredBy: 'neuron',
           neuronStepId,
@@ -2670,9 +2669,10 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
           // `_meta.credentials`, which the gateway reads
           // (`_meta.credentials.headers.Authorization`) to scope the request.
           credentials: toolCredentials,
+          requireToolAuthorization,
         });
         lastToolResult = result;
-        lastToolName = toolName;
+        lastToolName = displayName;
         repeatGuard.record(toolName, dispatchArgs, result);
       } catch (dispatchErr: any) {
         toolFailed = true;

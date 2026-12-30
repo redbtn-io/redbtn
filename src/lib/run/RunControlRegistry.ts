@@ -300,7 +300,6 @@ export class RunControlRegistry {
     workerId: string,
     infra?: Partial<Pick<
       RunControlContext,
-      | 'identity'
       | 'runPublisher'
       | 'authorizedAttachmentIds'
       | 'neuronRegistry'
@@ -315,6 +314,7 @@ export class RunControlRegistry {
       | 'capabilityProfile'
       | 'capabilityProfileIsOverride'
       | 'privateDesktop'
+      | 'identity'
       | 'elements'
     >>,
   ): RunControlContext {
