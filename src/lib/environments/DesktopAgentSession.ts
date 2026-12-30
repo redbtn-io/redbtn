@@ -42,7 +42,6 @@ import { requestDesktopRaw, type ExecStatus, type RelayLink } from '../tools/nat
 import {
   probeDesktopPresence,
   PRESENCE_GAP_MS,
-  PRESENCE_TTL_SECONDS,
   type LivenessResult,
 } from './desktop-presence';
 import type { IEnvironmentSession } from './IEnvironmentSession';
@@ -103,8 +102,7 @@ export const ENV_OFFLINE = 'ENV_OFFLINE';
  * The pre-flight check alone would not have caught the 2026-09-15 incident: the
  * hub was redeployed WHILE tool calls were already waiting, so the environment
  * went offline mid-op. 10 s is ~7x cheaper than the 70 s presence TTL it polls,
- * so the worst case is one poll interval of wasted wait rather than the full
- * relay timeout, and the probe is a single Redis `EXISTS`.
+ * so a prolonged absence can be detected well before a long relay timeout.
  */
 export const LIVENESS_POLL_MS = 10_000;
 
@@ -143,7 +141,6 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
   private opChain: Promise<unknown> = Promise.resolve();
   /** The absence we are in: when it began and when we last saw it. Null while the machine is there. */
   private absence: { since: number; seenAt: number } | null = null;
-  private readonly openedAt = Date.now();
 
   constructor(
     private readonly env: IEnvironment,
@@ -153,10 +150,6 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
   ) {
     super();
     this.environmentId = env.environmentId;
-    // A machine that was long gone when we got here is off, not in a gap: the
-    // first op says so at once instead of waiting for it.
-    const goneSince = new Date(env.lastSeenAt ?? NaN).getTime() + PRESENCE_TTL_SECONDS * 1000;
-    if (Date.now() - goneSince >= PRESENCE_GAP_MS) this.absence = { since: goneSince, seenAt: Date.now() };
   }
 
   async open(): Promise<void> {
@@ -189,9 +182,9 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
       // hand over NaN; neither is a budget, so both defer to the session's.
       const explicit = Number(opts.timeout);
       const commandTimeoutMs = Number.isFinite(explicit) && explicit > 0 ? explicit : this.timeoutMs;
-      const chunksReceived: ExecChunk[] = [];
+      let receivedChunk = false;
       const onChunk = (chunk: ExecChunk) => {
-        chunksReceived.push(chunk);
+        receivedChunk = true;
         try {
           this.emit('exec_chunk', {
             environmentId: this.environmentId,
@@ -228,7 +221,7 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
       const stderr = typeof r.stderr === 'string' ? r.stderr : '';
 
       // Buffered fallback for older connectors that don't emit chunks
-      if (chunksReceived.length === 0 && opts.onChunk) {
+      if (!receivedChunk && opts.onChunk) {
         if (stdout) {
           opts.onChunk({ stream: 'stdout', chunk: stdout, seq: 0 });
         }
@@ -355,11 +348,8 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
         how();
       };
 
-      const ask = (): void => {
-        askAt = null;
-        const retry = () => { if (!away) askAt = Date.now() + GAP_POLL_MS; };
-        link?.send('exec_status').then((heard) => { if (!heard) retry(); }, retry);
-      };
+      let checking: Promise<void> | undefined;
+      let awaitingStatus = false;
 
       const look = async (): Promise<void> => {
         const result = await this.probeLiveness().catch(() => null);
@@ -368,8 +358,9 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
         if (result?.verdict === 'offline') {
           away = hadGap = true;
           askAt = null;
+          awaitingStatus = false;
           if (this.absentForMs() >= PRESENCE_GAP_MS) {
-            const err = this.offlineError(result);
+            const err = this.offlineError();
             err.message += link?.isDelivered() === false
               ? `. The ${kind} request was not sent`
               : `. The ${kind} request had been sent before that and may have run`;
@@ -379,23 +370,42 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
           this.absence = null;
           if (away) {
             away = false;
-            askAt = now + STATUS_AFTER_GAP_MS;
-            holdUntil = askAt + RELAY_GRACE_MS;
+            holdUntil = now + STATUS_AFTER_GAP_MS + RELAY_GRACE_MS;
+            if (kind === 'exec' && link?.isDelivered()) askAt = now + STATUS_AFTER_GAP_MS;
             // A cancel sent during the gap reached nobody.
             if (extra?.abortSignal?.aborted) link?.send('exec_cancel').catch(() => undefined);
           }
-          if (askAt !== null && now >= askAt) ask();
+          if (askAt !== null && now >= askAt) {
+            askAt = null;
+            awaitingStatus = true;
+            // Ask once. A lost status response or an old connector leaves
+            // the original relay deadline as the backstop.
+            link?.send('exec_status').catch(() => undefined);
+          }
         }
-        schedule();
+      };
+
+      // The relay deadline can fall between polls. Share any probe in
+      // progress and check once more before closing the reply channel.
+      const check = (): Promise<void> => {
+        if (checking) return checking;
+        if (timer) clearTimeout(timer);
+        checking = look().finally(() => {
+          checking = undefined;
+          if (!settled) schedule();
+        });
+        return checking;
       };
 
       const schedule = (): void => {
-        timer = setTimeout(() => void look(), away || askAt !== null ? GAP_POLL_MS : LIVENESS_POLL_MS);
+        timer = setTimeout(() => void check(), away || askAt !== null ? GAP_POLL_MS : LIVENESS_POLL_MS);
         // Never let the poller hold the process open on its own.
         timer.unref?.();
       };
 
       const onStatus = (status: ExecStatus): void => {
+        if (!awaitingStatus) return;
+        awaitingStatus = false;
         if (status === 'unknown') {
           settle(() => reject(new DesktopAgentError(COMMAND_LOST,
             `The connection to environment ${this.environmentId} was interrupted and the machine no longer knows ` +
@@ -416,7 +426,11 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
         onChunk: extra?.onChunk,
         abortSignal: extra?.abortSignal,
         deliveryWaitMs: PRESENCE_GAP_MS,
-        keepWaiting: () => away || Date.now() < holdUntil,
+        keepWaiting: async () => {
+          if (away || Date.now() < holdUntil) return true;
+          await check();
+          return away || Date.now() < holdUntil;
+        },
         onOpen: (opened) => {
           link = opened;
           if (settled) opened.close();
@@ -443,7 +457,11 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
         this.absence = null;
         return;
       }
-      if (this.absentForMs() >= PRESENCE_GAP_MS) throw this.offlineError(result);
+      if (this.absentForMs() >= PRESENCE_GAP_MS) {
+        const err = this.offlineError();
+        err.message += '. The request was not run';
+        throw err;
+      }
       if (abortSignal?.aborted) throw new DesktopAgentError('command_cancelled', 'Command killed by interrupt');
       await new Promise((r) => setTimeout(r, GAP_POLL_MS));
     }
@@ -464,16 +482,14 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
       userId: this.userId,
       installId: this.installId,
       lastSeenAt: this.env.lastSeenAt,
+      checkCommandChannel: true,
     });
   }
 
-  private offlineError(result: LivenessResult): DesktopAgentError {
-    // The probe measures from `lastSeenAt` as it was when this session was
-    // opened, maybe hours ago. An absence we saw begin we know better.
-    const seconds = this.absence && this.absence.since >= this.openedAt
-      ? Math.round((Date.now() - this.absence.since) / 1000)
-      : result.offlineForSeconds;
-    return new DesktopAgentError(ENV_OFFLINE, offlineMessage(this.environmentId, seconds));
+  private offlineError(): DesktopAgentError {
+    // The environment document is a snapshot. Even on the first operation
+    // only a continuously observed absence establishes the duration.
+    return new DesktopAgentError(ENV_OFFLINE, offlineMessage(this.environmentId, Math.round(this.absentForMs() / 1000)));
   }
 
   private replyError(reply: Record<string, unknown> | null | undefined, kind: string): DesktopAgentError {
