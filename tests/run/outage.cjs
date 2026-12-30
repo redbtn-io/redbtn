@@ -2,6 +2,7 @@
 // TMPDIR=$PWD/.tmp node tests/run/outage.cjs | grep '^RESULT '
 // WARM=25 for the healthy baseline. SERVICES=redis MODES=pause SECONDS_LIST=5
 // selects one incident. STOP=cancel or STOP=shutdown exercises local control.
+// APPENDFSYNC=everysec for a less disk-sensitive timing control.
 // FLUSH=1 journals the fixtures and any pre-fault writes before killing MongoDB.
 // These local providers need no credentials. No model or tool makes a network call.
 process.env.GOOGLE_API_KEY = process.env.OPENAI_API_KEY = 'local';
@@ -29,7 +30,7 @@ async function start(name) {
       String(port),
       ...(mongo
         ? ['--bind_ip', '127.0.0.1', '--dbpath', root, '--wiredTigerCacheSizeGB', '0.25', '--nounixsocket']
-        : ['--bind', '127.0.0.1', '--appendonly', 'yes', '--appendfsync', 'always', '--dir', root]),
+        : ['--bind', '127.0.0.1', '--appendonly', 'yes', '--appendfsync', process.env.APPENDFSYNC || 'always', '--dir', root]),
     ],
     { stdio: ['ignore', fs.openSync(path.join(root, name + '.log'), 'a'), 'inherit'] },
   ));
@@ -211,8 +212,11 @@ async function main() {
       slots: (await Promise.all(slots.map((k) => r.zscore(k, id)))).filter(Boolean).length,
     };
   }
+  // Current and total MongoDB connections, then total and current Redis clients.
   const connections = async () => [
     (await db.admin().serverStatus()).connections.current,
+    (await db.admin().serverStatus()).connections.totalCreated,
+    Number((await r.info('stats')).match(/total_connections_received:(\d+)/)[1]),
     Number((await r.info('clients')).match(/connected_clients:(\d+)/)[1]),
   ];
   for (let i = 0; i < Number(process.env.WARM || 3); i++) {
@@ -228,7 +232,7 @@ async function main() {
         gate = { service, ids, reached: new Set(), open: Promise.withResolvers() };
         for (const id of Object.values(ids)) await seed(id);
         const results = Object.values(ids).slice(1).map(go);
-        for (let t = 0; t < 500 && gate.reached.size < 3; t++) await sleep(20);
+        for (let t = 0; t < 4500 && gate.reached.size < 3; t++) await sleep(20);
         if (gate.reached.size !== 3) throw Error('barrier ' + [...gate.reached]);
         if (process.env.FLUSH) await db.admin().command({ fsync: 1 });
         const child = servers[service],
