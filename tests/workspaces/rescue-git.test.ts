@@ -29,7 +29,8 @@ describe('lane rescue on a real bare remote', () => {
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-  it.each(['stuck','cancelled','failed','limit reached'])('saves work after %s', async reason => {
+  it('preserves local commits, staging and working changes without touching the index', async () => {
+    const reason = 'unstaged';
     write('file', 'commit');
     git('commit', '-qam', 'local');
     write('file', 'staged');

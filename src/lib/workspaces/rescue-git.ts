@@ -12,7 +12,7 @@ export function rescueBranch(runId: string): string {
   return 'red/rescue-' + runId;
 }
 
-export type RescueStatus = 'saved' | 'clean' | 'pushed' | 'secret' | 'exists' | 'failed' | 'pending';
+export type RescueStatus = 'saved' | 'clean' | 'pushed' | 'secret' | 'exists' | 'failed' | 'pending' | 'denied';
 
 function secret(text: string): boolean {
   return redactSensitive(text) !== text ||

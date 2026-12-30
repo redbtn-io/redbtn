@@ -423,8 +423,16 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
 
   const profile = getCapabilityProfile(state);
   const delegatedFrom = delegatedFromUserId(state);
+  const lane = laneFor(runId);
+  const mayWrite = (workspace: IWorkspace) => !!profile &&
+    decideWorkspace(profile, 'write', workspaceGroups(workspaceId, workspaceRepos(workspace.config))).allowed;
+  const rescue = lane && mayWrite(existing);
   const session = await acquireWorkspace(db, {
-    authorize: workspace => authorizeCheckout(state, workspaceId, workspace),
+    authorize: workspace => {
+      authorizeCheckout(state, workspaceId, workspace);
+      // Recheck the atomic checkout in case its configured repositories changed.
+      if (rescue && !mayWrite(workspace)) throw new Error('Workspace write permission changed during checkout');
+    },
     userId: existing.userId,
     workspaceId,
     runId,
@@ -435,9 +443,8 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
     // belongs to the caller, so every credential this spawn uses is the
     // caller's. This just names the automation owner in the worker's log.
     ...(delegatedFrom ? { delegatedFromUserId: delegatedFrom } : {}),
-    rescueOnRelease: !!laneFor(runId) && !!profile &&
-      decideWorkspace(profile, 'write', workspaceGroups(workspaceId, workspaceRepos(existing.config))).allowed,
-    waitForSlotMs: laneFor(runId) ? Infinity : workspaceWaitMs(state),
+    rescueOnRelease: lane ? (rescue ? true : 'retain') : undefined,
+    waitForSlotMs: lane ? Infinity : workspaceWaitMs(state),
     signal: getRunSignal(state),
   });
 

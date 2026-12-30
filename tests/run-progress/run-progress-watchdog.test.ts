@@ -1,7 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { rescueFixture } from '../workspaces/rescue-fixture';
 import { RunKeys } from '../../src/lib/run/types';
 
+vi.mock('../../src/lib/workspaces/github-installations', () => ({
+  resolveGithubInstallation: async () => ({ installationId: 7 }),
+  isMissingInstallation: () => false,
+}));
+
 vi.mock('mongoose', () => ({
+  default: { connection: {} },
   models: {},
   Schema: class Schema {},
   model: () => ({
@@ -198,6 +205,69 @@ describe('run progress watchdog', () => {
     expect(laneFor(runId)).toBeUndefined();
     expect(values.has(RunKeys.lock('conv-long'))).toBe(false);
   });
+
+  it.each(['stuck', 'cancelled', 'failed', 'limit reached', 'done', 'secret', 'offline'])(
+    'rescues through run settlement and checkout release when %s', async reason => {
+      const { run } = await import('../../src/functions/run');
+      const { laneFor } = await import('../../src/lib/run/lane');
+      const { describeRescue } = await import('../../src/lib/workspaces/rescue');
+      const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
+      const { redis, values } = makeRedis();
+      const fixture = rescueFixture(reason);
+      const { runId, session } = fixture;
+      const graph = {
+        config: { name: 'Lane', config: { lane: true }, nodes: [{ id: 'agent' }] },
+        graph: {
+          async *streamEvents(state: any) {
+            const lane = laneFor(runId)!;
+            const release = lane.onExit(async () => {
+              await session.release();
+              lane.reports.push(...session.rescue.map(describeRescue));
+            });
+            try {
+              if (reason === 'cancelled' || reason === 'stuck') {
+                await lane.agent(state._abortController.signal, signal =>
+                  new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })));
+              }
+              if (reason === 'failed') throw new Error('model failed');
+              if (reason === 'limit reached') throw Object.assign(new Error('Recursion limit reached'), { name: 'GraphRecursionError' });
+            } finally {
+              await release();
+            }
+          },
+        },
+      };
+      try {
+        const result = await run(makeRed(graph, redis) as any, { message: 'go' }, {
+          userId: 'user-1', graphId: 'arbitrary', runId, conversationId: 'conv-rescue', stream: true,
+        });
+        if (!('completion' in result)) throw new Error('expected streaming');
+        if (reason === 'cancelled') runControlRegistry.cancel(runId, 'user cancelled');
+        if (reason === 'stuck') await vi.advanceTimersByTimeAsync(50 * 60_000);
+        const final = await result.completion;
+        const message = final.interruptedReason || final.error || final.content;
+        expect(final.status).toBe(reason === 'cancelled' ? 'interrupted' :
+          ['done', 'secret', 'offline'].includes(reason) ? 'completed' : 'error');
+        expect(fixture.jobs).toEqual(['rescue', 'snapshot']);
+        expect(fixture.released).toHaveBeenCalledTimes(1);
+        expect(fixture.removeVolume()).toBe(!['secret', 'offline'].includes(reason));
+        if (reason === 'secret') {
+          expect(message).toMatch(/skipped.*secret/);
+          expect(fixture.branchExists()).toBe(false);
+        } else {
+          expect(message).toContain('red/rescue-' + runId);
+          if (reason === 'offline') {
+            expect(message).toContain('unconfirmed');
+            expect(fixture.branchExists()).toBe(false);
+            await fixture.reconnect();
+          }
+          expect(fixture.read()).toBe(reason);
+        }
+        expect(readState(values, runId).status).toBe(final.status);
+      } finally {
+        fixture.cleanup();
+      }
+    });
 
   it('fails a wedged streaming iterator, emits terminal events, and releases the lock', async () => {
     const { run } = await import('../../src/functions/run');

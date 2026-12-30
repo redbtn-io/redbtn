@@ -408,7 +408,7 @@ export function mongoEnvironmentLookup(db: Db): EnvironmentLookup {
 }
 
 export interface AcquireOptions {
-  rescueOnRelease?: boolean;
+  rescueOnRelease?: boolean | 'retain';
   userId?: string;
   /** Recheck the actual document after waiting for a slot, before spawning. */
   authorize?: (workspace: IWorkspace) => void;
@@ -526,7 +526,7 @@ export class WorkspaceSession {
     this.stopRenewing();
 
     const retain = this.rescue.some(r => !['saved', 'clean', 'pushed'].includes(r.status));
-    const skipSnapshot = options.skipSnapshot ?? checkout.mode === 'branch';
+    const skipSnapshot = retain || (options.skipSnapshot ?? checkout.mode === 'branch');
     // Branch checkouts never update trunk snapshots and never park a runner:
     // their per-run volume is removed on release so later runs start clean.
     const allowTrunkSnapshot = !skipSnapshot && checkout.mode !== 'branch';
@@ -556,10 +556,8 @@ export class WorkspaceSession {
     let outcome: 'released' | 'error' = retain ? 'error' : 'released';
 
     try {
-      const result = await this.queue.runJob(
-        workspaceNodeQueue(nodeId),
-        'snapshot',
-        { ...buildReleaseJobData({
+      const data = {
+        ...buildReleaseJobData({
           workspaceId: workspace.workspaceId,
           repos: workspaceRepos(workspace.config),
           checkoutId: checkout.checkoutId,
@@ -573,9 +571,16 @@ export class WorkspaceSession {
             ? { park: { idleSeconds, environmentId: this.acquired.environmentId } }
             : {}),
           ...(this.delegatedFromUserId ? { delegatedFromUserId: this.delegatedFromUserId } : {}),
-        }), ...(retain ? { removeVolume: false, failed: true } : {}) },
-        SNAPSHOT_TIMEOUT_MS
-      );
+        }),
+        ...(retain ? { removeVolume: false, failed: true } : {}),
+      };
+      const nodeQueue = workspaceNodeQueue(nodeId);
+      // The offline node must see the rescue before any teardown. Never
+      // spend the snapshot deadline waiting for a node known to be down.
+      const pending = this.rescue.some(r => r.status === 'pending');
+      const result = pending && this.queue.enqueue
+        ? await this.queue.enqueue(nodeQueue, 'snapshot', data)
+        : await this.queue.runJob(nodeQueue, 'snapshot', data, SNAPSHOT_TIMEOUT_MS);
       volumeRemoved = result?.volumeRemoved === true;
       parked = checkout.mode !== 'branch' && result?.parked === true;
       parkedUntil = typeof result?.parkedUntil === 'number' ? new Date(result.parkedUntil) : null;
@@ -938,7 +943,10 @@ export async function acquireWorkspace(
     const acquired: AcquiredWorkspace = {
       workspace,
       repos: statuses,
-      checkout: { ...checkout, environmentId, installId, repos: statuses },
+      checkout: {
+        ...checkout, environmentId, installId, repos: statuses,
+        nodeId: spawn.nodeId, volumeName: spawn.volumeName ?? checkout.volumeName,
+      },
       environmentId,
       nodeId: spawn.nodeId,
       containerName: spawn.containerName,

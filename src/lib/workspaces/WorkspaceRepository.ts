@@ -276,7 +276,7 @@ export class WorkspaceRepository {
     const environmentId = generateEnvironmentId();
 
     const newCheckout: IWorkspaceCheckout = {
-      ...(options.rescueOnRelease ? { rescueOnRelease: true } : {}),
+      ...(options.rescueOnRelease ? { rescueOnRelease: options.rescueOnRelease } : {}),
       checkoutId,
       checkoutKey,
       mode,

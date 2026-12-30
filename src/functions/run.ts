@@ -837,7 +837,7 @@ async function failRunFromWatchdog(
       await publishRunError(
         (publisher as any).redis,
         publisher.id,
-        error.message,
+        message,
         { errorStack: stack, userId: publisher.user },
       );
     } catch { /* give up — we tried */ }

@@ -7,3 +7,4 @@ export * from './workspace-binding.js';
 export * from './WorkspaceLifecycle.js';
 export * from './workspace-destroy.js';
 export * from './github-installations.js';
+export { handleWorkspaceRescue, type FencedRescueTarget, type RescueReport } from './rescue.js';

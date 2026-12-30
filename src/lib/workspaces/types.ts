@@ -18,7 +18,8 @@ export type WorkspaceStatus =
   | 'error';
 
 export interface IWorkspaceCheckout {
-  rescueOnRelease?: boolean;
+  /** A lane without a write grant must retain the volume instead of pushing. */
+  rescueOnRelease?: boolean | 'retain';
   repos?: WorkspaceRepoStatus[];
   /** Unique checkout identifier, e.g. "chk_a1b2c3d4e5". */
   checkoutId: string;
@@ -314,7 +315,8 @@ export interface IWorkspace {
 }
 
 export interface ICheckoutOptions {
-  rescueOnRelease?: boolean;
+  /** A lane without a write grant must retain the volume instead of pushing. */
+  rescueOnRelease?: boolean | 'retain';
   /** When a run opens a workspace, also pin its verified principal in the atomic checkout. */
   userId?: string;
   workspaceId: string;
