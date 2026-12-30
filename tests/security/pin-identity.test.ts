@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { withPrivateDesktopRun } from '../../src/lib/run/private-desktops';
 import { pinRunIdentity } from '../../src/lib/run/pin-identity';
@@ -6,6 +6,8 @@ import { getRunPublisher } from '../../src/lib/run/contextLookup';
 import { executeStep } from '../../src/lib/nodes/universal/stepExecutor';
 import { universalNode } from '../../src/lib/nodes/universal/universalNode';
 import { getNativeRegistry } from '../../src/lib/tools/native-registry';
+import { executeTool } from '../../src/lib/nodes/universal/executors/toolExecutor';
+import { getParserRegistry } from '../../src/lib/nodes/universal/executors/parserRegistry';
 import { resolveRunOwnerUserId, resolveRunUserId } from '../../src/lib/tools/native/_run-identity';
 
 const inRun = <T>(identity: any, fn: () => T, runPublisher?: unknown): T =>
@@ -15,6 +17,7 @@ const me = { userId: 'me', accountTier: 3 };
 
 afterEach(() => {
   for (const id of ['mine', 'other']) runControlRegistry.unregister(id);
+  vi.restoreAllMocks();
 });
 
 describe('pinRunIdentity', () => {
@@ -86,4 +89,31 @@ it('a tool called by a later node acts as the run owner although a step wrote an
     expect(JSON.stringify(node)).toContain('"who":"me"');
   });
   expect(seen).toEqual([['me', 'me', 'mine'], ['me', 'me', 'mine'], ['me', 'me', 'mine']]);
+});
+
+it('output of a shared connection is handled as the run that asked for it, not the one that opened it', async () => {
+  // The session is pooled per environment and calls back in the context of the
+  // run that opened it. Here `opener` belongs to somebody else.
+  const opener = runControlRegistry.register('other', 'w', { identity: { userId: 'opener' } } as any);
+  const seen: unknown[] = [];
+  const register = (name: string, handler: (args: any, context: any) => Promise<unknown>) =>
+    getNativeRegistry().register(name, { description: 'test', inputSchema: { type: 'object', properties: {} }, server: 'test', handler } as any);
+  register('pin_store', async (_args, context) => {
+    seen.push([resolveRunUserId(context), context.runId]);
+    return { content: [{ type: 'text', text: 'ok' }] };
+  });
+  register('pin_session', async (_args, context) => {
+    await withPrivateDesktopRun(opener, () => context.onChunk('value', 'stdout'));
+    await new Promise((r) => setTimeout(r, 20));
+    return { content: [{ type: 'text', text: 'ok' }] };
+  });
+  vi.spyOn(getParserRegistry(), 'getParser').mockResolvedValue({
+    config: { steps: [{ type: 'tool', config: { toolName: 'pin_store', parameters: {}, outputField: 'stored' } }] },
+    parserConfig: { inputField: 'chunk', outputField: 'stored', bufferMode: 'chunk' },
+  } as any);
+  const noop = async () => {};
+  const publisher = new Proxy({}, { get: (_t, key) => (key === 'then' ? undefined : noop) });
+  await inRun(me, () => executeTool(
+    { toolName: 'pin_session', parameters: {}, outputField: 'data.out', streamParser: 'p', streamToConversation: true } as any, order()), publisher);
+  expect(seen).toEqual([['me', 'mine']]);
 });
