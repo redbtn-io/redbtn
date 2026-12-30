@@ -373,6 +373,11 @@ export class RunPublisher {
     return this.runId;
   }
 
+  /** The assistant segment that owns a tool, even after the stream moves on. */
+  messageForTool(toolId?: string | null): string | null {
+    return (toolId && this.toolSegmentIds.get(toolId)) || this.convMessageId;
+  }
+
   get user(): string {
     return this.userId;
   }

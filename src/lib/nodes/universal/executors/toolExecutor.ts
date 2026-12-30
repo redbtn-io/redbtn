@@ -5,6 +5,8 @@
  * Supports any registered MCP tool (web_search, scrape_url, run_command, etc.)
  */
 
+import { randomUUID } from 'node:crypto';
+import { toolLogInput } from '../../../tools/elements-access';
 import { renderParameters, renderTemplate } from '../templateRenderer';
 import { executeWithErrorHandlingDetailed, recordStepError, clearStepError, buildContinueValue } from './errorHandler';
 import { getParserRegistry } from './parserRegistry';
@@ -128,13 +130,14 @@ export async function executeTool(config: ToolStepConfig, state: any): Promise<P
     console.log('[ToolExecutor] ====== STARTING TOOL EXECUTION ======');
     console.log('[ToolExecutor] ToolName:', config.toolName);
     console.log('[ToolExecutor] OutputField:', config.outputField);
-    console.log('[ToolExecutor] Parameters:', JSON.stringify(config.parameters));
+    console.log('[ToolExecutor] Parameters:', JSON.stringify(toolLogInput(config.toolName, config.parameters)));
+    const callId = randomUUID();
     // Normalize legacy config format
     const normalizedConfig = normalizeToolStepConfig(config);
     // If error handling configured (new way), use it
     if (normalizedConfig.errorHandling) {
         const { value, recovered } = await executeWithErrorHandlingDetailed(
-            () => executeToolInternal(normalizedConfig, state),
+            () => executeToolInternal(normalizedConfig, state, callId),
             normalizedConfig.errorHandling,
             { type: 'tool', field: normalizedConfig.outputField }
         );
@@ -157,7 +160,7 @@ export async function executeTool(config: ToolStepConfig, state: any): Promise<P
         return clearStepError(state, normalizedConfig.outputField, value);
     }
     // Otherwise use legacy retry logic (backward compatibility)
-    return clearStepError(state, normalizedConfig.outputField, await executeToolInternal(normalizedConfig, state));
+    return clearStepError(state, normalizedConfig.outputField, await executeToolInternal(normalizedConfig, state, callId));
 }
 
 /**
@@ -174,7 +177,7 @@ export async function executeTool(config: ToolStepConfig, state: any): Promise<P
  * @param state - Current graph state (includes accumulated updates from previous steps + infrastructure)
  * @returns Partial state with output field set to tool result
  */
-async function executeToolInternal(config: ToolStepConfig, state: any): Promise<Partial<any>> {
+async function executeToolInternal(config: ToolStepConfig, state: any, callId: string): Promise<Partial<any>> {
     // Validate required fields
     if (!config.toolName) {
         throw new Error('Tool step missing required field: toolName');
@@ -501,7 +504,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any): Promise<
             console.log(`[ToolExecutor] Routing to native tool: ${config.toolName}`);
             if (runPublisher) {
                 await runPublisher.toolStart(toolId, config.toolName, 'native', {
-                    input: renderedParams,
+                    input: toolLogInput(config.toolName, renderedParams),
                     ...(subgraphTag ? { subgraph: subgraphTag } : {}),
                 });
             }
@@ -620,6 +623,8 @@ async function executeToolInternal(config: ToolStepConfig, state: any): Promise<
                 runId: state.data?.runId || state.runId || null,
                 nodeId: state.nodeConfig?.graphNodeId || state.nodeConfig?.nodeId || null,
                 toolId: toolId,
+                listedTools: [config.toolName],
+                callId,
                 abortSignal: getRunSignal(state) || null,
                 untrustedCaller: trust.untrustedCaller,
                 onChunk,

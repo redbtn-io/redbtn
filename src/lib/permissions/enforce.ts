@@ -219,6 +219,7 @@ export function normalizeProfile(raw: unknown): CapabilityProfile | null {
   const VALID_RESOURCES = new Set([
     'state',
     'knowledge',
+    'elements',
     'exec',
     'workspace',
     'computer',

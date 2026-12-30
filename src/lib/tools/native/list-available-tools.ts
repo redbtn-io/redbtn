@@ -35,6 +35,7 @@ import type {
   NativeMcpResult,
   NativeToolInfo,
 } from '../native-registry';
+import { elementsAccess, elementsAvailable, isElementsTool } from '../elements-access';
 import { getNativeRegistry } from '../native-registry';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -196,7 +197,9 @@ const listAvailableToolsTool: NativeToolDefinition = {
     try {
       const all: NativeToolInfo[] = getNativeRegistry().listTools();
 
+      const elements = await elementsAvailable(elementsAccess(context?.state ?? {}, false));
       const filtered = all.filter((t) => {
+        if (!elements && isElementsTool(t.name)) return false;
         // Drop the meta tools — agents don't need to introspect them
         if (META_TOOL_NAMES.has(t.name)) return false;
 

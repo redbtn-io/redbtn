@@ -211,6 +211,9 @@ export interface RunOptions {
    * and downstream SSE events share the same messageId.
    */
   messageId?: string;
+  /** A server-side limit on this conversation. */
+  elementsMode?: 'chat' | 'canvas' | 'off';
+  innerWidth?: number;
   stream?: boolean;
   source?: {
     device?: 'phone' | 'speaker' | 'web';
@@ -2039,6 +2042,13 @@ export async function run(
     // consumer rates + posts to the ledger). Never blocks/breaks a run.
     meteringClient: withOrgStamp(getOrCreateMeteringClient(red.redis), options.orgStamp),
     privateDesktop: { userId: options.connectionIdentityUserId ?? userId, graphId: actualGraphId, agents: new Set() },
+    elements: options.conversationId ? {
+      userId: options.connectionIdentityUserId ?? userId,
+      conversationId: options.conversationId,
+      agentId,
+      mode: options.elementsMode,
+      innerWidth: options.innerWidth,
+    } : undefined,
     capabilityProfile: capabilityProfile ?? undefined,
     // Graphs this run starts or steps into stay inside an override grant
     // (lib/run/contextLookup `getOverrideCeiling`).

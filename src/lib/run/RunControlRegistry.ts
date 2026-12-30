@@ -191,6 +191,15 @@ export interface RunControlContext {
    * round-trip or a state-mutating step.
    */
   capabilityProfile?: any;
+  /** Bound at dispatch, outside graph state. Sources need a separate grant. */
+  elements?: {
+    userId: string;
+    conversationId: string;
+    agentId?: string;
+    mode?: 'chat' | 'canvas' | 'off';
+    innerWidth?: number;
+    sourcePlans?: Map<string, Record<string, unknown>>;
+  };
   /**
    * True when `capabilityProfile` came from `RunOptions.capabilityProfileOverride`
    * (a grant handed to the run, e.g. computed from an identity's manifest)
@@ -304,6 +313,7 @@ export class RunControlRegistry {
       | 'capabilityProfile'
       | 'capabilityProfileIsOverride'
       | 'privateDesktop'
+      | 'elements'
     >>,
   ): RunControlContext {
     const existing = this.contexts.get(runId);

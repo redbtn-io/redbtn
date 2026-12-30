@@ -239,6 +239,7 @@ export interface GraphConfig {
       resource:
         | 'state'
         | 'knowledge'
+        | 'elements'
         | 'exec'
         | 'workspace'
         | 'computer'
