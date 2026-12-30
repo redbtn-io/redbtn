@@ -43,7 +43,7 @@ const desktopAliases = new Set(['desktop_alert', 'desktop_get_settings', 'deskto
 // An aborted fetch can still wait forever. Once the garbage collector has
 // dropped the response, undici no longer cancels a body that stalled halfway.
 // Settle on our own timer too, or a stuck list stays cached for every search.
-async function rpc(token: string, target: string, params: object, ms: number, outer?: AbortSignal) {
+async function rpc(token: string, target: string, params: object, ms: number, outer?: AbortSignal | null) {
   const controller = new AbortController();
   let stop = () => {};
   const stopped = new Promise<never>((_, reject) => {
