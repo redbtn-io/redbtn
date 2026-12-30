@@ -241,6 +241,15 @@ export class RunPublisher {
   private currentSegmentKind: 'thinking' | 'content' | 'tool' | null = null;
   private segmentIndex = 0;
   /**
+   * Text streamed into the CURRENT conversation segment only (reset whenever
+   * `ensureSegment` opens a new segment, and updated by `chunk` /
+   * `replaceOutputContent`). `state.output.content` holds the full run text
+   * across all segments for automations, subgraphs, webhooks, and the API,
+   * while `convPublisher.publishRunComplete` targets only `convMessageId` (the
+   * last segment) and must carry only that segment's own text.
+   */
+  private currentSegmentContent = '';
+  /**
    * toolId → the conversation segment (message id) the tool was STARTED in.
    * tool_complete / tool_error / tool_progress must target that same segment —
    * `convMessageId` may have advanced to a later content/thinking segment by the
@@ -611,11 +620,24 @@ export class RunPublisher {
     finalState?: Record<string, unknown>,
   ): Promise<void> {
     this.ensureInitialized();
+    const prevRunContent = this.state!.output.content;
     if (output) {
       if (output.content !== undefined) this.state!.output.content = output.content;
       if (output.thinking !== undefined) this.state!.output.thinking = output.thinking;
       if (output.data !== undefined) this.state!.output.data = output.data;
     }
+    // `state.output.content` holds the full run output across every segment
+    // (returned to automations, subgraphs, webhooks, and the API). For the
+    // conversation stream, `publishRunComplete` targets only the LAST segment
+    // (`convMessageId`), so pass that segment's own text unless the caller
+    // explicitly supplied a different final content (non-streaming runs or an
+    // intentional replacement passed directly to `complete()`).
+    const contentOverridden =
+      output?.content !== undefined && output.content !== prevRunContent;
+    const convFinalContent =
+      this.segmented && !contentOverridden
+        ? (this.currentSegmentContent || undefined)
+        : (this.state!.output.content || undefined);
     this.state!.status = 'completed';
     this.state!.completedAt = Date.now();
     await this.saveState();
@@ -645,7 +667,7 @@ export class RunPublisher {
         await this.convPublisher.publishRunComplete(
           this.runId,
           this.convMessageId,
-          this.state!.output.content || undefined,
+          convFinalContent,
           // Pass the run's tool history for the persistence backstop. The
           // archiver builds tool data from tool_event forwards; when those
           // lapse silently the persisted assistant message has empty tools.
@@ -928,7 +950,7 @@ export class RunPublisher {
           this.state!.tools,
           // Thread agentId so interrupted-run messages are also attributed.
           this.agentId,
-          this.state!.output?.content || '',
+          this.segmented ? this.currentSegmentContent : (this.state!.output?.content || ''),
         );
       } catch (err) {
         console.warn("[RunPublisher] Conv forward run_interrupted failed:", err);
@@ -1157,6 +1179,7 @@ export class RunPublisher {
       // only in the decoupled UI), so the first turn must mint its own message.
       // Same base id → the optimistic-bubble mapping and idempotent upsert hold.
       this.currentSegmentKind = kind;
+      this.currentSegmentContent = '';
       await this.convPublisher.startMessage(this.convMessageId, 'assistant', {
         runId: this.runId,
         segmentIndex: 0,
@@ -1172,6 +1195,7 @@ export class RunPublisher {
     const newId = `${this.baseConvMessageId}-s${this.segmentIndex}`;
     this.convMessageId = newId;
     this.currentSegmentKind = kind;
+    this.currentSegmentContent = '';
     await this.convPublisher.startMessage(newId, 'assistant', {
       runId: this.runId,
       segmentIndex: this.segmentIndex,
@@ -1193,6 +1217,7 @@ export class RunPublisher {
       // leading trim rather than opening an empty segment.
       if (content.trim().length > 0) await this.ensureSegment('content');
       if (this.currentSegmentKind === 'content') {
+        this.currentSegmentContent += content;
         this.convPublisher.streamContent(this.runId, this.convMessageId, content).catch((err) => {
           console.warn("[RunPublisher] Conv forward content_chunk failed:", err);
         });
@@ -1234,6 +1259,7 @@ export class RunPublisher {
   async replaceOutputContent(content: string): Promise<void> {
     this.ensureInitialized();
     this.state!.output.content = content;
+    this.currentSegmentContent = content;
     await this.saveState();
   }
 
