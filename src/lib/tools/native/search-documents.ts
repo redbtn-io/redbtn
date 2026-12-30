@@ -10,7 +10,6 @@ import { buildHeaders } from '../../run/identity';
  */
 
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
-import mongoose from 'mongoose';
 import { DEFAULT_SIMILARITY_THRESHOLD } from '../../memory/vectors';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -30,7 +29,7 @@ function getBaseUrl(): string {
   return process.env.WEBAPP_URL || 'http://localhost:3000';
 }
 
-async function resolveLibraryId(args: SearchDocumentsArgs): Promise<string> {
+async function resolveLibraryId(args: SearchDocumentsArgs, context: NativeToolContext): Promise<string> {
   if (typeof args.libraryId === 'string' && args.libraryId.trim()) {
     return args.libraryId.trim();
   }
@@ -40,15 +39,10 @@ async function resolveLibraryId(args: SearchDocumentsArgs): Promise<string> {
     throw new Error('libraryId is required. Raw collection search is disabled for library authorization.');
   }
 
-  const db = mongoose.connection.db;
-  if (!db) {
-    throw new Error('MongoDB connection not available to resolve collection to library');
-  }
-
-  const library = await db.collection('libraries').findOne(
-    { vectorCollection: collection, isArchived: { $ne: true } },
-    { projection: { libraryId: 1 } },
-  );
+  const response = await fetch(`${getBaseUrl()}/api/v1/libraries?includeShared=true`, { headers: buildHeaders(context) });
+  if (!response.ok) throw new Error('Could not load accessible Knowledge Libraries');
+  const { libraries } = await response.json() as AnyObject;
+  const library = Array.isArray(libraries) && libraries.find(l => !l.isArchived && l.vectorCollection === collection);
   if (!library?.libraryId) {
     throw new Error(`No active Knowledge Library found for collection: ${collection}`);
   }
@@ -209,7 +203,7 @@ const searchDocuments: NativeToolDefinition = {
     }
 
     try {
-      const libraryId = await resolveLibraryId(args);
+      const libraryId = await resolveLibraryId(args, context);
       const response = await fetch(
         `${getBaseUrl()}/api/v1/libraries/${encodeURIComponent(libraryId)}/search`,
         {

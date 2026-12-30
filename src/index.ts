@@ -734,3 +734,5 @@ export class Red {
   }
 
 }
+
+export { prepareRunJob, prepareWorkerRun, type RunJob } from './lib/run/job';

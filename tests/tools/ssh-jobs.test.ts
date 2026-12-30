@@ -188,9 +188,9 @@ describe('ssh_jobs — execution', () => {
       status: 'running',
       pid: 300,
     };
-    await fake.hset(jobsHashKey('env_proc'), 'job_old', JSON.stringify(old));
-    await fake.hset(jobsHashKey('env_proc'), 'job_mid', JSON.stringify(middle));
-    await fake.hset(jobsHashKey('env_proc'), 'job_new', JSON.stringify(recent));
+    await fake.hset(jobsHashKey('env_proc', 'user-1'), 'job_old', JSON.stringify(old));
+    await fake.hset(jobsHashKey('env_proc', 'user-1'), 'job_mid', JSON.stringify(middle));
+    await fake.hset(jobsHashKey('env_proc', 'user-1'), 'job_new', JSON.stringify(recent));
 
     const r = await sshJobsTool.handler(
       { environmentId: 'env_proc' },
@@ -220,8 +220,8 @@ describe('ssh_jobs — execution', () => {
       status: 'running',
       pid: 1,
     };
-    await fake.hset(jobsHashKey('env_proc'), 'job_ok', JSON.stringify(ok));
-    await fake.hset(jobsHashKey('env_proc'), 'job_bad', '{not valid json');
+    await fake.hset(jobsHashKey('env_proc', 'user-1'), 'job_ok', JSON.stringify(ok));
+    await fake.hset(jobsHashKey('env_proc', 'user-1'), 'job_bad', '{not valid json');
 
     const r = await sshJobsTool.handler(
       { environmentId: 'env_proc' },

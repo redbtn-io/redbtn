@@ -2,19 +2,35 @@
 
 ## Enqueuing a run
 
-Build jobs from explicit, server-selected fields. `TriggeredRun` and
-`EnrichInputOptions` recognize four siblings. Keep their provenance intact on
-retries, scheduled deliveries and recovery.
+The web app and scheduler call `prepareRunJob` from `@redbtn/redbtn`.
+Use a new server-generated run ID and the authenticated owner's ID.
+Select the graph and the trigger on the server. Pass the original
+owner-authored settings, including saved model choices in
+`storedInput._configOverrides`, separately from the runtime payload.
+The helper reserves Redis state and returns the job including the
+transitional merged `input` for older consumers.
 
 ```ts
-const storedInput = { ...automation.defaultInput, ...literalOwnerMappings }
-const runtimeInput = { ...requestFields, ...eventFields }
-const job = {
-  runId, userId: ownerUserId, graphId, automationId, trigger,
-  input: { ...storedInput, ...runtimeInput }, // transitional copy for older workers
+const job = await prepareRunJob(redis, {
+  runId, userId: ownerUserId, graphId, trigger, conversationId, automationId,
   storedInput, runtimeInput, authorizedAttachmentIds,
-}
+  connectionIdentityUserId, connectionOrgId, secretsOrgId,
+  secretsIdentity, orgStamp, runsAsIdentityId,
+})
+await enqueue(job)
 ```
+
+`runId`, `userId`, `graphId`, `trigger` (including `type`) and
+`runtimeInput` (even an empty object) are required for new submissions.
+Omit unused optional fields. Preserve `messageId`, `threadId`,
+`automationRunId`, `resumeFromRunId`, `stream` and `timeoutMs` when set.
+Set `connectionIdentityUserId` to the verified delegated caller.
+For organization connections use `connectionOrgId` and the matching
+`org:<id>` principal. Set `secretsOrgId` for organization secrets.
+For user delegation forward the automation's `secretsIdentity` selection.
+Forward the server's `orgStamp` and `runsAsIdentityId` unchanged.
+Handle a reservation conflict as HTTP 409. If enqueue fails after reservation,
+call `publishRunError(redis, job.runId, message, job)`.
 
 The producer must preserve the current merge order, including request overrides.
 Select configuration before interpolation. A value derived from a message,
@@ -64,13 +80,19 @@ URLs require no internal file read.
 
 ## Consumer changes in redbtn-io/redworker
 
-Update graph and automation jobs and the processor in `processors/run.ts`.
-Forward all four siblings. Merge `webhookPayload`, `eventData` and other
-runtime fields into `runtimeInput` on split jobs and into `input` on legacy
-jobs. Preserve absence of `runtimeInput` on old jobs. Forward the verified
-list as `RunOptions.authorizedAttachmentIds` and the result of `enrichInput`
-once to `run`. The low-level entry point expects enriched engine input.
-Retain the separate secrets, connection and organization options.
+In `processors/run.ts`, forward the serialized job unchanged. Include new
+webhook or event fields in the runtime bag. Keep legacy merged jobs in their
+original shape. The helper maps the connection subject to the secret
+lookup subject, performs enrichment once, and publishes terminal errors on
+preparation failure. Stop on rejection. Supply worker services separately.
+
+```ts
+const { input, options, timeoutMs } = await prepareWorkerRun(redis, job)
+const result = await run(red, input, { ...options, connectionFetcher })
+```
+
+Apply the returned timeout using the worker's existing scheduling policy.
+Use the low-level `run` only with enriched input.
 
 In-process subgraphs bypass queue enrichment. `graphExecutor.ts` passes
 parent data or maps paths and adds runtime input from `parserExecutor.ts`
@@ -102,7 +124,16 @@ account can invoke a node directly.
 await withRunPublisher({ user: authenticatedUserId }, () => universalNode(nodeState))
 ```
 
-Pass `userId` when constructing a stream publisher used for account tools.
+Pass `userId` when constructing every voice or stream publisher.
+The server-only compatibility callers are Studio node and step previews
+(`universalNode`, model, tool, connection, transform and graph executors),
+Global State template rendering and prefetch, and local native handler calls
+with only `{ state }`, including `write_log` and account tools. These may use
+server-built `state.userId` or `state.data.userId` outside a run. Standalone
+RedRun tools also accept `REDRUN_USER_ID`. Keep HTTP, socket and stream
+payloads out of this compatibility path. Bind the authenticated publisher
+before dispatch, including callbacks and preview routes that accept external
+state. Always pass `configurable.user_id` and `thread_id` to the Mongo saver.
 A standalone Global State client can instead use a login token alone. The
 no-options helpers need a bound user. Never pass graph data as client options.
 
@@ -112,8 +143,10 @@ Steps can write `data.userId`, `data.token`, `data.identity`, `data.runId`
 and other application values. Subsequent templates see those values. The
 server binds the owner, acting principal and job separately in `run/identity.ts`.
 A reserved write fails the step and names the field. The reserved paths in
-`run/state-updates.ts` cover prototype keys, engine bookkeeping and root
-service handles. A loop or child graph returning inherited bookkeeping is
+`run/state-updates.ts` cover engine bookkeeping, root service handles and authored
+`parameters`. Unchanged copies are accepted. Step outputs named `memory`,
+`logger` and `publisher` are application data under `data`. JSON values
+preserve `constructor` and `prototype` and discard `__proto__`. A loop or child graph returning inherited bookkeeping is
 a snapshot. Each step inside it is checked when it executes.
 
 Paths below are relative to `src/lib`. Tool arguments can also be rendered
@@ -154,16 +187,18 @@ set `REDBTN_ALPHA_DIR` to its package directory when running
   `userId` and the same delegation and organization fields to
   `publishRunError` on other failures. Older calls without a user recover
   the owner from the saved Redis run envelope and compare it on write.
-  Missing ownership is logged. Use the guarded helper for
+  Workers without an existing reservation can report failure without creating
+  an owner. A rejected delivery for a different chat releases only its own
+  matching pointer and sends the error there. Use the guarded helper for
   any worker-side initialization. Never follow a conflict with a plain SET.
 * In both automation and chat dispatch, call `verifyRunReadAccess` for
   `resumeFromRunId` before enqueue and check execution-owner compatibility.
   Keep caller access checks even for runs with the same execution owner.
   Redis stores a small owner record and revision at `run:owner:{runId}`.
-  State and reservation expire together. A live state without the owner record
-  cannot be claimed by a new job. For a legacy checkpoint without an
-  owner column or a run event, continuation can use a matching live
-  Redis owner for that exact thread on an undelegated run.
+  State and reservation expire together. Older envelopes can be adopted when
+  both run and user IDs match and the envelope is unchanged. Older checkpoints,
+  transcripts and logs require matching server records in Redis or MongoDB.
+  Modern records must match the full delegation and organization scope.
   A retry starts a fresh replay list. For direct checkpoint operations,
   use `configurable: { user_id: owner.userId, ...checkpointScope(owner) }`. The checkpointer propagates both in its returned
   configs. The engine checks the saved identity after cache expiry and
@@ -172,7 +207,7 @@ set `REDBTN_ALPHA_DIR` to its package directory when running
   A CLI session used with a secret map starts fresh on continuation. The API
   path also starts fresh if its transcript contains a resolved credential.
   Both paths keep ordinary application history. The log index retains the
-  newest 10,000 entries per execution owner.
+  newest 10,000 entries per execution owner at the first trim of each run.
 
 ## Release order
 
@@ -192,18 +227,12 @@ set `REDBTN_ALPHA_DIR` to its package directory when running
 
 ### If an old job still arrives
 
-Absence of `runtimeInput` selects legacy handling. The worker keeps ordinary
-merged fields as literal data, including messages, model arguments, attachment
-references and placeholder text. It ignores `storedInput` on that job. It
-still loads defaults, verified automation mappings, declared secret names
-and independently saved settings from their normal sources. Merged values
-win over those defaults. Embedded placeholders stay literal even if their
-text equals a stored default. Raw `_configOverrides`, `_secrets` and other
-engine slots are discarded. Verified attachment IDs still work when supplied.
-Without them hub images are omitted. Inline and external URLs still work.
-Expect a single aggregate `[enrich-input]` warning for unverified placeholders.
-To recover stored-only model settings, placeholders or images, recreate the
-job from its original sources and recheck the attachment IDs.
+Ordinary merged jobs from older producers remain usable. A job that
+needs saved model settings or placeholder resolution without a source
+split fails with a message asking the operator to recreate the job.
+Reload verified settings from their original source, including saved chat
+fields and repeatable schedules. Explicit runtime text remains literal.
+Check schedules without a chat as well. Graph defaults now apply to them.
 
 ## Checks
 

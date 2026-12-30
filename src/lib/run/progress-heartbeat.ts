@@ -18,7 +18,7 @@ export interface GenerationsCollection {
 }
 
 export interface TouchRunProgressOptions extends Partial<RunOwner> {
-  redis: Pick<Redis, 'get' | 'eval' | 'set'>;
+  redis: Pick<Redis, 'get' | 'eval' | 'set'> & Partial<Pick<Redis, 'mget'>>;
   runId: string;
   /**
    * Identifier for the AutomationRun document. In current worker paths this is
@@ -136,8 +136,10 @@ export async function touchRunProgress(
   const stateKey = RunKeys.state(options.runId);
   let redisUpdated = false;
 
-  const revision = await options.redis.get(RunKeys.owner(options.runId));
-  const rawState = await options.redis.get(stateKey);
+  const ownerKey = RunKeys.owner(options.runId);
+  const [revision, rawState] = options.redis.mget
+    ? await options.redis.mget(ownerKey, stateKey)
+    : await Promise.all([options.redis.get(ownerKey), options.redis.get(stateKey)]);
   if (rawState) {
     try {
       const state = JSON.parse(rawState) as RunState;
@@ -147,13 +149,20 @@ export async function touchRunProgress(
       state.lastProgressAt = lastProgressAt;
       redisUpdated = await writeRunState(
         options.redis, state, options.stateTtlSeconds ?? RunConfig.STATE_TTL_SECONDS,
-        { ...options, userId: options.userId ?? state.userId }, 'save', revision ?? '',
+        { ...options, userId: options.userId ?? state.userId }, revision ? 'save' : 'heartbeat-legacy', revision ?? rawState,
       ) === 'retry';
     } catch (error) {
       console.warn(`[run-progress] Failed to update Redis heartbeat for ${options.runId}:`, error);
     }
   }
 
+  return mirrorRunProgress(options, now, redisUpdated);
+}
+
+/** A publisher already saving the full state can include the timestamp in that write. */
+export async function mirrorRunProgress(options: TouchRunProgressOptions, now: Date,
+  redisUpdated: boolean): Promise<TouchRunProgressResult> {
+  const lastProgressAt = now.toISOString();
   let automationRunUpdated = false;
   if (options.automationRunId && options.automationRunsCollection) {
     const throttleMs = options.automationRunThrottleMs ?? RunConfig.AUTOMATION_RUN_HEARTBEAT_THROTTLE_MS;

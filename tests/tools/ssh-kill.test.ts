@@ -174,7 +174,7 @@ describe('ssh_kill — execution', () => {
       pid: 12345,
       ...overrides,
     };
-    await fake.hset(jobsHashKey('env_proc'), 'job_kk', JSON.stringify(meta));
+    await fake.hset(jobsHashKey('env_proc', 'user-1'), 'job_kk', JSON.stringify(meta));
     return 'job_kk';
   }
 
@@ -218,7 +218,7 @@ describe('ssh_kill — execution', () => {
     expect(captured).toContain('kill -TERM 12345');
 
     // Redis status flipped.
-    const stored = await fake.hget(jobsHashKey('env_proc'), jobId);
+    const stored = await fake.hget(jobsHashKey('env_proc', 'user-1'), jobId);
     const parsed = JSON.parse(stored!);
     expect(parsed.status).toBe('killed');
     expect(parsed.exitedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
@@ -249,7 +249,7 @@ describe('ssh_kill — execution', () => {
     expect(body.processWasRunning).toBe(false);
 
     // Status still flipped.
-    const stored = await fake.hget(jobsHashKey('env_proc'), jobId);
+    const stored = await fake.hget(jobsHashKey('env_proc', 'user-1'), jobId);
     expect(JSON.parse(stored!).status).toBe('killed');
   });
 

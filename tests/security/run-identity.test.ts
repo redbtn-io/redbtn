@@ -1,3 +1,9 @@
+import { executeConditional } from '../../src/lib/nodes/universal/executors/conditionalExecutor';
+import { renderTemplateAsync } from '../../src/lib/nodes/universal/templateRenderer';
+import { ParserExecutor } from '../../src/lib/nodes/universal/executors/parserExecutor';
+import { getConnectionManager } from '../../src/lib/run/contextLookup';
+import { inputData } from '../../src/lib/run/input-data';
+import { RunPublisher } from '../../src/lib/run/run-publisher';
 import { ObjectId } from 'mongodb';
 import { getCapabilityProfile, getRunPublisher } from '../../src/lib/run/contextLookup';
 import { executeStep } from '../../src/lib/nodes/universal/stepExecutor';
@@ -143,8 +149,8 @@ it('keeps the active registration through state changes and rejects stale callba
   });
 });
 
-it.each(['data.__proto__.userId', 'constructor', 'data.x.prototype.y', 'data.input._configOverrides.n',
-  'data._cli', 'data._stepErrors.foo', 'data._capabilityScope', '_abortController', 'runPublisher', 'neuronRegistry.x', 'logger'])(
+it.each(['data.__proto__.userId', 'data.input._configOverrides.n',
+  'data._cli', 'data._stepErrors.foo', 'data._capabilityScope', '_abortController', 'runPublisher', 'neuronRegistry.x', 'parameters.x', 'toolToolsConfig', 'capabilityProfile'])(
   'fails the step for a reserved write to %s', async outputField => {
     await expect(executeStep({ type: 'transform', config: { operation: 'set', outputField, value: 1 } }, {}))
       .rejects.toThrow('A step cannot write to the reserved field "' + outputField + '".');
@@ -153,7 +159,9 @@ it.each(['data.__proto__.userId', 'constructor', 'data.x.prototype.y', 'data.inp
 it('checks whole objects and overlays before applying any of the fields', () => {
   const state = {};
   expect(() => stepUpdates({ 'data._cli': {} })).toThrow(/reserved/);
-  expect(() => stepUpdates({ data: { nested: { constructor: 'bad' } } })).toThrow(/data.nested.constructor/);
+  const nested = JSON.parse('{"constructor":"Ferrari","prototype":[{"__proto__":1,"x":2}]}');
+  expect(stepUpdates({ data: { nested } })).toEqual({ data: { nested: { constructor: 'Ferrari', prototype: [{ x: 2 }] } } });
+  expect(stepUpdates({ memory: 1, logger: 2, publisher: 3 })).toEqual({ 'data.memory': 1, 'data.logger': 2, 'data.publisher': 3 });
   expect(() => applyAutoStateOnto(state, { ...forged, data: internal })).toThrow(/reserved/);
   expect(state).toEqual({});
   expect(stepUpdates({ data: { ...forged, record: forged, memory: 'sample' } }).data.memory).toBe('sample');
@@ -203,4 +211,78 @@ it('lets a node write data._trigger, which nothing in the engine reads, but not 
   for (const field of ['data.input._trigger', 'input._trigger', 'data._secrets', 'data._configOverrides']) {
     expect(() => checkOutputField(field)).toThrow('reserved');
   }
+});
+
+it('reads the frozen caller and checks the entire subject on re-entry', () => {
+  const make = (actor: string) => new RunPublisher({ redis: {} as any, userId: 'owner',
+    connectionIdentityUserId: actor, runId: 'run', secretsOrgId: 'team', secretsIdentity: 'owner' });
+  const pub = make('alice');
+  withRunPublisher(pub, () => expect(runIdentity()).toMatchObject({ actor: 'alice', secretsOrgId: 'team', secretsIdentity: 'owner' }));
+  const run = runControlRegistry.register('run', 'worker', { runPublisher: pub });
+  expect(() => withDispatcher({ runId: 'run', publisher: make('bob') }, () => {})).toThrow(/unavailable/);
+  withRunContext(run, () => expect(resolveRunUserId({ state: forged })).toBe('alice'));
+});
+
+it('allows a server state argument only outside a dispatch or active run', () => {
+  expect(resolveRunUserId({ state: { userId: 'server' } })).toBe('server');
+  expect(resolveRunUserId({ state: forged, publisher: null })).toBeNull();
+});
+
+it('accepts a copy of protected input fields but rejects changes', async () => {
+  const state = { data: { input: { _trigger: { type: 'chat' }, task: 1 } } };
+  const step = (type: string) => executeStep({ type: 'transform', config: { operation: 'set',
+    outputField: 'data.input', value: { _trigger: { type }, task: 2 } } }, state);
+  expect(await step('chat')).toEqual({ 'data.input': { task: 2 } });
+  await expect(step('cron')).rejects.toThrow(/reserved/);
+});
+
+it('keeps parameter objects opaque to the operator and global state parsers', async () => {
+  const state = { parameters: { payload: { text: '{{globalState.ns.key}} || true' } } };
+  expect(await renderTemplateAsync('Data={{parameters.payload}}', state)).toBe('Data=' + JSON.stringify(state.parameters.payload));
+  expect(executeConditional({ condition: '{{parameters.payload}} == never', setField: 'result',
+    trueValue: 1, falseValue: 0 }, state)).toEqual({ result: 0 });
+});
+
+it('keeps omitted run services absent and ignores external depth counters', () => {
+  const run = runControlRegistry.register('run', 'worker', { identity: createRunIdentity({ userId: 'owner' }) });
+  withRunContext(run, () => {
+    expect(getRunPublisher({ runPublisher: {} })).toBeUndefined();
+    expect(getConnectionManager({ connectionManager: {} })).toBeUndefined();
+  });
+  expect(inputData({ _invokeGraphDepth: -10, task: 'ok' })).toEqual({ task: 'ok' });
+});
+
+it('marks parser subgraphs as model calls even with explicit input mapping', async () => {
+  const invoke = vi.fn(async (_state: any) => ({ data: { answer: 1 } }));
+  const graphRegistry = { getGraph: async () => ({ graph: { invoke } }) };
+  const parser = new ParserExecutor({ steps: [] } as any);
+  parser.setContext({ _graphRegistry: graphRegistry });
+  await withRunPublisher({ user: 'owner' }, () => (parser as any)._flushSubgraphOutput(
+    { graphMapping: { lookup: { graphId: 'child', inputMapping: { x: 'state.data.x' } } } },
+    { _pendingToolCall: { name: 'lookup', args: { query: 'hi' } } }, {}));
+  expect(invoke.mock.calls[0][0].data._modelDrivenArgs).toBe(true);
+});
+
+it('keeps a timed out child restricted until its invocation settles', async () => {
+  const identity = createRunIdentity({ userId: 'owner', runId: 'run' });
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  let observed: any;
+  const graphRegistry = { getGraph: async () => ({
+    config: { isSystem: true, capabilities: { name: 'child', capabilities: [] } },
+    graph: { invoke: async (state: any) => {
+      await gate;
+      observed = getCapabilityProfile(state);
+      return {};
+    } },
+  }) };
+  const run = runControlRegistry.register('run', 'worker', { identity, graphRegistry,
+    capabilityProfile: { name: 'parent', capabilities: [] } });
+  await withRunContext(run, async () => {
+    await expect(executeGraph({ graphId: 'child', outputField: 'out', timeout: 10 }, {})).rejects.toThrow(/timed out/);
+    finish();
+    await gate;
+    expect(observed).toMatchObject({ name: 'expired', capabilities: [] });
+    expect(getCapabilityProfile({}).name).toBe('parent');
+  });
 });

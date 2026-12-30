@@ -185,7 +185,7 @@ describe('environment file/exec tools — the identity they act as', () => {
   });
 });
 
-describe('ssh_copy — the Knowledge Library read is access-checked as the caller', () => {
+describe('ssh_copy — the Knowledge Library read is checked for both endpoints', () => {
   /**
    * The other half of `ssh_copy`. With an owner-resolved library header and a
    * caller-resolved environment, a delegated run would read the OWNER's private
@@ -208,7 +208,13 @@ describe('ssh_copy — the Knowledge Library read is access-checked as the calle
     globalThis.fetch = originalFetch;
   });
 
-  test('sends the CALLER as X-User-Id on a delegated run', async () => {
+  test('checks the owner before copying to a delegated caller', async () => {
+    await sshCopyTool.handler({ environmentId: ENV, remotePath: '/tmp/out/', libraryId: 'lib_1' }, ctx(delegated(), CALLER));
+    expect(seen.map(h => h['X-User-Id'])).toEqual([OWNER]);
+  });
+
+  test('also checks the CALLER after the owner passes', async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(Response.json({}));
     await sshCopyTool.handler({ environmentId: ENV, remotePath: '/tmp/out/', libraryId: 'lib_1' }, ctx(delegated(), CALLER));
     expect(seen.at(-1)?.['X-User-Id']).toBe(CALLER);
   });

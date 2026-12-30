@@ -1,6 +1,6 @@
+import { serverIdentity, withServerIdentity, requireRunIdentity, withGraphScope } from '../../../run/identity';
 import { checkpointScope } from '../../../run/run-state';
 import { applicationFields, executorUpdates, stepUpdates } from '../../../run/state-updates';
-import { requireRunIdentity, withGraphScope } from '../../../run/identity';
 /**
  * Graph Step Executor
  *
@@ -96,7 +96,7 @@ function resolveStatePath(path: string, state: any): any {
     const parts = cleaned.split('.');
     let current: any = { state };
     for (const part of parts) {
-        if (current === undefined || current === null) return undefined;
+        if (current == null || !Object.prototype.hasOwnProperty.call(current, part)) return undefined;
         current = current[part];
     }
     return current;
@@ -107,13 +107,13 @@ function resolveStatePath(path: string, state: any): any {
  */
 function setNestedPath(obj: Record<string, any>, path: string, value: any): void {
     const parts = path.split('.');
-    if (parts.some(part => ['__proto__', 'constructor', 'prototype'].includes(part))) {
+    if (parts.includes('__proto__')) {
         throw new Error('Invalid subgraph mapping path');
     }
     let current = obj;
     for (let i = 0; i < parts.length - 1; i++) {
         const key = parts[i];
-        if (typeof current[key] !== 'object' || current[key] === null) {
+        if (!Object.prototype.hasOwnProperty.call(current, key) || typeof current[key] !== 'object' || current[key] === null) {
             current[key] = {};
         }
         current = current[key];
@@ -134,6 +134,8 @@ export async function executeGraph(
     state: any,
     runtimeOverrides?: GraphExecutorRuntimeOverrides,
 ): Promise<Partial<any>> {
+    const server = serverIdentity(state);
+    if (server) return withServerIdentity(server, () => executeGraph(config, state, runtimeOverrides));
     const { graphId, inputMapping, outputField, timeout } = config;
 
     // Validate required config
@@ -209,8 +211,8 @@ export async function executeGraph(
                 subInput.data.input = value;
                 continue;
             }
-            stepUpdates({ [subKey]: value }, ['data']);
-            setNestedPath(subInput.data, subKey, value);
+            const mapped = stepUpdates({ [subKey]: value }, ['data'], state);
+            if (Object.prototype.hasOwnProperty.call(mapped, subKey)) setNestedPath(subInput.data, subKey, mapped[subKey]);
         }
     } else {
         // Default: pass a shallow clone of the parent's data
@@ -405,20 +407,22 @@ export async function executeGraph(
     const invoke = () => withGraphScope(capabilityScopeId,
         () => compiledGraph.graph.invoke(subInput, invokeConfig), subInput);
 
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const invocation = Promise.resolve().then(invoke).finally(() => {
+        if (capabilityScopeId) clearSubgraphProfile(capabilityScopeId);
+    });
     try {
         if (timeout && timeout > 0) {
-            const timeoutPromise = new Promise<never>((_, reject) =>
-                setTimeout(
-                    () => reject(new Error(`Subgraph '${graphId}' timed out after ${timeout}ms`)),
-                    timeout
-                )
-            );
-            result = await Promise.race([
-                invoke(),
-                timeoutPromise,
-            ]);
+            const timeoutPromise = new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                    // The invocation can outlive the caller. Deny further work until it settles.
+                    if (capabilityScopeId) setSubgraphProfile(capabilityScopeId, { name: 'expired', capabilities: [] });
+                    reject(new Error(`Subgraph '${graphId}' timed out after ${timeout}ms`));
+                }, timeout);
+            });
+            result = await Promise.race([invocation, timeoutPromise]);
         } else {
-            result = await invoke();
+            result = await invocation;
         }
     } catch (err) {
         if (isGraphRecursionError(err)) {
@@ -426,7 +430,7 @@ export async function executeGraph(
         }
         throw err;
     } finally {
-        if (capabilityScopeId) clearSubgraphProfile(capabilityScopeId);
+        if (timer) clearTimeout(timer);
     }
 
     const elapsed = Date.now() - t0;
@@ -439,8 +443,8 @@ export async function executeGraph(
     // Extract meaningful output — prefer result.data (standard graph output), fall back to root
     const output = result?.data ?? result;
 
-    return executorUpdates({ [outputField]: outputField === 'data' && output && typeof output === 'object'
-        ? applicationFields(output, ['data']) : output });
+    return executorUpdates({ [outputField]: ['data', 'input', 'data.input', 'parameters', 'data.parameters'].includes(outputField) && output && typeof output === 'object'
+        ? applicationFields(output, outputField.split('.')) : output });
 }
 
 export default executeGraph;

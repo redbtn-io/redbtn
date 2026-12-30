@@ -1,4 +1,5 @@
-import { boundPublisher, requireRunIdentity, runIdentity } from '../../../run/identity';
+import { serverIdentity, withServerIdentity, boundPublisher, requireRunIdentity, runIdentity } from '../../../run/identity';
+import { AsyncLocalStorage } from 'node:async_hooks';
 /**
  * Tool Step Executor
  *
@@ -128,6 +129,8 @@ function normalizeToolStepConfig(config: ToolStepConfig & { inputMapping?: any }
  * @returns Partial state with output field set to tool result
  */
 export async function executeTool(config: ToolStepConfig, state: any): Promise<Partial<any>> {
+    const server = serverIdentity(state);
+    if (server) return withServerIdentity(server, () => executeTool(config, state));
     console.log('[ToolExecutor] ====== STARTING TOOL EXECUTION ======');
     console.log('[ToolExecutor] ToolName:', config.toolName);
     console.log('[ToolExecutor] OutputField:', config.outputField);
@@ -593,9 +596,9 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                     }
                 }
                 : undefined;
-            const onChunk = (chunk: any, streamType: string) => {
+            const onChunk = AsyncLocalStorage.bind((chunk: any, streamType: string) => {
                 if (parserOnChunk) return parserOnChunk(chunk, streamType);
-            };
+            });
 
             // SECURITY: a graph `tool` step is only a trusted caller while the
             // destination is the literal one its author typed. `renderedParams`

@@ -1,4 +1,4 @@
-import { requireRunIdentity } from '../../../run/identity';
+import { serverIdentity, withServerIdentity, requireRunIdentity } from '../../../run/identity';
 /**
  * Connection Step Executor
  *
@@ -17,6 +17,8 @@ const DEBUG = false;
  * Execute a connection step (with error handling wrapper)
  */
 export async function executeConnection(config: ConnectionStepConfig, state: any): Promise<Partial<any>> {
+    const server = serverIdentity(state);
+    if (server) return withServerIdentity(server, () => executeConnection(config, state));
     // If error handling configured, use it
     if (config.errorHandling) {
         const { value, recovered } = await executeWithErrorHandlingDetailed(

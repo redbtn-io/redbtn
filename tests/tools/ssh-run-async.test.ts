@@ -304,7 +304,7 @@ describe('ssh_run_async — execution', () => {
     expect(captured).toContain('FOO=');
 
     // Hash entry should be present with status='running'.
-    const stored = await fake.hget(jobsHashKey('env_proc'), body.jobId);
+    const stored = await fake.hget(jobsHashKey('env_proc', 'user-1'), body.jobId);
     expect(stored).not.toBeNull();
     const parsed = JSON.parse(stored!);
     expect(parsed.jobId).toBe(body.jobId);
@@ -314,7 +314,7 @@ describe('ssh_run_async — execution', () => {
     expect(parsed.cwd).toBe('/var/tmp');
     expect(parsed.env).toEqual({ FOO: 'bar' });
     // TTL should be set.
-    expect(fake.expirations.get(jobsHashKey('env_proc'))).toBe(24 * 60 * 60);
+    expect(fake.expirations.get(jobsHashKey('env_proc', 'user-1'))).toBe(24 * 60 * 60);
   });
 
   test('wrapper non-zero exit → EXEC_FAILED', async () => {

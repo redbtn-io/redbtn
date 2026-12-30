@@ -60,6 +60,7 @@ interface AutomationDoc {
 
 /** Minimal conversation document shape */
 interface ConversationDoc {
+  participants?: Array<{ userId: string; deletedAt?: unknown }>;
   userId?: string;
   graphInputs?: Record<string, unknown>;
   configOverrides?: Record<string, unknown>;
@@ -78,6 +79,8 @@ interface GraphDoc extends Record<string, unknown> {
 // Secret-placeholder regex constants (mirrors automation processor)
 // =============================================================================
 
+const missingSettings = 'This job is missing saved settings. Please recreate it from the original chat or schedule and try again.';
+const hasPlaceholder = (value: unknown) => typeof value === 'string' && /\{\{(?:secret|state):[^}]+\}\}/.test(value);
 const PLACEHOLDER_RE = /^\{\{secret:([^}]+)\}\}$/;
 const STATE_INLINE_RE = /\{\{state:([^.}]+)\.([^}]+)\}\}/g;
 
@@ -264,7 +267,9 @@ async function loadConversationEnrichment(
     if (conversationId && isUsableConversationId(conversationId) && MongooseObjectId.isValid(conversationId)) {
       const ConvModel = await getConversationModel();
       const conv = await ConvModel.findById(new MongooseObjectId(conversationId)).lean() as ConversationDoc | null;
-      if (conv?.graphInputs && typeof conv.graphInputs === 'object') {
+      const member = (conv?.userId != null && String(conv.userId) === userId) ||
+        conv?.participants?.some(p => !p?.deletedAt && String(p?.userId) === userId);
+      if (member && conv?.graphInputs && typeof conv.graphInputs === 'object') {
         Object.assign(graphInputs, conv.graphInputs);
       }
       if (conv?.userId != null && String(conv.userId) === userId && conv.configOverrides && typeof conv.configOverrides === 'object') {
@@ -839,6 +844,8 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
 
   let { graphId } = options;
   const split = options.runtimeInput !== undefined;
+  if (!split && (options.storedInput || options.input?._configOverrides ||
+      Object.values(options.input ?? {}).some(hasPlaceholder))) throw new Error(missingSettings);
   const runtime = inputData(split ? options.runtimeInput : options.input);
   const stored = split ? options.storedInput ?? {} : {};
   const orgUserId = userId.startsWith('org:') ? userId.slice(4) : undefined;
@@ -855,7 +862,7 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
       const owned = automationDoc.ownerKind === 'org'
         ? !!secretsOrgId && String(automationDoc.orgId) === secretsOrgId
         : automationDoc.userId != null && String(automationDoc.userId) === userId;
-      if (!owned) throw new Error('[enrich-input] Automation does not match the execution identity');
+      if (!owned) throw new Error('This automation does not match the execution identity. Please check the owner and organization settings.');
     }
 
     // Resolve graphId from automation if not explicitly provided
@@ -879,11 +886,24 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
     ...inputData(stored),
   };
   for (const key of Object.keys(runtime)) delete config[key];
+  // A secret must occupy the whole setting. Only state references can
+  // appear inline. Inspect the original text, never a substituted value.
+  for (const value of Object.values(config)) {
+    if (typeof value === 'string' && !PLACEHOLDER_RE.test(value) &&
+        hasPlaceholder(value.replace(STATE_INLINE_RE, ''))) {
+      throw new Error('A saved setting contains an invalid reference. Use a secret on its own or a state reference with a namespace and key.');
+    }
+  }
   const literal = { ...(trustedSchema ? {} : schema), ...inputData(graphInputs), ...runtime };
   for (const key of Object.keys(config)) delete literal[key];
   if (Object.values(literal).some(value => typeof value === 'string' &&
       (PLACEHOLDER_RE.test(value) || /\{\{state:[^.}]+\.[^}]+\}\}/.test(value)))) {
     console.warn('[enrich-input] Leaving placeholders in unverified input literal. Pass storedInput and runtimeInput separately.');
+  }
+
+  for (const [key, value] of Object.entries(graphInputs)) {
+    if (hasPlaceholder(value) && !(Object.prototype.hasOwnProperty.call(config, key) ||
+        Object.prototype.hasOwnProperty.call(runtime, key))) throw new Error(missingSettings);
   }
 
   // ── Step 4: Resolve secrets ─────────────────────────────────────────────────
@@ -905,6 +925,10 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
   // from the result of secret resolution (or vice versa).
   const { resolvedState, enriched: afterState } =
     await resolveStateRefs(config, userId, runId);
+  if (detectSecretPlaceholders(config).some(name => !Object.prototype.hasOwnProperty.call(resolvedSecrets, name)) ||
+      [...detectStateRefs(config).keys()].some(name => !Object.prototype.hasOwnProperty.call(resolvedState, name))) {
+    throw new Error('A saved secret or state value is unavailable. Please check the job settings and try again.');
+  }
   const enriched: EnrichedInput = { ...literal, ...afterState };
   for (const [key, value] of Object.entries(config)) {
     if (typeof value === 'string' && PLACEHOLDER_RE.test(value)) enriched[key] = afterSecrets[key];

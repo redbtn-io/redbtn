@@ -87,10 +87,10 @@ describe('subgraph step under an override', () => {
       })),
       getConfig: vi.fn(async () => subConfig),
     };
+    runControlRegistry.attachInfra(runId, { graphRegistry: fakeRegistry });
     return {
       runId,
       userId: 'user-1',
-      _graphRegistry: fakeRegistry,
       data: { runId, userId: 'user-1', options: { runId, graphId: 'parent' } },
     };
   }
@@ -152,9 +152,7 @@ describe('intersectProfiles', () => {
   });
 });
 
-// Known issue C. Remove .fails once timed-out invocations are cancelled and
-// their outstanding work can no longer inherit the parent profile.
-it.fails('does not give a timed-out child its parent’s workspace write permission', async () => {
+it('does not give a timed-out child its parent’s workspace write permission', async () => {
   const runId = 'r-timeout';
   registerRun(runId, { name: 'parent', capabilities: [
     { resource: 'workspace', actions: ['write'], selector: 'ws_test' },
@@ -164,7 +162,7 @@ it.fails('does not give a timed-out child its parent’s workspace write permiss
   const finished = Promise.withResolvers<boolean>();
   const canWrite = (state: any) => decideWorkspace(getCapabilityProfile(state), 'write', ['ws_test']).allowed;
   const registry = {
-    getConfig: async () => ({ userId: 'owner', capabilities: grant }),
+    getConfig: async () => ({ userId: 'user-1', capabilities: grant }),
     getGraph: async () => ({ graph: { invoke: async (state: any) => {
       expect(canWrite(state)).toBe(false);
       await resume.promise;
@@ -172,7 +170,8 @@ it.fails('does not give a timed-out child its parent’s workspace write permiss
       return {};
     } } }),
   };
-  const state = { runId, userId: 'owner', data: { runId }, _graphRegistry: registry };
+  runControlRegistry.attachInfra(runId, { graphRegistry: registry });
+  const state = { runId, userId: 'user-1', data: { runId } };
   await expect(executeGraph({ graphId: 'child', outputField: 'data.out', timeout: 10 }, state)).rejects.toThrow(/timed out/);
   resume.resolve();
   expect(await finished.promise).toBe(false);

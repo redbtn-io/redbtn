@@ -228,7 +228,7 @@ describe('ssh_tail — execution', () => {
       status: 'running',
       pid: 12345,
     };
-    await fake.hset(jobsHashKey('env_proc'), 'job_aaa', JSON.stringify(meta));
+    await fake.hset(jobsHashKey('env_proc', 'user-1'), 'job_aaa', JSON.stringify(meta));
     return 'job_aaa';
   }
 
@@ -279,7 +279,7 @@ describe('ssh_tail — execution', () => {
     expect(body.pid).toBe(12345);
 
     // Hash entry should still say running.
-    const stored = await fake.hget(jobsHashKey('env_proc'), jobId);
+    const stored = await fake.hget(jobsHashKey('env_proc', 'user-1'), jobId);
     expect(JSON.parse(stored!).status).toBe('running');
   });
 
@@ -317,7 +317,7 @@ describe('ssh_tail — execution', () => {
     expect(body.stderr).toBe('a warning\n');
 
     // Hash entry should be reconciled.
-    const stored = await fake.hget(jobsHashKey('env_proc'), jobId);
+    const stored = await fake.hget(jobsHashKey('env_proc', 'user-1'), jobId);
     const parsed = JSON.parse(stored!);
     expect(parsed.status).toBe('exited');
     expect(parsed.exitCode).toBe(0);
@@ -356,7 +356,7 @@ describe('ssh_tail — execution', () => {
     expect(body.status).toBe('exited');
 
     // The Redis entry's exitCode should be null (we observed exit but couldn't read code).
-    const stored = await fake.hget(jobsHashKey('env_proc'), jobId);
+    const stored = await fake.hget(jobsHashKey('env_proc', 'user-1'), jobId);
     const parsed = JSON.parse(stored!);
     expect(parsed.exitCode).toBe(null);
   });
@@ -372,7 +372,7 @@ describe('ssh_tail — execution', () => {
       exitCode: 137,
       exitedAt: new Date().toISOString(),
     };
-    await fake.hset(jobsHashKey('env_proc'), 'job_killed', JSON.stringify(meta));
+    await fake.hset(jobsHashKey('env_proc', 'user-1'), 'job_killed', JSON.stringify(meta));
 
     const fakeSession = {
       exec: vi.fn(async () => ({

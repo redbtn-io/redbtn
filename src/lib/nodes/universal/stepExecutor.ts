@@ -51,11 +51,8 @@ export async function executeStep(
   state: any,
   parameters: Record<string, any> = {},
 ): Promise<Partial<any>> {
-    console.log(`[StepExecutor] ====== EXECUTING STEP: ${step.type} ======`);
-    console.log(`[StepExecutor] Step config keys:`, Object.keys(step.config || {}));
     // Check optional condition
     if (step.condition) {
-        console.log(`[StepExecutor] Checking condition: ${step.condition}`);
         // Pass state DIRECTLY (not wrapped). The condition templates reference
         // `state.data.foo` and `parameters.foo` — those keys are direct children
         // of `state`, so wrapping in `{state, parameters}` would make every such
@@ -67,57 +64,40 @@ export async function executeStep(
         // keep working even if the parent state doesn't carry parameters.
         const shouldRun = evaluateStepCondition(step.condition, { ...state, parameters });
         if (!shouldRun) {
-            console.log(`[StepExecutor] Skipping step due to condition: ${step.condition}`);
             return {}; // Skip execution, return empty update
         }
-        console.log(`[StepExecutor] Condition passed, executing step`);
     }
     // Validate before the executor can perform any external action.
     const field = (step.config as { outputField?: string })?.outputField;
     if (typeof field === 'string') checkOutputField(field);
-    console.log(`[StepExecutor] Dispatching to ${step.type} executor...`);
-    const startTime = Date.now();
     switch (step.type) {
         case 'neuron': {
             const result = await executeNeuron(step.config as NeuronStepConfig, state);
-            console.log(`[StepExecutor] executeNeuron completed in ${Date.now() - startTime}ms, result keys:`, Object.keys(result || {}));
-            return executorUpdates(result);
+            return executorUpdates(result, state);
         }
         case 'tool': {
-            console.log(`[StepExecutor] Calling executeTool...`);
             const result = await executeTool(step.config as ToolStepConfig, state);
-            console.log(`[StepExecutor] executeTool completed in ${Date.now() - startTime}ms, result keys:`, Object.keys(result || {}));
-            return executorUpdates(result);
+            return executorUpdates(result, state);
         }
         case 'transform': {
-            console.log(`[StepExecutor] Calling executeTransform...`);
-            const result = await executeTransform(step.config as TransformStepConfig, state);
-            console.log(`[StepExecutor] executeTransform completed in ${Date.now() - startTime}ms, result keys:`, Object.keys(result || {}));
-            return stepUpdates(result);
+            return executeTransform(step.config as TransformStepConfig, state);
         }
         case 'conditional': {
-            console.log(`[StepExecutor] Calling executeConditional...`);
             const result = executeConditional(step.config as ConditionalStepConfig, state);
-            console.log(`[StepExecutor] executeConditional completed in ${Date.now() - startTime}ms, result keys:`, Object.keys(result || {}));
-            return stepUpdates(result);
+            return stepUpdates(result, [], state);
         }
         case 'loop': {
-            console.log(`[StepExecutor] Calling executeLoop...`);
             const result = await executeLoop(step.config as LoopStepConfig, state, parameters);
-            console.log(`[StepExecutor] executeLoop completed in ${Date.now() - startTime}ms, result keys:`, Object.keys(result || {}));
-            return executorUpdates(result);
+            return executorUpdates(result, state);
         }
         case 'connection': {
-            console.log(`[StepExecutor] Calling executeConnection...`);
             const result = await executeConnection(step.config as ConnectionStepConfig, state);
-            console.log(`[StepExecutor] executeConnection completed in ${Date.now() - startTime}ms, result keys:`, Object.keys(result || {}));
-            return stepUpdates(result);
+            return stepUpdates(result, [], state);
         }
         case 'delay': {
             const rawMs = (step.config as any)?.ms ?? 1000;
             const renderedMs = renderTemplate(String(rawMs), { state, parameters });
             const delayMs = parseInt(renderedMs, 10) || 1000;
-            console.log(`[StepExecutor] Executing delay: ${delayMs}ms (rendered from: ${rawMs})`);
             // Abort-aware delay: respect the run-level AbortSignal so a long
             // delay in a node step yields immediately on external interrupt
             // instead of blocking until the timeout fires. The thrown error
@@ -148,17 +128,13 @@ export async function executeStep(
                     signal.addEventListener('abort', onAbort, { once: true });
                 }
             });
-            console.log(`[StepExecutor] Delay completed`);
             return {};
         }
         case 'graph': {
-            console.log(`[StepExecutor] Calling executeGraph for subgraph: ${(step.config as GraphStepConfig).graphId}`);
             const result = await executeGraph(step.config as GraphStepConfig, state);
-            console.log(`[StepExecutor] executeGraph completed in ${Date.now() - startTime}ms, result keys:`, Object.keys(result || {}));
-            return executorUpdates(result);
+            return executorUpdates(result, state);
         }
         default:
-            console.log(`[StepExecutor] ERROR: Unknown step type: ${step.type}`);
             throw new Error(`Unknown step type: ${step.type}`);
     }
 }

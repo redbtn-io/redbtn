@@ -594,9 +594,10 @@ describe('tools/list — allowlist intersection', () => {
       inputSchema: { type: 'object', properties: { cardId: { type: 'string' } } },
       source: 'mcp',
     };
+    runControlRegistry.attachInfra(RUN_ID, { mcpClient: fakeMcpClient });
     const { bridge: b } = await start({
       resolvedTools: [mcpTool],
-      state: { runId: RUN_ID, mcpClient: fakeMcpClient, data: {} },
+      state: { runId: RUN_ID, mcpClient: { callTool: () => { throw new Error('unexpected state client'); } }, data: {} },
     });
     const c = await client(b);
     const res = await c.send('tools/call', { name: 'redboard__card_get', arguments: { cardId: 'c1' } });

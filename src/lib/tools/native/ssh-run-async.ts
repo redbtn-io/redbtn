@@ -57,7 +57,7 @@ import { resolveRunUserIdOrEmpty } from '../../run/identity';
  *
  * # Job metadata in Redis
  *
- * We DO keep a per-environment job index in Redis (`env:{envId}:jobs`)
+ * We DO keep a per-user job index in Redis (`env:{envId}:jobs:{userId}`)
  * mapping `jobId → { command, cwd, env, startedAt, status, pid }`. This is
  * just bookkeeping for `ssh_jobs` — it lets us enumerate jobs without
  * shelling out to the remote. The hash has a 24h TTL.
@@ -94,9 +94,9 @@ import { channelKey } from '../../channel';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
 
-/** Per-environment Redis hash key holding `jobId → JSON metadata`. */
-export function jobsHashKey(environmentId: string): string {
-  return channelKey(`env:${environmentId}:jobs`);
+/** Per-user and environment Redis hash key holding `jobId → JSON metadata`. */
+export function jobsHashKey(environmentId: string, userId: string): string {
+  return channelKey(`env:${encodeURIComponent(environmentId)}:jobs:${encodeURIComponent(userId)}`);
 }
 
 /** TTL on the per-environment jobs hash. After 24h with no activity it expires. */
@@ -448,7 +448,7 @@ const sshRunAsync: NativeToolDefinition = {
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const redis: any = await getRedisClient();
-      const key = jobsHashKey(environmentId);
+      const key = jobsHashKey(environmentId, userId);
       const pipeline = redis.pipeline();
       pipeline.hset(key, jobId, JSON.stringify(meta));
       pipeline.expire(key, JOBS_HASH_TTL_SECONDS);

@@ -133,7 +133,7 @@ const sshJobs: NativeToolDefinition = {
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const redis: any = await getRedisClient();
-      raw = (await redis.hgetall(jobsHashKey(environmentId))) ?? {};
+      raw = (await redis.hgetall(jobsHashKey(environmentId, userId))) ?? {};
     } catch (redisErr: unknown) {
       const msg = redisErr instanceof Error ? redisErr.message : String(redisErr);
       console.warn(`[ssh_jobs] Redis HGETALL failed for env=${environmentId}: ${msg}`);

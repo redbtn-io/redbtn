@@ -1,4 +1,4 @@
-import { requireRunIdentity, runIdentity } from '../../../run/identity';
+import { serverIdentity, withServerIdentity, requireRunIdentity, runIdentity } from '../../../run/identity';
 /**
  * Neuron Step Executor
  *
@@ -558,6 +558,8 @@ async function attachRunArtifacts(state: any, partial: Partial<any>): Promise<Pa
  * @returns Partial state with output field set to LLM response
  */
 export async function executeNeuron(rawConfig: NeuronStepConfig, state: any): Promise<Partial<any>> {
+    const server = serverIdentity(state);
+    if (server) return withServerIdentity(server, () => executeNeuron(rawConfig, state));
   // `toolsFrom` is resolved ONCE, here, before anything else sees the step:
   // every path below — the API tool loop, every CLI executor's run bridge,
   // retries and the fallback neuron — reads `config.tools`, so they all get
@@ -2122,10 +2124,12 @@ function emitNeuronUsage(params: {
   modelHint?: string;
   stepIdOverride?: string;
 }): void {
+  const bundle = getMeteringClient(params.state);
+  const pub = getRunPublisher(params.state);
+  const identity = runIdentity();
   // Run async work detached so the hot path never awaits metering.
   void (async () => {
     try {
-      const bundle = getMeteringClient(params.state);
       // bundle is { neuron, tool, resource, publisher }; emit via the neuron surface.
       const neuron = bundle?.neuron;
       if (!neuron || !params.providerResponse) return;
@@ -2150,8 +2154,8 @@ function emitNeuronUsage(params: {
         nodeId: s?.nodeId || s?.data?.currentNodeId || s?.data?.nodeId,
         stepId: baseStepId ? `${baseStepId}${execToken}` : baseStepId,
         loopIteration: typeof s?.loopIteration === 'number' ? s.loopIteration : undefined,
-        conversationId: runIdentity()?.conversationId,
-        graphId: runIdentity()?.graphId,
+        conversationId: identity?.conversationId,
+        graphId: identity?.graphId,
         // Forwarded for a future redToken that reads them directly; the
         // installed client ignores unknown input keys, hence the sample
         // enrichment below.
@@ -2174,7 +2178,6 @@ function emitNeuronUsage(params: {
         );
       }
 
-      const pub = getRunPublisher(params.state);
       if (pub && typeof pub.recordUsage === 'function' && recorded?.sample) {
         pub.recordUsage({
           model: modelStr || params.neuronId,

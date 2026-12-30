@@ -154,8 +154,6 @@ const saveFileToLibraryTool: NativeToolDefinition = {
 
     // ── Lexical workspace containment check ───────────────────────────────
     const rawRoot =
-      (typeof context?.state?.data?.workingDir === 'string' && context.state.data.workingDir.trim()) ||
-      (typeof context?.state?.parameters?.workingDir === 'string' && context.state.parameters.workingDir.trim()) ||
       (typeof env?.workingDir === 'string' && env.workingDir.trim()) ||
       '/workspace';
     const workspaceRoot = path.posix.resolve('/', rawRoot);

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 /**
  * DesktopAgentSession — an IEnvironmentSession over the push-connector relay
  * (exec-binding Goal 4, P4b).
@@ -116,7 +117,7 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
 
   constructor(
     private readonly env: IEnvironment,
-    private readonly userId: string,
+    readonly userId: string,
     private readonly installId: string,
     private readonly timeoutMs?: number,
   ) {
@@ -141,6 +142,7 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
 
   // ── exec ────────────────────────────────────────────────────────────────
   exec(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
+    if (opts.onChunk) opts = { ...opts, onChunk: AsyncLocalStorage.bind(opts.onChunk) };
     return this.serialize(async () => {
       // The connector's command budget. Falling back to the session budget is
       // load-bearing, not tidiness: this used to be `opts.timeout` alone, so

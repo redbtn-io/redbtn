@@ -74,7 +74,7 @@ export class BrowserSession extends EventEmitter implements IEnvironmentSession 
 
   constructor(
     private readonly env: IEnvironment,
-    private readonly userId: string,
+    readonly userId: string,
     private readonly installId: string,
     private readonly timeoutMs?: number,
   ) {

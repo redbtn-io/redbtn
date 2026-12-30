@@ -1,3 +1,4 @@
+import { ownsLegacyRun } from './legacy-owner';
 import { checkpointScope } from './run-state';
 import { runIdentity } from './identity';
 /**
@@ -36,6 +37,8 @@ import { getRunPublisher } from './contextLookup';
 type AnyObject = Record<string, any>;
 
 export interface StepResumeRedis {
+  get?(key: string): Promise<string | null>;
+  mget?(...keys: string[]): Promise<(string | null)[]>;
   hset(key: string, field: string, value: string): Promise<unknown>;
   hget(key: string, field: string): Promise<string | null>;
   hdel(key: string, ...fields: string[]): Promise<unknown>;
@@ -52,7 +55,9 @@ export interface StoredMessage {
   additional_kwargs?: AnyObject;
 }
 
+const legacyField = Symbol('legacy field');
 export interface StepResumeRecord {
+  [legacyField]?: true;
   runOwner?: string;
   userId: string;
   v: 1;
@@ -139,8 +144,15 @@ export async function loadStepResume(
 ): Promise<StepResumeRecord | null> {
   if (!userId) return null;
   const raw = await redis.hget(RunKeys.stepResume(runId), JSON.stringify([runOwner ?? userId, stepKey]));
-  if (!raw) return null;
   try {
+    if (!raw) {
+      const legacy = await redis.hget(RunKeys.stepResume(runId), stepKey);
+      if (!legacy) return null;
+      const rec = JSON.parse(legacy);
+      if (rec?.v !== 1 || rec.stepKey !== stepKey || rec.userId !== undefined || rec.runOwner !== undefined ||
+          !await ownsLegacyRun(runId, userId, runOwner, redis)) return null;
+      return { ...rec, userId, runOwner, [legacyField]: true };
+    }
     const rec = JSON.parse(raw) as StepResumeRecord;
     return rec && rec.v === 1 && rec.userId === userId && rec.runOwner === runOwner ? rec : null;
   } catch {
@@ -488,7 +500,8 @@ export class StepResumeTracker {
           tracker.resumed = rec;
           // Consumed: a second execution of this step in THIS run (a loop)
           // must not be seeded again.
-          await deleteStepResume(redis, tracker.previousRunId, tracker.stepKey, tracker.userId, tracker.runOwner);
+          if (rec[legacyField]) await redis.hdel(RunKeys.stepResume(tracker.previousRunId), tracker.stepKey);
+          else await deleteStepResume(redis, tracker.previousRunId, tracker.stepKey, tracker.userId, tracker.runOwner);
           (deps?.log ?? console.log)(
             `[StepResume] ${tracker.stepKey}: continuing interrupted run ${tracker.previousRunId} ` +
               `(${kind}${rec.messages ? `, ${rec.messages.length} messages` : ''}${rec.sessionId ? `, session ${rec.sessionId}` : ''})`,

@@ -46,6 +46,21 @@ describe('EnvironmentManager — acquire()', () => {
     await manager.closeAll();
   });
 
+  it('separates concurrent users and rotated credentials on one environment', async () => {
+    const env = buildEnv({ environmentId: 'shared', isPublic: true });
+    const [a, b, rotated] = await Promise.all([
+      manager.acquire(env, 'key', 'alice'),
+      manager.acquire(env, 'key', 'bob'),
+      manager.acquire(env, 'new-key', 'alice'),
+    ]);
+    expect(new Set([a, b, rotated]).size).toBe(3);
+    expect(clients).toHaveLength(3);
+    expect(manager.status('shared', 'bob')?.userId).toBe('bob');
+    await manager.forceClose('shared', 'alice');
+    expect(manager.size()).toBe(1);
+    expect(await manager.acquire(env, 'key', 'bob')).toBe(b);
+  });
+
   it('cold acquire opens a new session', async () => {
     const env = buildEnv({ environmentId: 'env_a' });
     const session = await manager.acquire(env, 'key', 'user_a');

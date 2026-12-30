@@ -100,10 +100,6 @@ function getBaseUrl(): string {
   return process.env.WEBAPP_URL || 'http://localhost:3000';
 }
 
-function buildLibraryAccessHeaders(context: NativeToolContext): Record<string, string> {
-  return buildHeaders(context, 'application/json', true);
-}
-
 async function verifyLibraryReadAccess(libraryId: string | undefined, context: NativeToolContext): Promise<void> {
   if (!libraryId) return;
 
@@ -111,18 +107,27 @@ async function verifyLibraryReadAccess(libraryId: string | undefined, context: N
   enforceToolCapability(profile ?? null, 'get_document', { libraryId });
 
   const url = `${getBaseUrl()}/api/v1/libraries/${encodeURIComponent(libraryId)}?limit=1`;
-  const response = await fetch(url, { headers: buildLibraryAccessHeaders(context) });
-  if (!response.ok) {
-    let errBody = '';
-    try {
-      errBody = await response.text();
-    } catch {
-      /* ignore */
+  // Library tools use the execution owner. A copy also moves the bytes
+  // onto the caller's host, so a delegated caller must have read access too.
+  const owner = buildHeaders(context);
+  const readers = [owner];
+  if (resolveRunUserIdOrEmpty(context) !== owner['X-User-Id']) {
+    readers.push(buildHeaders(context, 'application/json', true));
+  }
+  for (const headers of readers) {
+    const response = await fetch(url, { headers });
+    if (!response.ok) {
+      let errBody = '';
+      try {
+        errBody = await response.text();
+      } catch {
+        /* ignore */
+      }
+      throw new Error(
+        `Knowledge Library access denied for ${libraryId}: ${response.status} ${response.statusText}` +
+        (errBody ? `: ${errBody.slice(0, 200)}` : ''),
+      );
     }
-    throw new Error(
-      `Knowledge Library access denied for ${libraryId}: ${response.status} ${response.statusText}` +
-      (errBody ? `: ${errBody.slice(0, 200)}` : ''),
-    );
   }
 }
 

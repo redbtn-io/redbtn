@@ -9,12 +9,14 @@ export function runStateEval(values: Map<string, string>, onWrite?: (key: string
     if (staged) values.delete(staged);
     const old = values.get(key);
     const prior = values.get(ownerKey);
-    if (mode === 'fail-saved') {
+    if (userPrefix === 'legacy') {
+      if (prior !== undefined || old !== expected) return 0;
+    } else if (mode === 'fail-saved' || mode === 'fail-exact') {
       if (old !== expected || (prior && !prior.startsWith(userPrefix))) return 0;
       if (prior) prefix = prior.slice(0, prior.lastIndexOf(':') + 1);
     } else {
       if (prior !== undefined && !prior.startsWith(owner)) return 0;
-      if (prior === undefined && old !== undefined) return 0;
+      if (prior === undefined && old !== undefined) return expected === undefined ? old : 0;
       if (expected !== undefined && expected !== prior) return 0;
     }
     if (mode === 'init') values.delete(eventsKey);

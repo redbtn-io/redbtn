@@ -46,6 +46,10 @@ const WS_DOC = {
   checkoutHistory: [{ checkoutKey: 'task-0', branch: 'task/y', runId: 'run_child_0', acquiredAt: new Date(), releasedAt: new Date(), pr: { url: 'https://github.com/Acme/app/pull/4', mergedSha: 'abc' } }],
 };
 
+function services() {
+  return { graphRegistry: { getConfig: vi.fn(async (id: string) => ({ graphId: id })) }, neuronRegistry: {}, memory: {} };
+}
+
 function ctx(redisState: Record<string, unknown> = {}): Any {
   const redis = { get: vi.fn(async (k: string) => (k in redisState ? JSON.stringify(redisState[k]) : null)) };
   return {
@@ -85,7 +89,7 @@ afterEach(() => runControlRegistry.unregister(RUN));
 
 describe('workspace_get', () => {
   it('respects shadow mode and preserves the scratch response', async () => {
-    runControlRegistry.register(RUN, 'w', { capabilityProfile: { name: 'empty', capabilities: [] } });
+    runControlRegistry.register(RUN, 'w', { ...services(), capabilityProfile: { name: 'empty', capabilities: [] } });
     const c = ctx();
     c.state.workspaceDb.collection = () => ({ findOne: async () => ({ ...WS_DOC, config: { repos: [] } }) });
     vi.stubEnv('PERMISSIONS_SHADOW', 'true');
@@ -126,7 +130,7 @@ describe('workspace_task', () => {
   const ship: CapabilityProfile = { name: 'op', capabilities: [{ resource: 'workspace', actions: ['read', 'execute', 'write'], selector: 'ws_1' }] };
 
   it('starts a child run of the worker graph as the owner, with a derived profile, and returns at once', async () => {
-    runControlRegistry.register(RUN, 'w', { capabilityProfile: work });
+    runControlRegistry.register(RUN, 'w', { ...services(), capabilityProfile: work });
     const res = await workspaceTask.handler({ workspaceId: 'ws_1', brief: 'Fix the login redirect' }, ctx());
     expect(res.isError).toBeFalsy();
     const b = body(res);
@@ -145,14 +149,14 @@ describe('workspace_task', () => {
   });
 
   it('ship:true needs workspace:write — and then the child may ship into the workspace base (never control)', async () => {
-    runControlRegistry.register(RUN, 'w', { capabilityProfile: work });
+    runControlRegistry.register(RUN, 'w', { ...services(), capabilityProfile: work });
     const denied = await workspaceTask.handler({ workspaceId: 'ws_1', brief: 'x', ship: true }, ctx());
     expect(denied.isError).toBe(true);
     expect(body(denied).code).toBe('FORBIDDEN');
     expect(h.runCalls).toHaveLength(0);
 
     runControlRegistry.unregister(RUN);
-    runControlRegistry.register(RUN, 'w', { capabilityProfile: ship });
+    runControlRegistry.register(RUN, 'w', { ...services(), capabilityProfile: ship });
     const ok = await workspaceTask.handler({ workspaceId: 'ws_1', brief: 'x', ship: true }, ctx());
     expect(ok.isError).toBeFalsy();
     const prof = h.runCalls[0].options.capabilityProfileOverride as CapabilityProfile;
@@ -162,7 +166,7 @@ describe('workspace_task', () => {
   });
 
   it('ship:true into ANOTHER base needs write on <o>/<r>@<base> — the ws_ id grant is not enough', async () => {
-    runControlRegistry.register(RUN, 'w', { capabilityProfile: ship });
+    runControlRegistry.register(RUN, 'w', { ...services(), capabilityProfile: ship });
     const denied = await workspaceTask.handler({ workspaceId: 'ws_1', brief: 'x', ship: true, base: 'main' }, ctx());
     expect(denied.isError).toBe(true);
     expect(body(denied).code).toBe('FORBIDDEN');
@@ -179,7 +183,7 @@ describe('workspace_task', () => {
       name: 'op',
       capabilities: [...ship.capabilities, { resource: 'workspace', actions: ['write'], selector: 'github.com/Acme/app@main' }],
     };
-    runControlRegistry.register(RUN, 'w', { capabilityProfile: shipMain });
+    runControlRegistry.register(RUN, 'w', { ...services(), capabilityProfile: shipMain });
     h.runCalls = [];
     const ok = await workspaceTask.handler({ workspaceId: 'ws_1', brief: 'x', ship: true, base: 'main' }, ctx());
     expect(ok.isError).toBeFalsy();
@@ -196,7 +200,7 @@ describe('workspace_task', () => {
       { name: 'legacy', capabilities: [{ resource: 'exec', actions: ['execute'], selector: '*' }] },
       { name: 'wild', capabilities: [{ resource: 'workspace', actions: ['read', 'execute', 'write'], selector: '*' }] },
     ] as CapabilityProfile[]) {
-      runControlRegistry.register(RUN, 'w', { capabilityProfile: prof });
+      runControlRegistry.register(RUN, 'w', { ...services(), capabilityProfile: prof });
       const r = await workspaceTask.handler({ workspaceId: 'ws_1', brief: 'x', ship: true, base: 'main' }, ctx());
       expect(r.isError, prof.name).toBeFalsy();
       runControlRegistry.unregister(RUN);
@@ -204,7 +208,7 @@ describe('workspace_task', () => {
   });
 
   it('keeps the parent run-as-caller delegation', async () => {
-    runControlRegistry.register(RUN, 'w', { capabilityProfile: work });
+    runControlRegistry.register(RUN, 'w', { ...services(), capabilityProfile: work });
     const c = ctx();
     c.publisher.connectionIdentityUserId = 'user_caller';
     c.publisher.secretsIdentity = 'owner';
@@ -220,7 +224,7 @@ describe('workspace_task', () => {
   });
 
   it('propagates the caller that survives a compiled graph state round trip', async () => {
-    runControlRegistry.register(RUN, 'w', { capabilityProfile: work });
+    runControlRegistry.register(RUN, 'w', { ...services(), capabilityProfile: work });
     const c = ctx();
     const callerUserId = 'delegated-user';
     c.publisher.connectionIdentityUserId = callerUserId;
@@ -246,10 +250,10 @@ describe('workspace_task', () => {
   });
 
   it('refuses unprofiled parents, foreign workspaces and bad input', async () => {
-    runControlRegistry.register(RUN, 'w');
+    runControlRegistry.register(RUN, 'w', services());
     expect(body(await workspaceTask.handler({ workspaceId: 'ws_1', brief: 'x' }, ctx())).code).toBe('FORBIDDEN');
     runControlRegistry.unregister(RUN);
-    runControlRegistry.register(RUN, 'w', { capabilityProfile: work });
+    runControlRegistry.register(RUN, 'w', { ...services(), capabilityProfile: work });
     expect(body(await workspaceTask.handler({ workspaceId: 'ws_nope', brief: 'x' }, ctx())).code).toBe('NOT_FOUND');
     expect(body(await workspaceTask.handler({ workspaceId: 'ws_1', brief: '' }, ctx())).code).toBe('VALIDATION');
     expect(body(await workspaceTask.handler({ workspaceId: 'ws_1', brief: 'x', base: 'bad branch' }, ctx())).code).toBe('VALIDATION');
@@ -316,7 +320,7 @@ it('exposes all repositories, delegates only authorized pushes and preserves eve
   ];
   const c = ctx();
   c.state.workspaceDb.collection = () => ({ findOne: async () => ({ ...WS_DOC, config: { repos } }) });
-  runControlRegistry.register(RUN, 'w', { capabilityProfile: {
+  runControlRegistry.register(RUN, 'w', { ...services(), capabilityProfile: {
     name: 'partial', capabilities: [
       { resource: 'workspace', actions: ['read', 'execute'], selector: 'a/app' },
       { resource: 'workspace', actions: ['read', 'execute', 'write'], selector: 'b/api' },
@@ -327,7 +331,7 @@ it('exposes all repositories, delegates only authorized pushes and preserves eve
   expect(body(await workspaceTask.handler(request, c)).code).toBe('FORBIDDEN');
   expect(h.runCalls).toHaveLength(0);
   runControlRegistry.unregister(RUN);
-  runControlRegistry.register(RUN, 'w', { capabilityProfile: {
+  runControlRegistry.register(RUN, 'w', { ...services(), capabilityProfile: {
     name: 'full', capabilities: ['a/app', 'b/api'].map(selector => ({
       resource: 'workspace', actions: ['read', 'execute', 'write'], selector,
     })),
@@ -378,7 +382,7 @@ it('reports stored checkout PRs first after retry, including archived runs', asy
 });
 
 it('starts a singleton task in permission shadow mode', async () => {
-  runControlRegistry.register(RUN, 'w', { capabilityProfile: { name: 'empty', capabilities: [] } });
+  runControlRegistry.register(RUN, 'w', { ...services(), capabilityProfile: { name: 'empty', capabilities: [] } });
   vi.stubEnv('PERMISSIONS_SHADOW', 'true');
   try {
     expect(body(await workspaceTask.handler({ workspaceId: 'ws_1', brief: 'fix' }, ctx())).status).toBe('queued');
@@ -388,7 +392,7 @@ it('starts a singleton task in permission shadow mode', async () => {
 });
 
 it('keeps credentials out of workspace reads and child input, and returns validation errors', async () => {
-  runControlRegistry.register(RUN, 'w', { capabilityProfile: {
+  runControlRegistry.register(RUN, 'w', { ...services(), capabilityProfile: {
     name: 'work', capabilities: [{ resource: 'workspace', selector: 'ws_1', actions: ['execute', 'read'] }],
   } });
   const c = ctx();

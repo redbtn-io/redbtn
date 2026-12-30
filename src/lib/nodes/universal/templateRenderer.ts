@@ -35,7 +35,7 @@ import { globalStateOptions } from '../../run/identity';
  * // Returns: "API Key: sk-xxx..." (fetched from persistent storage)
  */
 
-import { randomUUID } from 'node:crypto';
+let operandSequence = 0;
 import { getGlobalStateClient } from '../../globalState';
 import { evaluateExpression } from './safeExpression';
 
@@ -44,8 +44,8 @@ import { evaluateExpression } from './safeExpression';
  *
  * Always request a fresh per-run client, including for prefetch.
  */
-function getTemplateGlobalStateClient() {
-    return getGlobalStateClient(globalStateOptions());
+function getTemplateGlobalStateClient(state?: any) {
+    return getGlobalStateClient(globalStateOptions(state));
 }
 
 /** A bare dotted path — the only form the two substitution passes below handle. */
@@ -128,6 +128,11 @@ export function findTemplateExpressions(
  */
 function renderTemplateExpressions(template: string, state: any, data: (value: string) => string): string {
     if (!template.includes('{{')) return template;
+    // Bare paths are by far the most common expression. Skip the balanced
+    // expression scanner when there are no other braces to parse.
+    if (/^[^{}]*\{\{(?:state|parameters)\.\w+(?:\.\w+)*\}\}[^{}]*$/.test(template)) {
+        return renderPaths(template, state, 0, data);
+    }
     const groups = findTemplateExpressions(template);
     if (groups.length === 0) return renderPaths(template, state, 0, data);
     let out = '';
@@ -178,14 +183,14 @@ function expressionParameters(value: any, state: any): any {
  * until the last operation. Adjacent values cannot assemble new syntax.
  */
 export function renderWithOperands(template: string, state: any) {
-    const prefix = randomUUID();
+    const prefix = '\u0001' + (++operandSequence) + ':';
     const values: string[] = [];
     const source = renderTemplateExpressions(template, state, value => {
         values.push(value);
-        return prefix + ':' + values.length + ':';
+        return prefix + values.length + ':';
     });
-    const marker = new RegExp(prefix + ':(\\d+):', 'g');
-    return { source, restore: (text: string) => text.replace(marker, (_, i) => values[Number(i) - 1]) };
+    return { source, restore: (text: string) => !text.includes(prefix) ? text : text.replace(/\u0001(\d+):(\d+):/g,
+        (match, seq, i) => '\u0001' + seq + ':' === prefix ? values[Number(i) - 1] : match) };
 }
 
 /** A parameter's own `{{state.Y}}` / `{{parameters.Y}}`, paths only. Bounded, so two that name each other cannot spin. */
@@ -208,7 +213,7 @@ function renderPaths(text: string, state: any, pass: number, data: (value: strin
     return text.replace(/\{\{(parameters|state)\.(\w+(?:\.\w+)*)\}\}/g, (match, source, path) => {
         if (source === 'parameters') {
             const value = getNestedProperty(state.parameters || {}, path);
-            if (value !== undefined) return typeof value === 'string' ? renderNested(value, state, pass, data) : asText(value);
+            if (value !== undefined) return typeof value === 'string' ? renderNested(value, state, pass, data) : data(asText(value));
             console.warn(`[TemplateRenderer] Parameter not found: parameters.${path}`);
             return match; // Return original {{parameters.xxx}} if not found
         }
@@ -295,7 +300,7 @@ export function renderParameters(parameters: Record<string, any>, state: any): R
  */
 export function getNestedProperty(obj: any, path: string): any {
     return path.split('.').reduce((current, key) => {
-        return current?.[key];
+        return current != null && Object.prototype.hasOwnProperty.call(current, key) ? current[key] : undefined;
     }, obj);
 }
 
@@ -477,7 +482,7 @@ export async function renderTemplateAsync(template: string, state: any): Promise
     const pattern = /\{\{globalState\.(\w+(?:\.\w+)*)\}\}/g;
     const refs = Array.from(source.matchAll(pattern));
     if (!refs.length) return restore(source);
-    const client = getTemplateGlobalStateClient();
+    const client = getTemplateGlobalStateClient(state);
     const values = await Promise.all(refs.map(match => client.resolveTemplatePath(match[1])));
     let index = 0;
     return restore(source.replace(pattern, match => {
@@ -534,6 +539,6 @@ export async function prefetchGlobalStateForTemplate(template: string, state?: a
         namespaces.add(match[1]);
     }
     if (namespaces.size === 0) return;
-    const client = getTemplateGlobalStateClient();
+    const client = getTemplateGlobalStateClient(state);
     await Promise.all(Array.from(namespaces).map(ns => client.prefetch(ns)));
 }

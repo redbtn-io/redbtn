@@ -1,3 +1,5 @@
+import { currentInvocation } from '../../../run/identity';
+import { markStateModelDriven } from '../../../tools/caller-trust';
 import { ReservedFieldError, stepUpdates } from '../../../run/state-updates';
 /**
  * ParserExecutor -- processes streaming chunks through parser node steps.
@@ -812,7 +814,7 @@ export class ParserExecutor {
         console.log(`[ParserExecutor] subgraph output "${label}": dispatching tool "${toolName}" → graph "${resolvedGraphId}"${output.fireAndForget ? ' (fire-and-forget)' : ''}`);
 
         // Build the common execution helper (shared by both sync and async paths)
-        const { executeGraph } = require('./graphExecutor');
+        const { executeGraph } = await import('./graphExecutor');
         const stepConfig = {
             graphId: resolvedGraphId,
             outputField: '_subgraphOutput',
@@ -821,11 +823,11 @@ export class ParserExecutor {
         };
 
         const parentState = ps._parentState || {};
-        const fakeState: Record<string, any> = {
+        const fakeState: Record<string, any> = markStateModelDriven({
             ...parentState,
             _graphRegistry: this._graphRegistry,
             _subgraphDepth: parentState._subgraphDepth ?? 0,
-        };
+        });
 
         const runtimeOverrides = {
             input: toolArgs,
@@ -846,7 +848,7 @@ export class ParserExecutor {
             }
         };
 
-        if (output.fireAndForget) {
+        if (output.fireAndForget && !currentInvocation()) {
             // Don't await — run in background and publish result when done.
             // Clear the pending tool call immediately so the parser can continue.
             this._parserState._pendingToolCall = undefined;
@@ -1147,7 +1149,7 @@ export class ParserExecutor {
                                 const path = key.substring('_parserState.'.length).split('.');
                                 let cur: any = this._parserState;
                                 for (let i = 0; i < path.length - 1; i++) {
-                                    if (cur[path[i]] == null || typeof cur[path[i]] !== 'object') cur[path[i]] = {};
+                                    if (!Object.prototype.hasOwnProperty.call(cur, path[i]) || cur[path[i]] == null || typeof cur[path[i]] !== 'object') cur[path[i]] = {};
                                     cur = cur[path[i]];
                                 }
                                 cur[path[path.length - 1]] = value;
@@ -1207,14 +1209,16 @@ export class ParserExecutor {
                                 const keys = path.split('.');
                                 let cur = obj;
                                 for (let i = 0; i < keys.length - 1; i++) {
-                                    if (cur[keys[i]] == null || typeof cur[keys[i]] !== 'object') cur[keys[i]] = {};
+                                    if (!Object.prototype.hasOwnProperty.call(cur, keys[i]) || cur[keys[i]] == null || typeof cur[keys[i]] !== 'object') cur[keys[i]] = {};
                                     cur = cur[keys[i]];
                                 }
                                 cur[keys[keys.length - 1]] = val;
                             };
-                            stepUpdates({ [outputField]: extracted });
-                            setPath(this._parserState, outputField, extracted);
-                            console.log(`[ParserExecutor] tool step ${toolName} → ${outputField}: ${JSON.stringify(extracted).substring(0, 200)}`);
+                            const updates = stepUpdates({ [outputField]: extracted }, [], state);
+                            for (const [path, value] of Object.entries(updates)) {
+                                setPath(this._parserState, path, value);
+                                console.log(`[ParserExecutor] tool step ${toolName} → ${path}: ${JSON.stringify(value)?.substring(0, 200)}`);
+                            }
                         } catch (err: any) {
                             if (err instanceof ReservedFieldError) throw err;
                             console.warn(`[ParserExecutor] Tool step "${toolName}" failed:`, err.message);
