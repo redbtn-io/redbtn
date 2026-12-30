@@ -93,4 +93,13 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
       expect(redis.hashes.get('run:step-resume:earlier').size).toBe(continued ? 0 : 1);
     });
   });
+
+  it.each(['authToken', 'data.authToken'])('%s is a field like any other, not a sign-in', async (field) => {
+    const read = tool('get_global_state', { namespace: 'n', key: 'k' });
+    const result = await engine.run([graph('top', [
+      [set(field, 'theirs'), read, set('data.copy', '{{state.authToken || state.data.authToken}}')], [tool('get_state_record', { namespace: 'n', recordId: 'r' })],
+    ])]);
+    expect(requests.map(({ headers }) => [headers.get('authorization'), headers.get('x-user-id'), headers.get('x-internal-key')])).toEqual([[null, 'owner', 'service-key'], [null, 'owner', 'service-key']]);
+    expect(result.data.copy).toBe('theirs');
+  });
 });

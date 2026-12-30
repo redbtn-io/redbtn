@@ -24,7 +24,9 @@ const FILE = path.resolve(__dirname, 'recorded.json');
 const dist = RECORD || process.env.COMPAT_DIST || DIST;
 
 /** Cases that answer differently on purpose: the places that differ, and why. */
-const CHANGED: Record<string, { why: string; at: RegExp }> = {};
+const CHANGED: Record<string, { why: string; at: RegExp }> = {
+  'job: a graph that uses names of its own': { why: 'no tool signs in with, or sees, a field the graph calls authToken', at: /\/(authToken|authorization|resultLength): / },
+};
 
 /** Long texts by their beginning and a fingerprint, so the record stays readable. */
 const short = (value: any): any => typeof value === 'string'

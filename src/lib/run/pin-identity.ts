@@ -36,3 +36,14 @@ export function pinRunIdentity<T>(state: T): T {
   }
   return pinned as T;
 }
+
+/**
+ * The state a tool gets. A server hands its user's sign-in over as `authToken`.
+ * A run has none, so there the name is a field of the graph: its templates read
+ * it, and no tool signs in with it.
+ */
+export function stateForTool(state: any): any {
+  const pinned = pinRunIdentity(state);
+  if (!activeRunContext()?.identity || !(pinned?.authToken || pinned?.data?.authToken)) return pinned;
+  return { ...pinned, authToken: undefined, data: { ...pinned.data, authToken: undefined } };
+}

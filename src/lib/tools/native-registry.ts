@@ -16,7 +16,7 @@ import { enforceToolCapability, isFailClosedResource } from '../permissions/enfo
 import { CapabilityDeniedError } from '../permissions/types';
 import { persistDenial } from '../permissions/persist-denial';
 import { activeRunContext, privateDesktopContext, type PrivateDesktopStream } from '../run/private-desktops';
-import { pinRunIdentity } from '../run/pin-identity';
+import { stateForTool } from '../run/pin-identity';
 import { isTargetError, withVisibility } from './native/_environment-target';
 import { isGuardedExecTool, runExecGuard, ExecBlockedError, auditAttempt } from '../permissions/exec-guard';
 import { getDataToolRule, isDataTool } from '../permissions/tool-map';
@@ -495,7 +495,7 @@ export class NativeToolRegistry {
     if (!tool) throw new Error(`Native tool not found: ${name}`);
 
     if (context) {
-      const state = pinRunIdentity(context.state);
+      const state = stateForTool(context.state);
       const run = activeRunContext();
       const runId = run?.identity && context.runId ? run.runId : context.runId;
       if (state !== context.state || runId !== context.runId) context = { ...context, state, runId };
