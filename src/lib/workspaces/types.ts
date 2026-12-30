@@ -18,6 +18,7 @@ export type WorkspaceStatus =
   | 'error';
 
 export interface IWorkspaceCheckout {
+  repos?: WorkspaceRepoStatus[];
   /** Unique checkout identifier, e.g. "chk_a1b2c3d4e5". */
   checkoutId: string;
   /**
@@ -69,6 +70,7 @@ export interface IWorkspaceCheckout {
    * the checkout releases. A checkout that never shipped has no `pr` at all.
    */
   pr?: ICheckoutPullRequest;
+  prUrls?: string[];
 }
 
 /** The pull request a checkout opened, and the commit it became if it merged. */
@@ -111,6 +113,7 @@ export interface ICheckoutHistoryEntry {
   snapshotId?: string | null;
   /** What it shipped, copied off the checkout at release. */
   pr?: ICheckoutPullRequest;
+  prUrls?: string[];
 }
 
 /**
@@ -141,7 +144,20 @@ export interface IWorkspaceSnapshotRetention {
   keepWithinDays: number;
 }
 
+export interface WorkspaceRepo {
+  url: string;
+  branch: string;
+  path: string;
+}
+
+export interface WorkspaceRepoStatus extends WorkspaceRepo {
+  commit: string;
+  updated?: boolean;
+  note?: string;
+}
+
 export interface IWorkspaceConfig {
+  repos?: WorkspaceRepo[];
   /** Docker image used for the workspace container runner. */
   dockerImage: string;
   /** CPU limit passed to container runtime, e.g. "2.0". */
@@ -296,6 +312,8 @@ export interface IWorkspace {
 }
 
 export interface ICheckoutOptions {
+  /** When a run opens a workspace, also pin its verified principal in the atomic checkout. */
+  userId?: string;
   workspaceId: string;
   runId: string;
   workerId: string;

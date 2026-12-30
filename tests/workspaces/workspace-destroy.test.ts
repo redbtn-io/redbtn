@@ -205,6 +205,30 @@ describe('destroyWorkspace', () => {
     }
   });
 
+  it.each([
+    { gitRepoUrl: 'ssh://git@github.com/a/app.git' },
+    { repos: null },
+    { repos: Array(2).fill({ url: 'https://github.com/acme/app', branch: 'main' }) },
+  ])('deletes even if the stored config is legacy or invalid %j', async config => {
+    const { db } = fakeDb(workspaceDoc({ nodeId: '10.100.0.5', config: { ...workspaceDoc().config, ...config } as any }));
+    const { queue, enqueued } = fakeQueue();
+    expect((await destroyWorkspace(db, 'ws_abc123', {}, { queue, now })).deleted).toBe(true);
+    expect(enqueued[0].jobName).toBe('destroy');
+  });
+
+  it('gives cleanup the complete folder list, including repositories after the first', async () => {
+    const repos = [
+      { url: 'https://github.com/a/app', branch: 'main', path: 'web' },
+      { url: 'https://github.com/b/api', branch: 'dev', path: 'api' },
+    ];
+    const { db } = fakeDb(workspaceDoc({
+      nodeId: '10.100.0.5', config: { ...workspaceDoc().config, repos },
+    }));
+    const { queue, enqueued } = fakeQueue();
+    await destroyWorkspace(db, 'ws_abc123', {}, { queue, now });
+    expect(enqueued[0].data.repos).toEqual(repos);
+  });
+
   it('asks exactly one node to purge the snapshots', async () => {
     const { db } = fakeDb(
       workspaceDoc({

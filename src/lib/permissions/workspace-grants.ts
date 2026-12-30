@@ -1,7 +1,7 @@
 /**
  * Workspace capabilities — the `workspace` resource and run-scoped DERIVED grants.
  *
- * A managed workspace is one GitHub repository at one base branch
+ * A managed workspace can contain several GitHub repositories
  * (`ws_0DA2G6LbYX3t` = `github.com/XiroEx/become@beta`). Before this module the
  * workspace tools were mapped to `exec` with no usable address
  * (`workspace_for_repo` / `workspace_merge` unscoped, `workspace_ship` keyed by
@@ -19,8 +19,8 @@
  *     - control  workspace_merge (merge into the base branch)
  *
  *   A workspace answers to several identities, all derived from its id and
- *   its CONFIGURED repo + base branch (never its free-form name); a grant
- *   matches when its selector matches ANY of them (repo forms
+ *   its CONFIGURED repositories (never its free-form name). Access needs
+ *   the id or a match for every repository (repo forms
  *   case-insensitively, ws_ ids exactly):
  *     ws_<id> · github.com/<o>/<r>@<base> · github.com/<o>/<r> · <o>/<r> · <o>/<r>@<base>
  *   Selector syntax is the usual one (exact, `p*`, `p/*`, `*`, `none`).
@@ -44,6 +44,8 @@
  * @module lib/permissions/workspace-grants
  */
 
+import { githubSlug } from '../workspaces/repositories';
+import type { WorkspaceRepo } from '../workspaces/types';
 import { runControlRegistry } from '../run/RunControlRegistry';
 import { selectorMatches } from './matcher';
 import type { Capability, CapabilityAction, CapabilityDecision, CapabilityProfile } from './types';
@@ -72,16 +74,7 @@ export const RUN_SCOPE = 'run';
  * remote; null when the input is not a GitHub repository.
  */
 export function repoSlug(input: unknown): string | null {
-  const raw = String(input ?? '').trim();
-  if (!raw) return null;
-  const m =
-    /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(raw) ||
-    /^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?$/.exec(raw) ||
-    /^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(raw);
-  if (!m) return null;
-  const [, owner, repo] = m;
-  if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return null;
-  return `${owner}/${repo}`.toLowerCase();
+  return githubSlug(input)?.toLowerCase() ?? null;
 }
 
 /** `owner/repo` (lower-cased) of a pull request URL, or null. */
@@ -118,6 +111,40 @@ export function workspaceAliases(id: WorkspaceIdentity): string[] {
   return out;
 }
 
+/** Each group requires a match. The id covers every group, including scratch. */
+export function workspaceGroups(
+  workspaceId: string, repos: WorkspaceRepo[], ...held: (WorkspaceRepo[] | undefined)[]
+): string[][] {
+  const groups = new Map<string, string[]>();
+  for (const list of [repos, ...held]) {
+    if (!Array.isArray(list)) continue;
+    if (!list.length) groups.set(workspaceId, [workspaceId]);
+    for (const { url, branch } of list) {
+      const aliases = workspaceAliases({ workspaceId, repo: url, branch });
+      groups.set(aliases[1] ?? workspaceId, aliases);
+    }
+  }
+  return [...groups.values()];
+}
+
+/** A workspace id alone cannot authorize bringing new code into the workspace. */
+export function repositoryChangeGroups(workspaceId: string, before: WorkspaceRepo[], after: WorkspaceRepo[]): string[][] {
+  const groups = workspaceGroups(workspaceId, before);
+  for (const { url, branch } of after) {
+    const slug = repoSlug(url);
+    if (!slug || !before.some(r => repoSlug(r.url) === slug && r.branch === branch)) {
+      groups.push(workspaceAliases({ repo: url, branch }));
+    }
+  }
+  return groups;
+}
+
+export function decideRepositoryChange(
+  profile: CapabilityProfile, workspaceId: string, before: WorkspaceRepo[], after: WorkspaceRepo[],
+): CapabilityDecision {
+  return decideWorkspace(profile, 'execute', repositoryChangeGroups(workspaceId, before, after));
+}
+
 /** Whether a workspace selector matches one identity (repo forms case-insensitively, `ws_` ids exactly). */
 export function workspaceSelectorMatches(selector: string, alias: string): boolean {
   if (selectorMatches(selector, alias)) return true;
@@ -132,6 +159,10 @@ export function hasLegacyExecWildcard(profile: CapabilityProfile | null | undefi
   );
 }
 
+function isGrouped(identities: string[] | string[][]): identities is string[][] {
+  return Array.isArray(identities[0]);
+}
+
 /**
  * Decide `workspace:<action>` for one workspace (given as its identities).
  * Assumes a profile IS present — the unprofiled (fail-closed) case is the
@@ -140,8 +171,22 @@ export function hasLegacyExecWildcard(profile: CapabilityProfile | null | undefi
 export function decideWorkspace(
   profile: CapabilityProfile,
   action: CapabilityAction,
-  aliases: string[],
+  identities: string[] | string[][],
 ): CapabilityDecision {
+  if (isGrouped(identities)) {
+    const missing = identities.filter(group => !decideWorkspace(profile, action, group).allowed);
+    if (missing.length) {
+      // Include one canonical repo@base per uncovered group in the audit event.
+      const addresses = missing.map(group => group.find(alias => alias.startsWith('github.com/')) ?? group[0]);
+      return {
+        allowed: false, resource: 'workspace', action, address: addresses.join(', '),
+        reason: `Permission denied: agent profile '${profile.name}' does not allow ${action} on workspace ` +
+          `${identities[0][0]}. Missing access to: ${addresses.join(', ')}.`,
+      };
+    }
+    return { allowed: true, resource: 'workspace', action, address: identities[0][0] };
+  }
+  const aliases = identities;
   const display = aliases[0] ?? '*';
   if (hasLegacyExecWildcard(profile)) {
     return { allowed: true, resource: 'workspace', action, address: display };
@@ -233,6 +278,7 @@ export function decideShipBase(
 
 /** A checkout this run holds (or held), as the engine itself acquired or verified it. */
 export interface WorkspaceCheckoutRef {
+  repos?: WorkspaceRepo[];
   workspaceId: string;
   environmentId: string;
   checkoutId?: string;

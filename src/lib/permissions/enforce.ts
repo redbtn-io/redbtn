@@ -52,8 +52,8 @@ function envAddrForError(args: Record<string, unknown>): string {
 /** What a fail-closed resource is scoped by, for the unprofiled denial message. */
 function scopeHint(resource: string): string {
   return resource === 'workspace'
-    ? 'scoped to the workspace (ws_ id or owner/repo[@branch]), or \'*\''
-    : 'scoped to the environmentId, or \'*\'';
+    ? 'scoped to the workspace (ws_ id or owner/repo[@branch])'
+    : 'scoped to the environmentId';
 }
 
 /** Does the profile have ANY grant whose selector is a wildcard for this resource+action? */
@@ -112,11 +112,9 @@ function enforceSingleCheck(
 
   const target = resolveTarget();
 
-  // Workspace tools: one workspace, several identities (ws_ id and its
-  // configured owner/repo forms) — allowed when ANY identity matches a grant, and
-  // `exec:execute@*` remains the legacy superset. See workspace-grants.ts.
+  // Workspace ids cover all groups. Repository grants must cover each group.
   if (resource === 'workspace') {
-    const aliases = target.anyOf ?? target.addresses;
+    const aliases = target.workspaceGroups ?? target.anyOf ?? target.addresses;
     const decision = decideWorkspace(profile, action, target.unscoped && aliases.length === 0 ? [] : aliases);
     if (!decision.allowed) {
       throw new CapabilityDeniedError({
@@ -143,7 +141,7 @@ function enforceSingleCheck(
       message:
         `Permission denied: agent profile '${profile.name}' does not allow an ` +
         `unscoped ${action} on ${resource}. This operation can touch resources ` +
-        `outside the agent's allowed prefix and requires an explicit '*' grant. ` +
+        `outside the agent's allowed prefix. ` +
         `Narrow the request to a specific ${resource === 'state' ? 'namespace' : 'library'} ` +
         `within the agent's scope.`,
     });

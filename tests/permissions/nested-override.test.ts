@@ -148,3 +148,29 @@ describe('intersectProfiles', () => {
     ).capabilities).toEqual([]);
   });
 });
+
+// Known issue C. Remove .fails once timed-out invocations are cancelled and
+// their outstanding work can no longer inherit the parent profile.
+it.fails('does not give a timed-out child its parent’s workspace write permission', async () => {
+  const runId = 'r-timeout';
+  registerRun(runId, { name: 'parent', capabilities: [
+    { resource: 'workspace', actions: ['write'], selector: 'ws_test' },
+  ] }, false);
+  const { decideWorkspace } = await import('../../src/lib/permissions/workspace-grants');
+  const resume = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<boolean>();
+  const canWrite = (state: any) => decideWorkspace(getCapabilityProfile(state), 'write', ['ws_test']).allowed;
+  const registry = {
+    getConfig: async () => ({ userId: 'owner', capabilities: grant }),
+    getGraph: async () => ({ graph: { invoke: async (state: any) => {
+      expect(canWrite(state)).toBe(false);
+      await resume.promise;
+      finished.resolve(canWrite(state));
+      return {};
+    } } }),
+  };
+  const state = { runId, userId: 'owner', data: { runId }, _graphRegistry: registry };
+  await expect(executeGraph({ graphId: 'child', outputField: 'data.out', timeout: 10 }, state)).rejects.toThrow(/timed out/);
+  resume.resolve();
+  expect(await finished.promise).toBe(false);
+});
