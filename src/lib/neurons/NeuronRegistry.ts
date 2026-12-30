@@ -205,6 +205,27 @@ function wrapStreamWithCleanup(
   };
 }
 
+const NO_KEY = 'not-needed';
+
+/**
+ * The key a model is called with. Without one of its own, `undefined` lets the
+ * SDK take the platform's key from the environment, and that key only ever goes
+ * to the provider itself: a neuron's `endpoint` is any address its owner typed,
+ * so anywhere else gets a placeholder. The same when the owner's secret could
+ * not be read.
+ */
+function keyFor(config: NeuronConfig, providerHost: string): string | undefined {
+  if (config.apiKey) return config.apiKey;
+  if (!config.endpoint) return undefined;
+  try {
+    const url = new URL(config.endpoint);
+    if (url.protocol === 'https:' && url.host === providerHost) return undefined;
+  } catch {
+    /* not an address: nothing of ours goes there */
+  }
+  return NO_KEY;
+}
+
 export class NeuronRegistry {
   private configCache: LRUCache<string, NeuronConfig>;
   private db: ReturnType<typeof getDatabase>;
@@ -497,7 +518,7 @@ export class NeuronRegistry {
           temperature: config.temperature ?? 0.0,
           maxTokens: config.maxTokens,
           topP: config.topP,
-          apiKey: config.apiKey,
+          apiKey: keyFor(config, 'api.openai.com'),
           configuration: { baseURL: config.endpoint },
           // Emit token usage on the final streamed chunk (sets stream_options.
           // include_usage). Without this, streamed OpenAI calls carry no usage
@@ -523,7 +544,7 @@ export class NeuronRegistry {
           ...(config.parameters?.effort
             ? { outputConfig: { effort: config.parameters.effort as 'high' } }
             : {}),
-          apiKey: config.apiKey,
+          apiKey: keyFor(config, 'api.anthropic.com'),
           clientOptions: { baseURL: config.endpoint },
         });
       case 'google':
@@ -540,7 +561,7 @@ export class NeuronRegistry {
           temperature: config.temperature ?? 0.0,
           maxTokens: config.maxTokens,
           topP: config.topP,
-          apiKey: config.apiKey || 'not-needed',
+          apiKey: config.apiKey || NO_KEY,
           configuration: { baseURL: config.endpoint },
           streamUsage: true, // count streamed usage (see openai case)
         });
@@ -591,11 +612,11 @@ export class NeuronRegistry {
           maxTokens: config.maxTokens,
           topP: config.topP,
           apiKey:
-            config.apiKey ||
+            keyFor(config, 'opencode.ai') ||
             process.env.OPENCODE_ZEN_API_KEY ||
             process.env.OPENCODE_API_KEY ||
             process.env.ZEN_API_KEY ||
-            'not-needed',
+            NO_KEY,
           configuration: { baseURL: config.endpoint || 'https://opencode.ai/zen/v1' },
           streamUsage: true,
         });
