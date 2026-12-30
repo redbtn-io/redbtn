@@ -245,6 +245,8 @@ describe('a machine that stays away', () => {
     await pass(30_000);
     expect(seen.error).toMatchObject({ code: ENV_OFFLINE });
     expect(seen.error.message).toMatch(/may have run/);
+    // How long it was away, not how old the environment document is.
+    expect(seen.error.message).toMatch(/no presence for 9\d s/);
   });
 
   it('fails a new command after 90 seconds and the next one at once; neither runs later', async () => {

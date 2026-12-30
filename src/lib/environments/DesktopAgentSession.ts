@@ -143,6 +143,7 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
   private opChain: Promise<unknown> = Promise.resolve();
   /** The absence we are in: when it began and when we last saw it. Null while the machine is there. */
   private absence: { since: number; seenAt: number } | null = null;
+  private readonly openedAt = Date.now();
 
   constructor(
     private readonly env: IEnvironment,
@@ -467,7 +468,12 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
   }
 
   private offlineError(result: LivenessResult): DesktopAgentError {
-    return new DesktopAgentError(ENV_OFFLINE, offlineMessage(this.environmentId, result.offlineForSeconds));
+    // The probe measures from `lastSeenAt` as it was when this session was
+    // opened, maybe hours ago. An absence we saw begin we know better.
+    const seconds = this.absence && this.absence.since >= this.openedAt
+      ? Math.round((Date.now() - this.absence.since) / 1000)
+      : result.offlineForSeconds;
+    return new DesktopAgentError(ENV_OFFLINE, offlineMessage(this.environmentId, seconds));
   }
 
   private replyError(reply: Record<string, unknown> | null | undefined, kind: string): DesktopAgentError {
