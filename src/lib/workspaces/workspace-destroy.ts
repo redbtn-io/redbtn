@@ -47,6 +47,7 @@ import {
   bullLifecycleQueue,
   type LifecycleQueue,
 } from './WorkspaceLifecycle.js';
+import { workspaceRepos } from './repositories.js';
 import { WorkspaceError, type IWorkspace } from './types.js';
 
 /** The collection `WorkspaceRepository` owns; destroy writes to it directly. */
@@ -299,6 +300,14 @@ export async function destroyWorkspace(
     },
   } as never);
 
+  // Folder hints are optional. Node, volume and snapshot cleanup must also
+  // work for documents written before the current repository schema.
+  let repos: ReturnType<typeof workspaceRepos> = [];
+  try {
+    repos = workspaceRepos(workspace.config);
+  } catch {
+    console.warn('[destroyWorkspace] Ignoring invalid repository list for ' + workspaceId);
+  }
   const targets = await resolveDestroyTargets(queue, workspace, options.nodeIds ?? []);
 
   // Never been on a node: the document was the only thing this workspace had.
@@ -322,6 +331,7 @@ export async function destroyWorkspace(
     try {
       await enqueueDestroy(queue, target.queueName, {
         action: 'destroy',
+        ...(repos.length ? { repos } : {}),
         workspaceId,
         // The workspace's own user, which is the CALLER for anything a
         // delegated run created (`workspace_for_repo` → `resolveRunUserId`).

@@ -62,6 +62,61 @@ describe('WorkspaceRepository (real MongoDB CAS engine)', () => {
   const mkWorkspace = (over: Partial<Parameters<WorkspaceRepository['createWorkspace']>[0]> = {}) =>
     repo.createWorkspace({ userId: 'user-1', accountTier: 0, name: `ws-${Math.random().toString(36).slice(2)}`, ...over } as any);
 
+  it.skipIf(!available).each([
+    ['git@github.com:org/repo.git', 'main'],
+    ['ssh://git@github.com/org/repo.git', 'main'],
+    ['https://gitlab.com/org/repo', 'main'],
+    ['https://github.com/org/repo', 'feature/a@b'],
+  ])('round trips legacy configuration %s %s', async (gitRepoUrl, gitBranch) => {
+    const { workspaceRepos } = await import('../../src/lib/workspaces/repositories');
+    const { workspaceId } = await mkWorkspace({ config: { gitRepoUrl, gitBranch } });
+    expect(workspaceRepos((await repo.getWorkspace(workspaceId))?.config)).toEqual([
+      { url: gitRepoUrl, branch: gitBranch, path: '' },
+    ]);
+  });
+
+  it.skipIf(!available)('cannot add a mixed-case GitHub URL with only the id grant', async () => {
+    const app = { url: 'https://GitHub.com/a/app', branch: 'main', path: '' };
+    const ws = await mkWorkspace({ config: { repos: [app] } });
+    const profile = { name: 'editor', capabilities: [
+      { resource: 'workspace' as const, actions: ['execute' as const], selector: ws.workspaceId },
+    ] };
+    await expect(repo.updateRepositories(ws.workspaceId, 'user-1', [
+      { ...app, path: 'app' }, { ...app, url: 'https://GitHub.com/victim/secret', path: 'secret' },
+    ], profile)).rejects.toThrow(/does not allow execute/);
+    expect((await repo.getWorkspace(ws.workspaceId))?.config.repos).toEqual([{ ...app, url: 'https://github.com/a/app' }]);
+  });
+
+  it.skipIf(!available)('changes repository lists atomically, with every addition authorized and no stale singleton fields', async () => {
+    const app = { url: 'https://github.com/a/app', branch: 'dev', path: '' };
+    const api = { url: 'https://github.com/b/api', branch: 'main', path: 'api' };
+    const ws = await mkWorkspace({ config: { repos: [app] } });
+    expect(ws.config).toMatchObject({ gitRepoUrl: app.url, gitBranch: app.branch });
+    const profile = { name: 'editor', capabilities: [
+      { resource: 'workspace' as const, actions: ['execute' as const], selector: ws.workspaceId },
+    ] };
+    const both = [{ ...app, path: 'app' }, api];
+    const change = (repos: typeof both) => repo.updateRepositories(ws.workspaceId, 'user-1', repos, profile);
+    await expect(change(both)).rejects.toThrow(/does not allow execute/);
+    expect((await repo.getWorkspace(ws.workspaceId))?.config.repos).toEqual([app]);
+    profile.capabilities.push({ resource: 'workspace', actions: ['execute'], selector: 'b/api' });
+    await repo.setParkedCheckout(ws.workspaceId, {
+      nodeId: 'node-a', installId: 'install', environmentId: 'env', checkoutId: 'chk',
+      containerName: 'parked', parkedUntil: new Date(Date.now() + 60_000),
+    });
+    const multi = await change(both);
+    expect(multi?.parkedCheckout).toBeUndefined();
+    expect(multi?.config.repos).toEqual(both);
+    expect(multi?.config).not.toHaveProperty('gitRepoUrl');
+    expect(multi?.config).not.toHaveProperty('gitBranch');
+    expect(await repo.bindRepositoryIfUnused(ws.workspaceId, app.url, app.branch)).toBeNull();
+    expect((await change([app]))?.config).toMatchObject({ repos: [app], gitRepoUrl: app.url, gitBranch: app.branch });
+    const scratch = await change([]);
+    expect(scratch?.config.repos).toEqual([]);
+    expect(scratch?.config).not.toHaveProperty('gitRepoUrl');
+    expect(scratch?.config).not.toHaveProperty('gitBranch');
+  });
+
   it.skipIf(!available)('serialises exclusive checkouts: the second is refused, not queued', async () => {
     const ws = await mkWorkspace();
     const first = await repo.checkoutWorkspace({ workspaceId: ws.workspaceId, runId: 'run-a', workerId: 'w1' });

@@ -130,6 +130,17 @@ describe('PR 5: MCP Run-Bridge & Neuron Workspace Binding', () => {
     });
   });
 
+  function heldWorkspace(workspaceId: string, environmentId: string, runId = 'run_held') {
+    return {
+      runId, userId: 'member',
+      workspaceRepository: { getWorkspace: async () => ({
+        workspaceId, userId: 'member', config: {}, activeCheckouts: [{
+          runId, environmentId, checkoutId: 'chk_101', leaseExpiresAt: new Date(Date.now() + 60000),
+        }],
+      }) },
+    };
+  }
+
   describe('resolveWorkspaceEnvironment', () => {
     it('returns explicit environmentId if already present on state', async () => {
       const state = {
@@ -142,8 +153,9 @@ describe('PR 5: MCP Run-Bridge & Neuron Workspace Binding', () => {
       expect(state.data.workingDir).toBe('/workspace');
     });
 
-    it('extracts environmentId from state.data.ws', async () => {
+    it('verifies environmentId from state.data.ws', async () => {
       const state: any = {
+        ...heldWorkspace('ws_test_embedded', 'env_from_ws_obj'),
         data: {
           ws: {
             workspaceId: 'ws_test_embedded',
@@ -158,8 +170,9 @@ describe('PR 5: MCP Run-Bridge & Neuron Workspace Binding', () => {
       expect(state.data.workingDir).toBe('/workspace');
     });
 
-    it('extracts environmentId from state.data.workspaceCheckout', async () => {
+    it('verifies environmentId from state.data.workspaceCheckout', async () => {
       const state: any = {
+        ...heldWorkspace('ws_card_101', 'env_chk_101'),
         data: {
           workspaceCheckout: {
             workspaceId: 'ws_card_101',
@@ -191,7 +204,7 @@ describe('PR 5: MCP Run-Bridge & Neuron Workspace Binding', () => {
       };
 
       const mockWorkspace: Partial<IWorkspace> = {
-        workspaceId: 'ws_become',
+        workspaceId: 'ws_become', userId: 'member',
         activeCheckouts: [mockCheckout],
         config: {
           dockerImage: 'workspace-runner:latest',
@@ -209,7 +222,7 @@ describe('PR 5: MCP Run-Bridge & Neuron Workspace Binding', () => {
       };
 
       const state: any = {
-        runId: 'run_matching_123',
+        runId: 'run_matching_123', userId: 'member',
         workspaceRepository: mockRepo,
         data: {
           workspaceId: 'ws_become',
@@ -294,10 +307,10 @@ describe('PR 5: MCP Run-Bridge & Neuron Workspace Binding', () => {
         mode: 'branch',
       };
       const state: any = {
-        runId: 'my-run',
+        runId: 'my-run', userId: 'member',
         data: { workspaceId: 'ws_x' },
         workspaceRepository: {
-          getWorkspace: async () => ({ workspaceId: 'ws_x', activeCheckouts: [other], config: {} }),
+          getWorkspace: async () => ({ workspaceId: 'ws_x', userId: 'member', activeCheckouts: [other], config: {} }),
         },
       };
 
@@ -309,9 +322,9 @@ describe('PR 5: MCP Run-Bridge & Neuron Workspace Binding', () => {
 
     it('THROWS rather than falling open onto the ambient environment when no checkout exists', async () => {
       const state: any = {
-        runId: 'my-run',
+        runId: 'my-run', userId: 'member',
         data: { workspaceId: 'ws_x' },
-        workspaceRepository: { getWorkspace: async () => ({ workspaceId: 'ws_x', activeCheckouts: [], config: {} }) },
+        workspaceRepository: { getWorkspace: async () => ({ workspaceId: 'ws_x', userId: 'member', activeCheckouts: [], config: {} }) },
       };
       await expect(resolveWorkspaceEnvironment(state)).rejects.toThrow(
         /Refusing to run the step on the ambient environment/
@@ -323,7 +336,7 @@ describe('PR 5: MCP Run-Bridge & Neuron Workspace Binding', () => {
       // /workspace BEFORE anything resolved, so the model was told its tree was
       // /workspace while running somewhere else entirely (48a P0-7, P3-2).
       const state: any = {
-        runId: 'my-run',
+        runId: 'my-run', userId: 'member',
         data: { workspaceId: 'ws_x' },
         parameters: {},
         workspaceRepository: { getWorkspace: async () => null },
@@ -335,7 +348,7 @@ describe('PR 5: MCP Run-Bridge & Neuron Workspace Binding', () => {
 
     it('surfaces a repository failure as a refusal, not a silent pass-through', async () => {
       const state: any = {
-        runId: 'my-run',
+        runId: 'my-run', userId: 'member',
         data: { workspaceId: 'ws_x' },
         workspaceRepository: {
           getWorkspace: async () => {
@@ -369,7 +382,7 @@ describe('PR 5: MCP Run-Bridge & Neuron Workspace Binding', () => {
       };
 
       const state: any = {
-        runId: 'run-fallback-ws',
+        ...heldWorkspace('ws_fallback_test', 'env_ws_stable_123', 'run-fallback-ws'),
         neuronRegistry,
         data: {
           workspaceId: 'ws_fallback_test',

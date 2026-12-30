@@ -9,6 +9,9 @@
  * reported as not found, never as "forbidden", so ids cannot be probed.
  */
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
+import { getCapabilityProfile } from '../../run/contextLookup';
+import { decideWorkspace, workspaceGroups } from '../../permissions/workspace-grants';
+import { workspaceRepos } from '../../workspaces/repositories';
 import { WorkspaceRepository } from '../../workspaces/WorkspaceRepository';
 import { toolOk, toolError, resolveWorkspaceDb, resolveRunUserId } from './workspace-common';
 
@@ -33,9 +36,9 @@ function prOf(entry: AnyObject | undefined): AnyObject | null {
 
 const tool: NativeToolDefinition = {
   description:
-    'Read one managed workspace (a GitHub repository at a base branch): its configuration, the checkouts active right now ' +
+    'Read one managed workspace: its configuration, the checkouts active right now ' +
     '(checkoutKey, branch, runId, environmentId, PR, lease expiry) and its recent ships. Changes nothing. ' +
-    'Returns {workspaceId, name, repo, baseBranch, activeCheckouts[], recentShips[]}.',
+    'Returns {workspaceId, name, repos, repo, baseBranch, activeCheckouts[], recentShips[]}.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -51,8 +54,16 @@ const tool: NativeToolDefinition = {
     const db = resolveWorkspaceDb(context);
     if (!db) return toolError('workspace database unavailable', 'UNAVAILABLE');
     try {
-      const ws: AnyObject | null = await new WorkspaceRepository(db as any).getWorkspace(workspaceId);
-      if (!ws || ws.userId !== userId) return toolError(`workspace ${workspaceId} not found`, 'NOT_FOUND');
+      const ws: AnyObject | null = await new WorkspaceRepository(db as any).getWorkspaceForUser(workspaceId, userId);
+      if (!ws) return toolError(`workspace ${workspaceId} not found`, 'NOT_FOUND');
+      const repos = workspaceRepos(ws.config);
+      // The list may have changed since dispatch resolved the address.
+      const profile = getCapabilityProfile(context.state);
+      if (profile && (repos.length > 1 || process.env.PERMISSIONS_SHADOW !== 'true')) {
+        const access = decideWorkspace(profile, 'read', workspaceGroups(ws.workspaceId, repos));
+        if (!access.allowed) return toolError(access.reason ?? 'Workspace access denied', 'FORBIDDEN');
+      }
+      const single = repos.length === 1 ? repos[0] : undefined;
       const now = Date.now();
       const activeCheckouts = (Array.isArray(ws.activeCheckouts) ? ws.activeCheckouts : [])
         .filter((c: AnyObject) => c && new Date(c.leaseExpiresAt).getTime() > now)
@@ -64,6 +75,7 @@ const tool: NativeToolDefinition = {
           runId: c.runId ?? null,
           environmentId: c.environmentId ?? null,
           pr: prOf(c),
+          ...(repos.length > 1 ? { prUrls: c.prUrls ?? (c.pr?.url ? [c.pr.url] : []) } : {}),
           checkedOutAt: iso(c.checkedOutAt ?? c.createdAt),
           leaseExpiresAt: iso(c.leaseExpiresAt),
         }));
@@ -77,13 +89,15 @@ const tool: NativeToolDefinition = {
           branch: h.branch ?? null,
           runId: h.runId ?? null,
           pr: prOf(h),
+          ...(repos.length > 1 ? { prUrls: h.prUrls ?? (h.pr?.url ? [h.pr.url] : []) } : {}),
           releasedAt: iso(h.releasedAt ?? h.endedAt),
         }));
       return toolOk({
         workspaceId: ws.workspaceId,
         name: ws.name ?? null,
-        repo: ws.config?.gitRepoUrl ?? null,
-        baseBranch: ws.config?.gitBranch ?? null,
+        ...(repos.length > 1 ? { repos } : {}),
+        repo: single?.url ?? null,
+        baseBranch: single?.branch ?? (repos.length ? null : ws.config?.gitBranch || 'main'),
         status: ws.status ?? null,
         activeCheckouts,
         recentShips,

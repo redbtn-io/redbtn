@@ -62,7 +62,7 @@ describe('workspace checkout lifetime vs CLI neuron child', () => {
       parameters: {},
       workspaceDb: {
         collection: () => ({
-          findOne: async () => ({ workspaceId: 'ws_order', activeCheckouts: [], config: {} }),
+          findOne: async () => ({ workspaceId: 'ws_order', userId: 'user-order', activeCheckouts: [], config: {} }),
         }),
       },
     };

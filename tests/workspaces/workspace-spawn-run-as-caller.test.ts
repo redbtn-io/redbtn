@@ -12,7 +12,7 @@
  * The repository and the hub are faked the way `workspace-spawn-teardown.test.ts`
  * fakes them: no Mongo, no Redis, no network.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { acquireWorkspace, type LifecycleQueue } from '../../src/lib/workspaces/WorkspaceLifecycle.js';
 import type { Db } from 'mongodb';
 
@@ -54,13 +54,13 @@ vi.mock('../../src/lib/workspaces/WorkspaceRepository.js', async (orig) => {
 /** The hub, recording which identity the producer asked it about. */
 const hub = vi.hoisted(() => ({ asked: [] as (string | null | undefined)[] }));
 vi.mock('../../src/lib/workspaces/github-installations.js', () => ({
-  resolveGithubInstallation: vi.fn(async (userId: string) => {
+  resolveGithubInstallation: vi.fn(async (userId: string, url: string) => {
     hub.asked.push(userId);
-    return { installationId: userId === CALLER ? 777 : 111 };
+    return { installationId: url.endsWith('/api') ? 888 : userId === CALLER ? 777 : 111 };
   }),
 }));
 
-function fakeQueue() {
+function fakeQueue(statuses?: unknown[]) {
   const jobs: Enqueued[] = [];
   const queue: LifecycleQueue = {
     async runJob(queueName, jobName, data) {
@@ -68,6 +68,7 @@ function fakeQueue() {
       if (jobName === 'spawn') {
         return {
           ok: true,
+          repos: statuses,
           nodeId: NODE,
           containerName: 'ws_delegated_chk1',
           volumeName: 'ws_delegated_data',
@@ -86,7 +87,9 @@ function fakeQueue() {
 const environments = { findByInstallId: async () => ({ environmentId: 'env_gateway' }) };
 
 describe('acquireWorkspace on a delegated run', () => {
+  afterEach(() => vi.unstubAllEnvs());
   beforeEach(() => {
+    vi.stubEnv('INTERNAL_SERVICE_KEY', 'workspace-spawn-test-only');
     vi.clearAllMocks();
     hub.asked = [];
     // The workspace belongs to the CALLER: `workspace_for_repo` created it
@@ -110,6 +113,27 @@ describe('acquireWorkspace on a delegated run', () => {
     }));
   });
 
+  it('refuses a different repository reported by the worker before binding the checkout', async () => {
+    const { queue, jobs } = fakeQueue([{
+      url: 'https://github.com/redbtn-io/renamed', branch: 'beta', path: '', updated: true, commit: 'abc1234',
+    }]);
+    await expect(acquireWorkspace({} as Db, { workspaceId: WS, runId: 'R1', workerId: 'w1' }, { queue, environments }))
+      .rejects.toThrow(/renamed on GitHub/i);
+    expect(repo.bindCheckoutRuntime).not.toHaveBeenCalled();
+    expect(jobs[1].jobName).toBe('snapshot');
+  });
+
+  it('spawns scratch with the default branch', async () => {
+    const current = await repo.checkoutWorkspace();
+    current.workspace.config = { repos: [] };
+    repo.checkoutWorkspace.mockResolvedValueOnce(current);
+    const { queue, jobs } = fakeQueue();
+    const session = await acquireWorkspace({} as Db, { workspaceId: WS, runId: 'R1', workerId: 'w1' }, { queue, environments });
+    expect(jobs[0].data.gitBranch).toBe('main');
+    expect(hub.asked).toEqual([]);
+    await session.release({ skipSnapshot: true });
+  });
+
   it('spawns as the CALLER, asks the hub about the CALLER, and marks the owner for audit only', async () => {
     const { queue, jobs } = fakeQueue();
     const session = await acquireWorkspace(
@@ -123,11 +147,42 @@ describe('acquireWorkspace on a delegated run', () => {
     // The installation is the CALLER's — the owner's 111 never reaches the job.
     expect(hub.asked).toEqual([CALLER]);
     expect(spawn.data.githubInstallationId).toBe(777);
+    expect(spawn.data.repos).toEqual([{ url: spawn.data.gitRepoUrl, branch: spawn.data.gitBranch, path: '', githubInstallationId: 777 }]);
 
     // …and the release job that closes the checkout carries the same marker.
     await session.release({ skipSnapshot: true });
     const snapshot = jobs.find((j) => j.jobName === 'snapshot')!;
     expect(snapshot.data.delegatedFromUserId).toBe(OWNER);
+  });
+
+  it.each(['branch', 'exclusive'])('sends every folder on %s spawn and release and retains independent statuses', async mode => {
+    const repos = [
+      { url: 'https://github.com/a/app', path: 'app', branch: 'dev' },
+      { url: 'https://github.com/b/api', path: 'api', branch: 'main' },
+    ];
+    const statuses = [
+      { ...repos[0], commit: '123abc', updated: true },
+      { ...repos[1], commit: '456def', updated: false, note: 'Local edits were preserved.' },
+    ];
+    const current = await repo.checkoutWorkspace();
+    current.workspace.config = { repos, hotIdleSeconds: 90 };
+    current.checkout.mode = mode;
+    repo.checkoutWorkspace.mockResolvedValueOnce(current);
+    // Even if a worker echoes job-only fields, they must stay out of Mongo and the prompt.
+    const { queue, jobs } = fakeQueue(statuses.map(status => ({ ...status, githubInstallationId: 12345 })));
+    const session = await acquireWorkspace({} as Db, { workspaceId: WS, runId: 'R1', workerId: 'w1' }, { queue, environments });
+    expect(hub.asked).toEqual([CALLER, CALLER]);
+    expect(jobs[0].data.repos).toEqual([
+      { ...repos[0], githubInstallationId: 777 }, { ...repos[1], githubInstallationId: 888 },
+    ]);
+    expect(jobs[0].data).not.toHaveProperty('githubInstallationIds');
+    expect(jobs[0].data).not.toHaveProperty('gitRepoUrl');
+    expect(jobs[0].data).not.toHaveProperty('gitBranch');
+    expect(session.acquired.repos).toEqual(statuses);
+    expect(repo.bindCheckoutRuntime).toHaveBeenCalledWith(WS, 'chk1', 'R1', expect.objectContaining({ repos: statuses }));
+    await session.release({ skipSnapshot: mode === 'branch' });
+    expect(jobs[1].data).toMatchObject({ repos, removeVolume: mode === 'branch' });
+    if (mode === 'exclusive') expect(jobs[1].data.park).toBeDefined();
   });
 
   it('adds nothing at all to an undelegated run', async () => {

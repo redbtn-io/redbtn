@@ -29,10 +29,11 @@
  * it again.
  */
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
+import { stripRepoCredentials, workspaceRepos } from '../../workspaces/repositories';
 import { WorkspaceRepository } from '../../workspaces/WorkspaceRepository';
 import { toolOk, toolError, resolveWorkspaceDb, resolveRunUserId, BRANCH_RE } from './workspace-common';
 import { getCapabilityProfile, getGraphRegistry, getNeuronRegistry, getMemory, getMcpClient, getRunPublisher } from '../../run/contextLookup';
-import { decideWorkspace, decideShipBase, workspaceAliases } from '../../permissions/workspace-grants';
+import { decideWorkspace, decideShipBase, workspaceGroups, repoSlug } from '../../permissions/workspace-grants';
 import { persistDenial } from '../../permissions/persist-denial';
 import { CapabilityDeniedError } from '../../permissions/types';
 import { WORKSPACE_TASK_GRAPH_ID, WORKSPACE_TASK_DEFAULT_NEURON, deriveWorkspaceTaskProfile } from '../../workspaces/workspace-task-contract';
@@ -107,13 +108,16 @@ const tool: NativeToolDefinition = {
     // The workspace must be the caller's (the producer would refuse anyway,
     // but only after a run had been started for nothing).
     let ws: AnyObject | null = null;
+    let repos: ReturnType<typeof workspaceRepos>;
     try {
-      ws = await new WorkspaceRepository(db as any).getWorkspace(workspaceId);
+      ws = await new WorkspaceRepository(db as any).getWorkspaceForUser(workspaceId, caller);
+      if (!ws) return toolError(`workspace ${workspaceId} not found`, 'NOT_FOUND');
+      repos = workspaceRepos(ws.config);
     } catch (err) {
       return toolError(`workspace lookup failed: ${err instanceof Error ? err.message : String(err)}`, 'FAILED');
     }
-    if (!ws || ws.userId !== caller) return toolError(`workspace ${workspaceId} not found`, 'NOT_FOUND');
-    if (!ws.config?.gitRepoUrl) return toolError('this workspace has no repository configured', 'NO_REPO');
+    const single = repos.length === 1 ? repos[0] : undefined;
+    if (!repos.length) return toolError('this workspace has no repository configured', 'NO_REPO');
 
     // `workspace:execute` was enforced at dispatch (DATA_TOOL_RULES). Shipping
     // also needs `workspace:write` on the same workspace — the child is only
@@ -122,30 +126,36 @@ const tool: NativeToolDefinition = {
     if (!profile) {
       return toolError('workspace_task needs a capability profile granting workspace:execute on the workspace', 'FORBIDDEN');
     }
-    const aliases = workspaceAliases({ workspaceId, repo: ws.config?.gitRepoUrl, branch: ws.config?.gitBranch });
-    const configuredBase: string = (typeof ws.config?.gitBranch === 'string' && ws.config.gitBranch.trim()) || 'main';
-    const requestedBase = base || configuredBase;
-    if (ship) {
-      const decision = decideWorkspace(profile, 'write', aliases);
-      if (!decision.allowed) return toolError(decision.reason ?? 'workspace:write is required for ship:true', 'FORBIDDEN');
-      // A PR into any branch other than the workspace's base needs a write
-      // grant naming that base (`<o>/<r>@<base>`), not just the workspace.
-      const baseDecision = decideShipBase(profile, { repo: ws.config?.gitRepoUrl, configuredBase }, requestedBase);
-      if (!baseDecision.allowed) {
-        persistDenial(
-          context,
-          'workspace_task',
-          new CapabilityDeniedError({
-            resource: 'workspace',
-            action: 'write',
-            address: baseDecision.address ?? requestedBase,
-            profileName: profile.name ?? 'unnamed-profile',
-            message: baseDecision.reason ?? 'Permission denied.',
-          }),
-        );
-        return toolError(baseDecision.reason ?? `opening a pull request into '${requestedBase}' is not allowed`, 'FORBIDDEN');
-      }
+    const groups = workspaceGroups(workspaceId, repos);
+    if (repos.length > 1 || process.env.PERMISSIONS_SHADOW !== 'true') {
+      const access = decideWorkspace(profile, 'execute', groups);
+      if (!access.allowed) return toolError(access.reason ?? 'workspace:execute is required', 'FORBIDDEN');
     }
+
+    const writable = ship ? repos : [];
+    if (ship) {
+      const write = decideWorkspace(profile, 'write', groups);
+      if (!write.allowed) return toolError(write.reason ?? 'workspace:write is required for ship:true', 'FORBIDDEN');
+    }
+    const alternateBases: Array<{ repo: string; base: string }> = [];
+    for (const repo of writable) {
+      if (!base || base === repo.branch) continue;
+      const decision = decideShipBase(profile, { repo: repo.url, configuredBase: repo.branch }, base);
+      if (!decision.allowed) {
+        persistDenial(context, 'workspace_task', new CapabilityDeniedError({
+          resource: 'workspace', action: 'write', address: decision.address ?? base,
+          profileName: profile.name ?? 'unnamed-profile', message: decision.reason ?? 'Permission denied.',
+        }));
+        return toolError(decision.reason ?? 'Invalid pull request base', 'FORBIDDEN');
+      }
+      alternateBases.push({ repo: repo.url, base });
+    }
+    const childProfile = deriveWorkspaceTaskProfile(workspaceId, ship, alternateBases, {
+      // A repository grant must not become an id grant. The list could grow
+      // between dispatch and the child's checkout.
+      execute: decideWorkspace(profile, 'execute', [workspaceId]).allowed ? undefined : repos,
+      write: decideWorkspace(profile, 'write', [workspaceId]).allowed ? undefined : writable,
+    });
 
     const parentDepth = Number(state?.data?.input?._invokeGraphDepth ?? state?._invokeGraphDepth ?? 0) || 0;
     if (parentDepth + 1 > MAX_INVOKE_DEPTH) return toolError('recursion limit exceeded', 'RECURSION');
@@ -173,18 +183,19 @@ const tool: NativeToolDefinition = {
       workspaceId,
       brief,
       ship,
-      base: requestedBase,
+      base: base || single?.branch || null,
       neuronId,
       checkoutKey,
-      repo: ws.config?.gitRepoUrl,
-      baseBranch: ws.config?.gitBranch ?? null,
-      workspaceName: ws.name ?? null,
+      ...(repos.length > 1 ? { repos, shipRepos: writable.map(r => repoSlug(r.url)) } : {}),
+      repo: single?.url ?? null,
+      baseBranch: single?.branch ?? null,
+      workspaceName: ws.name ? stripRepoCredentials(ws.name) : null,
       parentRunId,
       _invokeGraphDepth: parentDepth + 1,
       ...(childIsModelDriven ? { [MODEL_DRIVEN_STATE_KEY]: true } : {}),
       _trigger: { type: 'workspace_task', metadata: { parentRunId, workspaceId, ship } },
     };
-    const callerUserId = typeof state.callerUserId === 'string' && state.callerUserId !== owner ? state.callerUserId : undefined;
+    const callerUserId = caller !== owner ? caller : undefined;
     const secretsIdentity = state.data?.secretsIdentity;
 
     const runModule = await import('../../../functions/run');
@@ -198,11 +209,7 @@ const tool: NativeToolDefinition = {
         runId: childRunId,
         stream: false,
         source: { application: 'workspace_task' },
-        capabilityProfileOverride: deriveWorkspaceTaskProfile(
-          workspaceId,
-          ship,
-          ship && requestedBase !== configuredBase ? { repo: ws.config?.gitRepoUrl, base: requestedBase } : null,
-        ),
+        capabilityProfileOverride: childProfile,
       });
       Promise.resolve(submitted).then(
         (result: any) => {
