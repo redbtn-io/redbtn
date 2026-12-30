@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import type { RunIdentity } from './identity';
 import type { Redis } from 'ioredis';
 import { createInitialRunState, RunConfig, RunKeys, type RunState } from './types';
 
@@ -13,33 +15,59 @@ export type InitializeRunStateResult =
   | { status: 'created' | 'retry'; state: RunState }
   | { status: 'conflict' };
 
-// Compare and write in one Redis operation. Write the original JSON verbatim
-// so cjson never changes empty arrays, large numbers or Unicode in the input.
-// A heartbeat already read the state. Compare that exact version instead of
-// decoding the entire document on Redis for every streamed chunk.
+/** Server-decided subjects. Deliberately excludes services, credentials and job input. */
+export type RunOwner = Pick<RunIdentity, 'userId' | 'connectionIdentityUserId' | 'connectionOrgId' |
+  'secretsOrgId' | 'orgStamp' | 'runsAsIdentityId'>;
+
+/** Stable across queue reservation, worker execution and durable checkpoints. */
+export function runOwnerKey(owner: RunOwner): string {
+  return JSON.stringify([owner.userId, owner.connectionIdentityUserId, owner.connectionOrgId,
+    owner.secretsOrgId, owner.orgStamp?.orgId, owner.orgStamp?.actingOrgId, owner.orgStamp?.onBehalfOf,
+    owner.runsAsIdentityId, owner.orgStamp?.identityId]);
+}
+
+// A short revision suffix lets a heartbeat reject stale reads without sending
+// a second copy of the state back through Redis.
+export function matchesRunOwner(token: string | null, owner: RunOwner): boolean {
+  return !!token?.startsWith(runOwnerKey(owner) + ':');
+}
+
+// Keep legacy owner-only threads readable for non-delegated runs.
+export function checkpointScope(owner: RunOwner): { run_owner?: string } {
+  const key = runOwnerKey(owner);
+  return key === runOwnerKey({ userId: owner.userId }) ? {} : { run_owner: key };
+}
+
+// Never decode (or even fetch) the state to establish ownership. A heartbeat
+// additionally needs a CAS on the version it read to avoid undoing completion.
 const WRITE_STATE = `
-  local old = redis.call('GET', KEYS[1])
-  if ARGV[4] then
-    if old ~= ARGV[4] then return 0 end
-  elseif old then
-    local ok, state = pcall(cjson.decode, old)
-    if not ok or type(state) ~= 'table' or state.userId ~= ARGV[1] then return 0 end
+  local owner = redis.call('GET', KEYS[2])
+  if owner and string.sub(owner, 1, #ARGV[1]) ~= ARGV[1] then return 0 end
+  local exists = redis.call('EXISTS', KEYS[1])
+  if not owner and exists == 1 then return 0 end
+  if ARGV[4] == 'init' then
+    redis.call('DEL', KEYS[3])
+  elseif ARGV[6] and owner ~= ARGV[6] then
+    return 0
   end
+  redis.call('SET', KEYS[2], ARGV[1] .. ARGV[5], 'EX', ARGV[3])
   redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
-  if old then return 2 else return 1 end
+  return exists + 1
 `;
 
 export async function writeRunState(
   redis: Pick<Redis, 'eval'>,
   state: RunState,
   ttl: number,
+  owner: RunOwner = state,
+  mode: 'save' | 'init' = 'save',
   expected?: string,
 ): Promise<InitializeRunStateResult['status']> {
-  if (typeof state.userId !== 'string' || !state.userId.trim() ||
+  if (typeof state.userId !== 'string' || !state.userId.trim() || state.userId !== owner.userId ||
       typeof state.runId !== 'string' || !state.runId.trim()) return 'conflict';
-  if (expected !== undefined && JSON.parse(expected)?.userId !== state.userId) return 'conflict';
-  const result = await redis.eval(WRITE_STATE, 1, RunKeys.state(state.runId),
-    state.userId, JSON.stringify(state), ttl, ...(expected === undefined ? [] : [expected]));
+  const result = await redis.eval(WRITE_STATE, 3, RunKeys.state(state.runId), RunKeys.owner(state.runId),
+    RunKeys.events(state.runId), runOwnerKey(owner) + ':', JSON.stringify(state), ttl, mode, randomUUID(),
+    ...(expected === undefined ? [] : [expected]));
   if (result === 1) return 'created';
   if (result === 2) return 'retry';
   return 'conflict';
@@ -48,10 +76,10 @@ export async function writeRunState(
 /** Reserve before enqueue. Only the same owner can reinitialize the run. */
 export async function initializeRunState(
   redis: Pick<Redis, 'eval'>,
-  params: Parameters<typeof createInitialRunState>[0],
+  params: Parameters<typeof createInitialRunState>[0] & RunOwner,
   ttl: number = RunConfig.STATE_TTL_SECONDS,
 ): Promise<InitializeRunStateResult> {
   const state = createInitialRunState(params);
-  const status = await writeRunState(redis, state, ttl);
+  const status = await writeRunState(redis, state, ttl, params, 'init');
   return status === 'conflict' ? { status } : { status, state };
 }

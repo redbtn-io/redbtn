@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import Redis from 'ioredis';
 import { describe, expect, it, vi } from 'vitest';
-import { initializeRunState, RunStateConflictError } from '../../src/lib/run/run-state';
+import { initializeRunState, RunStateConflictError, writeRunState } from '../../src/lib/run/run-state';
 import { publishRunError, RunPublisher } from '../../src/lib/run/run-publisher';
 import { touchRunProgress } from '../../src/lib/run/progress-heartbeat';
 import { RunKeys } from '../../src/lib/run/types';
@@ -24,11 +24,15 @@ describe('run state ownership', () => {
     }
   });
 
+  it('requires an explicit server identity on the early failure path', async () => {
+    await expect(publishRunError({} as any, 'r', 'oops', {} as any)).rejects.toThrow(/userId/);
+  });
+
   it('refuses publisher initialization and fallback events before any side effect on conflict', async () => {
     const original = JSON.stringify(params);
     const values = new Map([[key, original]]);
     const redis = {
-      eval: runStateEval(values), get: async () => original,
+      eval: runStateEval(values), get: async () => original, mget: async () => [null, original],
       set: vi.fn(), publish: vi.fn(), pipeline: vi.fn(),
     } as any;
     const publisher = new RunPublisher({ redis, runId: 'r', userId: 'other' });
@@ -66,13 +70,47 @@ describe('run state ownership', () => {
       expect((await initializeRunState(redis, { ...params, runId, userId }, 600)).status).toBe('retry');
       expect(await redis.ttl(stateKey)).toBeGreaterThan(590);
       expect((await touchRunProgress({ redis, runId, userId })).redisUpdated).toBe(true);
+      await redis.del(RunKeys.owner(runId));
       await redis.set(stateKey, 'unreadable', 'EX', 60);
       expect((await initializeRunState(peer, { ...params, runId })).status).toBe('conflict');
       expect(await redis.get(stateKey)).toBe('unreadable');
     } finally {
-      await redis.del(stateKey);
+      await redis.del(stateKey, RunKeys.owner(runId));
       redis.disconnect();
       peer.disconnect();
     }
   });
+  it.runIf(process.env.TEST_REDIS_SOCKET)('saves opaque Unicode, scopes retries and resets replay only on a verified start', async () => {
+    const redis = new Redis({ path: process.env.TEST_REDIS_SOCKET });
+    const runId = randomUUID();
+    const client = { userId: 'owner', connectionIdentityUserId: 'caller-a', secretsOrgId: 'org-a' };
+    const other = { ...client, connectionIdentityUserId: 'caller-b' };
+    const state = RunKeys.state(runId);
+    const events = RunKeys.events(runId);
+    const owner = RunKeys.owner(runId);
+    try {
+      const input = { tool: 'x'.repeat(1024 * 1024) + '\ud83d', empty: [], exact: 9007199254740991 };
+      const initial = await initializeRunState(redis, { ...params, ...client, runId, input }, 30);
+      if (initial.status !== 'created') throw new Error('initial claim failed');
+      await redis.rpush(events, 'old error');
+      expect(await writeRunState(redis, initial.state, 300, client)).toBe('retry');
+      expect(await redis.get(state)).toBe(JSON.stringify(initial.state));
+      expect((await redis.get(owner))!.length).toBeLessThan(256);
+      expect(await redis.ttl(owner)).toEqual(await redis.ttl(state));
+      expect(await redis.ttl(owner)).toBeGreaterThan(290);
+      for (const identity of [other, { ...client, secretsOrgId: 'org-b' }]) {
+        expect((await initializeRunState(redis, { ...params, ...identity, runId })).status).toBe('conflict');
+        await publishRunError(redis, runId, 'wrong job', identity);
+        expect((await touchRunProgress({ redis, runId, ...identity })).redisUpdated).toBe(false);
+      }
+      expect(await redis.lrange(events, 0, -1)).toEqual(['old error']);
+      expect(await redis.get(state)).toBe(JSON.stringify(initial.state));
+      expect((await initializeRunState(redis, { ...params, ...client, runId })).status).toBe('retry');
+      expect(await redis.llen(events)).toBe(0);
+    } finally {
+      await redis.del(state, owner, events);
+      redis.disconnect();
+    }
+  });
+
 });

@@ -2,38 +2,41 @@
 
 ## Enqueuing a run
 
-Keep original configuration and runtime data separate up to `enrichInput`.
-`TriggeredRun` and `EnrichInputOptions` have one new optional field,
-`storedInput?: Record<string, unknown>`, beside `input`. Only the trusted
-producer sets it. Build the job by selecting fields explicitly. Never spread
-a request into job options or read provenance from the payload.
+Build jobs from explicit, server-selected fields. `TriggeredRun` and
+`EnrichInputOptions` recognize four siblings. Keep their provenance intact on
+retries, scheduled deliveries and recovery.
 
 ```ts
+const storedInput = { ...automation.defaultInput, ...literalOwnerMappings }
+const runtimeInput = { ...requestFields, ...eventFields }
 const job = {
   runId, userId: ownerUserId, graphId, automationId, trigger,
-  storedInput: { ...automation.defaultInput, ...automation.inputMapping },
-  input: runtimeFields,
+  input: { ...storedInput, ...runtimeInput }, // transitional copy for older workers
+  storedInput, runtimeInput, authorizedAttachmentIds,
 }
 ```
 
-This example assumes both configuration objects are original owner-authored
-literals. A field computed from an event, expression, state change, form or
-request belongs in `input`, even if its destination key comes from a stored
-mapping. If a single string mixes sources, send the whole result as data.
-Keep the existing precedence among stored layers.
-Remove a stored field from the runtime merge only by splitting at the source, never by comparing its text. For any field whose
-provenance was lost, send its final value only in `input`. A raw key always
-wins, even for equal strings or null, and suppresses lookup of the shadowed
-placeholder. Do not send a second, flattened copy in `input`.
+The producer must preserve the current merge order, including request overrides.
+Select configuration before interpolation. A value derived from a message,
+event, form, model, expression or state belongs in `runtimeInput`. Treat a mixed
+or unknown source as runtime data in its entirety. Never spread an HTTP request
+into the job or take the sibling fields or identity from its payload.
 
-The engine merges graph schema defaults, conversation graph inputs, the
-verified automation's stored mapping, explicit stored input, then runtime
-input, in increasing priority. Only the mapping and explicit stored input
-can expand top-level secret and state placeholders. Conversation and schema
-values have no per-field authorship proof here. Exact state references keep
-their native types. Substitution results are final. Explicit automation
-secret names and graph and parser configuration references still populate
-the secret map with the existing owner, caller and organization rules.
+With `runtimeInput` present, including `{}`, the engine ignores the entire
+merged `input`. Precedence from lowest to highest is graph schema defaults,
+saved chat inputs, verified automation mappings, `storedInput`, then
+`runtimeInput`. A runtime key, including null or an identical string, suppresses
+lookup of any shadowed placeholder. Server-owned graph defaults and defaults
+on the executing owner's graph can expand placeholders. Saved chat values
+stay literal unless the producer can prove who wrote them and supplies the
+owner-authored settings through `storedInput`. A chat's owner ID alone cannot
+identify which participant edited a field.
+
+Only top-level configuration strings undergo substitution, once. Exact and
+inline state substitutions produce text, with JSON for structured values.
+The `_state` map keeps the native values. Verified automation secret names
+and references from graph and parser settings still populate `_secrets`
+using the current job's identity.
 
 ## Producer changes in redbtn-io/webapp
 
@@ -44,13 +47,13 @@ or document a distinct state-trigger job layout.
 
 | Path | Current handoff and required split |
 | --- | --- |
-| Manual/API automation and native `trigger_automation` | `src/app/api/automations/[automationId]/trigger/route.ts`, `src/lib/automations/trigger.ts` and `buildRunInputForAutomation` combine defaults, mappings and request overrides. Split before merging. Put stored defaults and literal mappings in `storedInput`. Keep body input, card text, form values and model-supplied arguments in `input`. Preserve the model-driven flag. |
-| Chat and dispatch | In `run-conversation-agent.ts` and the chat dispatch route, use only the executing agent owner's verified saved inputs as `storedInput`. For saved node parameters use `storedInput._configOverrides`. Enforce owner-only edits and verify authorship before marking historical values. Keep messages, history, request `graphInputs`, attachments and other participants' fields in `input`. Never infer authorship from the conversation ID. |
-| Webhooks and adapters | Keep payload, headers, query, email, Discord and values extracted from them in `input`. Separate literal automation defaults before composing the payload. Keep trigger metadata separate. |
-| Cron, interval and delayed jobs | Split at schedule creation or reload the owner's original configuration when firing. Keep timestamps, runtime overrides and previously materialized job values in `input`. Refresh repeatable job templates. A schedule alone establishes no field provenance. |
+| Manual/API automation and native `trigger_automation` | `src/app/api/automations/[automationId]/trigger/route.ts`, `src/lib/automations/trigger.ts` and `buildRunInputForAutomation` combine defaults, mappings and request overrides. Split before merging. Put stored defaults and literal mappings in `storedInput`. Keep body input, card text, form values and model-supplied arguments in `runtimeInput`. Preserve the model-driven flag. |
+| Chat and dispatch | In `run-conversation-agent.ts` and the chat dispatch route, use only the executing agent owner's verified saved inputs as `storedInput`. For saved node parameters use `storedInput._configOverrides`. Enforce owner-only edits and verify authorship before marking historical values. Keep messages, history, request `graphInputs`, attachments and other participants' fields in `runtimeInput`. Never infer authorship from the conversation ID. |
+| Webhooks and adapters | Keep payload, headers, query, email, Discord and values extracted from them in `runtimeInput`. Separate literal automation defaults before composing the payload. Keep trigger metadata separate. |
+| Cron, interval and delayed jobs | Split at schedule creation or reload the owner's original configuration when firing. Keep timestamps, runtime overrides and previously materialized job values in `runtimeInput`. Refresh repeatable job templates. A schedule alone establishes no field provenance. |
 | State changes and event subscriptions | Treat changed values, old and new state, event data, source metadata and derived fields as runtime data. Only separately loaded owner configuration goes in `storedInput`. Legacy event triggers normalize to webhook. |
 | Stream startup and tool calls | `src/app/api/streams/[streamId]/sessions/route.ts` stores metadata as trigger data. Keep creator input, session data and tool `call.args` separate from stored stream defaults in `src/lib/streams/session-manager.ts` (`runStartupGraph` and `dispatchToolCall`). Today the startup graph receives a freshly built input and tool calls receive arguments plus session metadata. Neither currently spreads trigger data. |
-| All queue producers | Add the sibling to `SubmitRunJobOptions` and serialize it in `submitRunJob` in `src/lib/queue/client.ts`. Carry it through retries, delayed jobs and recovery. Keep user, delegation, org identity, trigger and graph selection server-controlled. |
+| All queue producers | Add all three siblings to `SubmitRunJobOptions` and serialize them in `submitRunJob` in `src/lib/queue/client.ts`. Carry them through retries, delayed jobs and recovery. Keep user, delegation, org identity, trigger and graph selection server-controlled. |
 
 For authenticated hub images, verify that the sender can supply the specific
 attachment to this run. Send those IDs separately as server-only
@@ -61,15 +64,13 @@ URLs require no internal file read.
 
 ## Consumer changes in redbtn-io/redworker
 
-Update the job type and the run processor (referenced here as
-`processors/run.ts`), including graph and automation processor paths.
-When constructing `fullInput`, merge `webhookPayload`, `eventData` and other
-runtime fields only into `input`. Forward the original `job.data.storedInput`
-separately to `enrichInput`. Use the returned input once for `run`. The low-level `run` entry point expects enriched engine input. Never pass an unsanitized request to it. Forward
-the verified attachment list as `RunOptions.authorizedAttachmentIds`.
-Retain the current identity gates and the separate secrets, connection and
-organization options. Preserve both bags on retry. Never infer configuration
-from job kind, keys, value equality or an old merged job.
+Update graph and automation jobs and the processor in `processors/run.ts`.
+Forward all four siblings. Merge `webhookPayload`, `eventData` and other
+runtime fields into `runtimeInput` on split jobs and into `input` on legacy
+jobs. Preserve absence of `runtimeInput` on old jobs. Forward the verified
+list as `RunOptions.authorizedAttachmentIds` and the result of `enrichInput`
+once to `run`. The low-level entry point expects enriched engine input.
+Retain the separate secrets, connection and organization options.
 
 In-process subgraphs bypass queue enrichment. `graphExecutor.ts` passes
 parent data or maps paths and adds runtime input from `parserExecutor.ts`
@@ -105,8 +106,11 @@ definitions when upgrading.
 
 * Replace the web app's local initial state write with the package export
   `initializeRunState(redis, { runId, userId, graphId, graphName, input, conversationId })`.
-  Use the execution owner for `userId`. Reserve before enqueue, stream
-  publication, pointer updates and other run-specific writes. Handle
+  Use the execution owner for `userId`. Include the same server-selected
+  `connectionIdentityUserId`, `connectionOrgId`, `secretsOrgId`,
+  `runsAsIdentityId` and `orgStamp` as the worker when applicable.
+  Reserve before enqueue, stream publication, pointer updates and other
+  run-specific writes. Handle
   `status === 'conflict'` as HTTP 409 without publishing or changing the
   existing run. Both `created` and `retry` return the initialized state.
   Redis errors must stop submission. Use fresh server-generated IDs for
@@ -114,31 +118,57 @@ definitions when upgrading.
   for the state TTL and cannot check historical archives.
 * The worker must treat `RUN_STATE_CONFLICT` from publisher initialization
   as terminal for that job without writing an error to that run. Pass the
-  owner to `publishRunError` on other failures. Use the guarded helper for
+  required `userId` and the same delegation and organization fields to
+  `publishRunError` on other failures. Use the guarded helper for
   any worker-side initialization. Never follow a conflict with a plain SET.
 * In both automation and chat dispatch, call `verifyRunReadAccess` for
   `resumeFromRunId` before enqueue and check execution-owner compatibility.
   Keep caller access checks even for runs with the same execution owner.
-  The engine independently requires that owner for snapshots, crash
-  recovery and step transcripts. It starts without prior context if
-  ownership cannot be established. Low-level checkpoint clients must pass
-  `configurable.user_id`. Thread deletion requires the owner as third argument.
+  Redis stores a small owner record and revision at `run:owner:{runId}`.
+  State and reservation expire together. A live state without the owner record
+  cannot be claimed. Let old reservations drain before cutover.
+  A retry starts a fresh replay list. For direct checkpoint operations,
+  use `configurable: { user_id: owner.userId, ...checkpointScope(owner) }`. The checkpointer propagates both in its returned
+  configs. The engine checks the saved identity after cache expiry and
+  scopes step transcripts to it too. A continuation uses the newly enriched
+  job's credentials. Retain the original configuration sources for that job.
+  A CLI session used with a secret map starts fresh on continuation. The API
+  path also starts fresh if its transcript contains a resolved credential.
+  Both paths keep ordinary application history. The log index retains the
+  newest 10,000 entries per execution owner.
 
-## Rollout and checks
+## Release order
 
-Deploy the engine with the worker reader first, drain old workers, then
-enable the split in the producers. Coordinate the web app reservation and
-resume changes immediately. An engine upgrade alone cannot protect writes
-or queueing performed by another repository. Old consumers do not understand
-the sibling and can lose stored fields. On updated consumers, merged jobs
-keep their values literally and emit an aggregate warning for placeholders.
-Look for the `[enrich-input]` warning mentioning `storedInput`. No values
-are printed. Unverified raw overrides and hub image reads are omitted.
-Refresh saved jobs from their sources. Old step transcripts without owner
-stamps are ignored. Direct log queries omit rows without owner scope. Legacy checkpoints
-without an owner column require a matching owner in the server's runEvents
-record for that thread. A run interrupted before its first checkpoint needs live
-owner-matched Redis state for step continuation.
+1. Publish the engine package.
+2. Release the web app with the dual job shape above. Keep the old merged
+   `input` for every live worker. Include `runtimeInput` even for empty
+   requests, `storedInput` for verified settings and `authorizedAttachmentIds`
+   for approved images. Reserve with the same identity the worker will use.
+3. Drain pre-transition waiting, delayed, in-flight and retry jobs. Recreate
+   repeating jobs from their original configuration. Verify that new jobs
+   retain the sibling fields across retries.
+4. Release the worker with the new reader. The previous worker's behavior
+   stays in effect until this cutover. Verify chat model selection, an
+   approved hub image and an automation using a stored secret.
+5. Once every consumer understands the split, remove the merged copy from
+   producers. Continue sending `runtimeInput` for empty requests.
+
+### If an old job still arrives
+
+Absence of `runtimeInput` selects legacy handling. The worker keeps ordinary
+merged fields as literal data, including messages, model arguments, attachment
+references and placeholder text. It ignores `storedInput` on that job. It
+still loads defaults, verified automation mappings, declared secret names
+and independently saved settings from their normal sources. Merged values
+win over those defaults. Embedded placeholders stay literal even if their
+text equals a stored default. Raw `_configOverrides`, `_secrets` and other
+engine slots are discarded. Verified attachment IDs still work when supplied.
+Without them hub images are omitted. Inline and external URLs still work.
+Expect a single aggregate `[enrich-input]` warning for unverified placeholders.
+To recover stored-only model settings, placeholders or images, recreate the
+job from its original sources and recheck the attachment IDs.
+
+## Checks
 
 | Engine path | Legitimate behavior checked |
 | --- | --- |

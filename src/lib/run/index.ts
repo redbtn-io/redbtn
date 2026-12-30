@@ -53,7 +53,13 @@ export {
   createToolExecution,
 } from './types';
 
-export { initializeRunState, RunStateConflictError, type InitializeRunStateResult } from './run-state';
+export {
+  checkpointScope,
+  initializeRunState,
+  RunStateConflictError,
+  type InitializeRunStateResult,
+  type RunOwner,
+} from './run-state';
 
 export {
   RunPublisher,

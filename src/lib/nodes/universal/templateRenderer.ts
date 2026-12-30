@@ -155,21 +155,22 @@ function renderTemplateExpressions(template: string, state: any, data: (value: s
             out += renderPaths(literal, state, 0, data);
             continue;
         }
-        out += typeof value === 'string' && isParameterValue(expression, value, state.parameters)
-            ? renderNested(value, state, 0, data)
-            : data(asText(value));
+        out += data(asText(value));
     }
     return out + renderPaths(template.slice(cursor), state, 0, data);
 }
 
 const asText = (value: any): string => (typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value));
 
-// Only a parameter selected directly by the author can carry nested paths.
-// Matching the text of some unrelated parameter is not proof of origin.
-function isParameterValue(expression: string, value: string, parameters: any): boolean {
-    if (!value.includes('{{')) return false;
-    const match = /^parameters\.(\w+(?:\.\w+)*)\s*(?:\|\||\?\?|$)/.exec(expression);
-    return !!match && getNestedProperty(parameters, match[1]) === value;
+// Resolve authored paths before selection (fallbacks, indexing, ternaries).
+// Values from state enter the evaluator as data and are never scanned again.
+function expressionParameters(value: any, state: any): any {
+    if (typeof value === 'string') return renderNested(value, state, 0, text => text);
+    if (Array.isArray(value)) return value.map(item => expressionParameters(item, state));
+    if (value && typeof value === 'object') {
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, expressionParameters(item, state)]));
+    }
+    return value;
 }
 
 /**
@@ -391,7 +392,10 @@ export function resolveValue(value: any, state: any, options: ResolveValueOption
         // the raw source. Strictly additive: every expression that already
         // worked still does.
         try {
-            return evaluateExpression(expression, { state, parameters: state?.parameters ?? {} });
+            const parameters = /\bparameters\b/.test(expression)
+                ? expressionParameters(state?.parameters ?? {}, state)
+                : state?.parameters ?? {};
+            return evaluateExpression(expression, { state, parameters });
         } catch (error) {
             console.error('[TemplateRenderer] resolveValue: failed to evaluate expression:', expression, error);
             if (options.throwOnError) {

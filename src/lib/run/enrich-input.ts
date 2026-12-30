@@ -1,3 +1,4 @@
+import { isSystemResource } from '../system-resource';
 import { createRunIdentity } from './identity';
 /**
  * Unified Input Enrichment Pipeline
@@ -66,7 +67,9 @@ interface ConversationDoc {
 }
 
 /** Minimal graph document shape (for inputSchema defaults) */
-interface GraphDoc {
+interface GraphDoc extends Record<string, unknown> {
+  userId?: unknown;
+  isSystem?: boolean;
   graphId: string;
   inputSchema?: Array<{ key: string; default?: unknown }>;
 }
@@ -77,7 +80,7 @@ interface GraphDoc {
 
 const PLACEHOLDER_RE = /^\{\{secret:([^}]+)\}\}$/;
 const STATE_INLINE_RE = /\{\{state:([^.}]+)\.([^}]+)\}\}/g;
-const STATE_EXACT_RE = /^\{\{state:([^.}]+)\.([^}]+)\}\}$/;
+
 
 // =============================================================================
 // Helpers
@@ -153,12 +156,6 @@ function replaceStateRefs(
   // Only scan the original text. A resolved value can itself look like a reference.
   for (const [k, v] of Object.entries(out)) {
     if (typeof v !== 'string') continue;
-    const exact = v.match(STATE_EXACT_RE);
-    if (exact) {
-      const value = resolved[exact[1] + '.' + exact[2]];
-      if (value !== undefined) out[k] = value;
-      continue;
-    }
     const replaced = v.replace(STATE_INLINE_RE, (_match, ns, key) => {
       const refKey = `${ns}.${key}`;
       const val = resolved[refKey];
@@ -246,37 +243,31 @@ async function loadAutomationDoc(
 // =============================================================================
 
 async function loadConversationEnrichment(
-  conversationId: string,
+  conversationId: string | undefined,
   userId: string,
   graphId: string | undefined,
 ): Promise<{
   graphInputs: Record<string, unknown>;
   schemaDefaults: Record<string, unknown>;
+  trustedSchema: boolean;
   configOverrides: Record<string, unknown>;
 }> {
   const graphInputs: Record<string, unknown> = Object.create(null);
   const schemaDefaults: Record<string, unknown> = Object.create(null);
   const configOverrides: Record<string, unknown> = Object.create(null);
 
-  // Conversation-less automation runs have no document to load. The
-  // ObjectId check below already skips non-ObjectId ids, but fail fast on
-  // unusable ids (undefined / "undefined" / unrendered templates) so the
-  // id can never reach a query.
-  if (!isUsableConversationId(conversationId)) {
-    return { graphInputs, schemaDefaults, configOverrides };
-  }
-
+  let trustedSchema = false;
   try {
     const mongoose = (await import('mongoose')).default;
     const MongooseObjectId = mongoose.Types.ObjectId;
 
-    if (MongooseObjectId.isValid(conversationId)) {
+    if (conversationId && isUsableConversationId(conversationId) && MongooseObjectId.isValid(conversationId)) {
       const ConvModel = await getConversationModel();
       const conv = await ConvModel.findById(new MongooseObjectId(conversationId)).lean() as ConversationDoc | null;
       if (conv?.graphInputs && typeof conv.graphInputs === 'object') {
         Object.assign(graphInputs, conv.graphInputs);
       }
-      if (conv?.userId === userId && conv.configOverrides && typeof conv.configOverrides === 'object') {
+      if (conv?.userId != null && String(conv.userId) === userId && conv.configOverrides && typeof conv.configOverrides === 'object') {
         Object.assign(configOverrides, conv.configOverrides);
       }
     }
@@ -292,9 +283,10 @@ async function loadConversationEnrichment(
       if (db) {
         const graph = await db.collection('graphs').findOne(
           { graphId },
-          { projection: { inputSchema: 1 } },
+          { projection: { inputSchema: 1, userId: 1, isSystem: 1 } },
         ) as GraphDoc | null;
         if (graph?.inputSchema && Array.isArray(graph.inputSchema)) {
+          trustedSchema = isSystemResource(graph) || (graph.userId != null && String(graph.userId) === userId);
           for (const field of graph.inputSchema) {
             if (field.default !== undefined && graphInputs[field.key] === undefined) {
               schemaDefaults[field.key] = field.default;
@@ -307,7 +299,7 @@ async function loadConversationEnrichment(
     }
   }
 
-  return { graphInputs, schemaDefaults, configOverrides };
+  return { graphInputs, schemaDefaults, trustedSchema, configOverrides };
 }
 
 // =============================================================================
@@ -617,7 +609,7 @@ export async function resolveSecrets(
     // Passing userId lets the hardened redsecrets fallback (>=0.2.0) match only
     // documents owned by that user; the installed 0.1.0 ignores the field, so
     // this is forward-compatible and safe to land ahead of the package fix.
-    const ownerUserId = delegatedSecretsUserId ?? (automationDoc?.userId ?? userId);
+    const ownerUserId = delegatedSecretsUserId ?? String(automationDoc?.userId ?? userId);
 
     // One greppable line saying the bot's own secrets were used on a run that
     // is otherwise executing as somebody else. Without it, a delegated run
@@ -658,7 +650,7 @@ export async function resolveSecrets(
       Object.assign(resolvedSecrets, orgBatch);
 
       const automationOrgOwned =
-        !!automationDoc && automationDoc.ownerKind === 'org' && automationDoc.orgId === orgId;
+        !!automationDoc && automationDoc.ownerKind === 'org' && String(automationDoc.orgId) === orgId;
       if (automationOrgOwned) {
         const automationBatch = await secretsRepo.resolve(db, {
           names: secretNames,
@@ -781,7 +773,7 @@ async function resolveStateRefs(
 /**
  * Options for enrichInput(). All optional fields follow the TriggeredRun shape.
  */
-export interface EnrichInputOptions extends Pick<TriggeredRun, 'input' | 'storedInput'> {
+export interface EnrichInputOptions extends Pick<TriggeredRun, 'input' | 'storedInput' | 'runtimeInput' | 'authorizedAttachmentIds'> {
   /** Resolved or generated run ID (for logging) */
   runId: string;
   /** User ID (required for secret scoping + state lookups) */
@@ -841,14 +833,19 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
   // Enrichment runs before the publisher is initialized. Use the same
   // server-only subject selection as dispatch, never stored or trigger input.
   const { userId, conversationId, connectionIdentityUserId: secretsIdentityUserId,
-    secretsIdentity, secretsOrgId } = createRunIdentity({
+    secretsIdentity, secretsOrgId: explicitOrg } = createRunIdentity({
       ...options, connectionIdentityUserId: options.secretsIdentityUserId,
     });
 
   let { graphId } = options;
-  const runtime = inputData(options.input);
-  const stored = options.storedInput ?? {};
-  let defaults: Record<string, unknown> = {};
+  const split = options.runtimeInput !== undefined;
+  const runtime = inputData(split ? options.runtimeInput : options.input);
+  const stored = split ? options.storedInput ?? {} : {};
+  const orgUserId = userId.startsWith('org:') ? userId.slice(4) : undefined;
+  if (orgUserId && explicitOrg && explicitOrg !== orgUserId) {
+    throw new Error('[enrich-input] Organization does not match the execution identity');
+  }
+  const secretsOrgId = explicitOrg ?? orgUserId;
 
   // ── Step 1: Load automation document ────────────────────────────────────────
   let automationDoc: AutomationDoc | null = null;
@@ -856,8 +853,8 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
     automationDoc = await loadAutomationDoc(automationId);
     if (automationDoc) {
       const owned = automationDoc.ownerKind === 'org'
-        ? !!secretsOrgId && automationDoc.orgId === secretsOrgId
-        : automationDoc.userId === userId;
+        ? !!secretsOrgId && String(automationDoc.orgId) === secretsOrgId
+        : automationDoc.userId != null && String(automationDoc.userId) === userId;
       if (!owned) throw new Error('[enrich-input] Automation does not match the execution identity');
     }
 
@@ -869,28 +866,24 @@ export async function enrichInput(options: EnrichInputOptions): Promise<Enrichme
   }
 
   // ── Step 2: Load conversation graphInputs + schema defaults + configOverrides ─
-  let conversationConfigOverrides: Record<string, unknown> = {};
-  if (conversationId) {
-    const { graphInputs, schemaDefaults, configOverrides: convOverrides } =
-      await loadConversationEnrichment(conversationId, userId, graphId);
+  const { graphInputs, schemaDefaults, trustedSchema, configOverrides: conversationConfigOverrides } =
+    await loadConversationEnrichment(conversationId, userId, graphId);
 
-    // Merge order: schemaDefaults < graphInputs < raw input
-    defaults = { ...inputData(schemaDefaults), ...inputData(graphInputs) };
-
-    // Capture conversation-level overrides for later injection
-    conversationConfigOverrides = convOverrides;
-  }
-
-  // Resolve only surviving owner configuration. In particular, do not even
-  // request a name from a shadowed default. A conversation or graph document
-  // alone does not establish who authored its input values.
-  const config = { ...inputData(automationDoc?.inputMapping), ...inputData(stored) };
+  // A conversation owner may share a chat with other writers. Only the
+  // producer can attest individual settings via storedInput. A graph's owner
+  // is authoritative for its own schema defaults, even outside a conversation.
+  const schema = inputData(schemaDefaults);
+  const config = {
+    ...(trustedSchema ? schema : {}),
+    ...inputData(automationDoc?.inputMapping),
+    ...inputData(stored),
+  };
   for (const key of Object.keys(runtime)) delete config[key];
-  for (const key of [...Object.keys(runtime), ...Object.keys(config)]) delete defaults[key];
-  const literal = { ...defaults, ...runtime };
+  const literal = { ...(trustedSchema ? {} : schema), ...inputData(graphInputs), ...runtime };
+  for (const key of Object.keys(config)) delete literal[key];
   if (Object.values(literal).some(value => typeof value === 'string' &&
       (PLACEHOLDER_RE.test(value) || /\{\{state:[^.}]+\.[^}]+\}\}/.test(value)))) {
-    console.warn('[enrich-input] Leaving placeholders in unverified input literal. Pass owner configuration separately in storedInput.');
+    console.warn('[enrich-input] Leaving placeholders in unverified input literal. Pass storedInput and runtimeInput separately.');
   }
 
   // ── Step 4: Resolve secrets ─────────────────────────────────────────────────

@@ -137,7 +137,13 @@ export type {
   RunProgressStalenessResult,
 } from "./lib/run";
 export { withRunPublisher } from './lib/run/identity';
-export { initializeRunState, RunStateConflictError, type InitializeRunStateResult } from './lib/run/run-state';
+export {
+  checkpointScope,
+  initializeRunState,
+  RunStateConflictError,
+  type InitializeRunStateResult,
+  type RunOwner,
+} from './lib/run/run-state';
 
 export {
   getRunState,

@@ -153,8 +153,11 @@ export interface TriggeredRun {
 
   // ── Input ─────────────────────────────────────────────────────────────────
 
-  /** Runtime data. Wins on duplicate keys and is always literal. */
-  input: Record<string, unknown>;
+  /** Transitional merged copy for consumers predating runtimeInput. */
+  input?: Record<string, unknown>;
+
+  /** Presence opts into split input, including for an empty request. */
+  runtimeInput?: Record<string, unknown>;
 
   /**
    * Server-only sibling of input. Only original, owner-authored configuration,

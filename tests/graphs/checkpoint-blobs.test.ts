@@ -275,7 +275,8 @@ describe('crash-resume through a real LangGraph graph', () => {
   function memModels() {
     const cps: any[] = [];
     const wr: any[] = [];
-    const match = (d: any, q: any) => Object.entries(q).every(([k, v]) => d[k] === v);
+    const match = (d: any, q: any) => Object.entries(q).every(([k, v]) =>
+      (v as any)?.$exists === false ? d[k] === undefined : d[k] === v);
     (mongoose.models as any).GraphCheckpoint = {
       findOneAndUpdate: async (q: any, u: any) => {
         const i = cps.findIndex((d) => match(d, q));

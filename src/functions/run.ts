@@ -1,3 +1,4 @@
+import { checkpointScope, matchesRunOwner, type RunOwner } from '../lib/run/run-state';
 import { stepUpdates } from '../lib/run/state-updates';
 import { createRunIdentity, outsideRun, requireRunIdentity, withRunContext } from '../lib/run/identity';
 /**
@@ -496,6 +497,25 @@ const NON_SERIALIZABLE_STATE_KEYS = new Set([
   'systemPrefix',
 ]);
 
+function withoutPreviousSecrets(state: Record<string, any>, secrets: unknown): Record<string, any> {
+  const values = new Set(Object.values(secrets ?? {}).filter(v => typeof v === 'string' && v));
+  function clean(value: any): any {
+    if (typeof value === 'string') {
+      for (const secret of values) value = value.replaceAll(secret, '[REDACTED]');
+      return value;
+    }
+    if (Array.isArray(value)) return value.map(clean);
+    if (value && typeof value === 'object') {
+      if (value instanceof Date || ArrayBuffer.isView(value)) return value;
+      return Object.fromEntries(Object.entries(value)
+        .filter(([key]) => key !== '_secrets')
+        .map(([key, item]) => [key, clean(item)]));
+    }
+    return value;
+  }
+  return clean(state);
+}
+
 function stripNonSerializable(obj: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
@@ -824,7 +844,7 @@ async function failRunFromWatchdog(
         (publisher as any).redis,
         publisher.id,
         error.message,
-        { errorStack: stack, userId: publisher.user },
+        { errorStack: stack, ...publisher.owner },
       );
     } catch { /* give up — we tried */ }
   }
@@ -927,25 +947,27 @@ export async function loadPreviousRunSnapshot(
   conversationId: string | undefined,
   newTrigger: Record<string, unknown> | undefined,
   reason?: string,
+  owner: RunOwner = { userId },
 ): Promise<PreviousRunSnapshot | null> {
   try {
     if (typeof prevRunId !== 'string' || !prevRunId.trim() || typeof userId !== 'string' || !userId.trim()) return null;
-    const raw = await redis.get(RunKeys.state(prevRunId));
-    const previous = raw === null ? null : JSON.parse(raw);
-    if (raw !== null && (previous?.userId !== userId || previous.runId !== prevRunId)) return null;
+    if (owner.userId !== userId) return null;
+    const previous = await redis.get(RunKeys.owner(prevRunId));
+    if (previous !== null && !matchesRunOwner(previous, owner)) return null;
+    const scope = checkpointScope(owner);
     const checkpointer = createMongoCheckpointer();
     // First try: lookup with the new conversation_id. If MongoCheckpointer
     // was using a composite key and the new run is in the same conversation,
     // the prior thread_id alone is enough.
     let tuple = conversationId
       ? await checkpointer.getTuple({
-          configurable: { conversation_id: conversationId, thread_id: prevRunId, user_id: userId },
+          configurable: { conversation_id: conversationId, thread_id: prevRunId, user_id: userId, ...scope },
         })
       : null;
     // Fallback: legacy callers that flat-stored conversation_id == thread_id.
     if (!tuple) {
       tuple = await checkpointer.getTuple({
-        configurable: { conversation_id: prevRunId, thread_id: prevRunId, user_id: userId },
+        configurable: { conversation_id: prevRunId, thread_id: prevRunId, user_id: userId, ...scope },
       });
     }
     if (!tuple) {
@@ -957,14 +979,28 @@ export async function loadPreviousRunSnapshot(
       return { runId: prevRunId, interruptedAt: Date.now(), reason, newTrigger, state: {} };
     }
     const channelValues = (tuple.checkpoint?.channel_values as Record<string, unknown>) || {};
-    if (!checkpointBelongsTo(userId, tuple.userId)) return null;
+    if (!checkpointBelongsTo(userId, tuple.userId) || tuple.runOwner !== scope.run_owner) return null;
     const stripped = stripNonSerializable(stepUpdates(channelValues));
+    // Rebuild engine input from this job. Checkpoints can also contain a
+    // second input at __start__ and copies of enriched values in node output.
+    delete stripped.__start__;
+    const original = (channelValues.data as any)?.input;
+    const previousState = withoutPreviousSecrets(stripped, original?._secrets);
+    const priorInput = previousState.data?.input;
+    if (priorInput && newTrigger?._secrets) {
+      priorInput._secrets = newTrigger._secrets;
+      for (const [key, value] of Object.entries(original ?? {})) {
+        if (typeof value === 'string' && priorInput[key] !== value && Object.prototype.hasOwnProperty.call(newTrigger, key)) {
+          priorInput[key] = newTrigger[key];
+        }
+      }
+    }
     return {
       runId: prevRunId,
       interruptedAt: Date.now(),
       reason,
       newTrigger,
-      state: stripped,
+      state: previousState,
     };
   } catch (err) {
     console.warn(`[run] loadPreviousRunSnapshot(${prevRunId}) failed:`, err);
@@ -1138,13 +1174,15 @@ async function executeNonStreaming(
 ): Promise<RunResult> {
   const runId = publisher.id;
   try {
-    const { conversationId, threadId } = requireRunIdentity({ publisher });
+    const identity = requireRunIdentity({ publisher });
+    const { conversationId, threadId } = identity;
     const recursionLimit = resolveRecursionLimit(compiledGraph?.config);
     const invokeConfig = { 
       configurable: { 
         conversation_id: conversationId,
         thread_id: threadId || runId,
         user_id: publisher.user,
+        ...checkpointScope(identity),
       },
       recursionLimit,
     };
@@ -1261,7 +1299,7 @@ async function executeNonStreaming(
           (publisher as any).redis,
           publisher.id,
           errorMessage,
-          { errorStack, userId: publisher.user },
+          { errorStack, ...publisher.owner },
         );
       } catch { /* give up — we tried */ }
     }
@@ -1331,7 +1369,8 @@ async function executeStreaming(
   // to return arbitrary state-root fields (e.g. `systemPrompt`, `setupOutput`).
   let graphFinalState: Record<string, unknown> | null = null;
   try {
-    const { conversationId, threadId } = requireRunIdentity({ publisher });
+    const identity = requireRunIdentity({ publisher });
+    const { conversationId, threadId } = identity;
     const recursionLimit = resolveRecursionLimit(compiledGraph?.config);
     const streamConfig = { 
       version: 'v1' as const, 
@@ -1339,6 +1378,7 @@ async function executeStreaming(
         conversation_id: conversationId,
         thread_id: threadId || runId,
         user_id: publisher.user,
+        ...checkpointScope(identity),
       },
       recursionLimit,
     };
@@ -1563,7 +1603,7 @@ async function executeStreaming(
           (publisher as any).redis,
           publisher.id,
           errorMessage,
-          { errorStack, userId: publisher.user },
+          { errorStack, ...publisher.owner },
         );
       } catch { /* give up — we tried */ }
     }
@@ -1819,6 +1859,7 @@ async function startRun(
   const stream = options.stream ?? true;
   const agentId = (options as any).agentId as string | undefined;
   let identity: ReturnType<typeof createRunIdentity>;
+  let attachmentIds: Set<string>;
 
   console.log(`[run] Starting run ${runId} for user ${userId}`);
 
@@ -1837,6 +1878,11 @@ async function startRun(
       await publishRunError(redisForFallback, runId, `[run:${where}] ${message}`, {
         errorStack: stack,
         userId,
+        connectionIdentityUserId: options.connectionIdentityUserId,
+        connectionOrgId: options.connectionOrgId,
+        secretsOrgId: options.secretsOrgId,
+        orgStamp: options.orgStamp,
+        runsAsIdentityId: options.runsAsIdentityId,
         graphId: options.graphId,
         conversationId: options.conversationId,
       });
@@ -1850,6 +1896,12 @@ async function startRun(
   let graphName: string;
   let compiledGraph: any;
   try {
+    if (options.authorizedAttachmentIds !== undefined &&
+        (!Array.isArray(options.authorizedAttachmentIds) ||
+         !options.authorizedAttachmentIds.every(id => typeof id === 'string' && id.trim()))) {
+      throw new TypeError('authorizedAttachmentIds must be an array of attachment IDs');
+    }
+    attachmentIds = new Set(options.authorizedAttachmentIds);
     userSettings = await loadUserSettings(userId);
     const graphId = options.graphId || userSettings.defaultGraphId;
     const loaded = await loadGraph(red, graphId, userId, { fallback: !options.automationRunId });
@@ -1877,7 +1929,7 @@ async function startRun(
   try {
     // lockWaitMs is opt-in (steer-dispatch handoff only) — default fail-fast.
     const lockWaitMs = Math.max(0, (options as RunOptions).lockWaitMs ?? 0);
-    lock = await runLock.acquire(lockKey, { agentId, ...(lockWaitMs > 0 ? { waitMs: lockWaitMs } : {}) });
+    lock = await runLock.acquire(lockKey, { runId, agentId, ...(lockWaitMs > 0 ? { waitMs: lockWaitMs } : {}) });
   } catch (err) {
     await publishFallbackError(err, 'lock-acquire');
     throw err;
@@ -1886,7 +1938,12 @@ async function startRun(
     const err = new Error(
       `[run] Conversation ${lockKey}${agentId ? `:${agentId}` : ''} already has an active run`,
     );
-    if (!(options as RunOptions).lockBusyRetry) await publishFallbackError(err, 'lock-busy');
+    // A duplicate delivery shares the first worker's stream. Only a different
+    // run waiting on this conversation needs its own terminal event.
+    if (!options.lockBusyRetry && lockKey !== runId) {
+      const duplicate = await runLock.isHeldByRun?.(lockKey, runId, agentId);
+      if (!duplicate) await publishFallbackError(err, 'lock-busy');
+    }
     throw err;
   }
   console.log(`[run] Acquired lock for conversation ${lockKey}${agentId ? ` agent=${agentId}` : ''}`);
@@ -1910,6 +1967,7 @@ async function startRun(
 
   const publisher = createRunPublisher({
     redis,
+    ...identity,
     runId,
     userId,
     // agentId is not yet a typed RunOptions field — accessed via cast until it
@@ -1952,6 +2010,7 @@ async function startRun(
         conversation_id: options.conversationId,
         thread_id: threadIdForRecovery,
         user_id: userId,
+        ...checkpointScope(identity),
       }
     });
     if (existingCheckpoint) {
@@ -1984,6 +2043,7 @@ async function startRun(
       // We don't carry the prior interrupt's reason here — the caller (worker
       // concurrency block) is welcome to enrich `input._resumeReason`.
       typeof (input as any)?._resumeReason === 'string' ? (input as any)._resumeReason : undefined,
+      identity,
     );
     if (previousRun) {
       try {
@@ -2011,98 +2071,100 @@ async function startRun(
   // is what keeps the Mongoose-internal `Symbol(@@mdb.bson.type)` out of
   // checkpoint payloads — that Symbol was what fast-safe-stringify silently
   // replaced with a 69-byte placeholder, breaking every checkpoint resume.
-  let runCtxConnectionManager: ConnectionManager | undefined;
-  if (options.connectionFetcher) {
-    // Run-as-caller delegation: the ConnectionManager's ownership gate
-    // (`connection.userId !== this.userId` ⇒ reject) must key on the CALLER
-    // when delegating, matching the caller-scoped connectionFetcher the worker
-    // builds. Secrets/LLM/metering stay on `options.userId` (owner).
-    runCtxConnectionManager = new ConnectionManager({
-      userId: identity.actor,
-      fetchConnection: options.connectionFetcher.fetchConnection,
-      fetchDefaultConnection: options.connectionFetcher.fetchDefaultConnection,
-      refreshConnection: options.connectionFetcher.refreshConnection,
-    });
-  }
-  // MCP connections are scoped to the account the run EXECUTES AS (see
-  // lib/mcp/run-scope) — never another account's, and there are no global
-  // user connections.
-  const runCtxMcpClient = createRunMcpClient(
-    (toolName, args, meta, signal, scope, serverName) => red.callMcpTool(toolName, args, meta, signal, scope, serverName),
-    resolveRunMcpScope({ userId: identity.actor }),
-    // Same account scope as callTool: lets neurons see each tool's schema.
-    (toolName, scope, serverName) => red.mcpRegistry?.findTool?.(toolName, scope, serverName),
-  );
-  // Data-permissions: resolve the agent's capability profile from the graph
-  // config (if any). `null` when the graph declares no profile → the run is
-  // UNPROFILED and the native-tool gate is a no-op (backward compatible). When
-  // present, the native-tool dispatch chokepoint enforces it fail-closed. We
-  // resolve here (not in the tool layer) so the profile is fixed at run start
-  // and can't be swapped mid-run by a state-mutating step.
-  const declaredProfile = resolveCapabilityProfile(compiledGraph?.config);
-  const capabilityProfile = options.capabilityProfileOverride
-    ? constrainProfile(normalizeProfile(options.capabilityProfileOverride) ?? { name: 'override', capabilities: [] }, declaredProfile)
-    : declaredProfile;
-  const runCtx = runControlRegistry.register(runId, WORKER_ID, {
-    identity,
-    runPublisher: publisher,
-    authorizedAttachmentIds: new Set(options.authorizedAttachmentIds ?? []),
-    neuronRegistry: red.neuronRegistry,
-    mcpClient: runCtxMcpClient,
-    memory: red.memory,
-    connectionManager: runCtxConnectionManager,
-    graphRegistry: red.graphRegistry,
-    // redToken usage metering — process-singleton, fail-safe. Emits one usage
-    // event per LLM call to the `usage:events` Redis stream (the worker's
-    // consumer rates + posts to the ledger). Never blocks/breaks a run.
-    meteringClient: withOrgStamp(getOrCreateMeteringClient(red.redis), identity.orgStamp),
-    privateDesktop: { userId: identity.actor, graphId: actualGraphId, agents: new Set() },
-    elements: options.conversationId ? {
-      userId: identity.actor,
-      conversationId: options.conversationId,
-      agentId,
-      mode: options.elementsMode,
-      innerWidth: options.innerWidth,
-    } : undefined,
-    capabilityProfile: capabilityProfile ?? undefined,
-    // Graphs this run starts or steps into stay inside an override grant
-    // (lib/run/contextLookup `getOverrideCeiling`).
-    capabilityProfileIsOverride: options.capabilityProfileOverride ? true : undefined,
-  });
-  // Local controller kept for legacy/fallback paths (anyone reading
-  // `state._abortController` directly). Wired so the run-controller
-  // aborting ALSO trips this one — no functional dependency, just defense.
-  const abortController = new AbortController();
-  if (!runCtx.controller.signal.aborted) {
-    runCtx.controller.signal.addEventListener('abort', () => {
-      try { abortController.abort(runCtx.controller.signal.reason as any); } catch {
-        try { abortController.abort(); } catch { /* ignore */ }
-      }
-    }, { once: true });
-  } else {
-    try { abortController.abort(); } catch { /* ignore */ }
-  }
-
-  // ── External-interrupt subscriber ──────────────────────────────────────────
-  // Spin up before the graph executes so any interrupt published during
-  // execution reaches the registry. The subscriber:
-  //   1. Calls `runControlRegistry.cancel(runId)` (aborts run controller +
-  //      every in-flight NeuronCall).
-  //   2. Publishes an ACK to `run:interrupt:ack:{runId}` so the webapp
-  //      handshake protocol can confirm receipt. Without this ACK, the
-  //      webapp endpoint times out and force-kills the run.
+  let runCtx: ReturnType<typeof runControlRegistry.register>;
+  let abortController: AbortController;
   let interruptSub: { quit: () => Promise<void> } | null = null;
-  try {
-    interruptSub = await subscribeForInterrupt(runId, abortController, redis);
-  } catch (subErr) {
-    // If we can't subscribe, the run still proceeds — interrupts will simply
-    // be no-ops (and the webapp endpoint will time out → force-kill). Log
-    // but don't fail.
-    console.warn(`[run] Could not subscribe to interrupt channel for ${runId}:`, subErr);
-  }
-
   let initialState: any;
   try {
+    let runCtxConnectionManager: ConnectionManager | undefined;
+    if (options.connectionFetcher) {
+      // Run-as-caller delegation: the ConnectionManager's ownership gate
+      // (`connection.userId !== this.userId` ⇒ reject) must key on the CALLER
+      // when delegating, matching the caller-scoped connectionFetcher the worker
+      // builds. Secrets/LLM/metering stay on `options.userId` (owner).
+      runCtxConnectionManager = new ConnectionManager({
+        userId: identity.actor,
+        fetchConnection: options.connectionFetcher.fetchConnection,
+        fetchDefaultConnection: options.connectionFetcher.fetchDefaultConnection,
+        refreshConnection: options.connectionFetcher.refreshConnection,
+      });
+    }
+    // MCP connections are scoped to the account the run EXECUTES AS (see
+    // lib/mcp/run-scope) — never another account's, and there are no global
+    // user connections.
+    const runCtxMcpClient = createRunMcpClient(
+      (toolName, args, meta, signal, scope, serverName) => red.callMcpTool(toolName, args, meta, signal, scope, serverName),
+      resolveRunMcpScope({ userId: identity.actor }),
+      // Same account scope as callTool: lets neurons see each tool's schema.
+      (toolName, scope, serverName) => red.mcpRegistry?.findTool?.(toolName, scope, serverName),
+    );
+    // Data-permissions: resolve the agent's capability profile from the graph
+    // config (if any). `null` when the graph declares no profile → the run is
+    // UNPROFILED and the native-tool gate is a no-op (backward compatible). When
+    // present, the native-tool dispatch chokepoint enforces it fail-closed. We
+    // resolve here (not in the tool layer) so the profile is fixed at run start
+    // and can't be swapped mid-run by a state-mutating step.
+    const declaredProfile = resolveCapabilityProfile(compiledGraph?.config);
+    const capabilityProfile = options.capabilityProfileOverride
+      ? constrainProfile(normalizeProfile(options.capabilityProfileOverride) ?? { name: 'override', capabilities: [] }, declaredProfile)
+      : declaredProfile;
+    runCtx = runControlRegistry.register(runId, WORKER_ID, {
+      identity,
+      runPublisher: publisher,
+      authorizedAttachmentIds: attachmentIds,
+      neuronRegistry: red.neuronRegistry,
+      mcpClient: runCtxMcpClient,
+      memory: red.memory,
+      connectionManager: runCtxConnectionManager,
+      graphRegistry: red.graphRegistry,
+      // redToken usage metering — process-singleton, fail-safe. Emits one usage
+      // event per LLM call to the `usage:events` Redis stream (the worker's
+      // consumer rates + posts to the ledger). Never blocks/breaks a run.
+      meteringClient: withOrgStamp(getOrCreateMeteringClient(red.redis), identity.orgStamp),
+      privateDesktop: { userId: identity.actor, graphId: actualGraphId, agents: new Set() },
+      elements: options.conversationId ? {
+        userId: identity.actor,
+        conversationId: options.conversationId,
+        agentId,
+        mode: options.elementsMode,
+        innerWidth: options.innerWidth,
+      } : undefined,
+      capabilityProfile: capabilityProfile ?? undefined,
+      // Graphs this run starts or steps into stay inside an override grant
+      // (lib/run/contextLookup `getOverrideCeiling`).
+      capabilityProfileIsOverride: options.capabilityProfileOverride ? true : undefined,
+    });
+    // Local controller kept for legacy/fallback paths (anyone reading
+    // `state._abortController` directly). Wired so the run-controller
+    // aborting ALSO trips this one — no functional dependency, just defense.
+    abortController = new AbortController();
+    if (!runCtx.controller.signal.aborted) {
+      runCtx.controller.signal.addEventListener('abort', () => {
+        try { abortController.abort(runCtx.controller.signal.reason as any); } catch {
+          try { abortController.abort(); } catch { /* ignore */ }
+        }
+      }, { once: true });
+    } else {
+      try { abortController.abort(); } catch { /* ignore */ }
+    }
+
+    // ── External-interrupt subscriber ──────────────────────────────────────────
+    // Spin up before the graph executes so any interrupt published during
+    // execution reaches the registry. The subscriber:
+    //   1. Calls `runControlRegistry.cancel(runId)` (aborts run controller +
+    //      every in-flight NeuronCall).
+    //   2. Publishes an ACK to `run:interrupt:ack:{runId}` so the webapp
+    //      handshake protocol can confirm receipt. Without this ACK, the
+    //      webapp endpoint times out and force-kills the run.
+    try {
+      interruptSub = await subscribeForInterrupt(runId, abortController, redis);
+    } catch (subErr) {
+      // If we can't subscribe, the run still proceeds — interrupts will simply
+      // be no-ops (and the webapp endpoint will time out → force-kill). Log
+      // but don't fail.
+      console.warn(`[run] Could not subscribe to interrupt channel for ${runId}:`, subErr);
+    }
+
     initialState = buildInitialState(
       red, input, options, userSettings, runId, publisher, abortController, previousRun,
     );

@@ -1,3 +1,4 @@
+import { checkpointScope } from '../../../run/run-state';
 import { stepUpdates } from '../../../run/state-updates';
 import { requireRunIdentity, withGraphScope } from '../../../run/identity';
 /**
@@ -198,10 +199,17 @@ export async function executeGraph(
     };
 
     const mapped = inputMapping && Object.keys(inputMapping).length > 0;
+    let wholeInput = !mapped;
     if (mapped) {
         // Apply explicit field mapping: subgraph field ← resolved parent path
         for (const [subKey, parentPath] of Object.entries(inputMapping)) {
             const value = resolveStatePath(parentPath, state);
+            if (subKey === 'input' && value !== undefined && value === state.data?.input) wholeInput = true;
+            // A list or scalar is itself the child input, not an input bag.
+            if (subKey === 'input' && (value === null || typeof value !== 'object' || Array.isArray(value))) {
+                subInput.data.input = value;
+                continue;
+            }
             const mappedValue = stepUpdates({ [subKey]: value }, ['data']);
             if (Object.prototype.hasOwnProperty.call(mappedValue, subKey)) setNestedPath(subInput.data, subKey, mappedValue[subKey]);
         }
@@ -248,20 +256,25 @@ export async function executeGraph(
     // distinguish it from a top-level chat/webhook/cron run.
     // Carry the parent run's runId forward so child runs are traceable.
     // Do not mutate the parent's input or treat mapped data as parameters.
-    subInput.data.input = {
-        ...(mapped ? inputData(subInput.data.input) : subInput.data.input),
-        ...inputData(runtimeOverrides?.input),
-    };
-    // Rebuild from the selected subset below, even if no name resolves.
-    delete subInput.data.input._secrets;
-    subInput.data.input._trigger = {
-        type: 'subgraph',
-        metadata: {
-            parentRunId,
-            parentGraphId: identity.graphId,
-            subgraphDepth: currentDepth + 1,
-        },
-    };
+    const selected = subInput.data.input;
+    const inputBag = selected === undefined || (selected !== null && typeof selected === 'object' &&
+        [Object.prototype, null].includes(Object.getPrototypeOf(selected)));
+    if (inputBag) {
+        subInput.data.input = {
+            ...(mapped ? inputData(selected) : selected),
+            ...inputData(runtimeOverrides?.input),
+        };
+        // Rebuild from the selected subset below, even if no name resolves.
+        delete subInput.data.input._secrets;
+        subInput.data.input._trigger = {
+            type: 'subgraph',
+            metadata: {
+                parentRunId,
+                parentGraphId: identity.graphId,
+                subgraphDepth: currentDepth + 1,
+            },
+        };
+    }
 
     // -----------------------------------------------------------------------
     // Subgraph VISIBILITY tag. The tool executor reads `state.data._subgraph`
@@ -288,10 +301,11 @@ export async function executeGraph(
     // them up the same way automation runs do.
     // -----------------------------------------------------------------------
     const mergedConfigOverrides: Record<string, any> = {
+        ...(wholeInput ? state.data?.input?._configOverrides : {}),
         ...(config.configOverrides || {}),
         ...(runtimeOverrides?.configOverrides || {}),
     };
-    if (Object.keys(mergedConfigOverrides).length > 0) {
+    if (inputBag && Object.keys(mergedConfigOverrides).length > 0) {
         subInput.data.input = subInput.data.input || {};
         subInput.data.input._configOverrides = mergedConfigOverrides;
         console.log(`[GraphExecutor] Injecting configOverrides for '${graphId}': ${Object.keys(mergedConfigOverrides).join(', ')}`);
@@ -315,11 +329,11 @@ export async function executeGraph(
                 console.warn(`[GraphExecutor] Secret '${name}' not found in parent state for subgraph '${graphId}'`);
             }
         }
-        if (Object.keys(subset).length > 0) {
+        if (inputBag && Object.keys(subset).length > 0) {
             subInput.data.input = subInput.data.input || {};
             subInput.data.input._secrets = subset;
         }
-    } else if (Object.keys(parentSecrets).length > 0) {
+    } else if (inputBag && Object.keys(parentSecrets).length > 0) {
         // Forward full parent secrets when no explicit list
         subInput.data.input = subInput.data.input || {};
         subInput.data.input._secrets = parentSecrets;
@@ -342,7 +356,7 @@ export async function executeGraph(
 
     const subRecursionLimit = resolveRecursionLimit(subConfig);
     const invokeConfig = {
-        configurable: { thread_id: threadId, user_id: userId },
+        configurable: { thread_id: threadId, user_id: userId, ...checkpointScope(identity) },
         recursionLimit: subRecursionLimit,
     };
 

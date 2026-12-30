@@ -591,6 +591,7 @@ export type RunEventType = RunEvent['type'];
 export const RunKeys = {
   /** Run state: `run:{runId}` */
   state: (runId: string) => `run:${runId}`,
+  owner: (runId: string) => `run:owner:${runId}`,
   /** Pub/sub channel: `run:stream:{runId}` */
   stream: (runId: string) => `run:stream:${runId}`,
   /** Event log list: `run:events:{runId}` - stores all events for replay */

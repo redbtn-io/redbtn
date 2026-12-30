@@ -1,4 +1,5 @@
-import { childSubjects, runIdentity } from '../../run/identity';
+import { runControlRegistry } from '../../run/RunControlRegistry';
+import { childSubjects, currentInvocation, runIdentity } from '../../run/identity';
 /**
  * Invoke Graph — Native Graph Tool (Phase B-7 showstopper)
  *
@@ -366,8 +367,13 @@ const invokeGraphTool: NativeToolDefinition = {
     const childIsModelDriven =
       context?.untrustedCaller === true || isModelDrivenState(context?.state);
 
+    const parent = currentInvocation()?.run ?? (parentRunId ? runControlRegistry.get(parentRunId) : undefined);
+    const attachments = parent?.authorizedAttachmentIds;
+    const authorizedAttachmentIds = attachments ? [...attachments] : [];
     const enrichedInput: Record<string, unknown> = {
       ...inputData(childInput),
+      ...(!childIsModelDriven && childInput._configOverrides
+        ? { _configOverrides: childInput._configOverrides } : {}),
       parentRunId,
       _invokeGraphDepth: childDepth,
       ...(childIsModelDriven ? { [MODEL_DRIVEN_STATE_KEY]: true } : {}),
@@ -433,6 +439,7 @@ const invokeGraphTool: NativeToolDefinition = {
         const submitPromise = run(redShape as any, enrichedInput, {
           userId: callerUserId,
           ...childSubjects(context),
+          authorizedAttachmentIds,
           graphId,
           // Intentionally omit conversationId — keeps the child's lock keyed
           // on its own runId so it does NOT deadlock on the parent's
@@ -518,6 +525,7 @@ const invokeGraphTool: NativeToolDefinition = {
         const result = await run(redShape as any, enrichedInput, {
           userId: callerUserId,
           ...childSubjects(context),
+          authorizedAttachmentIds,
           graphId,
           runId: childRunId,
           stream: false,
