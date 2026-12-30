@@ -127,6 +127,10 @@ export interface ConnectionFetcher {
 
 export interface RunOptions {
   userId: string;
+  /** Server-supplied owner sign-in. Keep credentials out of graph input and checkpoints. */
+  authToken?: string;
+  /** Server-verified gateway bearer for the acting user or organization. */
+  gatewayToken?: string;
   /** Server-verified hub attachments available to this run. Never copy IDs from raw input. */
   authorizedAttachmentIds?: readonly string[];
   /**
@@ -1090,6 +1094,8 @@ function buildInitialState(
   abortController: AbortController,
   previousRun: PreviousRunSnapshot | null,
 ) {
+  // The options mirror is template-visible and may be checkpointed.
+  const { authToken: _ownerToken, gatewayToken: _gatewayToken, ...publicOptions } = options;
   const message = extractTaskOrMessage(input);
   const task = (input.task as string) || message;
   const systemPrompt =
@@ -1140,7 +1146,7 @@ CRITICAL RULES:
     data: {
       query: { message },
       input,
-      options: { ...options, runId },
+      options: { ...publicOptions, runId },
       runId,
       conversationId: options.conversationId,
       task,

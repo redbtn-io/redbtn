@@ -72,6 +72,8 @@ import {
   type RunBridgeToolRef,
 } from '../../src/lib/mcp/run-bridge';
 import { getNativeRegistry } from '../../src/lib/tools/native-registry';
+import { createRunIdentity, withGraphScope, withRunContext } from '../../src/lib/run/identity';
+import { clearSubgraphProfile, setSubgraphProfile } from '../../src/lib/run/contextLookup';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { __setRedisForTest } from '../../src/lib/permissions/exec-guard';
 import type { CapabilityProfile } from '../../src/lib/permissions/types';
@@ -553,6 +555,41 @@ describe('tools/list — allowlist intersection', () => {
     const table = buildBridgeToolTable([mcpTool]);
     expect(table.map((t) => t.name)).toEqual(['redboard__cards_list']);
     expect(table[0].description).toBe('List cards on board');
+  });
+
+  it('keeps the delegated actor and graph grant on gateway calls from the CLI socket', async () => {
+    const run = runControlRegistry.register(RUN_ID, 'test-worker', {
+      identity: createRunIdentity({ runId: RUN_ID, userId: 'owner', connectionIdentityUserId: 'caller',
+        authToken: 'rbt_owner', gatewayToken: 'rbt_caller' }),
+      capabilityProfile: { name: 'parent', capabilities: [] },
+    });
+    const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+      const { params } = JSON.parse(String(init.body));
+      const result = url.endsWith('/all')
+        ? { content: [{ type: 'text', text: params.name === 'search_tools'
+          ? JSON.stringify({ namespaces: [{ namespace: 'cli/demo' }] }) : 'done' }] }
+        : { tools: [{ name: 'cli_test' }] };
+      return Response.json({ result });
+    });
+    vi.stubGlobal('fetch', fetcher);
+    setSubgraphProfile('child', { name: 'child', capabilities: [
+      { resource: 'tool', actions: ['execute', 'read'], selector: '*' },
+    ] });
+    try {
+      const { bridge: b } = await withRunContext(run, () => withGraphScope('child', () => start({
+        state: { userId: 'other', authToken: 'rbt_forged', data: { _capabilityScope: 'wrong' } },
+        resolvedTools: [{ name: 'call_tool', source: 'native' }],
+      })));
+      const c = await client(b);
+      const res = await c.send('tools/call', { name: 'call_tool', arguments: { name: 'cli_test', args: {} } });
+      expect(res.result.content[0].text).toBe('done');
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      for (const [, init] of fetcher.mock.calls) {
+        expect(init.headers).toMatchObject({ Authorization: 'Bearer rbt_caller' });
+      }
+    } finally {
+      clearSubgraphProfile('child');
+    }
   });
 
   it('dispatches tools/call to MCP tool via invoke and wraps result in CallToolResult', async () => {

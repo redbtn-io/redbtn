@@ -337,12 +337,10 @@ export async function resolveWorkspaceEnvironment(state: any): Promise<string | 
 /**
  * The automation OWNER on a run that executes as somebody else, else null.
  *
- * Run-as-caller delegation (docs/RUN-AS-CALLER-DELEGATION-SPEC.md) puts the
- * verified caller on state as `callerUserId`; `state.userId` stays the owner.
- * The workspace tools already resolve the caller for every identity decision,
- * so this is purely the audit marker the lifecycle jobs carry.
+ * The run identity supplies both subjects. This is purely the audit
+ * marker the workspace lifecycle jobs carry.
  */
-function delegatedFromUserId(state: any): string | null {
+function delegatedFromUserId(): string | null {
   const identity = runIdentity();
   const caller = identity?.connectionIdentityUserId;
   if (!caller) return null;
@@ -416,7 +414,7 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
   authorizeCheckout(state, workspaceId, existing);
 
   const profile = getCapabilityProfile(state);
-  const delegatedFrom = delegatedFromUserId(state);
+  const delegatedFrom = delegatedFromUserId();
   const session = await acquireWorkspace(db, {
     authorize: workspace => authorizeCheckout(state, workspaceId, workspace),
     userId: existing.userId,
@@ -2320,16 +2318,13 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
   let stopLoop = false;
   const neuronStepId = config.outputField;
 
-  // Resolve per-run tool credentials once at loop start. These are templated
-  // from state (e.g. a short-lived end-user bearer at
-  // state.data.input.userToken) and injected into every model-driven tool
-  // call's _meta.credentials so MCP servers (via the gateway) authenticate AS
-  // THE USER, not as the graph owner. Headers that render empty are dropped.
+  // Header templates are for explicitly attached MCP servers. They may
+  // reference runtime data, so they cannot authenticate native gateway tools.
   const requireToolAuthorization = Object.keys(config.toolCredentials?.headers ?? {})
     .some(key => key.toLowerCase() === 'authorization');
   const toolCredentials: { type: string; headers: Record<string, string> } | undefined = (() => {
     const cfgCreds = config.toolCredentials;
-    if (!cfgCreds || !cfgCreds.headers) return undefined;
+    if (!cfgCreds?.headers || !resolvedTools.some(tool => tool.source === 'mcp')) return undefined;
     const headers: Record<string, string> = {};
     for (const [key, tmpl] of Object.entries(cfgCreds.headers)) {
       let rendered: string;
@@ -2664,11 +2659,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
           callId: toolCallId || `${neuronStepId}:${iteration}:${toolCalls.indexOf(toolCall)}`,
           toolId,
           abortSignal: localAbort.signal ?? null,
-          // Per-run credentials (templated from state) so MCP tool calls
-          // authenticate as the END USER. The MCP resolver forwards this as
-          // `_meta.credentials`, which the gateway reads
-          // (`_meta.credentials.headers.Authorization`) to scope the request.
-          credentials: toolCredentials,
+          credentials: resolved.source === 'mcp' ? toolCredentials : undefined,
           requireToolAuthorization,
         });
         lastToolResult = result;

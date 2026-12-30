@@ -124,7 +124,8 @@ account can invoke a node directly.
 await withRunPublisher({ user: authenticatedUserId }, () => universalNode(nodeState))
 ```
 
-Pass `userId` when constructing every voice or stream publisher.
+Pass `userId` to the `RunPublisher` constructor. A plain publisher object
+exposes the authenticated ID as `user`.
 The server-only compatibility callers are Studio node and step previews
 (`universalNode`, model, tool, connection, transform and graph executors),
 Global State template rendering and prefetch, and local native handler calls
@@ -136,6 +137,49 @@ before dispatch, including callbacks and preview routes that accept external
 state. Always pass `configurable.user_id` and `thread_id` to the Mongo saver.
 A standalone Global State client can instead use a login token alone. The
 no-options helpers need a bound user. Never pass graph data as client options.
+
+### Voice sessions and gateway tools
+
+In the web app's `src/lib/streams/session-manager.ts`, bind the verified
+session around each `dispatchToolCall`, including calls from asynchronous
+callbacks. Import `withRunPublisher` from `@redbtn/redbtn`. Use the account,
+stream, session and capability profile from the server's session record.
+The native dispatcher can still suppress progress and run without a graph.
+
+```ts
+const publisher = {
+  user: authenticatedUserId, sessionId, streamId, capabilityProfile,
+}
+return withRunPublisher(publisher, () => registry.callTool(name, call.args, {
+  publisher: null, runId: null, nodeId: null, toolId, abortSignal,
+  state: { userId: authenticatedUserId, sessionId, streamId },
+  untrustedCaller: true,
+  meta: name === 'search_tools' || name === 'call_tool'
+    ? { mintGatewayToken, allow, prepareNative, claimGatewayCall }
+    : undefined,
+}))
+```
+
+Alternatively, pass that same object as `context.publisher` on each direct
+call. Keep the session fields in state for tools that use them as targets.
+State alone cannot authenticate a gateway call or grant access. Keep the
+signer and policy hooks on `context.meta` for `search_tools` and `call_tool`.
+Mint a short-lived bearer for the verified actor. Never accept a signer,
+token, profile or delegation from the client, model or tool arguments.
+The profile must grant tool read on `search_tools`, tool execute on
+`call_tool` and tool execute on each allowed `gateway:<namespace>/<name>`.
+The session's `allow` hook can restrict these grants further. Keep passing
+`privateDesktopStream` separately for private desktop calls.
+
+Graph neurons and CLI agents use the active run and subgraph grants.
+In `processors/run.ts`, supply a fresh verified actor bearer as
+`RunOptions.gatewayToken` alongside `connectionFetcher` when needed. A resolved connection can also provide a per-call bearer in
+`context.credentials.headers.Authorization`. Only a run acting as its owner
+can fall back to the owner's `RunOptions.authToken`. Setting an Authorization
+header in a neuron's `toolCredentials` requires a caller credential for the
+native gateway even on an owner run. Header templates remain available to
+explicitly attached MCP servers. Keep both sign-ins out of job input,
+graph state and queued payloads. Supply fresh credentials on continuation.
 
 ## Step outputs and target checks
 
