@@ -1,6 +1,7 @@
 import { tools, buildGuidance, type ToolName } from '@redbtn/elements/agent';
 import type { CapabilityProfile, CapabilityResource } from '../permissions/types';
 import { RUN_SCOPE } from '../permissions/workspace-grants';
+import { isFailClosedResource } from '../permissions/enforce';
 import { decide } from '../permissions/matcher';
 import { getCapabilityProfile, getCapabilityScopeKey } from '../run/contextLookup';
 import { runControlRegistry } from '../run/RunControlRegistry';
@@ -29,24 +30,52 @@ const readers: [CapabilityResource, string, string][] = [
   ['automation', 'get_automation', 'automation'],
   ['conversation', 'get_messages', 'conversation'],
   ['run', 'get_run', 'run'],
+  ['stream', 'get_stream_session', 'streamSession'],
+  ['stream', 'list_stream_sessions', 'streamSession'],
 ];
 
+// These read across everything the user can open, so they only count without a narrower grant.
+const broad: typeof readers = [
+  ['knowledge', 'search_all_libraries', 'librarySearch'],
+  ['automation', 'list_automations', 'automation'],
+  ['run', 'get_recent_runs', 'run'],
+];
+
+/**
+ * What the node's own readers can already reach, in the hub's grant format.
+ * A bare kind means everything of that kind the user can read. The hub checks
+ * the user's access again on every read.
+ */
 function dataGrants(profile: CapabilityProfile | undefined, names: readonly string[], userId: string) {
-  const grants = new Set<string>();
+  const all = new Set<string>();
+  const exact = new Set<string>();
+  const everything = (allowed: (resource: CapabilityResource) => boolean) => {
+    for (const [resource, reader, kind] of [...readers, ...broad]) {
+      if (names.includes(reader) && allowed(resource)) all.add(kind);
+    }
+  };
+  // Same rule as the tools: no profile is unrestricted, except for fail-closed resources.
+  if (!profile) everything(resource => !isFailClosedResource(resource));
   for (const grant of profile?.capabilities ?? []) {
     if (!grant.actions.includes('read')) continue;
-    const id = grant.selector;
+    const id = grant.selector.trim();
+    if (id === '*') everything(resource => resource === grant.resource);
     // The hub cannot represent a prefix. Never round it up to a wildcard.
     if (id === 'none' || !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,130}$/.test(id)) continue;
     for (const [resource, reader, kind] of readers) {
       if (grant.resource !== resource || !names.includes(reader)) continue;
       if (resource === 'state' && !/^[a-zA-Z0-9_.-]+$/.test(userId)) continue;
-      const address = resource === 'state' ? userId + '/' + id : id;
-      grants.add(kind + ':' + address);
+      exact.add(kind + ':' + (resource === 'state' ? userId + '/' + id : id));
     }
   }
-  const entries = [...grants];
-  if (entries.length > 64 || Buffer.byteLength(entries.join(',')) > 8192) return [];
+  // Past the hub's limits keep the first grants, so a long profile still works.
+  const entries: string[] = [];
+  let bytes = 0;
+  for (const entry of [...all, ...[...exact].filter(e => !all.has(e.split(':')[0]))]) {
+    bytes += Buffer.byteLength(entry) + 1;
+    if (entries.length === 64 || bytes > 8192) break;
+    entries.push(entry);
+  }
   return entries;
 }
 

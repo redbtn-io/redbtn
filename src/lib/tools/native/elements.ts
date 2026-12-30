@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tools, partsGuide, type ToolName } from '@redbtn/elements/agent';
 import { fits, fittingKinds, fields, validId, credentialLike } from '@redbtn/elements';
-import { redactSensitive, sensitiveKey } from '../../utils/redact-sensitive';
+import { redactSensitive } from '../../utils/redact-sensitive';
+import { getBaseUrl } from '../state-records-http';
 import { elementsAccess, hubRequest, type ElementsAccess } from '../elements-access';
 import type { NativeToolContext, NativeToolRegistry, NativeMcpResult } from '../native-registry';
 
@@ -17,22 +18,25 @@ function failure(text: string): NativeMcpResult {
   return { isError: true, content: [{ type: 'text', text }] };
 }
 
+const hubHost = () => '//' + new URL(getBaseUrl()).host;
+
+// The hub writes one safe sentence on what to change. Without it the agent can only guess.
+function hint(error?: Data): string | undefined {
+  const text = error?.message;
+  if (typeof text === 'string' && text.length > 0 && text.length <= 512 && !credentialLike(text) && !text.includes(hubHost())) return text;
+}
+
 function advice(status: number, error?: Data): string {
   if (status === 409 && error?.code === 'STALE' && Number.isSafeInteger(error.currentRev)) {
     return `The current revision is ${error.currentRev}, so read it and retry your edit against that revision.`;
   }
   switch (status) {
-    case 400: {
-      const field = /^ops\.([0-9]{1,2})\.(doc|set|at|literal|rev|id|as|op)\b/.exec(error?.message);
-      if (field) return `Correct the ${field[2]} field in operation ${Number(field[1]) + 1} and try again.`;
-      if (typeof error?.message === 'string' && error.message.startsWith('This looks like it holds a password')) return 'Remove private values and try again.';
-      return 'Check the tool fields and correct the request before retrying.';
-    }
+    case 400: return hint(error) ?? 'Check the tool fields and correct the request before retrying.';
     case 401:
     case 403: return denied;
     case 404: return unavailable;
     case 409: return 'Read the current host and use a new key for a changed request.';
-    case 413: return 'Reduce the request size and try again.';
+    case 413: return hint(error) ?? 'Reduce the request size and try again.';
     case 423: return 'Ask the owner to unlock the canvas before editing it.';
     default: return retry;
   }
@@ -40,11 +44,12 @@ function advice(status: number, error?: Data): string {
 
 function result(value: unknown, secrets: unknown[]): NativeMcpResult {
   const hidden = secrets.filter((s): s is string => typeof s === 'string' && s.length > 0);
-  const internal = /https?:\/\/|\blocalhost\b|\b[\w.-]+\.(?:internal|local|lan|svc)\b|\b(?:127|10|192\.168|169\.254|172\.(?:1[6-9]|2\d|3[01]))(?:\.\d{1,3}){2,3}\b|\[::1\]/i;
-  const privateText = (s: string) => internal.test(s) || credentialLike(s) ||
+  const hub = hubHost();
+  const privateText = (s: string) => credentialLike(s) || s.includes(hub) ||
     hidden.some(v => s === v || (v.length > 5 && s.includes(v)));
+  // Agents edit what they read here, so links and fields such as a column's key must survive.
   let text = JSON.stringify(redactSensitive(value), (k, v) => {
-    if (sensitiveKey(k) || /^(?:key|headers|internalKey|idempotencyKey)$/i.test(k) || privateText(k)) return undefined;
+    if (privateText(k)) return undefined;
     if (typeof v === 'string' && privateText(v)) return '[redacted]';
     return v;
   });
@@ -69,9 +74,6 @@ function client(access: ElementsAccess, signal: AbortSignal | null) {
     const response = await hubRequest(access, path, body, signal);
     const data = await response.json().catch(() => null) as Data | null;
     if (!response.ok) {
-      if (response.status === 400 && path === 'elements/saves') {
-        throw new Advice('Save a new layout with a name and optional roots only.');
-      }
       throw new Advice(advice(response.status, data?.error));
     }
     if (!data || typeof data !== 'object') throw new Advice(retry);
@@ -111,10 +113,14 @@ function client(access: ElementsAccess, signal: AbortSignal | null) {
     if (!access.sources.length) throw new Advice(denied);
     if (id.startsWith('src_')) return request('elements/resolve', { ref: id });
     let plan = access.plans.get(id);
-    if (!plan && of && access.sources.some(g => g.startsWith(id + ':'))) {
-      const { sources } = await directory('', 20, undefined, undefined, id);
-      const selected = sources.filter((s: Data) => s.id === of || s.title === of);
-      if (selected.length === 1) plan = selected[0].descriptor;
+    if (!plan && of && access.sources.some(g => g === id || g.startsWith(id + ':'))) {
+      // By name first, since the unfiltered page holds only 20.
+      for (const name of [of.slice(0, 128), '']) {
+        const { sources } = await directory(name, 20, undefined, undefined, id);
+        const selected = sources.filter((s: Data) => s.id === of || s.title === of);
+        if (selected.length === 1) plan = selected[0].descriptor;
+        if (selected.length) break;
+      }
     }
     if (!plan) throw new Advice('Find an available source first and read it by the returned id.');
     return request('elements/resolve', plan.kind === 'librarySearch' && q ? { ...plan, q } : plan);
@@ -130,9 +136,9 @@ function client(access: ElementsAccess, signal: AbortSignal | null) {
     if (withSources && (scope === 'sources' || cursor.startsWith('sources:'))) {
       const page = await directory(q, limit, cursor.replace(/^sources:/, ''), args.shape);
       for (const s of page.sources) {
-        const { descriptor, title, kind, shape, fields } = s;
+        const { descriptor, title, kind, shape, fields, fieldTypes } = s;
         if (args.forKind && !fits(args.forKind, { ...s, real: true })) continue;
-        matches.push({ what: 'source', id: remember(descriptor), title, kind, shape, fields });
+        matches.push({ what: 'source', id: remember(descriptor), title, kind, shape, fields, fieldTypes });
       }
       return { matches, cursor: page.cursor && 'sources:' + page.cursor };
     }

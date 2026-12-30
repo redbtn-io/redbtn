@@ -260,9 +260,9 @@ test('bearer runs do not send a service key or retry as a different principal', 
   expect(hub.calls[0].headers.has('x-internal-key')).toBe(false);
 });
 
-test('off, errors, secret fields, private addresses and large answers are safe for model and logs', async () => {
+test('off, errors, secret fields, the hub address and large answers are safe for model and logs', async () => {
   const args = { what: 'host', id: 'answer' };
-  const privateData = { token: 'hidden', key: 'private', url: 'http://hub.internal', value: '10.1.1.12', detail: 'test-service' };
+  const privateData = { token: 'hidden', url: 'http://hub.internal', detail: 'test-service' };
   hub.fetch.mockResolvedValueOnce(Response.json(privateData, { status: 500 }));
   expect((await call('elements_read', args)).text).toMatch(/^Try [^.]+\.$/);
   hub.fetch.mockRejectedValueOnce(new Error(JSON.stringify(privateData)));
@@ -275,7 +275,7 @@ test('off, errors, secret fields, private addresses and large answers are safe f
   expect((await call('elements_read', args)).text).toMatch(/^Elements is unavailable [^.]+\.$/);
   expect(toolLogInput('invoke_tool', { toolName: 'elements_apply', args: privateData })).toBeUndefined();
   const logs = [console.warn, console.log, console.error, console.info].map(fn => vi.mocked(fn).mock.calls);
-  expect(big.text + JSON.stringify(logs)).not.toMatch(/hidden|private"|hub\.internal|10\.1\.1\.12|test-service/);
+  expect(big.text + JSON.stringify(logs)).not.toMatch(/hidden|hub\.internal|test-service/);
 });
 
 test('guidance is added once at client width, with 390 fallback, and omitted without a grant or when off', async () => {
@@ -314,13 +314,41 @@ test('meta dispatch cannot discover or grant Elements to an unprofiled node', as
   expect((await call('list_available_tools', { filter: 'elements_' })).json().total).toBe(0);
 });
 
-test('safe hints identify the failing field and never echo the rest of a hub message', async () => {
-  const message = 'ops.1.doc.kind unsupported at http://hub.internal';
-  hub.fetch.mockResolvedValueOnce(Response.json({ error: { code: 'INVALID', message } }, { status: 400 }));
-  const r = await call('elements_apply', { host: 'answer', base: 0, ops });
-  expect(r.text).toBe('Correct the doc field in operation 2 and try again.');
+test('the agent reads what to change, and never the hub address', async () => {
+  const refuse = (message: string) => hub.fetch.mockResolvedValueOnce(Response.json({ error: { code: 'INVALID', message } }, { status: 400 }));
+  const edit = () => call('elements_apply', { host: 'answer', base: 0, ops });
+  refuse('Pick a kind that fits rows, such as table.');
+  expect(await edit()).toMatchObject({ failed: true, text: 'Pick a kind that fits rows, such as table.' });
+  refuse('ops.1.doc.kind unsupported at http://hub.internal');
+  expect((await edit()).text).toBe('Check the tool fields and correct the request before retrying.');
   hub.fetch.mockResolvedValueOnce(fail(423, 'LOCKED'));
   expect((await call('elements_apply', { host: 'canvas', base: 0, ops })).text).toContain('unlock');
+});
+
+test('an agent reaches exactly the live data its own tools can read', async () => {
+  const sent = async (listedTools: string[], capabilities?: Data[]) => {
+    run().capabilityProfile = capabilities && { name: 't', capabilities: [
+      { resource: 'elements', actions: ['execute'], selector: 'chat' }, ...capabilities] };
+    await call('elements_find', { q: '', scope: 'kinds' }, { listedTools: ['elements_find', ...listedTools] });
+    return hub.calls.at(-1)?.headers.get('x-elements-data');
+  };
+  const readers = ['list_documents', 'list_automations', 'workspace_get'];
+  expect(await sent(readers)).toBe('library,automation');
+  expect(await sent([])).toBeNull();
+  expect(await sent(readers, [{ resource: 'knowledge', actions: ['read'], selector: '*' }])).toBe('library');
+  expect(await sent(readers, [{ resource: 'knowledge', actions: ['write'], selector: '*' }])).toBeNull();
+  expect(await sent(readers, [{ resource: 'knowledge', actions: ['read'], selector: 'team-*' }])).toBeNull();
+  // An exact grant never widens to a list tool that reads everything.
+  expect(await sent(['list_automations'], [{ resource: 'automation', actions: ['read'], selector: 'a_1' }])).toBeNull();
+  const many = Array.from({ length: 70 }, (_, i) => ({ resource: 'knowledge', actions: ['read'], selector: 'lib_' + i }));
+  expect((await sent(readers, many))?.split(',')).toHaveLength(64);
+});
+
+test('links, column keys and addresses survive a read, so saving it back changes nothing', async () => {
+  const doc = { title: 'Links', columns: [{ key: 'site', label: 'Site' }], headers: ['A'],
+    rows: [{ site: 'https://example.com/a?b=1', version: '10.5.2', inputTokens: 12 }] };
+  hub.fetch.mockResolvedValueOnce(Response.json({ id: 'el_1', host: 'cn_thread1', doc }));
+  expect((await call('elements_read', { what: 'element', id: 'el_1' })).json().doc).toEqual(doc);
 });
 
 test('a real neuron step binds attachment tools, dispatches apply and omits input from the tool log', async () => {
