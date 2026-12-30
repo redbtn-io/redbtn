@@ -94,14 +94,21 @@ export function openWorld(dist: string) {
     async set(k: string, v: unknown, ...o: unknown[]) { note('redis', 'set', k, v, ...o); store.set(k, v); return 'OK'; }
     async exists(k: string) { note('redis', 'exists', k); return 1; }
     async scan(_c: string, _m: string, pattern: string) { note('redis', 'scan', pattern); return ['0', ['desk', 'web', 'dev'].map((i) => pattern.replace('*', 'install-' + i))]; }
-    async incr() { return 1; }
-    async expire() { return 1; }
+    incr() { return 1; }
+    async expire(..._args: unknown[]) { return 1; }
     async hget(k: string, f: string) { note('redis', 'hget', k, f); return JSON.stringify({ jobId: f, command: 'x', status: 'running', pid: 4242, startedAt: NOW }); }
     async hgetall() { return {}; }
     async llen() { return 1; }
-    async sadd() { return 1; }
+    async sadd(..._args: unknown[]) { return 1; }
     async smembers() { return []; }
-    async lrange() { return []; }
+    async lrange(key: string, from: number, to: number) { return (store.get(key) ?? []).slice(from, to < 0 ? undefined : to + 1); }
+    async rpush(key: string, ...values: string[]) {
+      note('redis', 'rpush', key, ...values);
+      const list = store.get(key) ?? [];
+      store.set(key, list);
+      return list.push(...values);
+    }
+    async ltrim(key: string, from: number, to: number) { store.set(key, await this.lrange(key, from, to)); return 'OK'; }
     async keys() { return []; }
     async subscribe(...names: string[]) { this.channels.push(...names); listeners.add(this); return names.length; }
     async unsubscribe() { listeners.delete(this); return 0; }
@@ -121,7 +128,35 @@ export function openWorld(dist: string) {
     }
     pipeline() { const pipe: any = new Proxy({}, { get: (_t, n) => (n === 'then' ? undefined : n === 'exec' ? async () => [] : (...a: unknown[]) => { note('redis', n, ...a); return pipe; }) }); return pipe; }
     multi() { return this.pipeline(); }
-    async eval() { return 1; }
+    // The recorder observes commands inside EVAL too. The message script
+    // scans the hot list (even on an index hit) before appending and trimming.
+    async eval(script: string, n: number, key: string, ids: string, ...args: string[]) {
+      if (n === 2 && script.includes("redis.call('publish'")) {
+        if (store.has(ids)) return 0;
+        const [, raw, ttl, channel] = args;
+        await this.publish(channel, raw);
+        await this.rpush(key, raw);
+        await this.expire(key, ttl);
+        store.set(ids, '1');
+        return 1;
+      }
+      if (n === 2 && script.includes("redis.call('incr'")) {
+        if (store.has(ids)) return store.get(ids);
+        const seq = this.incr();
+        store.set(ids, seq);
+        return seq;
+      }
+      if (n === 2 && script.includes("redis.call('lrange'")) {
+        const [id, raw, ttl, limit] = args;
+        await this.sadd(ids, id);
+        await this.expire(ids, ttl);
+        const messages = await this.lrange(key, 0, -1);
+        if (messages.some((entry: string) => JSON.parse(entry).id === id)) return 0;
+        await this.rpush(key, raw);
+        await this.ltrim(key, -Number(limit), -1);
+      }
+      return 1;
+    }
     duplicate() { return new Client(); }
   }
   replacePackage('ioredis', { default: Client, Redis: Client }, Client);
@@ -199,6 +234,14 @@ export function openWorld(dist: string) {
 
   // The run's own Redis. Usage events go to the first one a process sees, so there is one.
   const redis = memoryRedis();
+  // 0.0.354 drew one value from the world's seeded generator for the
+  // lock token. UUID lock owners now use a separate source of randomness.
+  // Keep subsequent generated run, thread and log IDs on the same sequence.
+  const set = redis.set;
+  redis.set = (key: string, value: string, ...opts: string[]) => {
+    if (key.startsWith('run:lock:') && opts.includes('NX') && /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(value)) Math.random();
+    return set(key, value, ...opts);
+  };
   redis.xadd = async (...entry: any[]) => { note('usage', entry[0], JSON.parse(entry.at(-1))); return '1-0'; };
 
   return {

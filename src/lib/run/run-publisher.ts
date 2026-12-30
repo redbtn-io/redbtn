@@ -1,3 +1,5 @@
+import { appendEvent, nextSequence } from './redis-events';
+import { DatabaseUnavailableError, redisCall, waitForDatabase, waitForTerminalWrite } from './database-wait';
 /**
  * RunPublisher
  *
@@ -295,21 +297,64 @@ export class RunPublisher {
    */
   private async releaseConcurrencySlot(): Promise<void> {
     if (!this.concurrencySlot || this.concurrencySlotReleased) return;
-    this.concurrencySlotReleased = true;
     try {
       await releaseAutomationSlot(this.redis, {
         automationId: this.concurrencySlot.automationId,
         triggerId: this.concurrencySlot.triggerId,
         runId: this.runId,
       });
+      this.concurrencySlotReleased = true;
     } catch (err) {
+      if (err instanceof DatabaseUnavailableError) this.deliveryExpired = true;
       console.warn(`[RunPublisher] concurrency release failed for ${this.runId}:`, err);
     }
   }
 
+  /** Cleanup must not open a second wait on an already expired Redis connection. */
+  private deliveryExpired = false;
+
+  get databaseTimedOut(): boolean { return this.deliveryExpired; }
+
+  /** Preserve terminal event order while both databases respond. */
+  private async finishTerminal(
+    event: RunEvent,
+    forward: () => Promise<void>,
+    persist: () => Promise<void>,
+  ): Promise<void> {
+    const deliver = async (task: Promise<unknown>) => {
+      try {
+        await task;
+      } catch (error) {
+        if (!(error instanceof DatabaseUnavailableError)) throw error;
+        this.deliveryExpired = true;
+        console.warn(`[RunPublisher] Terminal delivery for ${this.runId}:`, error);
+      }
+    };
+    // On responsive stores the UI sees message_stored before the run ends.
+    const writes: Promise<void>[] = [];
+    for (const start of [() => this.saveState(), persist, forward]) {
+      const write = deliver(start());
+      writes.push(write);
+      await waitForTerminalWrite(write);
+    }
+    const conversationId = this.state!.conversationId;
+    const clearPointer = conversationId
+      ? redisCall(() => releaseConversationPointerIfOwner(this.redis, conversationId, this.runId))
+      : Promise.resolve();
+    // A failed mirror cannot change the already-decided graph outcome.
+    await Promise.all([
+      this.publish(event),
+      this.releaseConcurrencySlot(),
+      // Compare-and-delete protects the pointer of a superseding run.
+      clearPointer,
+      redisCall(() => deleteSharedState(this.redis, this.runId)),
+      redisCall(() => deleteAutoState(this.redis, this.runId)),
+    ].map(deliver).concat(writes));
+  }
+
   /**
-   * Mirror a terminal verdict directly into the durable status stores before
-   * the terminal event/log is emitted. The BullMQ archiver remains responsible
+   * Mirror a terminal verdict directly into the durable status stores alongside
+   * terminal event delivery. The BullMQ archiver remains responsible
    * for the full event trace, but its enqueue is intentionally a side-channel;
    * status correctness cannot depend on that fire-and-forget delivery winning
    * a race with process shutdown or the Redis run-state TTL.
@@ -336,7 +381,7 @@ export class RunPublisher {
       if (!collection || !runId) return;
       writes.push((async () => {
         try {
-          await collection.updateOne(
+          await waitForDatabase('MongoDB', () => collection.updateOne(
             { runId, status: nonTerminalFilter },
             {
               $set: {
@@ -346,7 +391,7 @@ export class RunPublisher {
                 ...(includeError && error ? { error } : {}),
               },
             },
-          );
+          ));
         } catch (err) {
           // Do not turn a successfully-executed graph into run_error because a
           // mirror is temporarily unavailable. The awaited archive job and the
@@ -401,7 +446,7 @@ export class RunPublisher {
     };
     if (!this.redlog) return;
     try {
-      await this.redlog.log({
+      const pending = this.redlog.log({
         level: params.level,
         message: params.message,
         category: params.category,
@@ -418,6 +463,13 @@ export class RunPublisher {
         // exactly the same thing. See lib/utils/clamp-for-log.
         metadata: clampForLog(redactSensitive(meta)),
       });
+      // RedLog retries in the background with the original log id. If
+      // Redis already exhausted its budget, let it flush after run() settles.
+      if (this.deliveryExpired) {
+        void Promise.resolve(pending).catch(error => console.warn('[RunPublisher] Deferred log:', error));
+      } else {
+        await pending;
+      }
     } catch (error) {
       if (DEBUG) console.error('[RunPublisher] redlog error:', error);
     }
@@ -485,7 +537,7 @@ export class RunPublisher {
     });
     await this.saveState();
     if (isUsableConversationId(conversationId)) {
-      await this.redis.set(RunKeys.conversationRun(conversationId), this.runId, 'EX', this.stateTtl);
+      await redisCall(() => this.redis.set(RunKeys.conversationRun(conversationId), this.runId, 'EX', this.stateTtl));
       // Create ConversationPublisher for forwarding events to the chat UI
       try {
         this.convPublisher = createConversationPublisher({
@@ -511,6 +563,7 @@ export class RunPublisher {
         });
         if (DEBUG) console.log(`[RunPublisher] Conversation forwarding enabled for ${conversationId}${this.segmented ? ' (segmented turn-by-turn)' : ''}`);
       } catch (err) {
+        if (err instanceof DatabaseUnavailableError) throw err;
         console.warn('[RunPublisher] Failed to create conversation publisher:', err);
         this.convPublisher = null;
       }
@@ -618,62 +671,6 @@ export class RunPublisher {
     }
     this.state!.status = 'completed';
     this.state!.completedAt = Date.now();
-    await this.saveState();
-    await this.persistDurableTerminalStatus('completed');
-    if (this.state!.conversationId) {
-      // Compare-and-delete: only clear the pointer while it still names THIS run,
-      // so a run that already superseded us in this conversation keeps its pointer.
-      await releaseConversationPointerIfOwner(this.redis, this.state!.conversationId, this.runId);
-    }
-    // Drop the shared-state hash now that no parallel branches will
-    // run again. TTL would clean it up eventually, but explicit del
-    // keeps Redis tidy and reclaims the space immediately.
-    await deleteSharedState(this.redis, this.runId);
-    await deleteAutoState(this.redis, this.runId);
-    // Free this run's automation concurrency slot immediately (best-effort;
-    // the stale-window prune is the backstop if the process dies first).
-    await this.releaseConcurrencySlot();
-    // Presence: run done → clear the Working indicator.
-    if (this.convPublisher) {
-      await this.convPublisher.publishPresence(this.runId, 'idle', {
-        ...(this.agentId ? { agentId: this.agentId } : {}),
-      }).catch(() => {});
-    }
-    // Forward to conversation stream
-    if (this.convPublisher && this.convMessageId) {
-      try {
-        await this.convPublisher.publishRunComplete(
-          this.runId,
-          this.convMessageId,
-          this.state!.output.content || undefined,
-          // Pass the run's tool history for the persistence backstop. The
-          // archiver builds tool data from tool_event forwards; when those
-          // lapse silently the persisted assistant message has empty tools.
-          // This array goes into the message via persistMessage's in-place
-          // $set so the truth lands even when forwarding doesn't.
-          this.state!.tools,
-          // Pass the completed graph run trace so the chat UI can render the
-          // finished graph run. Node-progress events aren't forwarded over the
-          // conversation stream, so this server-side persistence is the only
-          // source of real executionPath/nodeProgress on the message.
-          {
-            graphId: this.state!.graphId,
-            runId: this.runId,
-            status: 'completed',
-            executionPath: this.state!.graph.executionPath || [],
-            nodeProgress: this.state!.graph.nodeProgress || {},
-          },
-          // Thread agentId through so it lands on metadata.agentId of the
-          // persisted message. Absent for single-agent / non-attributed runs.
-          this.agentId,
-          // Fallback / graph-declared error replies are marked so context
-          // loaders keep them out of prompt history (see response-kind.ts).
-          resolveResponseKind(output?.data ?? (finalState as { data?: unknown } | undefined)?.data),
-        );
-      } catch (err) {
-        console.warn("[RunPublisher] Conv forward run_complete failed:", err);
-      }
-    }
 
     // Build the run_complete event `output`:
     //   1. Start from the FULL final graph state (so any state-root field —
@@ -748,7 +745,6 @@ export class RunPublisher {
         }
         if (totT > 0 || inT > 0 || outT > 0) {
           this.recordUsage({ inputTokens: inT, outputTokens: outT, totalTokens: totT, model: m });
-          await this.saveState();
         }
       } else if (Array.isArray((safeFinalState as Record<string, any>)?.metadata?.tokens)) {
         let inT = 0, outT = 0, totT = 0, m: string | undefined;
@@ -760,19 +756,61 @@ export class RunPublisher {
         }
         if (totT > 0 || inT > 0 || outT > 0) {
           this.recordUsage({ inputTokens: inT, outputTokens: outT, totalTokens: totT, model: m });
-          await this.saveState();
         }
       }
     }
 
-    await this.publish({
+    // Presence: run done → clear the Working indicator.
+    if (this.convPublisher) {
+      void this.convPublisher.publishPresence(this.runId, 'idle', {
+        ...(this.agentId ? { agentId: this.agentId } : {}),
+      }).catch(() => {});
+    }
+    const conversation = async () => {
+      // Forward to conversation stream
+      if (this.convPublisher && this.convMessageId) {
+        try {
+          await this.convPublisher.publishRunComplete(
+            this.runId,
+            this.convMessageId,
+            this.state!.output.content || undefined,
+            // Pass the run's tool history for the persistence backstop. The
+            // archiver builds tool data from tool_event forwards; when those
+            // lapse silently the persisted assistant message has empty tools.
+            // This array goes into the message via persistMessage's in-place
+            // $set so the truth lands even when forwarding doesn't.
+            this.state!.tools,
+            // Pass the completed graph run trace so the chat UI can render the
+            // finished graph run. Node-progress events aren't forwarded over the
+            // conversation stream, so this server-side persistence is the only
+            // source of real executionPath/nodeProgress on the message.
+            {
+              graphId: this.state!.graphId,
+              runId: this.runId,
+              status: 'completed',
+              executionPath: this.state!.graph.executionPath || [],
+              nodeProgress: this.state!.graph.nodeProgress || {},
+            },
+            // Thread agentId through so it lands on metadata.agentId of the
+            // persisted message. Absent for single-agent / non-attributed runs.
+            this.agentId,
+            // Fallback / graph-declared error replies are marked so context
+            // loaders keep them out of prompt history (see response-kind.ts).
+            resolveResponseKind(output?.data ?? (finalState as { data?: unknown } | undefined)?.data),
+          );
+        } catch (err) {
+          console.warn("[RunPublisher] Conv forward run_complete failed:", err);
+        }
+      }
+    };
+    await this.finishTerminal({
       type: 'run_complete',
       metadata: this.state!.metadata,
       usage: this.state!.usage,
       output: eventOutput,
       exitCode,
       timestamp: Date.now(),
-    });
+    }, conversation, () => this.persistDurableTerminalStatus('completed'));
     const duration = this.state!.completedAt! - this.state!.startedAt;
     await this.persistLog({
       level: 'info',
@@ -805,67 +843,59 @@ export class RunPublisher {
     this.state!.status = 'error';
     this.state!.error = error;
     this.state!.completedAt = Date.now();
-    await this.saveState();
-    await this.persistDurableTerminalStatus('error', error);
-    if (this.state!.conversationId) {
-      // Compare-and-delete: spare a superseding run's pointer (see complete()).
-      await releaseConversationPointerIfOwner(this.redis, this.state!.conversationId, this.runId);
-    }
-    await deleteSharedState(this.redis, this.runId);
-    await deleteAutoState(this.redis, this.runId);
-    // Free this run's automation concurrency slot immediately (best-effort;
-    // the stale-window prune is the backstop if the process dies first).
-    await this.releaseConcurrencySlot();
-    // Presence: run errored → clear the Working indicator.
-    if (this.convPublisher) {
-      await this.convPublisher.publishPresence(this.runId, 'idle', {
-        ...(this.agentId ? { agentId: this.agentId } : {}),
-      }).catch(() => {});
-    }
-    // Forward to conversation stream
-    if (this.convPublisher && this.convMessageId) {
-      try {
-        // Pass tools so the assistant message gets the tool history that
-        // ran before the failure. Same backstop semantics as complete().
-        await this.convPublisher.publishRunError(
-          this.runId,
-          this.convMessageId,
-          error,
-          this.state!.tools,
-          // Thread agentId so failed-run messages are also attributed.
-          this.agentId,
-          // A failed run's turn is marked kind 'error' (kept out of history).
-          true,
-        );
-      } catch (err) {
-        console.warn("[RunPublisher] Conv forward run_error failed:", err);
-      }
-    }
     // Cap stack trace size to keep pub/sub + archive-queue payloads small.
     const truncatedStack =
       errorStack && errorStack.length > 4000
         ? errorStack.slice(0, 4000) + '\n...[truncated]'
         : errorStack;
     const ts = Date.now();
-    // Canonical terminal event
-    await this.publish({
+    // Presence: run errored → clear the Working indicator.
+    if (this.convPublisher) {
+      void this.convPublisher.publishPresence(this.runId, 'idle', {
+        ...(this.agentId ? { agentId: this.agentId } : {}),
+      }).catch(() => {});
+    }
+    const conversation = async () => {
+      // Forward to conversation stream
+      if (this.convPublisher && this.convMessageId) {
+        try {
+          // Pass tools so the assistant message gets the tool history that
+          // ran before the failure. Same backstop semantics as complete().
+          await this.convPublisher.publishRunError(
+            this.runId,
+            this.convMessageId,
+            error,
+            this.state!.tools,
+            // Thread agentId so failed-run messages are also attributed.
+            this.agentId,
+            // A failed run's turn is marked kind 'error' (kept out of history).
+            true,
+          );
+        } catch (err) {
+          console.warn("[RunPublisher] Conv forward run_error failed:", err);
+        }
+      }
+    };
+    await this.finishTerminal({
       type: 'run_error',
       error,
       errorStack: truncatedStack,
       runId: this.runId,
       exitCode: 1,
       timestamp: ts,
-    });
+    }, conversation, () => this.persistDurableTerminalStatus('error', error));
     // Alias event — publish both so any consumer listening for either name
     // resolves its wait. Webapp's dispatchToolCall already listens for both;
     // this future-proofs other consumers (e.g., logs page, chat UI).
-    await this.publish({
+    if (!this.deliveryExpired) await this.publish({
       type: 'run_failed',
       error,
       errorStack: truncatedStack,
       runId: this.runId,
       exitCode: 1,
       timestamp: ts,
+    }).catch(error => {
+      if (!(error instanceof DatabaseUnavailableError)) throw error;
     });
     await this.persistLog({
       level: 'error',
@@ -896,52 +926,41 @@ export class RunPublisher {
     this.state!.status = 'interrupted';
     this.state!.completedAt = Date.now();
     if (reason) this.state!.error = `interrupted: ${reason}`;
-    await this.saveState();
-    await this.persistDurableTerminalStatus('interrupted', this.state!.error);
-    if (this.state!.conversationId) {
-      // Compare-and-delete: spare a superseding run's pointer (see complete()).
-      // Critical on the interrupt path — interrupts are how one run supersedes
-      // another, so a fresh acquirer racing this cleanup is the common case.
-      await releaseConversationPointerIfOwner(this.redis, this.state!.conversationId, this.runId);
-    }
-    await deleteSharedState(this.redis, this.runId);
-    await deleteAutoState(this.redis, this.runId);
-    // Free this run's automation concurrency slot immediately (best-effort;
-    // the stale-window prune is the backstop if the process dies first).
-    await this.releaseConcurrencySlot();
+    const ts = Date.now();
     // Presence: run interrupted → clear the Working indicator.
     if (this.convPublisher) {
-      await this.convPublisher.publishPresence(this.runId, 'idle', {
+      void this.convPublisher.publishPresence(this.runId, 'idle', {
         ...(this.agentId ? { agentId: this.agentId } : {}),
       }).catch(() => {});
     }
-    // Forward to conversation stream if present so chat UI can render the
-    // interrupt indicator and stop showing the spinner.
-    if (this.convPublisher && this.convMessageId) {
-      try {
-        // Pass tools and partial content so the assistant message gets the
-        // history that ran before the interrupt, marked {kind: 'interrupted'}.
-        await this.convPublisher.publishRunInterrupted(
-          this.runId,
-          this.convMessageId,
-          reason ? `Run interrupted: ${reason}` : 'Run interrupted',
-          this.state!.tools,
-          // Thread agentId so interrupted-run messages are also attributed.
-          this.agentId,
-          this.state!.output?.content || '',
-        );
-      } catch (err) {
-        console.warn("[RunPublisher] Conv forward run_interrupted failed:", err);
+    const conversation = async () => {
+      // Forward to conversation stream if present so chat UI can render the
+      // interrupt indicator and stop showing the spinner.
+      if (this.convPublisher && this.convMessageId) {
+        try {
+          // Pass tools and partial content so the assistant message gets the
+          // history that ran before the interrupt, marked {kind: 'interrupted'}.
+          await this.convPublisher.publishRunInterrupted(
+            this.runId,
+            this.convMessageId,
+            reason ? `Run interrupted: ${reason}` : 'Run interrupted',
+            this.state!.tools,
+            // Thread agentId so interrupted-run messages are also attributed.
+            this.agentId,
+            this.state!.output?.content || '',
+          );
+        } catch (err) {
+          console.warn("[RunPublisher] Conv forward run_interrupted failed:", err);
+        }
       }
-    }
-    const ts = Date.now();
-    await this.publish({
+    };
+    await this.finishTerminal({
       type: 'run_interrupted',
       runId: this.runId,
       reason,
       exitCode: 130,
       timestamp: ts,
-    });
+    }, conversation, () => this.persistDurableTerminalStatus('interrupted', this.state!.error));
     await this.persistLog({
       level: 'info',
       category: 'run',
@@ -953,6 +972,14 @@ export class RunPublisher {
   // ===========================================================================
   // Status Updates
   // ===========================================================================
+
+  /** A progress line must never delay the database operation it describes. */
+  async databaseStatus(message: string): Promise<void> {
+    await Promise.all([
+      this.convPublisher?.status('database', message),
+      this.publish({ type: 'status', action: 'database', description: message, timestamp: Date.now() }),
+    ]);
+  }
 
   async status(action: string, description?: string): Promise<void> {
     this.ensureInitialized();
@@ -1592,7 +1619,7 @@ export class RunPublisher {
   // ===========================================================================
 
   async getState(): Promise<RunState | null> {
-    const data = await this.redis.get(RunKeys.state(this.runId));
+    const data = await redisCall(() => this.redis.get(RunKeys.state(this.runId)));
     if (!data) return null;
     return JSON.parse(data);
   }
@@ -1646,14 +1673,18 @@ export class RunPublisher {
 
   private async saveState(): Promise<void> {
     if (!this.state) return;
-    await this.redis.set(RunKeys.state(this.runId), JSON.stringify(this.state), 'EX', this.stateTtl);
+    await redisCall(() => this.redis.set(RunKeys.state(this.runId), JSON.stringify(this.state), 'EX', this.stateTtl));
   }
 
   async publish(event: RunEvent): Promise<void> {
     const channel = RunKeys.stream(this.runId);
     const eventsKey = RunKeys.events(this.runId);
-    const pub = new StreamPublisher({ redis: this.redis, channel, eventsKey, ttl: this.stateTtl });
-    await pub.publish(event as any);
+    if (this.redis.options && typeof this.redis.eval === 'function') {
+      await appendEvent(this.redis, eventsKey, channel, JSON.stringify(event), this.stateTtl);
+    } else {
+      const pub = new StreamPublisher({ redis: this.redis, channel, eventsKey, ttl: this.stateTtl });
+      await pub.publish(event as any);
+    }
     if (isProgressEvent(event)) {
       const heartbeat = await touchRunProgress({
         redis: this.redis,
@@ -1717,11 +1748,8 @@ export class RunPublisher {
     if (process.env.ARCHIVE_QUEUE_DISABLED === 'true') return;
     try {
       const seqKey = `archive:seq:run:${this.runId}`;
-      const seq = await this.redis.incr(seqKey);
-      // Expire the seq counter after the run state TTL so it doesn't accumulate
-      if (seq === 1) {
-        await this.redis.expire(seqKey, this.stateTtl);
-      }
+      const seq = await nextSequence(this.redis, seqKey, this.stateTtl);
+      if (!this.redis.options && seq === 1) await this.redis.expire(seqKey, this.stateTtl);
       // Strip base64 audio payload — archive metadata only by default
       let archiveEvent: Record<string, unknown> = event as unknown as Record<string, unknown>;
       if ((event as any).type === 'audio_chunk') {
@@ -1745,16 +1773,17 @@ export class RunPublisher {
       // Use module-level singleton Queue to avoid per-event connection churn (C-1).
       const prefix = bullmqPrefix();
       const queue = getArchiveQueue('run-archive', this.redis, prefix);
-      await queue.add('archive', jobData, {
+      const jobId = createRunArchiveJobId(this.runId, seq);
+      await waitForDatabase('Redis', () => queue.add('archive', jobData, {
         // BullMQ does not allow colons in jobIds — use underscore separator.
         // Timestamped so a restarted seq counter can't collide with a
         // retained completed job and be silently deduped.
-        jobId: createRunArchiveJobId(this.runId, seq),
+        jobId,
         removeOnComplete: { age: 3600, count: 500 },
         removeOnFail: { age: 86400 },
-      });
+      }), true);
     } catch (err) {
-      if (DEBUG) console.error('[RunPublisher] _enqueueArchive error:', err);
+      console.warn('[RunPublisher] _enqueueArchive error:', err);
     }
   }
 

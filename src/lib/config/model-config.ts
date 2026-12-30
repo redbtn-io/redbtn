@@ -1,3 +1,4 @@
+import { mongo } from '../run/database-wait';
 /**
  * Which models the platform uses when no neuron says so, and the nicknames that
  * stand for neuron ids.
@@ -108,13 +109,13 @@ let inFlight: Promise<ModelConfig> | null = null;
 export async function loadModelConfig(): Promise<ModelConfig> {
   if (loadedAt && Date.now() - loadedAt < REFRESH_MS) return current;
   if (inFlight) return inFlight;
-  const db = mongoose.connection.readyState === 1 ? mongoose.connection.db : undefined;
+  const db = mongoose.connection.db;
   if (!db) return current;
   inFlight = (async () => {
     try {
-      const doc = await db
+      const doc = await mongo<any>(() => db
         .collection<{ _id: string }>(MODEL_CONFIG_COLLECTION)
-        .findOne({ _id: MODEL_CONFIG_ID }, { maxTimeMS: 2_000 });
+        .findOne({ _id: MODEL_CONFIG_ID }, { maxTimeMS: 2_000 }));
       current = mergeModelConfig(doc);
     } catch (err) {
       // Keep the last good values: a database hiccup must not change models.

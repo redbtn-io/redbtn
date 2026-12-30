@@ -20,6 +20,9 @@ import { endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/priva
 import { runControlRegistry, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
 import { getOrCreateMeteringClient, withOrgStamp } from '../lib/run/meteringClient';
+import { createConversationPublisher } from '../lib/conversation';
+import { isUsableConversationId } from '../lib/conversation/conversation-id';
+import { type Database, withRunDatabases, DatabaseUnavailableError, redisCall } from '../lib/run/database-wait';
 import { resolveCapabilityProfile } from '../lib/permissions/resolve';
 import { normalizeProfile } from '../lib/permissions/enforce';
 import { constrainProfile } from '../lib/permissions/constrain';
@@ -353,6 +356,7 @@ async function loadUserSettings(userId: string) {
     console.warn(`[run] User ${userId} not found, using defaults`);
     return defaults;
   } catch (error) {
+    if (error instanceof DatabaseUnavailableError) throw error;
     console.error('[run] Error loading user settings:', error);
     return defaults;
   }
@@ -613,6 +617,7 @@ function startRunProgressWatchdog(args: {
   intervalMs?: number;
   /** Called right before the watchdog aborts the run for its own terminal error. */
   onTerminal?: () => void;
+  isWaiting?: () => boolean;
 }): { promise: Promise<never>; stop: () => void } {
   const intervalMs = args.intervalMs ?? getRunProgressWatchdogIntervalMs(args.idleTimeoutMs);
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -635,6 +640,8 @@ function startRunProgressWatchdog(args: {
 
     const check = async () => {
       if (stopped) return;
+      // A database pause is accounted for by its deadline and the wall clock.
+      if (args.isWaiting?.()) return schedule();
       const lastProgressAt = await getLastProgressAt(args.publisher);
       // stop() may have been called while the state read was in flight
       // (run settled / interrupted) — don't abort a run we no longer own.
@@ -763,6 +770,12 @@ function isRunSettled(publisher: RunPublisher): boolean {
   return typeof status === 'string' && SETTLED_RUN_STATUSES.has(status);
 }
 
+/** Terminal metadata is local. Older publisher adapters only cache output. */
+function terminalState(publisher: RunPublisher) {
+  const state = publisher.getCachedState?.();
+  return state?.graph ? state : publisher.getState();
+}
+
 /**
  * Settle an interrupted run from the watchdog when the graph step in flight
  * ignores the abort. Publishes the same terminal `run_interrupted` verdict
@@ -772,16 +785,19 @@ function isRunSettled(publisher: RunPublisher): boolean {
 async function interruptRunFromWatchdog(
   publisher: RunPublisher,
   error: RunInterruptedError,
+  detached = false,
 ): Promise<RunResult> {
   const reason = error.reason;
   if (!isRunSettled(publisher)) {
     try {
-      await publisher.interrupt(reason);
+      const terminal = publisher.interrupt(reason);
+      if (detached) void terminal.catch(err => console.warn('[run] Deferred interrupt:', err));
+      else await terminal;
     } catch (publishErr) {
       console.error('[run:watchdog] publisher.interrupt() failed:', publishErr);
     }
   }
-  const state = await publisher.getState();
+  const state = publisher.getCachedState?.() ?? await publisher.getState();
   const cached = publisher.getCachedState?.();
   return {
     runId: publisher.id,
@@ -816,11 +832,16 @@ async function interruptRunFromWatchdog(
 
 async function failRunFromWatchdog(
   publisher: RunPublisher,
-  error: RunProgressWatchdogError | RunConfigTimeoutError,
+  error: RunProgressWatchdogError | RunConfigTimeoutError | DatabaseUnavailableError,
+  detached = false,
 ): Promise<RunResult> {
   const stack = error.stack;
   try {
-    if (!isRunSettled(publisher)) await publisher.fail(error.message, stack);
+    if (!isRunSettled(publisher)) {
+      const terminal = publisher.fail(error.message, stack);
+      if (detached) void terminal.catch(err => console.warn('[run] Deferred failure:', err));
+      else await terminal;
+    }
   } catch (publishErr) {
     console.error('[run:watchdog] publisher.fail() failed:', publishErr);
     try {
@@ -832,7 +853,7 @@ async function failRunFromWatchdog(
       );
     } catch { /* give up — we tried */ }
   }
-  const state = await publisher.getState();
+  const state = publisher.getCachedState?.() ?? await publisher.getState();
   return {
     runId: publisher.id,
     graphId: state?.graphId || '',
@@ -880,7 +901,9 @@ async function executeWithRunProgressWatchdog(
   // doesn't mistake a self-inflicted abort for an external interrupt.
   let terminalAbortInFlight = false;
   const onTerminal = () => { terminalAbortInFlight = true; };
-  const progressWatchdog = startRunProgressWatchdog({ ...args, onTerminal });
+  const waiting = new Map<Database, number>();
+  const isWaiting = () => [...waiting.values()].some(count => count > 0);
+  const progressWatchdog = startRunProgressWatchdog({ ...args, onTerminal, isWaiting });
   // Wall-clock timeout is always enforced (capped at platform ceiling).
   // Default 24h for unset, 7-day ceiling for explicit 0 / "unlimited". There is never a truly unbounded run.
   const configTimeout = args.configTimeoutMs > 0 ? startRunConfigTimeout({ ...args, onTerminal }) : null;
@@ -893,16 +916,30 @@ async function executeWithRunProgressWatchdog(
     isSuppressed: () => terminalAbortInFlight,
   });
   try {
-    const racers: Promise<RunResult>[] = [operation(), progressWatchdog.promise, abortWatch.promise];
+    let failDatabase!: (error: DatabaseUnavailableError) => void;
+    const databaseFailure = new Promise<never>((_, reject) => {
+      failDatabase = error => {
+        if (isRunSettled(args.publisher)) return;
+        onTerminal();
+        reject(error);
+        abortRunForTerminalError(args.runId, args.abortController, error.message);
+      };
+    });
+    const execution = withRunDatabases({
+      runId: args.runId, signal: args.abortController.signal, fail: failDatabase, waiting,
+      settled: () => isRunSettled(args.publisher),
+      notify: message => args.publisher.databaseStatus(message),
+    }, operation);
+    const racers: Promise<RunResult>[] = [execution, progressWatchdog.promise, abortWatch.promise, databaseFailure];
     if (configTimeout) racers.push(configTimeout.promise);
     return await Promise.race(racers);
   } catch (err) {
-    if (err instanceof RunProgressWatchdogError || err instanceof RunConfigTimeoutError) {
-      return failRunFromWatchdog(args.publisher, err);
+    if (err instanceof RunProgressWatchdogError || err instanceof RunConfigTimeoutError || err instanceof DatabaseUnavailableError) {
+      return failRunFromWatchdog(args.publisher, err, isWaiting() || err instanceof DatabaseUnavailableError);
     }
     if (err instanceof RunInterruptedError) {
       console.warn(`[run] ${args.runId} interrupted while a step was still executing — settling without waiting for it`);
-      return interruptRunFromWatchdog(args.publisher, err);
+      return interruptRunFromWatchdog(args.publisher, err, isWaiting());
     }
     throw err;
   } finally {
@@ -1180,7 +1217,7 @@ async function executeNonStreaming(
       { content: cleanedContent, thinking, data: result.data || {} },
       result as Record<string, unknown>,
     );
-    const state = await publisher.getState();
+    const state = await terminalState(publisher);
     return {
       runId,
       graphId: state?.graphId || '',
@@ -1227,7 +1264,7 @@ async function executeNonStreaming(
       } catch (publishErr) {
         console.error('[run:executeNonStreaming] publisher.interrupt() failed:', publishErr);
       }
-      const state = await publisher.getState();
+      const state = await terminalState(publisher);
       return {
         runId,
         graphId: state?.graphId || '',
@@ -1274,7 +1311,7 @@ async function executeNonStreaming(
         );
       } catch { /* give up — we tried */ }
     }
-    const state = await publisher.getState();
+    const state = await terminalState(publisher);
     return {
       runId,
       graphId: state?.graphId || '',
@@ -1484,7 +1521,7 @@ async function executeStreaming(
       { content: finalContent, thinking: finalThinking, data: finalData },
       graphFinalState ?? undefined,
     );
-    const state = await publisher.getState();
+    const state = await terminalState(publisher);
     return {
       runId,
       graphId: state?.graphId || '',
@@ -1530,7 +1567,7 @@ async function executeStreaming(
       } catch (publishErr) {
         console.error('[run:executeStreaming] publisher.interrupt() failed:', publishErr);
       }
-      const state = await publisher.getState();
+      const state = await terminalState(publisher);
       return {
         runId,
         graphId: state?.graphId || '',
@@ -1576,7 +1613,7 @@ async function executeStreaming(
         );
       } catch { /* give up — we tried */ }
     }
-    const state = await publisher.getState();
+    const state = await terminalState(publisher);
     return {
       runId,
       graphId: state?.graphId || '',
@@ -1653,11 +1690,12 @@ async function subscribeForInterrupt(
   const channel = RunKeys.interrupt(runId);
   const ackChannel = RunKeys.interruptAck(runId);
   try {
-    await sub.subscribe(channel);
+    await redisCall(() => sub.subscribe(channel));
   } catch (err) {
     console.warn(`[run] subscribeForInterrupt(${runId}): subscribe failed:`, err);
-    try { await sub.quit(); } catch { /* ignore */ }
-    try { await ackPub.quit(); } catch { /* ignore */ }
+    sub.disconnect?.();
+    ackPub.disconnect?.();
+    if (err instanceof DatabaseUnavailableError) throw err;
     return { quit: async () => { /* noop */ } };
   }
   sub.on('message', async (_chan: string, raw: string) => {
@@ -1785,15 +1823,11 @@ async function subscribeForInterrupt(
   });
   return {
     quit: async () => {
-      try {
-        await sub.unsubscribe(channel);
-      } catch { /* ignore */ }
-      try {
-        await sub.quit();
-      } catch { /* ignore */ }
-      try {
-        await ackPub.quit();
-      } catch { /* ignore */ }
+      // UNSUBSCRIBE and QUIT need replies, which a frozen server cannot send.
+      for (const connection of [sub, ackPub]) {
+        if (connection.disconnect) connection.disconnect();
+        else await connection.quit().catch(() => {});
+      }
     },
   };
 }
@@ -1835,25 +1869,46 @@ export async function run(
     const message = err instanceof Error ? err.message : String(err);
     const stack = err instanceof Error ? err.stack : undefined;
     try {
-      await publishRunError(redisForFallback, runId, `[run:${where}] ${message}`, {
+      const delivery = publishRunError(redisForFallback, runId, `[run:${where}] ${message}`, {
         errorStack: stack,
         userId,
         graphId: options.graphId,
         conversationId: options.conversationId,
       });
+      // The failed operation already consumed the outage budget. The
+      // fallback can be delivered on reconnect without blocking run().
+      if (err instanceof DatabaseUnavailableError) {
+        void delivery.catch(error => console.warn('[run] Deferred startup error:', error));
+      } else {
+        await delivery;
+      }
     } catch (publishErr) {
       console.error(`[run] Fallback publishRunError failed for ${runId}:`, publishErr);
     }
   };
+
+  // Startup precedes the graph watchdog, including the very first lock
+  // command. Its notices still need to reach an existing conversation.
+  const startupSignal = new AbortController().signal;
+  const startup = <T>(operation: () => T) => withRunDatabases({
+    runId, signal: startupSignal, waiting: new Map(),
+    fail: () => {}, // Startup awaits the rejecting operation directly.
+    notify: async message => {
+      const conversationId = options.conversationId;
+      if (red.redis && isUsableConversationId(conversationId)) {
+        await createConversationPublisher({ redis: red.redis, conversationId, userId }).status('database', message);
+      }
+    },
+  }, operation);
 
   let userSettings: Awaited<ReturnType<typeof loadUserSettings>>;
   let actualGraphId: string;
   let graphName: string;
   let compiledGraph: any;
   try {
-    userSettings = await loadUserSettings(userId);
+    userSettings = await startup(() => loadUserSettings(userId));
     const graphId = options.graphId || userSettings.defaultGraphId;
-    const loaded = await loadGraph(red, graphId, userId, { fallback: !options.automationRunId });
+    const loaded = await startup(() => loadGraph(red, graphId, userId, { fallback: !options.automationRunId }));
     compiledGraph = loaded.compiledGraph;
     actualGraphId = loaded.graphId;
     graphName = loaded.graphName;
@@ -1872,11 +1927,16 @@ export async function run(
   const lockKey = options.conversationId || runId;
   const agentId = (options as any).agentId as string | undefined;
   const runLock = new RunLock(redis);
-  let lock;
+  let lock: Awaited<ReturnType<RunLock['acquire']>> = null;
+  const releaseStartupLock = async (error: unknown) => {
+    const release = lock?.release().catch(() => {});
+    if (!(error instanceof DatabaseUnavailableError)) await release;
+  };
   try {
     // lockWaitMs is opt-in (steer-dispatch handoff only) — default fail-fast.
     const lockWaitMs = Math.max(0, (options as RunOptions).lockWaitMs ?? 0);
-    lock = await runLock.acquire(lockKey, { agentId, ...(lockWaitMs > 0 ? { waitMs: lockWaitMs } : {}) });
+    const lockOptions = { agentId, ...(lockWaitMs > 0 ? { waitMs: lockWaitMs } : {}) };
+    lock = await startup(() => runLock.acquire(lockKey, lockOptions));
   } catch (err) {
     await publishFallbackError(err, 'lock-acquire');
     throw err;
@@ -1931,13 +1991,15 @@ export async function run(
 
   console.log(`[run] ${new Date().toISOString()} Calling publisher.init() for run ${runId}`);
   try {
-    await publisher.init(actualGraphId, graphName, input, options.conversationId, triggerType, options.messageId);
+    await startup(() => publisher.init(
+      actualGraphId, graphName, input, options.conversationId, triggerType, options.messageId,
+    ));
   } catch (err) {
     // publisher.init() bootstraps Redis state + emits run_start. If it fails,
     // the publisher isn't usable for `fail()` — emit a terminal error via the
     // bare helper and release the lock before rethrowing.
     await publishFallbackError(err, 'publisher-init');
-    try { await lock.release(); } catch { /* ignore */ }
+    await releaseStartupLock(err);
     throw err;
   }
   console.log(`[run] ${new Date().toISOString()} publisher.init() complete for run ${runId}`);
@@ -2071,6 +2133,8 @@ export async function run(
     // (lib/run/contextLookup `getOverrideCeiling`).
     capabilityProfileIsOverride: options.capabilityProfileOverride ? true : undefined,
   });
+  // The run owns branch cleanup. Direct executor callers still release on step exit.
+  runCtx.branchReleases = new Map();
   // Local controller kept for legacy/fallback paths (anyone reading
   // `state._abortController` directly). Wired so the run-controller
   // aborting ALSO trips this one — no functional dependency, just defense.
@@ -2095,8 +2159,14 @@ export async function run(
   //      webapp endpoint times out and force-kills the run.
   let interruptSub: { quit: () => Promise<void> } | null = null;
   try {
-    interruptSub = await subscribeForInterrupt(runId, abortController, redis);
+    interruptSub = await startup(() => subscribeForInterrupt(runId, abortController, redis));
   } catch (subErr) {
+    if (subErr instanceof DatabaseUnavailableError) {
+      runControlRegistry.unregister(runId);
+      await releaseStartupLock(subErr);
+      await publishFallbackError(subErr, 'interrupt-subscribe');
+      throw subErr;
+    }
     // If we can't subscribe, the run still proceeds — interrupts will simply
     // be no-ops (and the webapp endpoint will time out → force-kill). Log
     // but don't fail.
@@ -2112,19 +2182,23 @@ export async function run(
     const nodeCount = compiledGraph.config?.nodes?.length || 0;
     const entryNodeId = compiledGraph.config?.nodes?.[0]?.id || 'entry';
     console.log(`[run] ${new Date().toISOString()} Publishing graph_start for run ${runId}`);
-    await publisher.graphStart(nodeCount, entryNodeId);
+    await startup(() => publisher.graphStart(nodeCount, entryNodeId));
   } catch (err) {
     // Any failure here (state builder throws, graphStart publish fails) must
     // still emit a terminal error via the initialised publisher — and if that
     // itself fails, fall through to the raw helper as a last resort.
     const message = err instanceof Error ? err.message : String(err);
     const stack = err instanceof Error ? err.stack : undefined;
-    try {
-      await publisher.fail(`[run:graph-start] ${message}`, stack);
-    } catch {
+    if (err instanceof DatabaseUnavailableError) {
       await publishFallbackError(err, 'graph-start');
+    } else {
+      try {
+        await publisher.fail(`[run:graph-start] ${message}`, stack);
+      } catch {
+        await publishFallbackError(err, 'graph-start');
+      }
     }
-    try { await lock.release(); } catch { /* ignore */ }
+    await releaseStartupLock(err);
     if (interruptSub) { try { await interruptSub.quit(); } catch { /* ignore */ } }
     runControlRegistry.unregister(runId);
     throw err;
@@ -2136,7 +2210,7 @@ export async function run(
     // we hold the token.
     try { lock.stopRenewal(); } catch { /* ignore */ }
     if (interruptSub) {
-      try { await interruptSub.quit(); } catch { /* ignore */ }
+      void interruptSub.quit().catch(() => {});
     }
     // Fire the run-level AbortController BEFORE unregistering. Indicator
     // loops + other long-running Promises spawned in parallel branches
@@ -2156,9 +2230,15 @@ export async function run(
     // messages. If we unregistered first, an interrupt arriving in the gap
     // would find no context and ack:false even though the run was healthy.
     await endPrivateDesktopAgents(runCtx);
+    const failed = publisher.getCachedState?.()?.status !== 'completed';
+    await Promise.all(Array.from(runCtx.branchReleases?.values() ?? [], release => release(failed)));
     runControlRegistry.unregister(runId);
-    await lock.release();
-    console.log(`[run] Released lock for conversation ${lockKey}`);
+    // A frozen Redis socket can still report 'ready'. Enqueue the token-
+    // guarded release, but never give an aborted run a second outage budget.
+    const release = lock.release()
+      .then(() => console.log(`[run] Released lock for conversation ${lockKey}`))
+      .catch(error => console.warn('[run] Could not release lock:', error));
+    if (!redis.status || (!failed && !publisher.databaseTimedOut)) await release;
   };
 
   if (stream) {

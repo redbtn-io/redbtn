@@ -170,6 +170,8 @@ export interface RunControlContext {
    * `contextLookup.ts` which fall back to `state.X` for direct/test callers.
    */
   runPublisher?: any;
+  /** Keep branch checkouts until the run's verdict is known. */
+  branchReleases?: Map<string, (failed: boolean) => Promise<void>>;
   neuronRegistry?: any;
   mcpClient?: any;
   memory?: any;

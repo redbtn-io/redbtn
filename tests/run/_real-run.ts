@@ -40,8 +40,24 @@ export function memoryRedis() {
       try { published.push({ channel, event: JSON.parse(raw) }); } catch { published.push({ channel, event: raw }); }
       return 1;
     },
-    // The scripts in use compare a token and then delete or renew the key.
-    eval: async (script: string, _n: number, key: string, token: string) => {
+    // Run the append and its receipt together, forwarding the actual
+    // fields to the same command handlers as standalone writes.
+    eval: async (script: string, n: number, key: string, token: string, ...args: string[]) => {
+      if (n === 2 && script.includes("redis.call('xadd'")) {
+        if (kv.has(token)) return 0;
+        const [kind, ...fields] = args;
+        if (kind === 'stream') {
+          await redis.xadd(key, ...fields);
+        } else {
+          const [raw, ttl, channel] = fields;
+          await redis.publish(channel, raw);
+          await redis.rpush(key, raw);
+          await redis.expire(key, ttl);
+        }
+        kv.set(token, '1');
+        return 1;
+      }
+      // Lock scripts compare a token and then delete or renew the key.
       if (kv.get(key) !== token) return 0;
       if (script.includes('"del"')) kv.delete(key);
       return 1;

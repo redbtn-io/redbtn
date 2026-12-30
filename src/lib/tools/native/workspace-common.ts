@@ -42,7 +42,7 @@ export function resolveWorkspaceDb(context: NativeToolContext): Db | null {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const mongoose = require('mongoose');
-    if (mongoose?.connection?.readyState === 1 && mongoose.connection.db) return mongoose.connection.db;
+    if (mongoose?.connection?.db) return mongoose.connection.db;
   } catch {
     /* mongoose unavailable */
   }

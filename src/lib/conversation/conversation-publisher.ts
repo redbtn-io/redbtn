@@ -1,3 +1,5 @@
+import { appendEvent, nextSequence } from '../run/redis-events';
+import { mongo, waitForDatabase, waitForTerminalWrite } from '../run/database-wait';
 /**
  * ConversationPublisher -- publishes messages and events to a conversation stream.
  *
@@ -273,7 +275,9 @@ export class ConversationPublisher {
     /** Set when the final content is not a model answer (see response-kind.ts). */
     responseKind?: ResponseKind,
   ): Promise<void> {
-    await this.publish({
+    // Start the live event first. A stalled Redis reply must not prevent
+    // the independently deduplicated Mongo backstop from storing the turn.
+    const delivery = this.publish({
       type: 'run_complete',
       runId,
       messageId,
@@ -282,7 +286,8 @@ export class ConversationPublisher {
       ...(agentId ? { agentId } : {}),
       ...(responseKind ? { responseKind } : {}),
       timestamp: Date.now(),
-    });
+    }).catch(error => console.warn('[ConversationPublisher] Terminal delivery failed:', error));
+    await waitForTerminalWrite(delivery);
     // Persist whenever we have a messageId — runs can complete with empty
     // finalContent (tool-only outputs, voice paths, edge cases) and the
     // tools still need to land on the Mongo message. The archiver's $push
@@ -304,6 +309,7 @@ export class ConversationPublisher {
         console.error('[ConversationPublisher] Backstop persistMessage failed:', err);
       }
     }
+    await delivery;
   }
 
   /** Signal a run has failed in this conversation.
@@ -330,14 +336,17 @@ export class ConversationPublisher {
      */
     markAsError = false,
   ): Promise<void> {
-    await this.publish({
+    // Start the live event first. A stalled Redis reply must not prevent
+    // the independently deduplicated Mongo backstop from storing the turn.
+    const delivery = this.publish({
       type: 'run_error',
       runId,
       messageId,
       error,
       ...(agentId ? { agentId } : {}),
       timestamp: Date.now(),
-    });
+    }).catch(error => console.warn('[ConversationPublisher] Terminal delivery failed:', error));
+    await waitForTerminalWrite(delivery);
     // Persist when we have tools OR an agentId to stamp. Even with no tool
     // history, we need the message to carry the agentId attribution so reload
     // doesn't render a grey "Assistant" bubble for failed/interrupted agents.
@@ -363,6 +372,7 @@ export class ConversationPublisher {
         console.error('[ConversationPublisher] Failed/interrupted backstop persistMessage failed:', err);
       }
     }
+    await delivery;
   }
 
   /**
@@ -379,14 +389,17 @@ export class ConversationPublisher {
     agentId?: string,
     content?: string,
   ): Promise<void> {
-    await this.publish({
+    // Start the live event first. A stalled Redis reply must not prevent
+    // the independently deduplicated Mongo backstop from storing the turn.
+    const delivery = this.publish({
       type: 'run_interrupted',
       runId,
       messageId,
       reason,
       ...(agentId ? { agentId } : {}),
       timestamp: Date.now(),
-    });
+    }).catch(error => console.warn('[ConversationPublisher] Terminal delivery failed:', error));
+    await waitForTerminalWrite(delivery);
 
     if (messageId) {
       try {
@@ -407,6 +420,7 @@ export class ConversationPublisher {
         console.error('[ConversationPublisher] Interrupted persistMessage failed:', err);
       }
     }
+    await delivery;
   }
 
   /**
@@ -624,14 +638,21 @@ export class ConversationPublisher {
   private async publish(event: ConversationEvent): Promise<void> {
     const json = JSON.stringify(event);
     const isEphemeral = ConversationPublisher.EPHEMERAL_TYPES.has(event.type);
-    // Publish to pub/sub for live listeners (always)
-    await this.redis.publish(this.channel, json);
-    // Skip replay list and archive for ephemeral events (e.g. audio chunks)
-    if (!isEphemeral) {
-      await this.redis.rpush(this.eventsKey, json);
-      await this.redis.expire(this.eventsKey, this.ttl);
+    if (!isEphemeral && this.redis.options && typeof this.redis.eval === 'function') {
+      await appendEvent(this.redis, this.eventsKey, this.channel, json, this.ttl);
       this._enqueueArchive(event).catch(() => {});
+      return;
     }
+    // Publish to pub/sub for live listeners (always)
+    if (isEphemeral) {
+      // Presence updates are safe to replay and can also meet a silent socket.
+      await waitForDatabase('Redis', () => this.redis.publish(this.channel, json));
+      return;
+    }
+    await this.redis.publish(this.channel, json);
+    await this.redis.rpush(this.eventsKey, json);
+    await this.redis.expire(this.eventsKey, this.ttl);
+    this._enqueueArchive(event).catch(() => {});
   }
 
   /**
@@ -645,11 +666,8 @@ export class ConversationPublisher {
     if (process.env.ARCHIVE_QUEUE_DISABLED === 'true') return;
     try {
       const seqKey = `archive:seq:conv:${this.conversationId}`;
-      const seq = await this.redis.incr(seqKey);
-      // Expire the seq counter after the events TTL
-      if (seq === 1) {
-        await this.redis.expire(seqKey, this.ttl);
-      }
+      const seq = await nextSequence(this.redis, seqKey, this.ttl);
+      if (!this.redis.options && seq === 1) await this.redis.expire(seqKey, this.ttl);
       // Strip base64 from attachment events -- archive references only
       let archiveEvent: Record<string, unknown> = event as unknown as Record<string, unknown>;
       if ((event as any).type === 'attachment' && (archiveEvent as any).base64) {
@@ -667,16 +685,17 @@ export class ConversationPublisher {
       // Use module-level singleton Queue to avoid per-event connection churn (C-1).
       const prefix = bullmqPrefix();
       const queue = getArchiveQueue('conversation-archive', this.redis, prefix);
-      await queue.add('archive', jobData, {
+      const jobId = createConversationArchiveJobId(this.conversationId, seq);
+      await waitForDatabase('Redis', () => queue.add('archive', jobData, {
         // BullMQ keeps completed jobs for a while. The sequence key can expire
         // before those old job IDs are removed, so the job ID must not be just
         // conversationId+seq or fresh archive jobs get deduped away silently.
-        jobId: createConversationArchiveJobId(this.conversationId, seq),
+        jobId,
         removeOnComplete: { age: 3600, count: 500 },
         removeOnFail: { age: 86400 },
-      });
-    } catch (_err) {
-      // Silently swallow -- archiving is a side-channel, never fatal
+      }), true);
+    } catch (err) {
+      console.warn('[ConversationPublisher] Archive enqueue failed:', err);
     }
   }
 
@@ -712,7 +731,6 @@ export class ConversationPublisher {
       // Import dynamically to avoid circular deps and work in both webapp and worker
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const mongoose = require('mongoose');
-      if (mongoose.connection.readyState !== 1) return; // Skip if not connected
 
       const db = mongoose.connection.db;
       if (!db) return;
@@ -739,7 +757,7 @@ export class ConversationPublisher {
         ? { ...(params.metadata ?? {}), agentId: params.agentId }
         : params.metadata;
 
-      await db.collection('user_conversations').updateOne(
+      await mongo(() => db.collection('user_conversations').updateOne(
         { ...filter, 'messages.id': { $ne: params.messageId } },
         {
           $push: {
@@ -761,15 +779,15 @@ export class ConversationPublisher {
             updatedAt: new Date(),
           },
         }
-      );
+      ));
 
       // Always bump lastMessageAt/updatedAt on the conversation doc, even if
       // the push above was a duplicate no-op. Keeps "most recently active"
       // conversations sorted correctly regardless of which writer won.
-      await db.collection('user_conversations').updateOne(
+      await mongo(() => db.collection('user_conversations').updateOne(
         filter,
         { $set: { lastMessageAt: new Date(), updatedAt: new Date() } },
-      );
+      ));
 
       // Tools backfill: when toolExecutions is supplied, $set them on the
       // matching message regardless of whether the $push above landed or
@@ -779,10 +797,10 @@ export class ConversationPublisher {
       // tools when they DID flow.
       if (Array.isArray(params.toolExecutions) && params.toolExecutions.length > 0) {
         try {
-          await db.collection('user_conversations').updateOne(
+          await mongo(() => db.collection('user_conversations').updateOne(
             { ...filter, 'messages.id': params.messageId },
             { $set: { 'messages.$.toolExecutions': params.toolExecutions } },
-          );
+          ));
         } catch (err) {
           console.error('[ConversationPublisher] toolExecutions $set failed:', err);
         }
@@ -794,10 +812,10 @@ export class ConversationPublisher {
       // first). This is the ONLY writer of real executionPath/nodeProgress.
       if (params.graphRun) {
         try {
-          await db.collection('user_conversations').updateOne(
+          await mongo(() => db.collection('user_conversations').updateOne(
             { ...filter, 'messages.id': params.messageId },
             { $set: { 'messages.$.graphRun': params.graphRun } },
-          );
+          ));
         } catch (err) {
           console.error('[ConversationPublisher] graphRun $set failed:', err);
         }
@@ -809,10 +827,10 @@ export class ConversationPublisher {
       // non-attributed runs must never clobber an existing agentId with undefined.
       if (params.agentId) {
         try {
-          await db.collection('user_conversations').updateOne(
+          await mongo(() => db.collection('user_conversations').updateOne(
             { ...filter, 'messages.id': params.messageId },
             { $set: { 'messages.$.metadata.agentId': params.agentId } },
-          );
+          ));
         } catch (err) {
           console.error('[ConversationPublisher] agentId $set failed:', err);
         }
@@ -823,10 +841,10 @@ export class ConversationPublisher {
       // archiver wrote an empty placeholder earlier).
       if (params.content) {
         try {
-          await db.collection('user_conversations').updateOne(
+          await mongo(() => db.collection('user_conversations').updateOne(
             { ...filter, 'messages.id': params.messageId },
             { $set: { 'messages.$.content': params.content } },
-          );
+          ));
         } catch (err) {
           console.error('[ConversationPublisher] content $set failed:', err);
         }
@@ -835,10 +853,10 @@ export class ConversationPublisher {
       // runInterruptedReason backfill: in-place $set so interrupt metadata lands.
       if (params.metadata?.runInterruptedReason) {
         try {
-          await db.collection('user_conversations').updateOne(
+          await mongo(() => db.collection('user_conversations').updateOne(
             { ...filter, 'messages.id': params.messageId },
-            { $set: { 'messages.$.metadata.runInterruptedReason': params.metadata.runInterruptedReason } },
-          );
+            { $set: { 'messages.$.metadata.runInterruptedReason': params.metadata?.runInterruptedReason } },
+          ));
         } catch (err) {
           console.error('[ConversationPublisher] runInterruptedReason $set failed:', err);
         }
@@ -850,10 +868,10 @@ export class ConversationPublisher {
       const kind = storedMessageKind({ metadata: params.metadata });
       if (kind) {
         try {
-          await db.collection('user_conversations').updateOne(
+          await mongo(() => db.collection('user_conversations').updateOne(
             { ...filter, 'messages.id': params.messageId },
             { $set: { 'messages.$.metadata.kind': kind } },
-          );
+          ));
         } catch (err) {
           console.error('[ConversationPublisher] kind $set failed:', err);
         }

@@ -12,6 +12,7 @@
  * 5. This executor resolves those templates to actual values before using them
  */
 
+import { DatabaseUnavailableError } from '../../../run/database-wait';
 import { StepResumeTracker, INTERRUPTED_TOOL_RESULT } from '../../../run/step-resume';
 import { describeToolResultImages } from '../../../media/describe-image';
 import { stripImageDataForRecord } from '../../../media/image-prep';
@@ -411,13 +412,28 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
 
   const existing = await new WorkspaceRepository(db).getWorkspaceForUser(workspaceId, resolveRunUserId({ state }));
   if (!existing) throw new WorkspaceNotFoundError(workspaceId);
-  const mine = existing.activeCheckouts?.find(c =>
-    c.runId === runId && c.environmentId && new Date(c.leaseExpiresAt).getTime() > Date.now());
+  const mode = state.parameters?.workspaceMode || state.data?.workspaceMode || 'exclusive';
+  const checkoutKey = state.parameters?.checkoutKey || state.data?.checkoutKey || 'trunk';
+  const held = existing.activeCheckouts?.filter(c =>
+    c.runId === runId && new Date(c.leaseExpiresAt).getTime() > Date.now()) ?? [];
+  const mine = held.find(c => c.environmentId && c.mode === mode && c.checkoutKey === checkoutKey);
   if (mine) {
     bindExistingCheckout(state, existing, mine);
     return null;
   }
   authorizeCheckout(state, workspaceId, existing);
+  // Only this run's deferred leases are ours to close. Free the slot
+  // before acquiring a different working copy, even on single-slot nodes.
+  const releases = runControlRegistry.get(runId)?.branchReleases;
+  if (releases) {
+    for (const checkout of held) {
+      const release = releases.get(checkout.checkoutId);
+      if (release) {
+        await release(false);
+        releases.delete(checkout.checkoutId);
+      }
+    }
+  }
 
   const profile = getCapabilityProfile(state);
   const delegatedFrom = delegatedFromUserId(state);
@@ -427,8 +443,8 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
     workspaceId,
     runId,
     workerId: process.env.HOSTNAME || process.env.WORKER_NODE_IP || 'engine',
-    checkoutKey: state.parameters?.checkoutKey || state.data?.checkoutKey,
-    mode: state.parameters?.workspaceMode || state.data?.workspaceMode,
+    checkoutKey,
+    mode,
     // Audit only, and only on a delegated run: the workspace itself already
     // belongs to the caller, so every credential this spawn uses is the
     // caller's. This just names the automation owner in the worker's log.
@@ -512,7 +528,7 @@ function getWorkspaceDb(state: any): any {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const mongoose = require('mongoose');
-    if (mongoose?.connection?.readyState === 1 && mongoose.connection.db) {
+    if (mongoose?.connection?.db) {
       return mongoose.connection.db;
     }
   } catch {
@@ -901,6 +917,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
   // Owned by this step only when this step is the one that checked the
   // workspace out; released in the `finally` below.
   let workspaceSession: WorkspaceSession | null = null;
+  let stepFailed = false;
   const workspaceStartedAt = Date.now();
   // What the binding looked like before we touched it. THE EXECUTOR ONLY STRIPS
   // WHAT IT WROTE: acquiring promotes environmentId/checkoutId/ws/workingDir
@@ -1022,7 +1039,10 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     // below reads the tool allowlist itself and serves it over the per-run MCP
     // bridge. `getConfig` is LRU-cached for 5 minutes and is called again a few
     // lines down by the tool paths, so this lookup is free.
-    const early = await neuronRegistry.getConfig(neuronId, userId).catch(() => null);
+    const early = await neuronRegistry.getConfig(neuronId, userId).catch((error: unknown) => {
+      if (error instanceof DatabaseUnavailableError || abortSignal?.aborted) throw error;
+      return null;
+    });
     if (early?.provider === 'claude-code') {
       return await runClaudeCodeStep({
         config: cliConfig, state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
@@ -1903,6 +1923,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
       [config.outputField]: response
     };
   } catch (error) {
+    stepFailed = true;
     console.error('[NeuronExecutor] Neuron step failed', {
       neuronId: config.neuronId,
       outputField: config.outputField,
@@ -1937,18 +1958,23 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     throw wrapped;
   } finally {
     if (workspaceSession) {
-      try {
-        await workspaceSession.release({
-          computeSeconds: Math.max(1, Math.round((Date.now() - workspaceStartedAt) / 1000)),
-          // A per-card ("branch") checkout is a pristine clone whose only
-          // output is the pull request it pushed; its volume is removed on
-          // release and snapshotting it would only overwrite the trunk's.
-          skipSnapshot: workspaceSession.acquired.checkout.mode === 'branch',
-        });
-      } catch (releaseErr) {
-        // A failed release must not mask the step's own outcome, but it must be
-        // loud: an unreleased checkout blocks the workspace until the reaper.
-        console.error('[NeuronExecutor] Failed to release workspace checkout:', releaseErr);
+      const session = workspaceSession;
+      const run = runControlRegistry.get(state.runId || state.data?.runId);
+      const branch = session.acquired.checkout.mode === 'branch';
+      const computeSeconds = Math.max(1, Math.round((Date.now() - workspaceStartedAt) / 1000));
+      // A later node can fail after the CLI has already edited its branch.
+      // Retain the lease until the verdict, then stop the runner as usual.
+      const release = async (failed: boolean) => {
+        try {
+          await session.release({ computeSeconds, skipSnapshot: branch, ...(failed ? { failed } : {}) });
+        } catch (releaseErr) {
+          console.error('[NeuronExecutor] Failed to release workspace checkout:', releaseErr);
+        }
+      };
+      if (branch && run?.branchReleases && !run.controller.signal.aborted && !stepFailed) {
+        run.branchReleases.set(session.acquired.checkout.checkoutId, release);
+      } else {
+        await release(stepFailed || !!run?.controller.signal.aborted);
       }
       // The derived exec grant lives exactly as long as the checkout this step
       // held: once released, the run has no exec authority over that environment.

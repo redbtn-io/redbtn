@@ -1,3 +1,4 @@
+import { mongo } from '../run/database-wait';
 import { MongoClient, Db, Collection, ObjectId, Document, Filter, UpdateFilter, FindOptions } from 'mongodb';
 // FindOptions is not generic in MongoDB driver v7+, so we use a plain type alias
 type FindOptionsCompat = FindOptions;
@@ -144,8 +145,16 @@ class DatabaseManager {
         }
         
         this.client = new MongoClient(this.mongoUrl, {
+          // Fail individual attempts promptly and let replay-safe operations
+          // share the run's recovery budget. Bound pool checkout and stalled sockets too.
           serverSelectionTimeoutMS: 5000,
-          connectTimeoutMS: 10000,
+          connectTimeoutMS: 5000,
+          socketTimeoutMS: 15000,
+          heartbeatFrequencyMS: 2000,
+          waitQueueTimeoutMS: 5000,
+          maxPoolSize: 50,
+          retryReads: true,
+          retryWrites: true,
         });
         
         await this.client.connect();
@@ -206,7 +215,7 @@ class DatabaseManager {
    * Get or create a custom collection
    */
   async collection<T extends Document = Document>(name: string): Promise<Collection<T>> {
-    await this.ensureConnected();
+    await mongo(() => this.ensureConnected());
     
     if (!this.collections.has(name)) {
       const col = this.db!.collection<T>(name);
@@ -224,8 +233,8 @@ class DatabaseManager {
    * Insert a single document into any collection
    */
   async insertOne<T extends Document>(collectionName: string, document: Omit<T, '_id'>): Promise<ObjectId> {
-    await this.ensureConnected();
-    const col = await this.collection<T>(collectionName);
+    await mongo(() => this.ensureConnected());
+    const col = await this.collection(collectionName);
     
     const doc = {
       ...document,
@@ -233,8 +242,14 @@ class DatabaseManager {
       updatedAt: (document as any).updatedAt || new Date(),
     };
     
-    const result = await col.insertOne(doc as any);
-    return result.insertedId;
+    // A fresh identity survives a lost acknowledgement. Preserve normal
+    // duplicate-key errors when a caller supplies its own _id.
+    if ('_id' in doc) return (await col.insertOne(doc as any)).insertedId;
+    const _id = new ObjectId();
+    await mongo(() => col.updateOne(
+      { _id }, { $setOnInsert: doc }, { upsert: true },
+    ));
+    return _id;
   }
 
   /**
@@ -243,7 +258,7 @@ class DatabaseManager {
   async insertMany<T extends Document>(collectionName: string, documents: Omit<T, '_id'>[]): Promise<ObjectId[]> {
     if (documents.length === 0) return [];
     
-    await this.ensureConnected();
+    await mongo(() => this.ensureConnected());
     const col = await this.collection<T>(collectionName);
     
     const docs = documents.map(doc => ({
@@ -264,9 +279,9 @@ class DatabaseManager {
     filter: Filter<T> = {},
     options?: FindOptionsCompat
   ): Promise<T[]> {
-    await this.ensureConnected();
+    await mongo(() => this.ensureConnected());
     const col = await this.collection<T>(collectionName);
-    return (await col.find(filter, options).toArray()) as T[];
+    return (await mongo(() => col.find(filter, options).toArray())) as T[];
   }
 
   /**
@@ -276,9 +291,9 @@ class DatabaseManager {
     collectionName: string,
     filter: Filter<T>
   ): Promise<T | null> {
-    await this.ensureConnected();
+    await mongo(() => this.ensureConnected());
     const col = await this.collection<T>(collectionName);
-    return (await col.findOne(filter)) as T | null;
+    return (await mongo(() => col.findOne(filter))) as T | null;
   }
 
   /**
@@ -289,7 +304,7 @@ class DatabaseManager {
     filter: Filter<T>,
     update: UpdateFilter<T>
   ): Promise<number> {
-    await this.ensureConnected();
+    await mongo(() => this.ensureConnected());
     const col = await this.collection<T>(collectionName);
     
     // Add updatedAt timestamp
@@ -314,7 +329,7 @@ class DatabaseManager {
     update: UpdateFilter<T>,
     upsert: boolean = false
   ): Promise<boolean> {
-    await this.ensureConnected();
+    await mongo(() => this.ensureConnected());
     const col = await this.collection<T>(collectionName);
     
     // Add updatedAt timestamp
@@ -330,7 +345,12 @@ class DatabaseManager {
       },
     };
     
-    const result = await col.updateOne(filter, updateWithTimestamp, { upsert });
+    const write = () => col.updateOne(filter, updateWithTimestamp, { upsert });
+    // Broad filters can select a different document on replay. Leave them
+    // and non-idempotent modifiers ($inc/$push/etc.) to driver retryWrites.
+    const byId = filter._id instanceof ObjectId || typeof filter._id === 'string';
+    const safe = byId && Object.keys(update).every(key => ['$set', '$unset', '$setOnInsert'].includes(key));
+    const result = safe ? await mongo(write) : await write();
     return result.modifiedCount > 0 || (upsert && result.upsertedCount > 0);
   }
 
@@ -341,7 +361,7 @@ class DatabaseManager {
     collectionName: string,
     filter: Filter<T>
   ): Promise<number> {
-    await this.ensureConnected();
+    await mongo(() => this.ensureConnected());
     const col = await this.collection<T>(collectionName);
     const result = await col.deleteMany(filter);
     return result.deletedCount;
@@ -354,7 +374,7 @@ class DatabaseManager {
     collectionName: string,
     filter: Filter<T>
   ): Promise<boolean> {
-    await this.ensureConnected();
+    await mongo(() => this.ensureConnected());
     const col = await this.collection<T>(collectionName);
     const result = await col.deleteOne(filter);
     return result.deletedCount > 0;
@@ -367,9 +387,9 @@ class DatabaseManager {
     collectionName: string,
     filter: Filter<T> = {}
   ): Promise<number> {
-    await this.ensureConnected();
+    await mongo(() => this.ensureConnected());
     const col = await this.collection<T>(collectionName);
-    return await col.countDocuments(filter);
+    return mongo(() => col.countDocuments(filter));
   }
 
   // ==========================================================================

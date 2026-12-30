@@ -1,3 +1,4 @@
+import { redisCall } from './database-wait';
 /**
  * Interrupt CONTINUATION for neuron steps.
  *
@@ -121,12 +122,12 @@ export async function saveStepResume(
     // resume then starts a fresh session with the notice (logged by caller).
     body = JSON.stringify({ ...record, files: undefined, messages: undefined, tooLarge: true });
   }
-  await redis.hset(key, record.stepKey, body);
-  await redis.expire(key, stepResumeTtlSeconds());
+  await redisCall(() => redis.hset(key, record.stepKey, body));
+  await redisCall(() => redis.expire(key, stepResumeTtlSeconds()));
 }
 
 export async function deleteStepResume(redis: StepResumeRedis, runId: string, stepKey: string): Promise<void> {
-  await redis.hdel(RunKeys.stepResume(runId), stepKey);
+  await redisCall(() => redis.hdel(RunKeys.stepResume(runId), stepKey));
 }
 
 export async function loadStepResume(
@@ -134,7 +135,7 @@ export async function loadStepResume(
   runId: string,
   stepKey: string,
 ): Promise<StepResumeRecord | null> {
-  const raw = await redis.hget(RunKeys.stepResume(runId), stepKey);
+  const raw = await redisCall(() => redis.hget(RunKeys.stepResume(runId), stepKey));
   if (!raw) return null;
   try {
     const rec = JSON.parse(raw) as StepResumeRecord;

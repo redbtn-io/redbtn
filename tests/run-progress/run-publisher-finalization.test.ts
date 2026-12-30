@@ -45,7 +45,7 @@ function makeRedis() {
 }
 
 describe('RunPublisher durable terminal finalization', () => {
-  it('awaits guarded durable completion before publishing or logging run_complete', async () => {
+  it('publishes run_complete promptly and awaits guarded durable writes before returning', async () => {
     const originalArchiveDisabled = process.env.ARCHIVE_QUEUE_DISABLED;
     process.env.ARCHIVE_QUEUE_DISABLED = 'true';
     const { redis, published } = makeRedis();
@@ -79,7 +79,7 @@ describe('RunPublisher durable terminal finalization', () => {
       const completion = publisher.complete({ content: 'done' });
       await vi.waitFor(() => expect(runEventsCollection.updateOne).toHaveBeenCalledTimes(1));
 
-      expect(published.some((event) => event.type === 'run_complete')).toBe(false);
+      await vi.waitFor(() => expect(published.filter(event => event.type === 'run_complete')).toHaveLength(1));
       expect(log.log).not.toHaveBeenCalled();
 
       pendingRunEventWrite.resolve({ matchedCount: 1, modifiedCount: 1 });
