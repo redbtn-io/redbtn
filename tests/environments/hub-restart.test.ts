@@ -128,6 +128,16 @@ describe('a command that runs across a restart of the hub', () => {
     expect(seen.value).toMatchObject({ stdout: 'ok', exitCode: 0 });
   });
 
+  it('keeps listening past the relay deadline when a killed hub leaves a stale key', async () => {
+    const session = start({ test: { ms: 15_000, parts: ['ok'] } });
+    const seen = watch(session.exec('test', { timeout: 15_000 }));
+    await pass(5_000);
+    replaceHub(45_000, { forgets: false });
+    await pass(70_000);
+    expect(seen.value?.stdout).toBe('ok');
+    expect(connector.runs).toEqual(['test']);
+  });
+
   it('gets a cancel that was sent into the gap', async () => {
     const session = start({ build: FIVE_MINUTES });
     const stop = new AbortController();
@@ -200,16 +210,29 @@ describe('a new command while the hub is away', () => {
     expect(connector.runs).toEqual(['ls']);
   });
 
-  it('is offered again when presence still says "there" but no hub took it', async () => {
+  it('waits to publish even when a killed hub leaves its presence key behind', async () => {
     const session = start({ ls: { ms: 100, parts: ['a'] } });
     // The hub was killed, so its presence key lives on for up to 70 s.
     replaceHub(20_000, { forgets: false });
     const seen = watch(session.exec('ls'));
     await pass(19_000);
-    expect(redis.sent('exec')).toHaveLength(0);
+    expect(redis.published).toHaveLength(0);
     await pass(20_000);
     expect(seen.value?.stdout).toBe('a');
     expect(redis.sent('exec')).toHaveLength(1);
+    expect(connector.runs).toEqual(['ls']);
+  });
+
+  it('waits out overlapping subscriptions instead of running on two hubs', async () => {
+    const session = start({ ls: { ms: 100, parts: ['a'] } });
+    const other = new RedisClient(redis);
+    await other.subscribe('desktop:cmd:user_1:cli-abc');
+    const seen = watch(session.exec('ls'));
+    await pass(5_000);
+    expect(redis.published).toHaveLength(0);
+    other.disconnect();
+    await pass(3_000);
+    expect(seen.value?.stdout).toBe('a');
     expect(connector.runs).toEqual(['ls']);
   });
 

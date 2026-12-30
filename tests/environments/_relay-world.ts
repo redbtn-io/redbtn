@@ -56,6 +56,13 @@ export class RedisClient extends EventEmitter {
     server.clients.add(this);
   }
   async exists(key: string) { return this.server.has(key) ? 1 : 0; }
+  async pubsub(_command: 'NUMSUB', channel: string) {
+    return [channel, [...this.server.clients].filter((c) => c.channels.has(channel)).length];
+  }
+  async eval(_script: string, _keys: number, channel: string, message: string) {
+    const [, count] = await this.pubsub('NUMSUB', channel);
+    return count === 1 ? this.publish(channel, message) : 0;
+  }
   async publish(channel: string, message: string) { return this.server.publish(channel, message); }
   async subscribe(...names: string[]) { names.forEach((n) => this.channels.add(n)); return names.length; }
   async unsubscribe() { this.channels.clear(); return 0; }

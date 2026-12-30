@@ -1,5 +1,5 @@
 /**
- * Push sessions fail fast on an offline connector — the 2026-09-15 regression.
+ * Push sessions bound the wait for an offline connector — the 2026-09-15 regression.
  *
  * The hub was redeployed under a workspace runner; the runner's `redbtn connect`
  * WebSocket hung mid-handshake and never re-registered. The engine kept
@@ -76,30 +76,47 @@ describe('DesktopAgentSession — offline environments', () => {
     probe.mockResolvedValue(offline);
     raw.mockImplementation(() => new Promise(() => { /* would hang for 630 s */ }));
 
-    await expect(session().exec('ls')).rejects.toMatchObject({
+    vi.useFakeTimers();
+    const rejected = expect(session().exec('ls')).rejects.toMatchObject({
       name: 'DesktopAgentError',
       code: ENV_OFFLINE,
     });
+    await vi.advanceTimersByTimeAsync(PRESENCE_GAP_MS);
+    await rejected;
     // The whole point: nothing was published, so nothing can wait on a reply.
     expect(raw).not.toHaveBeenCalled();
   });
 
   it('names the environment and how long it has been gone', async () => {
     probe.mockResolvedValue(offline);
-    await expect(session().exec('ls')).rejects.toThrow(
-      'Environment env_runner is offline (no presence for 132 s); the runner may have lost its hub session',
+    vi.useFakeTimers();
+    const rejected = expect(session().exec('ls')).rejects.toThrow(
+      'Environment env_runner is offline (no presence for 90 s); the runner may have lost its hub session',
     );
+    await vi.advanceTimersByTimeAsync(PRESENCE_GAP_MS);
+    await rejected;
     expect(offlineMessage('env_runner', 132)).toContain('env_runner');
   });
 
   it('probes with the userId + installId the gateway keys presence on, and the doc lastSeenAt', async () => {
-    probe.mockResolvedValue(offline);
-    await expect(session().exec('ls')).rejects.toThrow();
+    raw.mockResolvedValue({ ok: true });
+    await session().exec('ls');
     expect(probe).toHaveBeenCalledWith({
       userId: 'user_1',
       installId: 'cli-abc',
       lastSeenAt: LAST_SEEN,
+      checkCommandChannel: true,
     });
+  });
+
+  it('waits on the first call even if the environment snapshot is stale', async () => {
+    vi.useFakeTimers();
+    probe.mockResolvedValueOnce(offline);
+    raw.mockResolvedValue({ ok: true, result: { stdout: 'back' } });
+    const result = session().exec('ls');
+    await vi.advanceTimersByTimeAsync(PRESENCE_GAP_MS);
+    await expect(result).resolves.toMatchObject({ stdout: 'back' });
+    expect(raw).toHaveBeenCalledTimes(1);
   });
 
   it('an online environment proceeds exactly as before', async () => {
@@ -156,7 +173,10 @@ describe('DesktopAgentSession — offline environments', () => {
 
   it('guards sftp too, not just exec', async () => {
     probe.mockResolvedValue(offline);
-    await expect(session().sftpRead('/etc/hostname')).rejects.toMatchObject({ code: ENV_OFFLINE });
+    vi.useFakeTimers();
+    const rejected = expect(session().sftpRead('/etc/hostname')).rejects.toMatchObject({ code: ENV_OFFLINE });
+    await vi.advanceTimersByTimeAsync(PRESENCE_GAP_MS);
+    await rejected;
     expect(raw).not.toHaveBeenCalled();
   });
 

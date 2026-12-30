@@ -453,9 +453,8 @@ export interface RequestDesktopRawArgs {
   onChunk?: (chunk: { stream: 'stdout' | 'stderr'; chunk: string; seq: number }) => void;
   abortSignal?: AbortSignal;
   /**
-   * How long to wait for a hub when NOBODY received the request (Redis counts
-   * the receivers of a PUBLISH, so zero is proof that it did not run). 0, the
-   * default, publishes once and waits out the timeout.
+   * Wait for a single hub to subscribe before publishing. Other callers
+   * omit this and retain the original one-shot PUBLISH.
    */
   deliveryWaitMs?: number;
   onOpen?: (link: RelayLink) => void;
@@ -477,25 +476,14 @@ function readExecStatus(parsed: AnyObject): ExecStatus | null {
   return status === 'running' || status === 'done' || status === 'unknown' ? status : null;
 }
 
-/** How many running numbers to remember. A resent part is never this far behind. */
-const SEEN_PARTS_MAX = 4_096;
-
-/** Tells a new output part from one that was sent again, by its running number `n`. */
-function createPartFilter(): (n: unknown) => boolean {
-  const seen = new Set<number>();
-  let forgotten = -Infinity;
-  return (n) => {
-    if (typeof n !== 'number') return true; // an older connector does not number its parts
-    if (n <= forgotten || seen.has(n)) return false;
-    seen.add(n);
-    if (seen.size > SEEN_PARTS_MAX) {
-      const oldest = seen.values().next().value as number;
-      seen.delete(oldest);
-      forgotten = Math.max(forgotten, oldest);
-    }
-    return true;
-  };
-}
+// The hub subscribes per install. Check and publish atomically so a restart
+// between the presence probe and dispatch cannot lose or duplicate a request.
+// Zero means PUBLISH was never called. Never retry an ambiguous result.
+const PUBLISH_TO_ONE_HUB = `
+  if redis.call('PUBSUB', 'NUMSUB', ARGV[1])[2] ~= 1 then return 0 end
+  redis.call('PUBLISH', ARGV[1], ARGV[2])
+  return 1
+`;
 
 /**
  * Generic desktop round-trip for non-computer message kinds (exec, settings).
@@ -504,8 +492,7 @@ function createPartFilter(): (n: unknown) => boolean {
  * settings_result carries `settings`). Fail-safe: never throws; returns
  * { ok:false, error:{ code:'desktop_failed', message } } on any failure.
  *
- * The request reaches the connector AT MOST ONCE. It is published again only
- * after a PUBLISH that provably had no receiver.
+ * Only the initial dispatch can publish the request. Recovery uses its id.
  */
 export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<AnyObject> {
   const id = args.id || randomUUID();
@@ -538,7 +525,9 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
       let settled = false;
       let timer: NodeJS.Timeout | null = null;
       let retryTimer: NodeJS.Timeout | null = null;
-      const isNewPart = createPartFilter();
+      // Per request, since n starts over on the next command. Replays can
+      // arrive out of order, so a high-water mark would discard unseen parts.
+      const seenParts = new Set<number>();
       const finish = (value: AnyObject): void => {
         if (settled) return;
         settled = true;
@@ -558,7 +547,11 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
         }
         if (!parsed || typeof parsed !== 'object') return;
         if (channel === streamChannel) {
-          if (args.onChunk && parsed.kind === 'exec_chunk' && isNewPart(parsed.n)) {
+          if (args.onChunk && parsed.kind === 'exec_chunk') {
+            if (typeof parsed.n === 'number') {
+              if (seenParts.has(parsed.n)) return;
+              seenParts.add(parsed.n);
+            }
             args.onChunk({
               stream: parsed.stream === 'stderr' ? 'stderr' : 'stdout',
               chunk: typeof parsed.chunk === 'string' ? parsed.chunk : '',
@@ -611,8 +604,18 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
       const deliver = async (): Promise<void> => {
         if (settled) return;
         const giveUpAt = Date.now() + (args.deliveryWaitMs ?? 0);
-        delivered = await send({ kind: args.kind, id, ...(args.payload || {}) });
-        if (delivered || !args.deliveryWaitMs) return;
+        const request = { kind: args.kind, id, ...(args.payload || {}) };
+        if (!args.deliveryWaitMs) {
+          await send(request);
+          return;
+        }
+        const message = JSON.stringify(request);
+        const dispatch = async () => {
+          delivered = true; // the outcome is uncertain until Redis answers
+          delivered = (await pub.eval(PUBLISH_TO_ONE_HUB, 0, cmdChannel, message)) !== 0;
+        };
+        await dispatch();
+        if (settled || delivered) return;
         if (timer) clearTimeout(timer); // nothing runs yet, so there is no answer to be late
         while (!delivered) {
           await new Promise<void>((r) => { retryTimer = setTimeout(r, WAIT_STEP_MS); });
@@ -624,11 +627,12 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
               ok: false,
               error: {
                 code: 'ENV_OFFLINE',
-                message: `No hub took the ${args.kind} request within ${args.deliveryWaitMs}ms, so it was not run`,
+                message: `No single hub took the ${args.kind} request within ${args.deliveryWaitMs}ms, so it was not run`,
               },
             });
           }
-          delivered = await send({ kind: args.kind, id, ...(args.payload || {}) });
+          await dispatch();
+          if (settled) return;
         }
         startTimeout(); // the far side starts its own clock only now
       };
@@ -637,6 +641,7 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
       sub
         .subscribe(...channels)
         .then(() => {
+          if (settled) return;
           if (args.abortSignal) {
             if (args.abortSignal.aborted) {
               void send({ kind: 'exec_cancel', id }).catch(() => undefined);
