@@ -24,6 +24,8 @@ interface Subjects {
   gatewayToken?: string;
   sessionId?: string;
   streamId?: string;
+  /** The earlier run this one continues, once its owner was verified at start. */
+  previousRunId?: string;
 }
 
 export type RunIdentity = Readonly<Subjects & { actor: string }>;
@@ -68,14 +70,14 @@ export function createRunIdentity(s: SubjectInput): RunIdentity {
     ? undefined : subjectId(s.connectionIdentityUserId, 'connectionIdentityUserId');
   const { connectionOrgId, secretsOrgId, secretsIdentity,
     runsAsIdentityId, conversationId, threadId, messageId, generationId, graphId, runId, agentId, accountTier, authToken,
-    gatewayToken, sessionId, streamId } = s;
+    gatewayToken, sessionId, streamId, previousRunId } = s;
   const actor = connectionIdentityUserId ?? (connectionOrgId ? 'org:' + connectionOrgId : userId);
   if (connectionOrgId && (!valid(connectionOrgId) || actor !== 'org:' + connectionOrgId)) {
     throw new Error('Invalid run identity field connectionOrgId or connectionIdentityUserId');
   }
   return Object.freeze({ userId, actor, connectionIdentityUserId, connectionOrgId, secretsOrgId,
     secretsIdentity, runsAsIdentityId, conversationId, threadId, messageId, generationId, graphId, runId, agentId, accountTier, authToken,
-    gatewayToken, sessionId, streamId, orgStamp: s.orgStamp && Object.freeze({ ...s.orgStamp }) });
+    gatewayToken, sessionId, streamId, previousRunId, orgStamp: s.orgStamp && Object.freeze({ ...s.orgStamp }) });
 }
 
 interface Invocation {
@@ -103,12 +105,17 @@ export function withRunContext<T>(run: RunControlContext, execute: () => T, init
 
 export function withGraphScope<T>(scope: string | undefined, execute: () => T, initial?: Invocation['initial']): T {
   const active = currentInvocation();
-  return active ? invocation.run({ ...active, scope: scope ?? active.scope, initial: initial ?? active.initial }, execute) : execute();
+  if (active) return invocation.run({ ...active, scope: scope ?? active.scope, initial: initial ?? active.initial }, execute);
+  const bound = standalone.getStore();
+  return bound && scope ? standalone.run({ ...bound, scope }, execute) : execute();
 }
+
+/** Profile scope of the graph executing here, in a run or in a session without one. */
+export const currentGraphScope = () => (currentInvocation() ?? standalone.getStore())?.scope;
 
 // Standalone executors (local hub, stream callbacks, scheduled work) can
 // bind an authenticated publisher without allocating a graph or interrupt id.
-const standalone = new AsyncLocalStorage<{ identity: RunIdentity; publisher: Publisher }>();
+const standalone = new AsyncLocalStorage<{ identity?: RunIdentity; publisher?: Publisher; scope?: string }>();
 
 export function withRunPublisher<T>(publisher: Publisher, execute: () => T): T {
   return standalone.run({ identity: publisherIdentity(publisher), publisher }, execute);
@@ -152,6 +159,7 @@ function publisherIdentity(publisher: Publisher, runId?: string): RunIdentity {
     messageId: publisher.messageId, generationId: publisher.generationId, authToken: publisher.authToken,
     gatewayToken: publisher.gatewayToken, sessionId: publisher.sessionId, streamId: publisher.streamId,
     graphId: publisher.graphId ?? publisher.state?.graphId, agentId: publisher.agentId, accountTier: publisher.accountTier,
+    previousRunId: publisher.previousRunId,
   });
 }
 
@@ -197,6 +205,12 @@ export function serverIdentity(state: any): RunIdentity | undefined {
     graphId: state.graphId ?? state.data?.graphId,
     conversationId: state.conversationId ?? state.data?.conversationId,
     messageId: state.messageId, generationId: state.generationId, authToken: state.authToken });
+}
+
+/** For state that only graph steps wrote: it never supplies an identity.
+ * Whatever is already bound stays in force. */
+export function withoutStateIdentity<T>(execute: () => T): T {
+  return currentInvocation() || standalone.getStore() ? execute() : standalone.run({}, execute);
 }
 
 export function withServerIdentity<T>(identity: RunIdentity, execute: () => T): T {

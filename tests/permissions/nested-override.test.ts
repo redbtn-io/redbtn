@@ -19,6 +19,7 @@ import {
   setSubgraphProfile,
   clearSubgraphProfile,
 } from '../../src/lib/run/contextLookup';
+import { withGraphScope } from '../../src/lib/run/identity';
 import { executeGraph } from '../../src/lib/nodes/universal/executors/graphExecutor';
 import { intersectProfiles } from '../../src/lib/permissions/constrain';
 
@@ -65,9 +66,10 @@ describe('getOverrideCeiling', () => {
   it('is the scoped profile inside a subgraph step of an override run', () => {
     registerRun('r-scoped', grant, true);
     setSubgraphProfile('scope-n1', { name: 'narrowed', capabilities: [] });
-    expect(
-      getOverrideCeiling({ data: { runId: 'r-scoped', _capabilityScope: 'scope-n1' } })?.name,
-    ).toBe('narrowed');
+    const state = { data: { runId: 'r-scoped', _capabilityScope: 'scope-n1' } };
+    expect(withGraphScope('scope-n1', () => getOverrideCeiling({ data: { runId: 'r-scoped' } }))?.name).toBe('narrowed');
+    // The name of a scope in graph data selects nothing.
+    expect(getOverrideCeiling(state)?.name).toBe('identity-grant');
     clearSubgraphProfile('scope-n1');
   });
 });

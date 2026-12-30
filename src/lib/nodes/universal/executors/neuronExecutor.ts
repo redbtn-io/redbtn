@@ -479,7 +479,7 @@ function deriveCheckoutGrants(
   checkout: { workspaceId: string; environmentId: string; checkoutId?: string; workspace?: any },
 ): void {
   if (!profile || !checkout.environmentId) return;
-  const scopeKey = getCapabilityScopeKey(state);
+  const scopeKey = getCapabilityScopeKey();
   const ws = checkout.workspace;
   const repos = state.data?.ws?.repos ?? workspaceRepos(ws?.config);
   const single = repos.length === 1 ? repos[0] : undefined;

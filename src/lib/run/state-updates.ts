@@ -104,6 +104,48 @@ function validateUpdate(update: Fields, prefix: string[], includeRecords: boolea
   return result;
 }
 
+// Fields of `state.data` before a step, and of the objects in it that were
+// merged for this step alone. All others are shared with the state itself.
+interface DataRecord { fields: Fields; merged: Map<string, DataRecord> }
+
+/** `updates` are the values earlier steps of the node returned, by field. */
+export function recordData(data: Fields = {}, live?: Fields, updates: Fields = {}, seen = new WeakSet<object>()): DataRecord {
+  const merged: DataRecord['merged'] = new Map();
+  if (data !== live) for (const key of Object.keys(data)) {
+    const value = data[key];
+    if (!object(value) || value === live?.[key] || value === updates['data.' + key] || seen.has(value) ||
+        ![Object.prototype, null].includes(Object.getPrototypeOf(value))) continue;
+    seen.add(value);
+    merged.set(key, recordData(value, object(live?.[key]) ? live![key] : undefined, {}, seen));
+  }
+  return { fields: { ...data }, merged };
+}
+
+/**
+ * Steps may write straight into `state.data`. When a step ran on a copy of it,
+ * bring those writes back to `live`, so the next step and node see them. What
+ * the step also returned is left to the normal update, and engine fields stay
+ * as they were. Gives the changed fields as updates.
+ */
+export function keepDirectWrites(
+  live: Fields | undefined, before: DataRecord, after: Fields, returned: Fields = {}, path: string[] = ['data'],
+): Array<[string, unknown]> {
+  const changed: Array<[string, unknown]> = [];
+  for (const key of new Set([...Object.keys(before.fields), ...Object.keys(after)])) {
+    const parts = [...path, key], field = parts.join('.');
+    if (blocked(parts) || own(returned, field) || (path.length === 1 && own(returned.data, key))) continue;
+    if (own(before.fields, key) === own(after, key) && Object.is(before.fields[key], after[key])) {
+      const inner = before.merged.get(key);
+      if (inner) changed.push(...keepDirectWrites(object(live?.[key]) ? live![key] : undefined, inner, after[key], returned, parts));
+      continue;
+    }
+    if (live && own(after, key)) live[key] = after[key];
+    else if (live) delete live[key];
+    if (!key.includes('.')) changed.push([field, after[key]]); // a dotted name is no path
+  }
+  return changed;
+}
+
 /** Loops, child graphs and snapshots include engine fields they inherited.
  * Their actual step writes were validated separately, before merging. */
 export function applicationFields(fields: Fields, prefix: string[] = []): Fields {

@@ -1,4 +1,4 @@
-import { boundPublisher, currentInvocation, registeredIdentity, RunAccessError, runIdentity, runOwnerKey } from './identity';
+import { boundPublisher, currentGraphScope, currentInvocation, registeredIdentity, RunAccessError, runIdentity, runOwnerKey } from './identity';
 /**
  * Run-context lookup helpers.
  *
@@ -13,7 +13,9 @@ import { boundPublisher, currentInvocation, registeredIdentity, RunAccessError, 
  */
 import { runControlRegistry } from './RunControlRegistry';
 import { withDerivedGrants, RUN_SCOPE } from '../permissions/workspace-grants';
-import type { CapabilityProfile } from '../permissions/types';
+import { intersectProfiles } from '../permissions/constrain';
+import { isFailClosedResource } from '../permissions/enforce';
+import type { Capability, CapabilityProfile } from '../permissions/types';
 
 export function resolveRunId(state: any): string | undefined {
   const active = currentInvocation();
@@ -97,22 +99,26 @@ export function getMeteringClient(state: any): any | undefined {
 export function getCapabilityProfile(state?: any): any | undefined {
   // A standalone server dispatcher can supply its own policy. Never let
   // session data select a graph or subgraph in place of that policy.
-  const active = currentInvocation();
-  if (!active) {
+  const scope = currentGraphScope();
+  if (!currentInvocation()) {
     const publisher = boundPublisher();
     if ((publisher?.sessionId || publisher?.capabilityProfile) && !runIdentity()?.runId) {
-      return publisher.capabilityProfile;
+      const session = publisher.capabilityProfile;
+      const child = scope && subgraphProfiles.get(scope);
+      if (!child) return session;
+      // A child graph can narrow what its session may do, never add to it.
+      return session ? intersectProfiles(child, session)
+        : { ...child, capabilities: child.capabilities.filter((c: Capability) => !isFailClosedResource(c.resource)) };
     }
   }
-  // Live invocations carry the scope in async context. A graph cannot
-  // select a different scope by writing to its checkpoint or its data.
-  // Either way the profile comes back with the grants DERIVED for that scope
+  // The scope travels in async context, in a run and outside one. A graph
+  // cannot select a different scope by writing to its checkpoint or its data.
+  // The profile comes back with the grants DERIVED for that scope
   // during the run appended (permissions/workspace-grants.ts: a checkout of an
   // allowed workspace adds exec:execute@<its environment>). An unprofiled run
   // stays unprofiled.
   const runId = resolveRunId(state);
-  const scope = active ? active.scope : state?.data?._capabilityScope;
-  if (typeof scope === 'string' && subgraphProfiles.has(scope)) {
+  if (scope && subgraphProfiles.has(scope)) {
     return withDerivedGrants(subgraphProfiles.get(scope), runId, scope);
   }
   const ctx = runControlRegistry.get(runId);
@@ -133,22 +139,20 @@ export function getCapabilityProfile(state?: any): any | undefined {
 export function getOverrideCeiling(state: any): CapabilityProfile | null {
   const ctx = runControlRegistry.get(resolveRunId(state));
   if (!ctx?.capabilityProfileIsOverride) return null;
-  const active = currentInvocation();
-  const scope = active ? active.scope : state?.data?._capabilityScope;
-  if (typeof scope === 'string' && subgraphProfiles.has(scope)) return subgraphProfiles.get(scope);
+  const scope = currentGraphScope();
+  if (scope && subgraphProfiles.has(scope)) return subgraphProfiles.get(scope);
   return ctx.capabilityProfile ?? { name: 'override', capabilities: [] };
 }
 
 /**
- * The key of the profile scope `getCapabilityProfile(state)` resolves: the
+ * The key of the profile scope `getCapabilityProfile()` resolves: the
  * subgraph scopeId when a trusted subgraph's own profile is in force, else
  * `'run'`. Derived grants are stored under it, so a grant earned inside a
  * jailed subgraph never widens the parent run (and vice versa).
  */
-export function getCapabilityScopeKey(state: any): string {
-  const active = currentInvocation();
-  const scope = active ? active.scope : state?.data?._capabilityScope;
-  return typeof scope === 'string' && subgraphProfiles.has(scope) ? scope : RUN_SCOPE;
+export function getCapabilityScopeKey(): string {
+  const scope = currentGraphScope();
+  return scope && subgraphProfiles.has(scope) ? scope : RUN_SCOPE;
 }
 
 /**

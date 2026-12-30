@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadPreviousRunSnapshot } from '../../src/functions/run';
 import { MongoCheckpointer } from '../../src/lib/graphs/MongoCheckpointer';
 import { StepResumeTracker } from '../../src/lib/run/step-resume';
+import { withRunPublisher } from '../../src/lib/run/identity';
 
 const prior = (userId?: string) => ({
   get: vi.fn(async () => userId ? runOwnerKey({ userId }) + ":revision" : null),
@@ -56,10 +57,10 @@ describe('resume ownership', () => {
   });
 
   it.each(['another', undefined])('keeps an unverified step record private and unconsumed (%s)', async userId => {
-    const redis = { hget: async () => JSON.stringify({ v: 1, userId, kind: 'api', status: 'interrupted' }), hdel: vi.fn() };
-    const tracker = await StepResumeTracker.create({
-      runId: 'r', runPublisher: { user: 'owner' }, data: { previousRun: { runId: 'prev' } },
-    }, {}, 'api', undefined, { redis: redis as any });
+    const redis = { hget: vi.fn(async () => JSON.stringify({ v: 1, userId, kind: 'api', status: 'interrupted' })), hdel: vi.fn() };
+    const tracker = await withRunPublisher({ user: 'owner', id: 'r', previousRunId: 'prev' }, () =>
+      StepResumeTracker.create({ data: {} }, {}, 'api', undefined, { redis: redis as any }));
+    expect(redis.hget).toHaveBeenCalled();
     expect(tracker.resumed).toBeNull();
     expect(redis.hdel).not.toHaveBeenCalled();
   });

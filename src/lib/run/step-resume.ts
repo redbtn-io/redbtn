@@ -20,8 +20,9 @@ import { runIdentity } from './identity';
  * A completed step deletes its record.
  *
  * The continuing run (B) is started with `resumeFromRunId = A`, which the
- * engine surfaces as `state.data.previousRun`. When B executes the SAME step
- * (same graph node id + step index) it consumes A's record: the API loop is
+ * engine verifies and keeps in the run identity (graphs can read a copy at
+ * `state.data.previousRun`). When B executes the SAME step (same child graph,
+ * graph node id and step index) it consumes A's record: the API loop is
  * seeded with A's messages and the CLI `--resume`s A's session, then the new
  * prompt is appended behind an [INTERRUPT NOTICE]. Nothing per graph beyond
  * passing `resumeFromRunId`. A step opts out with `continueInterrupted: false`.
@@ -94,21 +95,20 @@ export function stepResumeTtlSeconds(): number {
 /**
  * Stable identity of "this step" across two runs of the same graph:
  * graph node id + step index (set by universalNode), falling back to the
- * step's outputField.
+ * step's outputField. A child graph can reuse the node ids of its parent, so
+ * its steps are kept under its own id.
  */
 export function stepResumeKey(state: AnyObject, config: AnyObject): string {
   const node = typeof state?._currentGraphNodeId === 'string' ? state._currentGraphNodeId : '';
   const idx = typeof state?._currentStepIndex === 'number' ? state._currentStepIndex : undefined;
-  if (node && idx !== undefined) return `${node}#${idx}`;
+  const child = typeof state?.data?._subgraph?.graphId === 'string' ? state.data._subgraph.graphId + '/' : '';
+  if (node && idx !== undefined) return `${child}${node}#${idx}`;
   return `out:${String(config?.outputField || 'neuron')}`;
 }
 
 /** The interrupted run this run continues, if any (and the step allows it). */
-export function previousRunIdFor(state: AnyObject, config: AnyObject): string | undefined {
-  if (config?.continueInterrupted === false) return undefined;
-  const pr = state?.data?.previousRun ?? state?.previousRun;
-  const id = pr?.runId;
-  return typeof id === 'string' && id ? id : undefined;
+export function previousRunIdFor(config: AnyObject): string | undefined {
+  return config?.continueInterrupted === false ? undefined : runIdentity()?.previousRunId;
 }
 
 export async function saveStepResume(
@@ -488,7 +488,7 @@ export class StepResumeTracker {
       stepResumeKey(state, config),
       kind,
       neuronId,
-      previousRunIdFor(state, config),
+      previousRunIdFor(config),
       identity?.userId,
       identity && checkpointScope(identity).run_owner,
       Object.values(state.data?.input?._secrets ?? {}).filter((v): v is string => typeof v === 'string' && !!v),

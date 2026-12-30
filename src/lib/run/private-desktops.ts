@@ -1,4 +1,4 @@
-import { currentInvocation, resolveRunUserId, serviceHeaders, withGraphScope, withRunContext } from './identity';
+import { currentGraphScope, currentInvocation, resolveRunUserId, serviceHeaders, withGraphScope, withRunContext } from './identity';
 import { createHmac, randomUUID } from 'node:crypto';
 import type { NativeToolContext } from '../tools/native-registry';
 import { resolveWebappBase } from '../permissions/persist-denial';
@@ -54,9 +54,11 @@ export function privateDesktopContext(context: NativeToolContext): NativeToolCon
     const { streamId, sessionId, agentId } = stream;
     caller = { userId, identity: { kind: 'stream', streamId, sessionId, agentId } };
   } else {
-    if (!valid(runId) || [state.runId, state.data?.runId].some(id => id != null && id !== runId)) return null;
-    const scope = currentInvocation()?.scope;
-    if (scope !== state.data?._capabilityScope || (scope && getCapabilityScopeKey(state) !== scope)) return null;
+    // The run, its owner and the scope come from the invocation. A graph may
+    // keep a `runId` of its own in its data.
+    if (!valid(runId)) return null;
+    const scope = currentGraphScope();
+    if (scope && getCapabilityScopeKey() !== scope) return null; // the child graph has ended
     const run = runControlRegistry.get(runId);
     const owner = run?.privateDesktop;
     const agentId = context.privateDesktopAgentId ?? (valid(context.nodeId) ? 'node-' + context.nodeId : null);
@@ -76,7 +78,7 @@ export function privateDesktopContext(context: NativeToolContext): NativeToolCon
       userId: caller.userId,
       agentId: caller.identity.agentId,
       ...(caller.identity.kind === 'run'
-        ? { runId, graphId: caller.identity.graphId, data: { _capabilityScope: state.data?._capabilityScope } }
+        ? { runId, graphId: caller.identity.graphId }
         : { capabilityProfile: state.capabilityProfile }),
     },
   };

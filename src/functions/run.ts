@@ -2136,6 +2136,8 @@ async function startRun(
     const capabilityProfile = options.capabilityProfileOverride
       ? constrainProfile(normalizeProfile(options.capabilityProfileOverride) ?? { name: 'override', capabilities: [] }, declaredProfile)
       : declaredProfile;
+    // Steps continue only a run whose owner loadPreviousRunSnapshot verified.
+    identity = createRunIdentity({ ...identity, previousRunId: previousRun?.runId });
     runCtx = runControlRegistry.register(runId, WORKER_ID, {
       identity,
       runPublisher: publisher,

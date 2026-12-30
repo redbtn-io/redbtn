@@ -1,4 +1,4 @@
-import { applicationFields } from '../../../run/state-updates';
+import { applicationFields, keepDirectWrites, recordData } from '../../../run/state-updates';
 /**
  * Loop Step Executor
  *
@@ -156,6 +156,8 @@ export async function executeLoop(
     // reads the registry first and falls back to `state.runPublisher` for
     // direct/test callers.
     const loopPublisher = getRunPublisher(loopState);
+    // Top-level fields that steps of this loop returned.
+    const written = new Set<string>();
     while (iteration < maxIterations && !exitConditionMet) {
         iteration++;
         console.log(`[LoopExecutor] ====== ITERATION ${iteration}/${maxIterations} ======`);
@@ -229,9 +231,16 @@ export async function executeLoop(
                     }
                 };
                 // Execute step
-                const stepUpdate = await executeStep(step, iterationState, parameters);
+                const dataBefore = recordData(iterationState.data, loopState.data);
+                let stepUpdate: Partial<any> = {};
+                try {
+                    stepUpdate = await executeStep(step, iterationState, parameters);
+                } finally {
+                    keepDirectWrites(loopState.data ??= {}, dataBefore, iterationState.data, stepUpdate);
+                }
                 // Convert flat dot-notation keys to nested and deep merge
                 const nestedUpdate = convertFlatToNested(stepUpdate);
+                for (const key of Object.keys(nestedUpdate)) written.add(key);
                 deepMergeInPlace(loopState, nestedUpdate);
                 if (DEBUG) {
                     console.log(`[LoopExecutor] Iteration ${iteration}, Step ${stepNumber} completed.`, `Updated:`, Object.keys(stepUpdate).join(', '));
@@ -288,7 +297,10 @@ export async function executeLoop(
     // Do NOT spread entire loopState (contains infrastructure like mcpClient, logger, etc.)
     const infrastructureKeys = ['mcpClient', 'logger', 'neuronRegistry', 'memory',
         // 'messageQueue' removed in v0.0.51-alpha — no longer in graph state
-        'userId', 'accountTier', 'options', 'query', 'data']; // IMPORTANT: Don't return 'data' directly - it overwrites parent state!
+        'data']; // IMPORTANT: Don't return 'data' directly - it overwrites parent state!
+    // These came in with the state. They are only an output of this loop when
+    // one of its steps returned them.
+    const inheritedKeys = ['userId', 'callerUserId', 'runId', 'accountTier', 'options', 'query'];
     const result: Record<string, any> = {
         loopIterations: iteration,
         loopExitConditionMet: exitConditionMet,
@@ -297,7 +309,8 @@ export async function executeLoop(
     // Copy only data fields (not infrastructure) from loop state
     // IMPORTANT: Only include fields with defined values to avoid overwriting graph state with undefined
     for (const key of Object.keys(loopState)) {
-        if (!infrastructureKeys.includes(key) && !key.startsWith('_')) {
+        if (!infrastructureKeys.includes(key) && !key.startsWith('_') &&
+            (!inheritedKeys.includes(key) || written.has(key))) {
             const value = loopState[key];
             // Skip undefined values - let LangGraph preserve existing state values
             if (value !== undefined) {
