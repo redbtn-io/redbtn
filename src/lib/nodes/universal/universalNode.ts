@@ -1,4 +1,4 @@
-import { requireRunIdentity, runIdentity } from '../../run/identity';
+import { serverIdentity, withServerIdentity, RunAccessError, requireRunIdentity, runIdentity } from '../../run/identity';
 /**
  * Universal Node Orchestrator
  *
@@ -61,8 +61,7 @@ export class RunInterruptedError extends Error {
  * Returns `undefined` when no signal is available — callers must treat
  * this as "no external interrupt support" and proceed normally.
  */
-function getRunSignal(state: any): AbortSignal | undefined {
-    const runId = resolveRunId(state);
+function getRunSignal(state: any, runId?: string): AbortSignal | undefined {
     const ctx = runControlRegistry.get(runId);
     if (ctx) return ctx.controller.signal;
     return state?._abortController?.signal;
@@ -78,12 +77,18 @@ function getRunSignal(state: any): AbortSignal | undefined {
  * why this is critical (state-stashed signals don't survive checkpoints).
  */
 export function checkAbort(state: any): void {
-    const runId = resolveRunId(state);
+    let runId: string | undefined;
+    try {
+        runId = resolveRunId(state);
+    } catch (error) {
+        if (error instanceof RunAccessError) throw new RunInterruptedError(error.message);
+        throw error;
+    }
     if (runId && runControlRegistry.isGracefulStopRequested(runId)) {
         const reason = runControlRegistry.get(runId)?.gracefulStopReason || 'steered';
         throw new RunInterruptedError(reason);
     }
-    const signal = getRunSignal(state);
+    const signal = getRunSignal(state, runId);
     if (signal?.aborted) {
         const reason = signal.reason as { reason?: string } | string | undefined;
         const reasonStr =
@@ -151,6 +156,8 @@ function createNodeEventPublisher(state: any): {
  * @returns Partial state with updates from all executed steps
  */
 export const universalNode = async (state: any): Promise<Partial<any>> => {
+    const server = serverIdentity(state);
+    if (server) return withServerIdentity(server, () => universalNode(state));
     // External-interrupt check at the top of every node invocation.
     // MongoCheckpointer has already persisted state at the prior node's exit,
     // so throwing here gives a clean checkpoint boundary for resume.
@@ -372,7 +379,7 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
             });
         }
 
-        console.log(`[UniversalNode] Executing step ${stepNumber}/${steps.length}: ${step.type}`);
+        if (DEBUG) console.log(`[UniversalNode] Executing step ${stepNumber}/${steps.length}: ${step.type}`);
 
         // Publish step progress event
         if (eventPublisher) {
@@ -398,8 +405,7 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
             // - Fields set by previous steps/nodes (state.contextMessages, state.routeDecision, etc.)
 
             // Convert flat updates to nested and deep merge with state
-            const nestedUpdates = convertFlatToNested(stateUpdates);
-            const currentState = deepMergeObjects(state, nestedUpdates);
+            const currentState = mergeStepState(state, stateUpdates);
 
             // Hydrate `state.shared` from Redis before each step. This
             // is what makes EXPLICIT cross-branch coordination work for
@@ -446,7 +452,7 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
             // Clear step index after execution
             state._currentStepIndex = undefined;
 
-            const updatedFields = Object.keys(stepUpdate);
+            const updatedFields = DEBUG || eventPublisher ? Object.keys(stepUpdate) : [];
             if (DEBUG) {
                 console.log(`[UniversalNode] Step ${stepNumber} completed. Updated fields:`, updatedFields.join(', '));
             }
@@ -492,6 +498,8 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
             // generic error and triggering the error_handler fallback.
             // MongoCheckpointer has the prior-node state; resuming will
             // skip whatever this node was working on.
+            if (error instanceof RunAccessError) throw new RunInterruptedError(error.message);
+            checkAbort(state);
             if (error?.name === 'RunInterruptedError') {
                 throw error;
             }
@@ -601,6 +609,26 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
     return nestedUpdates;
 };
 
+// Avoid allocating a path tree and traversing it again for flat data
+// updates. Nested paths and overlapping objects retain deep merge semantics.
+function mergeStepState(state: any, updates: Record<string, any>) {
+    let data: Record<string, any> | undefined;
+    for (const field of Object.keys(updates)) {
+        if (field === 'nodeCounter') continue;
+        const key = field.slice(5);
+        const value = updates[field];
+        if (!field.startsWith('data.') || key.includes('.') || key === '__proto__' ||
+            (value && typeof value === 'object' && !Array.isArray(value) && state.data?.[key] !== undefined)) {
+            return deepMergeObjects(state, convertFlatToNested(updates));
+        }
+        data ??= { ...state.data };
+        data![key] = value;
+    }
+    const current = { ...state, nodeCounter: updates.nodeCounter };
+    if (data) current.data = data;
+    return current;
+}
+
 /**
  * Convert flat dot-notation object to nested object
  * Example: { 'data.executionPlan': {...}, 'data.hasPlan': true }
@@ -619,7 +647,7 @@ function convertFlatToNested(flat: Record<string, any>): Record<string, any> {
             // Navigate/create nested structure
             for (let i = 0; i < parts.length - 1; i++) {
                 const part = parts[i];
-                if (!(part in current)) {
+                if (!Object.prototype.hasOwnProperty.call(current, part) || !current[part] || typeof current[part] !== 'object') {
                     current[part] = {};
                 }
                 current = current[part];
@@ -673,13 +701,16 @@ function deepMergeObjects(target: any, source: any, depth = 0, seen = new WeakSe
     const result: Record<string, any> = { ...target };
 
     for (const key of Object.keys(source)) {
-        if (['__proto__', 'constructor', 'prototype'].includes(key)) continue;
+        if (key === '__proto__') continue;
         const sourceValue = source[key];
-        const targetValue = result[key];
+        const targetValue = Object.prototype.hasOwnProperty.call(result, key) ? result[key] : undefined;
 
         if (sourceValue && typeof sourceValue === 'object' && !Array.isArray(sourceValue)) {
             // Recursively merge nested objects
-            result[key] = deepMergeObjects(targetValue || {}, sourceValue, depth + 1, seen);
+            // Validated step values can be installed directly when there
+            // is no prior branch to merge. Keep the data container local.
+            result[key] = depth && targetValue === undefined
+                ? sourceValue : deepMergeObjects(targetValue || {}, sourceValue, depth + 1, seen);
         } else {
             // Directly assign primitives, arrays, and null values
             result[key] = sourceValue;

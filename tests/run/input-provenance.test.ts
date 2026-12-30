@@ -52,13 +52,12 @@ describe('stored and runtime run inputs', () => {
     expect(JSON.stringify(vi.mocked(console.warn).mock.calls)).not.toContain('KEY');
   });
 
-  it('ignores the merged copy during the transition and treats old merged jobs as literal', async () => {
+  it('ignores the merged copy during the transition and refuses ambiguous old merged jobs', async () => {
     const job = { ...base, input: { task: secret, text: 'merged', _configOverrides: { n: {} } },
       storedInput: { task: secret }, runtimeInput: { text: ref } };
     expect((await enrichInput(job)).input).toMatchObject({ task: 'value', text: ref });
     resolve.mockClear();
-    const old = await enrichInput({ ...job, runtimeInput: undefined });
-    expect(old.input).toEqual({ task: secret, text: 'merged', _trigger: base.trigger });
+    await expect(enrichInput({ ...job, runtimeInput: undefined })).rejects.toThrow(/missing saved settings/);
     expect(resolve).not.toHaveBeenCalled();
     expect(getValue).not.toHaveBeenCalled();
   });
@@ -72,6 +71,12 @@ describe('stored and runtime run inputs', () => {
     const { input } = await enrichInput({ ...base, graphId: 'g', userId: String(id), runtimeInput: { literal: secret } });
     expect(input).toMatchObject({ schema: '{"count":3}', literal: secret });
     expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it('refuses unsupported saved references and missing values before execution', async () => {
+    await expect(enrichInput({ ...base, storedInput: { key: 'prefix ' + secret } })).rejects.toThrow(/invalid reference/);
+    getValue.mockResolvedValue(undefined);
+    await expect(enrichInput({ ...base, storedInput: { key: ref } })).rejects.toThrow(/unavailable/);
   });
 
   it('resolves state placeholders as text while leaving the state map typed', async () => {
@@ -141,7 +146,7 @@ describe('stored and runtime run inputs', () => {
     }) }) };
     const result = await enrichInput({ ...base, graphId: 'graph', conversationId: '1234567890abcdef12345678',
       storedInput: { task: secret, key: ref }, runtimeInput: { task: secret, key: null } });
-    expect(result.input).toEqual({ chat: secret, schema: ref, task: secret, key: null, _trigger: base.trigger });
+    expect(result.input).toEqual({ schema: ref, task: secret, key: null, _trigger: base.trigger });
     expect(resolve).not.toHaveBeenCalled();
     expect(getValue).not.toHaveBeenCalled();
   });
@@ -151,8 +156,10 @@ describe('stored and runtime run inputs', () => {
     models.Conversation = { findById: () => ({ lean: async () => ({
       userId: id, graphInputs: { prompt: secret, name: ref }, configOverrides: { model: { temperature: 0.6 } },
     }) }) };
-    const result = await enrichInput({ ...base, userId: String(id), conversationId: String(id), storedInput: { prompt: secret } });
-    expect(result.input).toMatchObject({ prompt: 'value', name: ref, _configOverrides: { model: { temperature: 0.6 } } });
+    const job = { ...base, userId: String(id), conversationId: String(id) };
+    await expect(enrichInput({ ...job, storedInput: { prompt: secret } })).rejects.toThrow(/missing saved settings/);
+    const result = await enrichInput({ ...job, storedInput: { prompt: secret, name: 'saved' } });
+    expect(result.input).toMatchObject({ prompt: 'value', name: 'saved', _configOverrides: { model: { temperature: 0.6 } } });
     expect(getValue).not.toHaveBeenCalled();
   });
 

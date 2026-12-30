@@ -25,6 +25,7 @@ import type {
 
 export interface IEnvironmentSession extends EventEmitter {
   /** The environment this session targets. */
+  readonly userId: string;
   readonly environmentId: string;
 
   /** Lifecycle state — the pool keeps live sessions and evicts on `closed`. */

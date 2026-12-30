@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 /**
  * EnvironmentSession — long-running SSH/SFTP session with drop tolerance.
  *
@@ -409,6 +410,7 @@ export class EnvironmentSession extends EventEmitter implements IEnvironmentSess
    * Resets the idle timer on any state where the call is dispatched.
    */
   async exec(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
+    if (opts.onChunk) opts = { ...opts, onChunk: AsyncLocalStorage.bind(opts.onChunk) };
     const cwd = opts.cwd ?? this.env.workingDir ?? '.';
     return this.dispatchDropTolerant(
       'exec',

@@ -1,5 +1,5 @@
+import { serverIdentity, withServerIdentity, globalStateOptions } from '../../../run/identity';
 import { ReservedFieldError, stepUpdates } from '../../../run/state-updates';
-import { globalStateOptions } from '../../../run/identity';
 /**
  * Transform Step Executor
  *
@@ -36,10 +36,8 @@ const DEBUG = false;
  * @returns Partial state with output field set to transformed data
  */
 export async function executeTransform(config: TransformStepConfig, state: any): Promise<Partial<any>> {
-    console.log('[TransformExecutor] ====== STARTING TRANSFORM ======');
-    console.log('[TransformExecutor] Operation:', config.operation);
-    console.log('[TransformExecutor] InputField:', config.inputField);
-    console.log('[TransformExecutor] OutputField:', config.outputField);
+    const server = serverIdentity(state);
+    if (server) return withServerIdentity(server, () => executeTransform(config, state));
     try {
         // Atomic global counter. `increment` / `decrement` whose input AND
         // output are the same `globalState.<namespace>.<key>` used to be a
@@ -229,7 +227,7 @@ export async function executeTransform(config: TransformStepConfig, state: any):
         // `globalState.` — those have explicit storage layers handled
         // above and dual-writing would just thrash Redis.
         const updates = stepUpdates(config.outputField ? { [config.outputField]: result }
-            : result && typeof result === 'object' && !Array.isArray(result) ? result : { result });
+            : result && typeof result === 'object' && !Array.isArray(result) ? result : { result }, [], state);
         const autoPublisher = getRunPublisher(state);
         if (
             config.outputField &&
@@ -239,7 +237,7 @@ export async function executeTransform(config: TransformStepConfig, state: any):
             !config.outputField.startsWith('globalState.')
         ) {
             try {
-                await autoPublisher.setAutoStateField(config.outputField, updates[config.outputField]);
+                await autoPublisher.setAutoStateField(Object.keys(updates)[0], Object.values(updates)[0]);
                 if (DEBUG) console.log(`[TransformExecutor] Auto-mirrored ${config.outputField} → autoState`);
             } catch (err) {
                 console.warn(`[TransformExecutor] Auto-mirror failed for ${config.outputField}:`, err);

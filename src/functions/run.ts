@@ -18,7 +18,7 @@ import { createRunIdentity, outsideRun, requireRunIdentity, withRunContext } fro
 import { loadAccountDoc } from '../lib/accounts/account-doc';
 import type { Red } from '../index';
 import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
-import { RunPublisher, RunStateConflictError, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
+import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
 import { endPrivateDesktopAgents } from '../lib/run/private-desktops';
 import { runControlRegistry, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
@@ -958,7 +958,7 @@ export async function loadPreviousRunSnapshot(
     // Pre-claim workers stored the owner in the run envelope. Never use
     // checkpoint channel values as evidence and never infer a delegation.
     let verified = previous !== null;
-    if (!verified && !scope.run_owner) {
+    if (!verified) {
       const raw = await redis.get(RunKeys.state(prevRunId));
       if (raw) {
         const saved = JSON.parse(raw);
@@ -966,7 +966,7 @@ export async function loadPreviousRunSnapshot(
         verified = true;
       }
     }
-    const checkpointer = createMongoCheckpointer(verified && !scope.run_owner ? { userId, threadId: prevRunId } : undefined);
+    const checkpointer = createMongoCheckpointer(verified ? { userId, threadId: prevRunId } : undefined);
     // First try: lookup with the new conversation_id. If MongoCheckpointer
     // was using a composite key and the new run is in the same conversation,
     // the prior thread_id alone is enough.
@@ -1863,10 +1863,18 @@ export async function run(
 async function startRun(
   red: Red, input: Record<string, unknown>, options: RunOptions,
 ): Promise<RunResult | StreamingRunResult> {
-  const { userId, connectionIdentityUserId } = createRunIdentity(options);
-  options = { ...options, userId, connectionIdentityUserId };
-
   const runId = options.runId || generateRunId();
+  let subjects: ReturnType<typeof createRunIdentity>;
+  try {
+    subjects = createRunIdentity(options);
+  } catch (err) {
+    if (red.redis) await publishRunError(red.redis, runId,
+      'This job has invalid account settings. Please check the owner and caller and try again.',
+      { ...options, requireFullOwner: true });
+    throw err;
+  }
+  const { userId, connectionIdentityUserId } = subjects;
+  options = { ...options, userId, connectionIdentityUserId };
   const stream = options.stream ?? true;
   const agentId = (options as any).agentId as string | undefined;
   let identity: ReturnType<typeof createRunIdentity>;
@@ -1888,6 +1896,8 @@ async function startRun(
     try {
       await publishRunError(redisForFallback, runId, `[run:${where}] ${message}`, {
         errorStack: stack,
+        requireFullOwner: true,
+        messageId: options.messageId,
         userId,
         connectionIdentityUserId: options.connectionIdentityUserId,
         connectionOrgId: options.connectionOrgId,
@@ -2006,7 +2016,7 @@ async function startRun(
     // publisher.init() bootstraps Redis state + emits run_start. If it fails,
     // the publisher isn't usable for `fail()` — emit a terminal error via the
     // bare helper and release the lock before rethrowing.
-    if (!(err instanceof RunStateConflictError)) await publishFallbackError(err, 'publisher-init');
+    await publishFallbackError(err, 'publisher-init');
     try { await lock.release(); } catch { /* ignore */ }
     throw err;
   }
@@ -2014,8 +2024,9 @@ async function startRun(
 
   // Check for existing checkpoint (crash recovery)
   try {
-    const checkpointer = createMongoCheckpointer();
     const threadIdForRecovery = options.threadId || runId;
+    const checkpointer = createMongoCheckpointer(publisher.resuming
+      ? { userId, threadId: threadIdForRecovery, runId } : undefined);
     const existingCheckpoint = await checkpointer.getTuple({
       configurable: {
         conversation_id: options.conversationId,

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { currentInvocation } from './identity';
 
 type Fields = Record<string, any>;
@@ -8,7 +9,7 @@ type Fields = Record<string, any>;
 const services = new Set([
   'runPublisher', 'publisher', 'graphPublisher', 'logger', 'neuronRegistry', 'graphRegistry',
   'mcpRegistry', 'mcpClient', 'memory', 'meteringClient', 'connectionManager', 'connectionFetcher',
-  'workspaceRepository', 'workspaceDb', 'workspaceQueue',
+  'parameters', 'toolToolsConfig', 'capabilityProfile', 'workspaceRepository', 'workspaceDb', 'workspaceQueue',
 ]);
 const engine = new Set([
   '_graphRegistry', '_capabilityScope', '_abortController', '_subgraphDepth', '_subgraph',
@@ -20,12 +21,15 @@ const inputSlots = new Set([
 // Executors append these records to their own results. They can be copied
 // through a loop or checkpoint but cannot be selected as an output field.
 const records = new Set(['_cli', '_stepErrors', '_fallback', '_shippedPrs', '_savedFiles']);
-const unsafe = new Set(['__proto__', 'constructor', 'prototype']);
+const aliases = new Set(['memory', 'publisher', 'logger']);
+const containers = new Set(['data', 'input', 'data.input', 'parameters', 'data.parameters']);
+const own = (obj: any, key: string) => obj != null && Object.prototype.hasOwnProperty.call(obj, key);
 const object = (v: unknown): v is Fields => !!v && typeof v === 'object' && !Array.isArray(v);
 
 function blocked(parts: string[]): boolean {
-  if (parts.some(p => unsafe.has(p))) return true;
-  const [root, child] = parts[0] === 'data' ? parts.slice(1) : parts;
+  if (parts.includes('__proto__')) return true;
+  const offset = parts[0] === 'data' ? 1 : 0;
+  const root = parts[offset], child = parts[offset + 1];
   // `data._trigger` is an ordinary value: the engine reads the slot in `input` only,
   // and redScan's nodes write their dispatcher's answer to it.
   return services.has(parts[0]) || engine.has(root) || (inputSlots.has(root) && root !== '_trigger') ||
@@ -40,43 +44,64 @@ export class ReservedFieldError extends Error {
 
 export function checkOutputField(field: string): void {
   const path = field.split('.');
+  if (aliases.has(path[0])) return;
   if (blocked(path) || (path[0] === 'data' && records.has(path[1]))) {
     throw new ReservedFieldError(field);
   }
 }
 
-function validateKeys(value: unknown, path: string[], seen: WeakSet<object>) {
-  if ((!object(value) && !Array.isArray(value)) || seen.has(value) || ArrayBuffer.isView(value)) return;
+// Keep the original reference on the common path. Copy only the branches
+// containing a dropped key, including objects nested in arrays.
+export function cleanValue<T>(value: T, seen?: WeakSet<object>): T {
+  if (!value || typeof value !== 'object' || ArrayBuffer.isView(value)) return value;
+  if (seen?.has(value)) return value;
+  seen ??= new WeakSet();
   seen.add(value);
-  for (const [key, child] of Object.entries(value)) {
-    if (unsafe.has(key)) throw new ReservedFieldError([...path, key].join('.'));
-    validateKeys(child, [...path, key], seen);
+  const source = value as Fields;
+  let result = source;
+  for (const key of Object.keys(source)) {
+    const child = source[key];
+    if (key !== '__proto__' && (!child || typeof child !== 'object')) continue;
+    const clean = key === '__proto__' ? undefined : cleanValue(child, seen);
+    if (key !== '__proto__' && child === clean) continue;
+    if (result === source) result = Array.isArray(source) ? source.slice() : Object.fromEntries(Object.entries(source));
+    if (key === '__proto__') delete result[key];
+    else result[key] = clean;
   }
+  seen.delete(value);
+  return result as T;
 }
 
-/** Validate the entire update before expanding dotted paths or merging any fields. */
-export function stepUpdates(update: Fields, prefix: string[] = []): Fields {
-  return validateUpdate(update, prefix, false);
+export function stepUpdates(update: Fields, prefix: string[] = [], state?: Fields): Fields {
+  return validateUpdate(update, prefix, false, state ?? currentInvocation()?.initial);
 }
 
-/** A validated destination plus the executor's own accounting records. */
-export function executorUpdates(update: Fields): Fields {
-  return validateUpdate(update, [], true);
+export function executorUpdates(update: Fields, state?: Fields): Fields {
+  return validateUpdate(update, [], true, state ?? currentInvocation()?.initial);
 }
 
-function validateUpdate(update: Fields, prefix: string[], includeRecords: boolean): Fields {
-  for (const [key, value] of Object.entries(update ?? {})) {
-    const path = [...prefix, ...key.split('.')];
+function validateUpdate(update: Fields, prefix: string[], includeRecords: boolean, state?: Fields): Fields {
+  const result: Fields = {};
+  for (const key of Object.keys(update ?? {})) {
+    if (key === '__proto__') continue;
+    const value = update[key];
+    const parts = key.split('.');
+    const alias = !prefix.length && aliases.has(parts[0]);
+    const path = alias ? ['data', ...parts] : prefix.length ? prefix.concat(parts) : parts;
+    const field = path === parts ? key : path.join('.');
     if (blocked(path) || (!includeRecords && path[0] === 'data' && records.has(path[1]))) {
-      throw new ReservedFieldError(path.join('.'));
+      let prior = state;
+      for (const part of path) {
+        if (!own(prior, part)) throw new ReservedFieldError(field);
+        prior = prior![part];
+      }
+      if (isDeepStrictEqual(prior, value)) continue;
+      throw new ReservedFieldError(field);
     }
-    if (object(value) && ['data', 'input', 'data.input', 'parameters', 'data.parameters'].includes(path.join('.'))) {
-      validateUpdate(value, path, includeRecords);
-    } else {
-      validateKeys(value, path, new WeakSet());
-    }
+    result[alias ? 'data.' + key : key] = object(value) && containers.has(field)
+      ? validateUpdate(value, path, includeRecords, state) : cleanValue(value);
   }
-  return update;
+  return result;
 }
 
 /** Loops, child graphs and snapshots include engine fields they inherited.
@@ -88,11 +113,11 @@ export function applicationFields(fields: Fields, prefix: string[] = []): Fields
 // A checkpoint can predate the write filter. Retain application fields,
 // replacing protected slots (including absent slots) from this invocation.
 function restoreFields(fields: Fields, initial: Fields, prefix: string[]): Fields {
-  const restored = { ...fields };
+  const restored = Object.fromEntries(Object.entries(fields));
   for (const key of new Set([...Object.keys(fields), ...Object.keys(initial)])) {
     const path = [...prefix, ...key.split('.')];
     if (blocked(path)) {
-      if (Object.prototype.hasOwnProperty.call(initial, key) && !unsafe.has(key)) restored[key] = initial[key];
+      if (Object.prototype.hasOwnProperty.call(initial, key) && key !== '__proto__') restored[key] = initial[key];
       else delete restored[key];
     } else if ((object(fields[key]) || object(initial[key])) && ['data', 'input', 'data.input', 'parameters', 'data.parameters'].includes(path.join('.'))) {
       restored[key] = restoreFields(object(fields[key]) ? fields[key] : {}, initial[key] ?? {}, path);

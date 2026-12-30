@@ -263,7 +263,10 @@ describe('save_file_to_library — path escapes, symlinks & non-regular files', 
     h.acquire.mockResolvedValue(session);
 
     for (const badPath of ['../etc/passwd', 'a/../../etc/passwd', '/etc/passwd', '/workspace-evil/secret.txt', '/workspace', '.']) {
-      const r = await saveFileToLibrary.handler({ path: badPath, libraryId: 'lib_1' }, makeCtx());
+      const ctx = makeCtx();
+      ctx.state.data.workingDir = '/';
+      ctx.state.parameters = { workingDir: '/' };
+      const r = await saveFileToLibrary.handler({ path: badPath, libraryId: 'lib_1' }, ctx);
       expect(r.isError, badPath).toBe(true);
       expect(parse(r).code, badPath).toBe('PATH_OUTSIDE_WORKSPACE');
     }

@@ -1,3 +1,6 @@
+import { ownsLegacyRun } from '../../run/legacy-owner';
+import { checkpointScope } from '../../run/run-state';
+import { runIdentity } from '../../run/identity';
 import { resolveRunOwnerUserId } from '../../run/identity';
 /**
  * Query Logs — Native Logs Tool
@@ -198,7 +201,10 @@ const queryLogsTool: NativeToolDefinition = {
     const scope: Record<string, string> = {};
     if (runId) scope.generationId = runId;
     if (conversationId) scope.conversationId = conversationId;
-    scope.userId = userId;
+    const identity = runIdentity(context);
+    const legacy = runId && identity && await ownsLegacyRun(runId, userId, checkpointScope(identity).run_owner,
+      context.publisher?.getRedisClient?.()).catch(() => false);
+    if (!legacy) scope.userId = userId;
 
     // --- Query ----------------------------------------------------------------
     let reader: { query: (q: AnyObject) => Promise<AnyObject[]> };
@@ -245,7 +251,8 @@ const queryLogsTool: NativeToolDefinition = {
       };
     }
 
-    const safeLogs = Array.isArray(logs) ? logs.filter(row => row?.scope?.userId === userId) : [];
+    const safeLogs = Array.isArray(logs) ? logs.filter(row => row?.scope?.userId === userId ||
+      (legacy && row?.scope?.userId == null && row.scope?.generationId === runId)) : [];
 
     return {
       content: [

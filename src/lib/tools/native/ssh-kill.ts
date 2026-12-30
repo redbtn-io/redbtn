@@ -144,7 +144,7 @@ const sshKill: NativeToolDefinition = {
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const redis: any = await getRedisClient();
-      const raw = await redis.hget(jobsHashKey(environmentId), jobId);
+      const raw = await redis.hget(jobsHashKey(environmentId, userId), jobId);
       if (raw) {
         meta = JSON.parse(raw) as AsyncJobMetadata;
       }
@@ -256,7 +256,7 @@ const sshKill: NativeToolDefinition = {
         // exit-code write). Subsequent ssh_tail will pick it up via the
         // /tmp/<jobId>_exit file.
       };
-      await redis.hset(jobsHashKey(environmentId), jobId, JSON.stringify(updated));
+      await redis.hset(jobsHashKey(environmentId, userId), jobId, JSON.stringify(updated));
     } catch (redisErr: unknown) {
       const msg = redisErr instanceof Error ? redisErr.message : String(redisErr);
       console.warn(`[ssh_kill] Redis status update failed for env=${environmentId} job=${jobId}: ${msg}`);

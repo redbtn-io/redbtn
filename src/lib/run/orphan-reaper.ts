@@ -391,8 +391,14 @@ export function buildTerminalSet(
  */
 const CLAIM_TERMINAL_STATE_SCRIPT = `
   if redis.call("exists", KEYS[1]) == 0 then return nil end
-  if ARGV[3] == '' or redis.call("get", KEYS[2]) ~= ARGV[3] then return redis.call("get", KEYS[1]) end
-  redis.call("set", KEYS[2], ARGV[4], "EX", tonumber(ARGV[2]))
+  if ARGV[3] == '' then
+    if redis.call("exists", KEYS[2]) == 1 or redis.call("get", KEYS[1]) ~= ARGV[5] then
+      return redis.call("get", KEYS[1])
+    end
+  else
+    if redis.call("get", KEYS[2]) ~= ARGV[3] then return redis.call("get", KEYS[1]) end
+    redis.call("set", KEYS[2], ARGV[4], "EX", tonumber(ARGV[2]))
+  end
   redis.call("set", KEYS[1], ARGV[1], "EX", tonumber(ARGV[2]))
   return ARGV[1]
 `;
@@ -437,9 +443,10 @@ export async function markRunTerminal(options: MarkRunTerminalOptions): Promise<
   const stateKey = RunKeys.state(runId);
   let existing: Record<string, any> | null = null;
   let owner: string | null = null;
+  let rawState: string | null = null;
   try {
     owner = await redis.get(RunKeys.owner(runId));
-    const rawState = await redis.get(stateKey);
+    rawState = await redis.get(stateKey);
     existing = rawState ? JSON.parse(rawState) : null;
   } catch (err) {
     console.warn(`[orphan-reaper] Unable to read the current run ${runId}:`, err);
@@ -475,6 +482,7 @@ export async function markRunTerminal(options: MarkRunTerminalOptions): Promise<
         String(RunConfig.STATE_TTL_SECONDS),
         owner ?? '',
         owner ? owner.slice(0, owner.lastIndexOf(':') + 1) + randomUUID() : '',
+        owner ? '' : rawState ?? '',
       );
       if (typeof selected === 'string') {
         const parsed = JSON.parse(selected) as Record<string, any>;

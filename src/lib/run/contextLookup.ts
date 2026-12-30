@@ -1,4 +1,4 @@
-import { currentInvocation, registeredIdentity, RunAccessError, runIdentity } from './identity';
+import { currentInvocation, registeredIdentity, RunAccessError, runIdentity, runOwnerKey } from './identity';
 /**
  * Run-context lookup helpers.
  *
@@ -25,7 +25,7 @@ export function resolveRunId(state: any): string | undefined {
   // infrastructure from another invocation via that field.
   const target = runControlRegistry.get(id);
   const owner = target && registeredIdentity(target);
-  if (owner && (bound?.runId !== id || bound?.userId !== owner.userId || bound.actor !== owner.actor)) {
+  if (owner && (!bound || bound.runId !== id || runOwnerKey(bound) !== runOwnerKey(owner))) {
     throw new RunAccessError('Run is unavailable to this caller.');
   }
   return id;
@@ -33,47 +33,47 @@ export function resolveRunId(state: any): string | undefined {
 
 export function getRunPublisher(state: any): any | undefined {
   const ctx = runControlRegistry.get(resolveRunId(state));
-  return ctx?.runPublisher ?? state?.runPublisher;
+  return ctx ? ctx.runPublisher : state?.runPublisher;
 }
 
 export function getNeuronRegistry(state: any): any | undefined {
   const ctx = runControlRegistry.get(resolveRunId(state));
-  return ctx?.neuronRegistry ?? state?.neuronRegistry;
+  return ctx ? ctx.neuronRegistry : state?.neuronRegistry;
 }
 
 export function getMcpClient(state: any): any | undefined {
   const ctx = runControlRegistry.get(resolveRunId(state));
-  return ctx?.mcpClient ?? state?.mcpClient;
+  return ctx ? ctx.mcpClient : state?.mcpClient;
 }
 
 export function getMemory(state: any): any | undefined {
   const ctx = runControlRegistry.get(resolveRunId(state));
-  return ctx?.memory ?? state?.memory;
+  return ctx ? ctx.memory : state?.memory;
 }
 
 export function getConnectionManager(state: any): any | undefined {
   const ctx = runControlRegistry.get(resolveRunId(state));
-  return ctx?.connectionManager ?? state?.connectionManager;
+  return ctx ? ctx.connectionManager : state?.connectionManager;
 }
 
 export function getGraphRegistry(state: any): any | undefined {
   const ctx = runControlRegistry.get(resolveRunId(state));
-  return ctx?.graphRegistry ?? state?._graphRegistry;
+  return ctx ? ctx.graphRegistry : state?._graphRegistry;
 }
 
 export function getMcpRegistry(state: any): any | undefined {
   const ctx = runControlRegistry.get(resolveRunId(state));
-  return ctx?.mcpRegistry ?? state?.mcpRegistry;
+  return ctx ? ctx.mcpRegistry : state?.mcpRegistry;
 }
 
 export function getLogger(state: any): any | undefined {
   const ctx = runControlRegistry.get(resolveRunId(state));
-  return ctx?.logger ?? state?.logger;
+  return ctx ? ctx.logger : state?.logger;
 }
 
 export function getGraphPublisher(state: any): any | undefined {
   const ctx = runControlRegistry.get(resolveRunId(state));
-  return ctx?.graphPublisher ?? state?.graphPublisher;
+  return ctx ? ctx.graphPublisher : state?.graphPublisher;
 }
 
 /** redToken usage-metering client. Used by neuronExecutor to emit one usage
@@ -81,7 +81,7 @@ export function getGraphPublisher(state: any): any | undefined {
  *  callers, or init failure) — callers must treat it as optional + fail-safe. */
 export function getMeteringClient(state: any): any | undefined {
   const ctx = runControlRegistry.get(resolveRunId(state));
-  return ctx?.meteringClient ?? state?.meteringClient;
+  return ctx ? ctx.meteringClient : state?.meteringClient;
 }
 
 /**

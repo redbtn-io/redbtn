@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { createRunIdentity, type RunIdentity } from './identity';
+import { createRunIdentity, runOwnerKey, type RunOwner } from './identity';
 import type { Redis } from 'ioredis';
 import { createInitialRunState, RunConfig, RunKeys, type RunState } from './types';
 
@@ -15,16 +15,7 @@ export type InitializeRunStateResult =
   | { status: 'created' | 'retry'; state: RunState }
   | { status: 'conflict' };
 
-/** Server-decided subjects. Deliberately excludes services, credentials and job input. */
-export type RunOwner = Pick<RunIdentity, 'userId' | 'connectionIdentityUserId' | 'connectionOrgId' |
-  'secretsOrgId' | 'orgStamp' | 'runsAsIdentityId'>;
-
-/** Stable across queue reservation, worker execution and durable checkpoints. */
-export function runOwnerKey(owner: RunOwner): string {
-  return JSON.stringify([owner.userId, owner.connectionIdentityUserId, owner.connectionOrgId,
-    owner.secretsOrgId, owner.orgStamp?.orgId, owner.orgStamp?.actingOrgId, owner.orgStamp?.onBehalfOf,
-    owner.runsAsIdentityId, owner.orgStamp?.identityId]);
-}
+export { runOwnerKey, type RunOwner } from './identity';
 
 // A short revision suffix lets a heartbeat reject stale reads without sending
 // a second copy of the state back through Redis.
@@ -47,15 +38,20 @@ const WRITE_STATE = `
   -- A legacy error publisher resolves the owner from the Redis envelope.
   -- Require that exact envelope to still exist when committing the error.
   local prefix = ARGV[1]
-  if ARGV[4] == 'fail-saved' then
+  if ARGV[4] == 'fail-saved' or ARGV[4] == 'fail-exact' then
     conflict = redis.call('GET', KEYS[1]) ~= ARGV[6]
     if owner then
       -- Preserve the existing delegation when only the saved user is known.
       prefix = string.match(owner, '^(.*:)')
       conflict = conflict or not prefix or string.sub(prefix, 1, #ARGV[7]) ~= ARGV[7]
     end
+  elseif ARGV[7] == 'legacy' then
+    conflict = owner or redis.call('GET', KEYS[1]) ~= ARGV[6]
+  elseif not owner and exists == 1 and not ARGV[6] then
+    -- Let JS validate opaque legacy JSON (including lone surrogates).
+    return redis.call('GET', KEYS[1])
   else
-    conflict = conflict or (not owner and exists == 1) or (ARGV[6] and owner ~= ARGV[6])
+    conflict = conflict or (ARGV[6] and owner ~= ARGV[6])
   end
   if conflict then
     if KEYS[4] then redis.call('UNLINK', KEYS[4]) end
@@ -77,13 +73,14 @@ export async function writeRunState(
   state: RunState,
   ttl: number,
   owner: RunOwner = state,
-  mode: 'save' | 'init' | 'fail-saved' = 'save',
+  mode: 'save' | 'init' | 'fail-saved' | 'fail-exact' | 'heartbeat-legacy' = 'save',
   expected?: string,
 ): Promise<InitializeRunStateResult['status']> {
   if (typeof state.userId !== 'string' || !state.userId.trim() || state.userId !== owner.userId ||
       typeof state.runId !== 'string' || !state.runId.trim()) return 'conflict';
-  if (mode === 'fail-saved') {
-    if (!expected || state.status !== 'error') return 'conflict';
+  const failure = mode === 'fail-saved' || mode === 'fail-exact';
+  if (failure || mode === 'heartbeat-legacy') {
+    if (!expected || (failure && state.status !== 'error')) return 'conflict';
     const saved = JSON.parse(expected);
     if (saved.runId !== state.runId || saved.userId !== owner.userId) return 'conflict';
   }
@@ -99,10 +96,23 @@ export async function writeRunState(
     await redis.set(temporary, raw, 'EX', 60);
     keys.push(temporary);
   }
-  const result = await redis.eval(WRITE_STATE, keys.length, ...keys,
+  const commit = (...checks: string[]) => redis.eval(WRITE_STATE, keys.length, ...keys,
     runOwnerKey(owner) + ':', stage ? '' : raw, ttl, mode, revision,
-    ...(expected === undefined ? [] : [expected]),
-    ...(mode === 'fail-saved' ? ['[' + JSON.stringify(owner.userId) + ','] : []));
+    ...checks);
+  const checks = expected === undefined ? [] : [expected];
+  if (failure) {
+    const userOnly = mode === 'fail-saved' && runOwnerKey(owner) === runOwnerKey({ userId: owner.userId });
+    checks.push(userOnly ? '[' + JSON.stringify(owner.userId) + ',' : runOwnerKey(owner) + ':');
+  } else if (mode === 'heartbeat-legacy') {
+    checks.push('legacy');
+  }
+  let result = await commit(...checks);
+  if (typeof result === 'string') {
+    let saved: Partial<RunState> | undefined;
+    try { saved = JSON.parse(result); } catch { /* invalid legacy record */ }
+    if (saved?.userId !== state.userId || saved?.runId !== state.runId) return 'conflict';
+    result = await commit(result, 'legacy');
+  }
   if (result === 1) return 'created';
   if (result === 2) return 'retry';
   return 'conflict';

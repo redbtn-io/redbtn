@@ -122,7 +122,7 @@ afterEach(() => runControlRegistry.unregister(RUN));
 describe('workspace producer + derived grants', () => {
   it('workspace:execute on the workspace: checkout proceeds, exec works in the checkout only, revoked on release', async () => {
     const profile: CapabilityProfile = { name: 'op', capabilities: [{ resource: 'workspace', actions: ['execute'], selector: 'github.com/acme/app@beta' }] };
-    runControlRegistry.register(RUN, 'test', { capabilityProfile: profile });
+    runControlRegistry.register(RUN, 'test', { neuronRegistry: makeState().neuronRegistry, capabilityProfile: profile });
     const state = makeState();
     await executeNeuron(step, state);
     expect(h.acquired).toBe(1);
@@ -138,7 +138,7 @@ describe('workspace producer + derived grants', () => {
     const state = makeState();
     delete state.data.workspaceId;
     state.data.selection = { id: 'ws_cap' };
-    runControlRegistry.register(RUN, 'test', { capabilityProfile: {
+    runControlRegistry.register(RUN, 'test', { neuronRegistry: makeState().neuronRegistry, capabilityProfile: {
       name: 'op', capabilities: [{ resource: 'workspace', actions: ['execute'], selector: 'ws_cap' }],
     } });
     await executeNeuron({ ...step, workspaceId: '{{state.data.selection.id}}' }, state);
@@ -150,7 +150,7 @@ describe('workspace producer + derived grants', () => {
 
   it('no workspace grant: refused before any container is acquired', async () => {
     const profile: CapabilityProfile = { name: 'op', capabilities: [{ resource: 'workspace', actions: ['execute'], selector: 'ws_other' }] };
-    runControlRegistry.register(RUN, 'test', { capabilityProfile: profile });
+    runControlRegistry.register(RUN, 'test', { neuronRegistry: makeState().neuronRegistry, capabilityProfile: profile });
     await expect(executeNeuron(step, makeState())).rejects.toThrow(/does not allow execute on workspace/);
     expect(h.acquired).toBe(0);
     expect(h.inStep).toEqual([]);
@@ -158,21 +158,21 @@ describe('workspace producer + derived grants', () => {
 
   it('read-only on the workspace is not enough to check it out', async () => {
     const profile: CapabilityProfile = { name: 'op', capabilities: [{ resource: 'workspace', actions: ['read'], selector: 'ws_cap' }] };
-    runControlRegistry.register(RUN, 'test', { capabilityProfile: profile });
+    runControlRegistry.register(RUN, 'test', { neuronRegistry: makeState().neuronRegistry, capabilityProfile: profile });
     await expect(executeNeuron(step, makeState())).rejects.toThrow(/workspace/);
     expect(h.acquired).toBe(0);
   });
 
   it('legacy exec:execute@* keeps working unchanged', async () => {
     const profile: CapabilityProfile = { name: 'redboard-red', capabilities: [{ resource: 'exec', actions: ['execute'], selector: '*' }] };
-    runControlRegistry.register(RUN, 'test', { capabilityProfile: profile });
+    runControlRegistry.register(RUN, 'test', { neuronRegistry: makeState().neuronRegistry, capabilityProfile: profile });
     await executeNeuron(step, makeState());
     expect(h.acquired).toBe(1);
     expect(h.inStep).toEqual([{ allowed: true, other: true }]);
   });
 
   it('an unprofiled run checks out as before and derives nothing (exec stays fail-closed for it)', async () => {
-    runControlRegistry.register(RUN, 'test');
+    runControlRegistry.register(RUN, 'test', { neuronRegistry: makeState().neuronRegistry });
     await executeNeuron(step, makeState());
     expect(h.acquired).toBe(1);
     expect(h.inStep).toEqual([{ allowed: false, other: false }]);
@@ -180,7 +180,7 @@ describe('workspace producer + derived grants', () => {
 });
 
 it('cannot derive exec from one repository in a multi-repository workspace', async () => {
-  runControlRegistry.register(RUN, 'test', { capabilityProfile: {
+  runControlRegistry.register(RUN, 'test', { neuronRegistry: makeState().neuronRegistry, capabilityProfile: {
     name: 'app', capabilities: [{ resource: 'workspace', actions: ['execute'], selector: 'acme/app' }],
   } });
   const state = makeState();
@@ -196,7 +196,7 @@ it('cannot derive exec from one repository in a multi-repository workspace', asy
 });
 
 it('supplies the repository locations, commits and stale checkout note to the agent', async () => {
-  runControlRegistry.register(RUN, 'test', { capabilityProfile: {
+  runControlRegistry.register(RUN, 'test', { neuronRegistry: makeState().neuronRegistry, capabilityProfile: {
     name: 'all', capabilities: [{ resource: 'workspace', actions: ['execute'], selector: 'ws_cap' }],
   } });
   h.repos = [
@@ -230,7 +230,7 @@ it.each([0, 1, 2])('preserves a carried system message with %i repositories', as
 
 it('combines stored and current PRs when a new worker resumes the checkout', async () => {
   const { recordShippedPullRequest } = await import('../../src/lib/permissions/workspace-grants');
-  runControlRegistry.register(RUN, 'test');
+  runControlRegistry.register(RUN, 'test', { neuronRegistry: makeState().neuronRegistry });
   const state = makeState();
   const prUrls = ['https://github.com/acme/app/pull/9', 'https://github.com/tools/api/pull/12'];
   const doc = {
@@ -248,7 +248,7 @@ it('combines stored and current PRs when a new worker resumes the checkout', asy
 
 it('leaves a graph-owned data.prUrl alone after shipping a single repository', async () => {
   const { recordShippedPullRequest } = await import('../../src/lib/permissions/workspace-grants');
-  runControlRegistry.register(RUN, 'test');
+  runControlRegistry.register(RUN, 'test', { neuronRegistry: makeState().neuronRegistry });
   const state = makeState();
   h.repos = [pair[0]];
   state.data.prUrl = 'graph-value';
@@ -266,7 +266,7 @@ it.each([false, true])('refuses a foreign workspace before spawn or join (held %
   const doc = await state.workspaceDb.collection().findOne();
   if (held) doc.activeCheckouts.push({ runId: RUN, environmentId: 'env_ws_checkout', leaseExpiresAt: Date.now() + 60000 });
   state.workspaceDb.collection = () => ({ findOne: async () => doc });
-  runControlRegistry.register(RUN, 'test', { capabilityProfile: {
+  runControlRegistry.register(RUN, 'test', { neuronRegistry: makeState().neuronRegistry, capabilityProfile: {
     name: 'repo', capabilities: [{ resource: 'workspace', actions: ['execute'], selector: 'acme/app' }],
   } });
   await expect(withRunPublisher({ user: 'user-cap', connectionIdentityUserId: 'another-user' },
@@ -293,7 +293,7 @@ it('checks the actual held list before deriving exec for a narrower subgraph', a
   state.workspaceDb.collection = () => ({ findOne: async () => ({
     workspaceId: 'ws_cap', userId: state.userId, config: { repos: pair }, activeCheckouts: [mine],
   }) });
-  runControlRegistry.register(RUN, 'test');
+  runControlRegistry.register(RUN, 'test', { neuronRegistry: makeState().neuronRegistry });
   state.data._capabilityScope = 'child';
   setSubgraphProfile('child', { name: 'narrow', capabilities: ['acme/app', 'tools/api'].map(selector => ({
     selector, resource: 'workspace', actions: ['execute'],
@@ -323,7 +323,7 @@ it('preserves all carried system text blocks in the multi-repository prompt', as
 
 it('keeps ship order across two singleton workspaces without setting data.prUrl', async () => {
   const { recordShippedPullRequest } = await import('../../src/lib/permissions/workspace-grants');
-  runControlRegistry.register(RUN, 'test');
+  runControlRegistry.register(RUN, 'test', { neuronRegistry: makeState().neuronRegistry });
   const state = makeState();
   const first = 'https://github.com/tools/api/pull/12';
   const second = 'https://github.com/acme/app/pull/9';

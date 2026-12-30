@@ -1,3 +1,4 @@
+import { prepareRunJob, prepareWorkerRun } from '../../src/lib/run/job';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { channelKey } from '../../src/lib/channel';
 import { randomUUID } from 'node:crypto';
@@ -13,12 +14,13 @@ import { markRunTerminal } from '../../src/lib/run/orphan-reaper';
 import { saveStepResume, loadStepResume } from '../../src/lib/run/step-resume';
 
 const socket = process.env.TEST_REDIS_SOCKET;
-const uri = process.env.TEST_MONGO_URI;
+const url = process.env.TEST_REDIS_URL;
+const uri = process.env.TEST_MONGO_URI ?? process.env.MONGODB_TEST_URI;
 const caller = { userId: 'team', connectionIdentityUserId: 'alice' };
 const peer = { ...caller, connectionIdentityUserId: 'bob' };
 
-describe.runIf(socket && uri)('worker with Redis and MongoDB', () => {
-  const redis = new Redis({ path: socket, lazyConnect: true });
+describe.runIf((socket || url) && uri)('worker with Redis and MongoDB', () => {
+  const redis = url ? new Redis(url, { lazyConnect: true }) : new Redis({ path: socket, lazyConnect: true });
   const dbName = 'run_test_' + randomUUID();
   const id = randomUUID();
   const conversationId = randomUUID();
@@ -128,6 +130,80 @@ describe.runIf(socket && uri)('worker with Redis and MongoDB', () => {
       expect((await resume('owner'))?.state.data).toMatchObject({ userId: 'other', task: 'continue' });
     } finally {
       await redis.del(RunKeys.state(prior));
+    }
+  });
+
+  it('uses delegated legacy history only with a matching durable run record', async () => {
+    const prior = randomUUID();
+    const db = mongoose.connection.db!;
+    const saver = new MongoCheckpointer();
+    const scope = checkpointScope(caller);
+    const config = { configurable: { user_id: caller.userId, thread_id: prior } };
+    await saver.put(config, { id: randomUUID(), v: 1, ts: new Date().toISOString(), channel_versions: {},
+      versions_seen: {}, channel_values: { data: { result: 9 } }, pending_sends: [] }, { step: 1 }, {});
+    await db.collection('graphcheckpoints').updateOne({ threadId: prior }, { $unset: { userId: 1 } });
+    await redis.hset(RunKeys.stepResume(prior), 'n', JSON.stringify({ v: 1, stepKey: 'n', status: 'interrupted', kind: 'api' }));
+    try {
+      const read = () => loadStepResume(redis, prior, 'n', caller.userId, scope.run_owner);
+      const resume = () => loadPreviousRunSnapshot(prior, caller.userId, redis, undefined, {}, undefined, caller);
+      expect(await read()).toBeNull();
+      expect(await resume()).toBeNull();
+      await db.collection('automationruns').insertOne({ runId: prior, userId: caller.userId });
+      expect((await read())?.status).toBe('interrupted');
+      expect((await resume())?.state.data.result).toBe(9);
+      await db.collection('automationruns').updateOne({ runId: prior }, { $set: { userId: 'someone' } });
+      expect(await read()).toBeNull();
+      expect(await resume()).toBeNull();
+    } finally {
+      await redis.del(RunKeys.stepResume(prior));
+    }
+  });
+
+  it('round trips split jobs and releases a refused legacy chat', async () => {
+    const runId = randomUUID();
+    const pointer = RunKeys.conversationRun(conversationId);
+    const job = await prepareRunJob(redis, { ...opts, runId, trigger: { type: 'chat' },
+      storedInput: { _configOverrides: { model: 'chosen' } }, runtimeInput: { message: 'hello' } });
+    try {
+      const ready = await prepareWorkerRun(redis, JSON.parse(JSON.stringify(job)));
+      expect(ready.options).toMatchObject(caller);
+      expect(ready.input).toMatchObject({ _configOverrides: { model: 'chosen' }, message: 'hello' });
+      await redis.set(pointer, runId);
+      await expect(prepareWorkerRun(redis, { ...job, runtimeInput: undefined })).rejects.toThrow(/missing saved settings/);
+      expect(await redis.exists(pointer)).toBe(0);
+      expect(JSON.parse((await redis.get(RunKeys.state(runId)))!).status).toBe('error');
+      expect(await redis.llen(RunKeys.events(runId))).toBe(2);
+    } finally {
+      await redis.del(pointer, RunKeys.state(runId), RunKeys.owner(runId), RunKeys.events(runId));
+    }
+  });
+
+  it('releases only the rejected chat when another job owns the same ID', async () => {
+    const runId = randomUUID();
+    const pointer = RunKeys.conversationRun(conversationId);
+    const publisher = new RunPublisher({ redis, runId, ...caller });
+    try {
+      await publisher.init('g', 'Graph', {});
+      const original = await redis.get(RunKeys.state(runId));
+      await redis.set(pointer, runId);
+      await expect(run(red, {}, { ...opts, ...peer, runId })).rejects.toMatchObject({ code: 'RUN_STATE_CONFLICT' });
+      expect(await redis.get(RunKeys.state(runId))).toBe(original);
+      expect(await redis.exists(pointer, lock)).toBe(0);
+      expect((await redis.lrange(RunKeys.events(runId), 0, -1)).map(e => JSON.parse(e).type)).not.toContain('run_error');
+    } finally {
+      await redis.del(pointer, RunKeys.state(runId), RunKeys.owner(runId), RunKeys.events(runId));
+    }
+  });
+
+  it('reaps an unchanged legacy envelope', async () => {
+    const runId = randomUUID();
+    const key = RunKeys.state(runId);
+    await redis.set(key, JSON.stringify({ runId, userId: 'owner', status: 'running' }));
+    try {
+      await markRunTerminal({ redis, runId, db: mongoose.connection.db! as any, reason: 'stale' });
+      expect(JSON.parse((await redis.get(key))!).status).toBe('interrupted');
+    } finally {
+      await redis.del(key, RunKeys.events(runId), RunKeys.owner(runId));
     }
   });
 

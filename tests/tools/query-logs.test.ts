@@ -147,6 +147,21 @@ describe('query_logs — happy path', () => {
     expect(fake.calls).toHaveLength(0);
   });
 
+  test('recovers unlabelled rows only for a matching run record', async () => {
+    const reader = makeFakeReader({ results: [
+      { id: 'mine', scope: { generationId: 'prior' } },
+      { id: 'different', scope: { generationId: 'elsewhere' } },
+      { id: 'other', scope: { generationId: 'prior', userId: 'other' } },
+    ] });
+    __setLogReaderForTest(reader);
+    for (const userId of ['other', 'user-1']) {
+      const redis = { mget: async () => [null, JSON.stringify({ userId, runId: 'prior' })] };
+      const context = makeMockContext({ publisher: { user: 'user-1', getRedisClient: () => redis } });
+      const result = await queryLogsTool.handler({ runId: 'prior' }, context);
+      expect(JSON.parse(result.content[0].text).logs.map((row: any) => row.id)).toEqual(userId === 'other' ? [] : ['mine']);
+    }
+  });
+
   test('runId-only query maps to scope.generationId, default limit 200, asc order', async () => {
     const r = await queryLogsTool.handler({ runId: 'run-abc' }, makeMockContext());
     expect(r.isError).toBeFalsy();

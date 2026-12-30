@@ -92,6 +92,9 @@ function loopState(): Any {
 
 /** Invoke a native tool exactly like the neuron tool-use loop does. */
 async function callFromLoop(tool: string, args: Record<string, unknown>, state: Any): Promise<Any> {
+  runControlRegistry.attachInfra(RUN, {
+    graphRegistry: state._graphRegistry, neuronRegistry: state.neuronRegistry, memory: state.memory,
+  });
   const [resolved] = await resolveTools([tool as Any], state);
   const result: Any = await resolved.invoke(args, { state, runId: RUN, toolId: `t_${tool}`, abortSignal: null });
   const text = result?.content?.[0]?.text;

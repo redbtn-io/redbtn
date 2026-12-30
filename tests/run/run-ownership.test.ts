@@ -33,8 +33,8 @@ describe('run state ownership', () => {
     expect(redis.publish.mock.calls.map(([, event]: string[]) => JSON.parse(event).type)).toEqual(['run_error', 'run_failed']);
   });
 
-  it.runIf(process.env.TEST_REDIS_SOCKET)('fails a pre-claim run only while the original envelope still exists', async () => {
-    const redis = new Redis({ path: process.env.TEST_REDIS_SOCKET });
+  it.runIf(process.env.TEST_REDIS_SOCKET || process.env.TEST_REDIS_URL)('fails a pre-claim run only while the original envelope still exists', async () => {
+    const redis = process.env.TEST_REDIS_URL ? new Redis(process.env.TEST_REDIS_URL) : new Redis({ path: process.env.TEST_REDIS_SOCKET });
     const runId = randomUUID();
     const saved = JSON.stringify({ ...params, runId });
     try {
@@ -50,13 +50,42 @@ describe('run state ownership', () => {
     }
   });
 
-  it('reports missing ownership without publishing an unclaimed event', async () => {
+  it.runIf(process.env.TEST_REDIS_SOCKET || process.env.TEST_REDIS_URL)('accepts matching jobs from older producers and ends them for older workers', async () => {
+    const redis = process.env.TEST_REDIS_URL ? new Redis(process.env.TEST_REDIS_URL) : new Redis({ path: process.env.TEST_REDIS_SOCKET });
+    const runId = randomUUID();
+    const conversationId = randomUUID();
+    const pointer = RunKeys.conversationRun(conversationId);
+    const state = RunKeys.state(runId);
+    const owner = RunKeys.owner(runId);
+    const events = RunKeys.events(runId);
+    const job = { ...params, runId, conversationId, connectionIdentityUserId: 'caller' };
+    vi.stubEnv('ARCHIVE_QUEUE_DISABLED', 'true');
+    const publisher = new RunPublisher({ ...job, redis });
+    try {
+      const legacy = JSON.stringify({ ...params, runId, conversationId, status: 'pending' });
+      await redis.set(state, legacy);
+      expect((await publisher.getState())?.status).toBe('pending');
+      expect((await touchRunProgress({ redis, ...job })).redisUpdated).toBe(true);
+      await redis.del(owner);
+      await publisher.init('g', 'Graph', {}, conversationId);
+      await redis.set(pointer, runId);
+      await publishRunError(redis, runId, 'stopped', { userId: job.userId });
+      expect((await publisher.getState())?.status).toBe('error');
+      expect(await redis.exists(pointer)).toBe(0);
+      expect((await redis.lrange(events, -2, -1)).map(e => JSON.parse(e).type)).toEqual(['run_error', 'run_failed']);
+    } finally {
+      vi.unstubAllEnvs();
+      await redis.del(pointer, state, owner, events);
+      redis.disconnect();
+    }
+  });
+
+  it('publishes terminal events when there is no saved state or user', async () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     const redis = { get: async () => null, publish: vi.fn() };
     try {
       await publishRunError(redis as any, 'r', 'oops');
-      expect(log).toHaveBeenCalledWith(expect.stringMatching(/owner/), 'r');
-      expect(redis.publish).not.toHaveBeenCalled();
+      expect(redis.publish.mock.calls.map(([, e]) => JSON.parse(e).type)).toEqual(['run_error', 'run_failed']);
     } finally { log.mockRestore(); }
   });
 
@@ -88,8 +117,8 @@ describe('run state ownership', () => {
     expect(redis.publish).not.toHaveBeenCalled();
   });
 
-  it.runIf(process.env.TEST_REDIS_SOCKET)('selects one owner atomically on Redis and refreshes the retry TTL', async () => {
-    const redis = new Redis({ path: process.env.TEST_REDIS_SOCKET });
+  it.runIf(process.env.TEST_REDIS_SOCKET || process.env.TEST_REDIS_URL)('selects one owner atomically on Redis and refreshes the retry TTL', async () => {
+    const redis = process.env.TEST_REDIS_URL ? new Redis(process.env.TEST_REDIS_URL) : new Redis({ path: process.env.TEST_REDIS_SOCKET });
     const peer = redis.duplicate();
     const runId = randomUUID();
     const stateKey = RunKeys.state(runId);
@@ -113,8 +142,8 @@ describe('run state ownership', () => {
     }
   });
 
-  it.runIf(process.env.TEST_REDIS_SOCKET)('saves opaque Unicode, scopes retries and resets replay only on a verified start', async () => {
-    const redis = new Redis({ path: process.env.TEST_REDIS_SOCKET });
+  it.runIf(process.env.TEST_REDIS_SOCKET || process.env.TEST_REDIS_URL)('saves opaque Unicode, scopes retries and resets replay only on a verified start', async () => {
+    const redis = process.env.TEST_REDIS_URL ? new Redis(process.env.TEST_REDIS_URL) : new Redis({ path: process.env.TEST_REDIS_SOCKET });
     const runId = randomUUID();
     const client = { userId: 'owner', connectionIdentityUserId: 'caller-a', secretsOrgId: 'org-a' };
     const other = { ...client, connectionIdentityUserId: 'caller-b' };

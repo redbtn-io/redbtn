@@ -203,3 +203,5 @@ export {
 } from './automation-concurrency';
 
 export { withRunPublisher, createRunIdentity } from './identity';
+
+export { prepareRunJob, prepareWorkerRun, type RunJob } from './job';

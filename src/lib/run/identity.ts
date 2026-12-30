@@ -23,8 +23,20 @@ interface Subjects {
 }
 
 export type RunIdentity = Readonly<Subjects & { actor: string }>;
+/** Server-decided subjects. Deliberately excludes services, credentials and job input. */
+export type RunOwner = Pick<RunIdentity, 'userId' | 'connectionIdentityUserId' | 'connectionOrgId' |
+  'secretsOrgId' | 'orgStamp' | 'runsAsIdentityId'>;
+
+/** Stable across queue reservation, worker execution and durable checkpoints. */
+export function runOwnerKey(owner: RunOwner): string {
+  return JSON.stringify([owner.userId, owner.connectionIdentityUserId, owner.connectionOrgId,
+    owner.secretsOrgId, owner.orgStamp?.orgId, owner.orgStamp?.actingOrgId, owner.orgStamp?.onBehalfOf,
+    owner.runsAsIdentityId, owner.orgStamp?.identityId]);
+}
+
 type Publisher = Record<string, any>;
 export interface RunIdentityContext {
+  state?: Record<string, any>;
   publisher?: Publisher | null;
   runId?: string | null;
 }
@@ -106,12 +118,15 @@ export function withDispatcher<T>(context: RunIdentityContext, execute: () => T)
   const run = runControlRegistry.get(context?.runId ?? undefined);
   const publisher = context?.publisher;
   if (run?.identity || run?.runPublisher?.user) {
-    if (publisher?.user && subjectId(publisher.user, 'userId') !== registeredIdentity(run)?.userId) {
+    if (publisher?.user && runOwnerKey(publisherIdentity(publisher, run.runId)) !== runOwnerKey(registeredIdentity(run)!)) {
       throw new RunAccessError('Run is unavailable to this caller.');
     }
     return withRunContext(run, execute);
   }
-  if (!publisher?.user) return execute();
+  if (!publisher?.user) {
+    const server = stateOnlyIdentity(context);
+    return server ? standalone.run({ identity: server, publisher: { user: server.userId } }, execute) : execute();
+  }
   const identity = publisherIdentity(publisher, context.runId ?? undefined);
   return standalone.run({ identity, publisher }, execute);
 }
@@ -122,14 +137,15 @@ export function boundPublisher() {
 }
 
 function publisherIdentity(publisher: Publisher, runId?: string): RunIdentity {
+  const owner = publisher.owner ?? publisher;
   return createRunIdentity({
-    userId: publisher.user, runId: runId ?? publisher.id,
-    connectionIdentityUserId: publisher.connectionIdentityUserId, secretsIdentity: publisher.secretsIdentity,
-    connectionOrgId: publisher.connectionOrgId, secretsOrgId: publisher.secretsOrgId,
-    orgStamp: publisher.orgStamp, runsAsIdentityId: publisher.runsAsIdentityId,
+    userId: owner.userId ?? publisher.user, runId: runId ?? publisher.id,
+    connectionIdentityUserId: owner.connectionIdentityUserId, secretsIdentity: publisher.secretsIdentity,
+    connectionOrgId: owner.connectionOrgId, secretsOrgId: owner.secretsOrgId,
+    orgStamp: owner.orgStamp, runsAsIdentityId: owner.runsAsIdentityId,
     conversationId: publisher.conversationId, threadId: publisher.threadId,
     messageId: publisher.messageId, generationId: publisher.generationId, authToken: publisher.authToken,
-    graphId: publisher.graphId, agentId: publisher.agentId, accountTier: publisher.accountTier,
+    graphId: publisher.graphId ?? publisher.state?.graphId, agentId: publisher.agentId, accountTier: publisher.accountTier,
   });
 }
 
@@ -154,6 +170,31 @@ export function runIdentity(context?: RunIdentityContext | null): RunIdentity | 
   // can supply the same authenticated publisher without registering a graph.
   const publisher = run?.runPublisher ?? context?.publisher;
   if (publisher?.user) return publisherIdentity(publisher, run?.runId ?? context?.runId ?? undefined);
+  if (!active && !run && context) return stateOnlyIdentity(context);
+}
+
+// Direct server calls have no dispatcher envelope. Never retry this path
+// from a graph (even after unregister), a socket, or a native tool context.
+function stateOnlyIdentity(context: RunIdentityContext): RunIdentity | undefined {
+  if (!context?.state || Object.keys(context).some(k => k !== 'state')) return;
+  return serverIdentity(context.state);
+}
+
+export function serverIdentity(state: any): RunIdentity | undefined {
+  if (currentInvocation() || standalone.getStore()) return;
+  const userId = state?.userId ?? state?.data?.userId ?? state?.data?.options?.userId;
+  if (!userId) return;
+  const runId = state.runId ?? state.data?.runId;
+  if (runId && runControlRegistry.get(runId)) return;
+  return createRunIdentity({ userId, runId,
+    connectionIdentityUserId: state.connectionIdentityUserId ?? state.callerUserId ?? state.data?.callerUserId,
+    graphId: state.graphId ?? state.data?.graphId,
+    conversationId: state.conversationId ?? state.data?.conversationId,
+    messageId: state.messageId, generationId: state.generationId, authToken: state.authToken });
+}
+
+export function withServerIdentity<T>(identity: RunIdentity, execute: () => T): T {
+  return standalone.run({ identity, publisher: { user: identity.userId, id: identity.runId } }, execute);
 }
 
 export function requireRunIdentity(context?: RunIdentityContext | null): RunIdentity {
@@ -191,8 +232,8 @@ export function serviceHeaders(userId: string, contentType: string | null = 'app
   return headers;
 }
 
-export function globalStateOptions() {
-  const { userId, graphId, authToken } = requireRunIdentity();
+export function globalStateOptions(state?: any) {
+  const { userId, graphId, authToken } = requireRunIdentity({ state });
   return { userId, workflowId: graphId, authToken };
 }
 
@@ -203,8 +244,11 @@ export function buildHeaders(context: RunIdentityContext, contentType: string | 
 }
 
 export function buildRedrunHeaders(context: RunIdentityContext) {
+  const user = runIdentity(context)?.actor ?? (!currentInvocation() && !standalone.getStore() &&
+    !context?.runId && !context?.publisher ? process.env.REDRUN_USER_ID : undefined);
+  if (!valid(user)) throw new Error('No trusted run userId available');
   const headers: Record<string, string> = {
-    'Content-Type': 'application/json', 'x-user-id': requireRunIdentity(context).actor,
+    'Content-Type': 'application/json', 'x-user-id': user,
   };
   if (process.env.REDRUN_API_KEY) headers['x-api-key'] = process.env.REDRUN_API_KEY;
   return headers;

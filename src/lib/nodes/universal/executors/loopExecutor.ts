@@ -39,7 +39,7 @@ function convertFlatToNested(flat: Record<string, any>): Record<string, any> {
             // Navigate/create nested structure
             for (let i = 0; i < parts.length - 1; i++) {
                 const part = parts[i];
-                if (!(part in current)) {
+                if (!Object.prototype.hasOwnProperty.call(current, part) || !current[part] || typeof current[part] !== 'object') {
                     current[part] = {};
                 }
                 current = current[part];
@@ -57,10 +57,10 @@ function convertFlatToNested(flat: Record<string, any>): Record<string, any> {
  */
 function deepMergeInPlace(target: Record<string, any>, source: Record<string, any>): void {
     for (const key of Object.keys(source)) {
-        if (['__proto__', 'constructor', 'prototype'].includes(key)) continue;
+        if (key === '__proto__') continue;
         if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key])) {
             // Recursively merge nested objects
-            if (!target[key]) {
+            if (!Object.prototype.hasOwnProperty.call(target, key) || !target[key] || typeof target[key] !== 'object') {
                 target[key] = {};
             }
             deepMergeInPlace(target[key], source[key]);
@@ -296,7 +296,7 @@ export async function executeLoop(
     };
     // Copy only data fields (not infrastructure) from loop state
     // IMPORTANT: Only include fields with defined values to avoid overwriting graph state with undefined
-    for (const key in loopState) {
+    for (const key of Object.keys(loopState)) {
         if (!infrastructureKeys.includes(key) && !key.startsWith('_')) {
             const value = loopState[key];
             // Skip undefined values - let LangGraph preserve existing state values
@@ -307,7 +307,7 @@ export async function executeLoop(
     }
     // Handle data field separately - return as dot-notation updates to preserve parent state
     if (loopState.data && typeof loopState.data === 'object') {
-        for (const dataKey in loopState.data) {
+        for (const dataKey of Object.keys(loopState.data)) {
             if (loopState.data[dataKey] !== undefined) {
                 result[`data.${dataKey}`] = loopState.data[dataKey];
             }

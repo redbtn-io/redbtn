@@ -591,6 +591,10 @@ describe('invoke_graph — a parent run handed a grant keeps it in the child', (
   async function invokeFrom(parentRunId: string, wait: boolean) {
     setGraphFixture({ graphId: 'g1', userId: 'user-1', participants: [] });
     setRunBehaviour({ result: { runId: 'child', status: 'completed' } });
+    const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
+    runControlRegistry.attachInfra(parentRunId, {
+      neuronRegistry: {}, memory: {}, graphRegistry: {}, mcpClient: { callTool: async () => ({}) },
+    });
     await invokeGraphTool.handler(
       { graphId: 'g1', input: {}, wait },
       makeMockContext({
@@ -598,10 +602,6 @@ describe('invoke_graph — a parent run handed a grant keeps it in the child', (
         state: {
           userId: 'user-1',
           runId: parentRunId,
-          neuronRegistry: {},
-          memory: {},
-          _graphRegistry: {},
-          mcpClient: { callTool: async () => ({}) },
           data: { userId: 'user-1', runId: parentRunId },
         },
       }),
