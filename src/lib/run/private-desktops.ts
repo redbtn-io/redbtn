@@ -53,7 +53,7 @@ export function activeRunContext(): RunControlContext | undefined {
   return activeRun.getStore()?.run;
 }
 
-function isCurrent(run: RunControlContext): boolean {
+export function isCurrentRun(run: RunControlContext): boolean {
   const active = activeRun.getStore();
   return active?.run === run && active.owner === run.privateDesktop && runControlRegistry.get(run.runId) === run;
 }
@@ -84,7 +84,7 @@ export function privateDesktopContext(context: NativeToolContext): NativeToolCon
     const run = runControlRegistry.get(runId);
     const owner = run?.privateDesktop;
     const agentId = context.privateDesktopAgentId ?? (valid(context.nodeId) ? 'node-' + context.nodeId : null);
-    if (!run || !isCurrent(run) || run.controller.signal.aborted || !owner || !valid(agentId) ||
+    if (!run || !isCurrentRun(run) || run.controller.signal.aborted || !owner || !valid(agentId) ||
         !valid(owner.userId) || !valid(owner.graphId)) return null;
     caller = { userId: owner.userId, identity: { kind: 'run', runId, graphId: owner.graphId, agentId }, run };
   }
@@ -148,7 +148,7 @@ export async function callPrivateDesktop(context: NativeToolContext, op: Desktop
   const { identity, run } = caller;
   const signals = [context.abortSignal, run?.controller.signal].filter((s): s is AbortSignal => !!s);
   const signal = AbortSignal.any(signals);
-  if (signal.aborted || (run && !isCurrent(run))) throw new Error('Agent ended.');
+  if (signal.aborted || (run && !isCurrentRun(run))) throw new Error('Agent ended.');
   // Register before sending start. Cancellation or a lost response may leave a
   // spawn in flight. The idempotent end request also covers that case.
   if (op === 'start' || op === 'request') run?.privateDesktop?.agents.add(identity.agentId);
