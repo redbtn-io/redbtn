@@ -10,7 +10,7 @@ import cancelRunTool from '../../src/lib/tools/native/cancel-run';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: { userId: 'user-1' },
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -223,7 +223,7 @@ describe('cancel_run — happy path', () => {
 
     await cancelRunTool.handler(
       { runId: 'r' },
-      makeMockContext({ state: { authToken: 'tok-c', userId: 'user-c' } }),
+      makeMockContext({ publisher: { authToken: 'tok-c', user: 'user-c' } }),
     );
     expect(capturedHeaders['Authorization']).toBe('Bearer tok-c');
     expect(capturedHeaders['X-User-Id']).toBe('user-c');

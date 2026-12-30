@@ -3,8 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runControlRegistry, type RunControlContext } from '../../src/lib/run/RunControlRegistry';
 import { setSubgraphProfile, clearSubgraphProfile } from '../../src/lib/run/contextLookup';
 import { endPrivateDesktopAgents, withPrivateDesktopRun, withPrivateDesktopScope } from '../../src/lib/run/private-desktops';
-import { NativeToolRegistry, type NativeToolContext } from '../../src/lib/tools/native-registry';
+import { getNativeRegistry, NativeToolRegistry, type NativeToolContext } from '../../src/lib/tools/native-registry';
 import privateDesktop from '../../src/lib/tools/native/private-desktop';
+import { desktopList } from '../../src/lib/tools/native/desktop-computer';
 import { __setRedisForTest } from '../../src/lib/permissions/exec-guard';
 import { enforceToolCapability } from '../../src/lib/permissions/enforce';
 
@@ -29,7 +30,7 @@ function call(args: Record<string, unknown>, ctx = context) {
   return ctx.privateDesktopStream ? execute() : withPrivateDesktopRun(run, execute);
 }
 const stream = (sessionId = 'session'): NativeToolContext => ({
-  ...context, runId: null, privateDesktopAgentId: undefined,
+  ...context, publisher: { user: 'owner' }, runId: null, privateDesktopAgentId: undefined,
   state: { userId: 'owner', capabilityProfile: profile, streamId: 'stream', sessionId },
   privateDesktopStream: { streamId: 'stream', sessionId, agentId: 'voice' },
 });
@@ -126,15 +127,16 @@ describe('private desktop identity and lifecycle', () => {
     }
   });
 
-  it('matches the active subgraph grant, rejecting forged, dropped and expired scopes', async () => {
+  it('matches the active subgraph grant, whatever the state says, and rejects an expired scope', async () => {
     run.capabilityProfile = null;
     setSubgraphProfile('trusted', profile);
     const execute = () => registry.callTool('private_desktop', { action: 'start' }, context);
     const invoke = () => withPrivateDesktopRun(run, () => withPrivateDesktopScope('trusted', execute));
     try {
-      expect((await invoke()).isError).toBe(true);
       context.state.data._capabilityScope = 'trusted';
       expect((await call({ action: 'start' })).isError).toBe(true);
+      expect(posts()).toEqual([]);
+      context.state.data._capabilityScope = 'other';
       expect((await invoke()).isError).toBeFalsy();
     } finally {
       clearSubgraphProfile('trusted');
@@ -178,9 +180,9 @@ describe('private desktop identity and lifecycle', () => {
     const invalid = [
       { ...s, privateDesktopStream: undefined }, { ...s, runId: 'run' }, { ...s, privateDesktopAgentId: 'other' },
       { ...s, state: { ...s.state, sessionId: 'other' } }, { ...s, state: { ...s.state, streamId: 'other' } },
-      { ...s, state: { ...s.state, userId: '' } }, { ...s, state: { ...s.state, data: { runId: 'run' } } },
+      { ...s, publisher: null }, { ...s, state: { ...s.state, data: { runId: 'run' } } },
       { ...context, privateDesktopAgentId: undefined, nodeId: null }, { ...context, runId: null },
-      { ...context, state: { runId: 'other' } }, { ...context, state: { data: { runId: 'other' } } },
+      { ...context, runId: 'other' },
       { ...context, abortSignal: AbortSignal.abort() },
     ];
     for (const ctx of invalid) expect((await call({ action: 'start' }, ctx)).isError).toBe(true);
@@ -298,4 +300,62 @@ describe('private desktop protocol', () => {
       expect((await call({ action: 'screenshot' })).isError).toBe(true);
     }
   });
+});
+
+it.each(['desktop_list', 'call_tool'])('audits the voice computer list and filters machine names through %s', async outer => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const ctx = stream();
+    ctx.untrustedCaller = true;
+    ctx.state.capabilityProfile = { name: 'voice', capabilities: [
+      { resource: 'tool', actions: ['execute'], selector: '*' },
+      { resource: 'computer', actions: ['read'], selector: '*' },
+    ] };
+    ctx.listComputers = vi.fn(async () => [
+      { environmentId: 'env_1', name: 'Mac', online: true },
+      { environmentId: 'env_2', name: 'Hidden', online: true },
+    ]);
+    const registry = getNativeRegistry();
+    registry.register('desktop_list', desktopList);
+    const args = outer === 'call_tool' ? { name: 'desktop_list', args: {} } : {};
+    auditReply = () => Response.json({ ok: true, visibleEnvironmentIds: ['env_1'] });
+    const result = await registry.callTool(outer, args, ctx);
+    expect(result.isError).toBeFalsy();
+    expect(requests.map(r => r.path)).toEqual([audit]);
+    expect(requests[0].body).toMatchObject({ toolName: 'desktop_list', action: 'read', resource: 'computer' });
+    expect(requests[0].headers.get('X-User-Id')).toBe('owner');
+    expect(JSON.parse((result.content[0] as any).text)).toEqual({
+      ok: true, desktops: [{ environmentId: 'env_1', name: 'Mac', machine: 'Mac', online: true }],
+    });
+
+    // An unavailable audit sink must block the lookup before it sees names.
+    auditReply = () => new Response(null, { status: 503 });
+    const denied = await registry.callTool(outer, args, ctx);
+    expect(denied.isError).toBe(true);
+    expect(JSON.stringify(denied)).not.toContain('Mac');
+    expect(ctx.listComputers).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
+
+it('call_tool preserves the verified voice identity and real private desktop gates', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const ctx = stream();
+    ctx.state.capabilityProfile = { name: 'voice', capabilities: [
+      ...profile.capabilities, { resource: 'tool', actions: ['execute'], selector: '*' },
+    ] };
+    const shared = getNativeRegistry();
+    shared.register('private_desktop', privateDesktop);
+    const result = await shared.callTool('call_tool', { name: 'private_desktop', args: { action: 'screenshot' } }, ctx);
+    expect(result.isError).toBeFalsy();
+    expect(result.content[1]).toEqual({ type: 'image', mimeType: image.mimeType, data: image.base64 });
+    expect(requests.map(r => r.path)).toEqual([audit, target]);
+    expect(posts()[0].identity).toEqual({ kind: 'stream', ...ctx.privateDesktopStream });
+  } finally {
+    vi.restoreAllMocks();
+  }
 });

@@ -51,11 +51,14 @@ export interface ToolToolsConfig {
   deny?: string[];
 }
 
-/** The three meta tools always stripped from the listing. */
+/** Meta tools always stripped from the listing. */
 export const META_TOOL_NAMES: ReadonlySet<string> = new Set([
   'list_available_tools',
   'get_tool_schema',
   'invoke_tool',
+  'search_tools',
+  'call_tool',
+  'load_tools',
 ]);
 
 /**
@@ -130,7 +133,7 @@ function validationError(message: string): NativeMcpResult {
  * Read `state.toolToolsConfig` defensively — it may be missing or malformed
  * when the graph hasn't been wired with a meta-pack policy.
  */
-function readConfig(state: AnyObject | null | undefined): ToolToolsConfig | null {
+export function readConfig(state: AnyObject | null | undefined): ToolToolsConfig | null {
   if (!state || typeof state !== 'object') return null;
   const cfg = state.toolToolsConfig;
   if (!cfg || typeof cfg !== 'object') return null;
@@ -197,7 +200,7 @@ const listAvailableToolsTool: NativeToolDefinition = {
     try {
       const all: NativeToolInfo[] = getNativeRegistry().listTools();
 
-      const elements = await elementsAvailable(elementsAccess(context?.state ?? {}, false));
+      const elements = await elementsAvailable(elementsAccess(context?.state ?? {}, false, null, [], context));
       const filtered = all.filter((t) => {
         if (!elements && isElementsTool(t.name)) return false;
         // Drop the meta tools — agents don't need to introspect them
@@ -244,4 +247,5 @@ const listAvailableToolsTool: NativeToolDefinition = {
 };
 
 export default listAvailableToolsTool;
-module.exports = listAvailableToolsTool;
+// Keep named helpers available to compiled CommonJS consumers as well.
+module.exports = Object.assign(listAvailableToolsTool, { META_TOOL_NAMES, isAllowed, matchesPattern, readConfig });

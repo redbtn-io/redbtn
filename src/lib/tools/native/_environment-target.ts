@@ -65,7 +65,7 @@ export async function bindConnector(
   resolve: () => Promise<string | undefined>,
 ) {
   // Before resolving: without these, a resolver would blame the target instead.
-  const userId = resolveRunUserId(context) || context?.state?.options?.userId;
+  const userId = resolveRunUserId(context);
   if (!userId) throw new Error('Cannot verify the selected connector: no userId in the run context.');
   const db = (await mongooseConnection())?.db;
   if (!db) throw new Error('Cannot verify the selected connector: no database connection.');

@@ -67,8 +67,10 @@ function deepMergeData(target, source) {
             messagesType: Array.isArray(source === null || source === void 0 ? void 0 : source.messages) ? 'array' : typeof (source === null || source === void 0 ? void 0 : source.messages)
         });
     }
-    const result = Object.assign({}, target);
+    const result = { ...target };
+    delete result.__proto__;
     for (const key of Object.keys(source)) {
+        if (key === '__proto__') continue;
         // For messages: REPLACE rather than concat to prevent duplication
         // Messages are built fresh by context node, not incrementally added
         if (key === 'messages' && Array.isArray(source[key])) {
@@ -76,7 +78,7 @@ function deepMergeData(target, source) {
         }
         else if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key])) {
             // Recursively merge nested objects
-            result[key] = deepMergeData(result[key] || {}, source[key]);
+            result[key] = deepMergeData(Object.hasOwn(result, key) ? result[key] : {}, source[key]);
         }
         else {
             // Directly assign primitives, arrays, and null values

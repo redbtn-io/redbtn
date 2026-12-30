@@ -47,7 +47,7 @@ afterAll(async () => {
 const parse = (r: Any) => JSON.parse(r.content[0].text);
 const ctx = (state: Any): Any => ({
   state,
-  publisher: null,
+  publisher: { user: state.userId ?? state.data?.userId, accountTier: state.data?.accountTier },
   runId: 'run-ws-name-1',
   nodeId: 'n',
   toolId: 't',
@@ -234,7 +234,9 @@ describe('workspace_by_name — creation, reuse, race & delegation', () => {
       data: { userId: 'owner-1', callerUserId: 'caller-1', accountTier: 0 },
       workspaceDb: db,
     };
-    const out = parse(await byName.handler({ name: 'delegated-scratch' }, ctx(state)));
+    const out = parse(await byName.handler({ name: 'delegated-scratch' }, {
+      ...ctx(state), publisher: { user: 'owner-1', connectionIdentityUserId: 'caller-1', accountTier: 0 },
+    }));
     expect(out.created).toBe(true);
     const doc = await (db as Db).collection('agentWorkspaces').findOne({ workspaceId: out.workspaceId });
     expect(doc?.userId).toBe('caller-1');

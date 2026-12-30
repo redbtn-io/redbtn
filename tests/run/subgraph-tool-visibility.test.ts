@@ -1,3 +1,7 @@
+import { useRun } from '../setup/run';
+useRun('user-1', { id: 'parent-run-1' });
+
+import { runStateEval } from '../setup/run-state-redis';
 /**
  * Subgraph Tool Visibility Tests
  *
@@ -44,6 +48,7 @@ function createMockRedis() {
   return {
     _store: store,
     get: vi.fn(async (k: string) => store.get(k) ?? null),
+    eval: runStateEval(store),
     set: vi.fn(async (k: string, v: string) => { store.set(k, v); return 'OK'; }),
     del: vi.fn(async (k: string) => { const e = store.has(k); store.delete(k); return e ? 1 : 0; }),
     ttl: vi.fn(async () => -2),

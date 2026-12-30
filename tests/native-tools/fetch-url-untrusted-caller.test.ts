@@ -30,7 +30,7 @@ import {
 
 function ctx(overrides: Record<string, unknown> = {}): any {
   return {
-    publisher: null,
+    publisher: { user: 'user-1', authToken: 'jwt-abc' },
     state: { authToken: 'jwt-abc', userId: 'user-1' },
     runId: 'r-untrusted',
     nodeId: 'n-untrusted',

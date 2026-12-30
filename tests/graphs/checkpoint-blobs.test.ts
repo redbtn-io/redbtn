@@ -135,7 +135,7 @@ describe('MongoCheckpointer with blob offload', () => {
   const docs: any[] = [];
   const writes: any[] = [];
   const config = {
-    configurable: { conversation_id: 'c1', thread_id: 't1', checkpoint_ns: '', checkpoint_id: 'p0' },
+    configurable: { user_id: 'owner', conversation_id: 'c1', thread_id: 't1', checkpoint_ns: '', checkpoint_id: 'p0' },
   };
 
   beforeEach(() => {
@@ -199,10 +199,40 @@ describe('MongoCheckpointer with blob offload', () => {
     expect(writes[0].value.length).toBeLessThan(5000);
     expect(cp.channel_values.data.audioBase64).toBe(audio); // live state untouched
 
-    const tuple = await s.getTuple({ configurable: { conversation_id: 'c1', thread_id: 't1' } });
+    const tuple = await s.getTuple({ configurable: { user_id: 'owner', conversation_id: 'c1', thread_id: 't1' } });
     expect(tuple.checkpoint.channel_values.data.audioBase64).toBe(audio);
     expect(tuple.checkpoint.channel_values.data.text).toBe('hello');
     expect(tuple.pendingWrites[0][2].audioBase64).toBe(audio);
+  });
+
+  test('both tuple and history reads require matching ownership, including legacy records', async () => {
+    const s = await saver(new MemStore());
+    await s.put(config, { ...checkpoint(), channel_values: { data: { userId: 'owner' } } }, {});
+    const model = (mongoose.models as any).GraphCheckpoint;
+    model.find = () => ({ sort: () => ({ lean: async () => docs }) });
+    const lookup = async (user_id?: string) => {
+      const cfg = { configurable: { thread_id: 't1', conversation_id: 'c1', user_id } };
+      const history = [];
+      for await (const tuple of s.list(cfg)) history.push(tuple);
+      return [!!(await s.getTuple(cfg)), history.length];
+    };
+    expect(await lookup()).toEqual([false, 0]);
+    expect(await lookup('other')).toEqual([false, 0]);
+    expect(await lookup('owner')).toEqual([true, 1]);
+    docs[0].userId = 'other';
+    expect(await lookup('owner')).toEqual([false, 0]);
+    delete docs[0].userId;
+    expect(await lookup('owner')).toEqual([false, 0]);
+    expect(await lookup('other')).toEqual([false, 0]);
+    const db = mongoose.connection.db;
+    const findOne = vi.fn(async ({ runId }) => runId === 't1' ? { userId: 'owner' } : null);
+    try {
+      mongoose.connection.db = { collection: () => ({ findOne }) } as any;
+      expect(await lookup('owner')).toEqual([true, 1]);
+      expect(await lookup('other')).toEqual([false, 0]);
+    } finally {
+      mongoose.connection.db = db;
+    }
   });
 
   test('CHECKPOINT_BLOBS=off writes everything inline', async () => {
@@ -234,7 +264,7 @@ describe('MongoCheckpointer with blob offload', () => {
     const s = await saver(store);
     await s.put(config, checkpoint(), {});
     store.data.clear();
-    const tuple = await s.getTuple({ configurable: { conversation_id: 'c1', thread_id: 't1' } });
+    const tuple = await s.getTuple({ configurable: { user_id: 'owner', conversation_id: 'c1', thread_id: 't1' } });
     expect(tuple).toBeUndefined();
   });
 });
@@ -245,7 +275,8 @@ describe('crash-resume through a real LangGraph graph', () => {
   function memModels() {
     const cps: any[] = [];
     const wr: any[] = [];
-    const match = (d: any, q: any) => Object.entries(q).every(([k, v]) => d[k] === v);
+    const match = (d: any, q: any) => Object.entries(q).every(([k, v]) =>
+      (v as any)?.$exists === false ? d[k] === undefined : d[k] === v);
     (mongoose.models as any).GraphCheckpoint = {
       findOneAndUpdate: async (q: any, u: any) => {
         const i = cps.findIndex((d) => match(d, q));
@@ -300,13 +331,15 @@ describe('crash-resume through a real LangGraph graph', () => {
       .addEdge('post', END)
       .compile({ checkpointer: saver as any });
 
-    const cfg = { configurable: { thread_id: 'run-1', conversation_id: 'conv-1' } };
+    const cfg = { configurable: { user_id: 'owner', thread_id: 'run-1', conversation_id: 'conv-1' } };
     await expect(graph.invoke({ data: {} }, cfg)).rejects.toThrow('worker died');
 
     // Everything persisted is small; the payload lives in the blob store once.
     expect(store.data.size).toBe(1);
     for (const d of cps) expect(d.checkpoint.length).toBeLessThan(20_000);
 
+    expect(cps.every(d => d.userId === 'owner')).toBe(true);
+    expect(await saver.getTuple({ configurable: { ...cfg.configurable, user_id: 'another' } })).toBeUndefined();
     crash = false;
     const out: any = await graph.invoke(null, cfg);
     expect(seen).toBe(audio);

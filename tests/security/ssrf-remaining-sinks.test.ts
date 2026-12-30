@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user-1', { authToken: 'jwt-abc' });
+
 /**
  * The four (five) URL-taking tools PR #378 did not cover.
  *

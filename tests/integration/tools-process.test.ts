@@ -161,7 +161,7 @@ class MockSession {
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-int', authToken: 'tok-int' },
     state: { userId: 'user-int' },
     runId: 'integration-' + Date.now(),
     nodeId: 'integration-node',
@@ -290,7 +290,7 @@ describe('process pack integration — registration + chained execution', () => 
       expect(wrapperCmd).toMatch(/&\s+echo\s+\$!/);
 
       // Redis hash should hold the running job.
-      const stored1 = await fake.hget(jobsHashKey('env_proc_int'), jobId);
+      const stored1 = await fake.hget(jobsHashKey('env_proc_int', 'user-int'), jobId);
       expect(stored1).not.toBeNull();
       expect((JSON.parse(stored1!) as AsyncJobMetadata).status).toBe('running');
 
@@ -339,7 +339,7 @@ describe('process pack integration — registration + chained execution', () => 
       expect(killCmd).toContain('kill -TERM 54321');
 
       // Redis hash should now show status='killed'.
-      const stored2 = await fake.hget(jobsHashKey('env_proc_int'), jobId);
+      const stored2 = await fake.hget(jobsHashKey('env_proc_int', 'user-int'), jobId);
       expect((JSON.parse(stored2!) as AsyncJobMetadata).status).toBe('killed');
 
       // ── Step 4: ssh_jobs ────────────────────────────────────────────────
@@ -424,7 +424,7 @@ describe('process pack integration — registration + chained execution', () => 
         exitCode: 0,
         exitedAt: new Date().toISOString(),
       };
-      await fake.hset(jobsHashKey('env_proc_int'), 'job_zombie', JSON.stringify(meta));
+      await fake.hset(jobsHashKey('env_proc_int', 'user-int'), 'job_zombie', JSON.stringify(meta));
 
       // kill returns exit 1 (process already gone).
       session.responses.push({ stdout: 'kill: (99999) - No such process\nEXIT:1\n', exitCode: 0 });
@@ -439,7 +439,7 @@ describe('process pack integration — registration + chained execution', () => 
       expect(killBody.processWasRunning).toBe(false);
 
       // Status flips to 'killed' regardless.
-      const stored = await fake.hget(jobsHashKey('env_proc_int'), 'job_zombie');
+      const stored = await fake.hget(jobsHashKey('env_proc_int', 'user-int'), 'job_zombie');
       expect((JSON.parse(stored!) as AsyncJobMetadata).status).toBe('killed');
     });
   });

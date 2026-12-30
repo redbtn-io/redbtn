@@ -1,3 +1,4 @@
+import { buildRedrunHeaders } from '../../run/identity';
 /**
  * redrun_get_env — Native Tool
  *
@@ -23,15 +24,6 @@ interface RedrunGetEnvArgs {
 
 function getRedrunBaseUrl(): string {
   return (process.env.REDRUN_API_URL || '').replace(/\/$/, '');
-}
-
-function buildRedrunHeaders(): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const apiKey = process.env.REDRUN_API_KEY;
-  const userId = process.env.REDRUN_USER_ID;
-  if (apiKey) headers['x-api-key'] = apiKey;
-  if (userId) headers['x-user-id'] = userId;
-  return headers;
 }
 
 const redrunGetEnvTool: NativeToolDefinition = {
@@ -69,7 +61,7 @@ const redrunGetEnvTool: NativeToolDefinition = {
 
     try {
       const response = await fetch(`${baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}`, {
-        headers: buildRedrunHeaders(),
+        headers: buildRedrunHeaders(_context),
       });
 
       if (response.status === 404) {

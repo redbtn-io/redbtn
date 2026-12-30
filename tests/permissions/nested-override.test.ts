@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user-1');
+
 /**
  * A run handed its grant (`RunOptions.capabilityProfileOverride`) keeps it in
  * every graph it reaches.
@@ -16,6 +19,7 @@ import {
   setSubgraphProfile,
   clearSubgraphProfile,
 } from '../../src/lib/run/contextLookup';
+import { withGraphScope } from '../../src/lib/run/identity';
 import { executeGraph } from '../../src/lib/nodes/universal/executors/graphExecutor';
 import { intersectProfiles } from '../../src/lib/permissions/constrain';
 
@@ -62,9 +66,10 @@ describe('getOverrideCeiling', () => {
   it('is the scoped profile inside a subgraph step of an override run', () => {
     registerRun('r-scoped', grant, true);
     setSubgraphProfile('scope-n1', { name: 'narrowed', capabilities: [] });
-    expect(
-      getOverrideCeiling({ data: { runId: 'r-scoped', _capabilityScope: 'scope-n1' } })?.name,
-    ).toBe('narrowed');
+    const state = { data: { runId: 'r-scoped', _capabilityScope: 'scope-n1' } };
+    expect(withGraphScope('scope-n1', () => getOverrideCeiling({ data: { runId: 'r-scoped' } }))?.name).toBe('narrowed');
+    // The name of a scope in graph data selects nothing.
+    expect(getOverrideCeiling(state)?.name).toBe('identity-grant');
     clearSubgraphProfile('scope-n1');
   });
 });
@@ -84,10 +89,10 @@ describe('subgraph step under an override', () => {
       })),
       getConfig: vi.fn(async () => subConfig),
     };
+    runControlRegistry.attachInfra(runId, { graphRegistry: fakeRegistry });
     return {
       runId,
       userId: 'user-1',
-      _graphRegistry: fakeRegistry,
       data: { runId, userId: 'user-1', options: { runId, graphId: 'parent' } },
     };
   }
@@ -149,9 +154,7 @@ describe('intersectProfiles', () => {
   });
 });
 
-// Known issue C. Remove .fails once timed-out invocations are cancelled and
-// their outstanding work can no longer inherit the parent profile.
-it.fails('does not give a timed-out child its parent’s workspace write permission', async () => {
+it('does not give a timed-out child its parent’s workspace write permission', async () => {
   const runId = 'r-timeout';
   registerRun(runId, { name: 'parent', capabilities: [
     { resource: 'workspace', actions: ['write'], selector: 'ws_test' },
@@ -161,7 +164,7 @@ it.fails('does not give a timed-out child its parent’s workspace write permiss
   const finished = Promise.withResolvers<boolean>();
   const canWrite = (state: any) => decideWorkspace(getCapabilityProfile(state), 'write', ['ws_test']).allowed;
   const registry = {
-    getConfig: async () => ({ userId: 'owner', capabilities: grant }),
+    getConfig: async () => ({ userId: 'user-1', capabilities: grant }),
     getGraph: async () => ({ graph: { invoke: async (state: any) => {
       expect(canWrite(state)).toBe(false);
       await resume.promise;
@@ -169,7 +172,8 @@ it.fails('does not give a timed-out child its parent’s workspace write permiss
       return {};
     } } }),
   };
-  const state = { runId, userId: 'owner', data: { runId }, _graphRegistry: registry };
+  runControlRegistry.attachInfra(runId, { graphRegistry: registry });
+  const state = { runId, userId: 'user-1', data: { runId } };
   await expect(executeGraph({ graphId: 'child', outputField: 'data.out', timeout: 10 }, state)).rejects.toThrow(/timed out/);
   resume.resolve();
   expect(await finished.promise).toBe(false);

@@ -33,7 +33,7 @@ function makeCtx(opts: { runId?: string | null; publisher?: unknown } = {}): Nat
   // exercise the no-runId branch.
   const runId = 'runId' in opts ? (opts.runId as string | null) : 'run-1';
   return {
-    publisher: (opts.publisher ?? null) as unknown as Record<string, unknown> | null,
+    publisher: (opts.publisher ?? { user: 'owner' }) as unknown as Record<string, unknown> | null,
     state: {},
     runId,
     abortSignal: null,
@@ -152,13 +152,27 @@ describe('read_component_events — webapp path (WEBAPP_URL set)', () => {
 });
 
 describe('read_component_events — fallback path (no WEBAPP_URL)', () => {
+  test('checks the execution owner before reading or clearing another inbox', async () => {
+    const redis = { ...makeRedis([]), get: vi.fn().mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(JSON.stringify({ userId: 'other' }))
+      .mockResolvedValueOnce(JSON.stringify({ userId: 'owner' })) };
+    const ctx = makeCtx({ publisher: { redis, id: 'run-1', user: 'owner' } });
+    const read = () => readComponentEventsTool.handler({ runId: 'run-2' }, ctx);
+    expect((await read()).isError).toBe(true);
+    expect((await read()).isError).toBe(true);
+    expect(redis.lrange).not.toHaveBeenCalled();
+    expect(redis.del).not.toHaveBeenCalled();
+    expect((await read()).isError).toBeFalsy();
+    expect(redis.lrange).toHaveBeenCalledOnce();
+  });
+
   test('drains the inbox via the publisher redis client when WEBAPP_URL is unset', async () => {
     const redis = makeRedis([
       { componentId: 'cmp_x', payload: { picked: 'yes' }, timestamp: 'now' },
     ]);
     const result = await readComponentEventsTool.handler(
       {},
-      makeCtx({ publisher: { redis } }),
+      makeCtx({ publisher: { redis, id: 'run-1', user: 'owner' } }),
     );
     expect(result.isError).not.toBe(true);
     const payload = JSON.parse(result.content[0].text);
@@ -167,7 +181,7 @@ describe('read_component_events — fallback path (no WEBAPP_URL)', () => {
     // Drained — second call sees empty.
     const again = await readComponentEventsTool.handler(
       {},
-      makeCtx({ publisher: { redis } }),
+      makeCtx({ publisher: { redis, id: 'run-1', user: 'owner' } }),
     );
     expect(JSON.parse(again.content[0].text).events).toEqual([]);
   });
@@ -178,7 +192,7 @@ describe('read_component_events — fallback path (no WEBAPP_URL)', () => {
     controller.abort('test-cancel');
     const result = await readComponentEventsTool.handler(
       {},
-      makeCtxWithAbortSignal(controller.signal, { publisher: { redis } }),
+      makeCtxWithAbortSignal(controller.signal, { publisher: { redis, id: 'run-1', user: 'owner' } }),
     );
     expect(result.isError).toBe(true);
     expect(JSON.parse(result.content[0].text)).toMatchObject({ code: 'ABORTED' });
@@ -189,7 +203,7 @@ describe('read_component_events — fallback path (no WEBAPP_URL)', () => {
     const redis = makeRedis([{ componentId: 'cmp_p', payload: {}, timestamp: 'now' }]);
     const result = await readComponentEventsTool.handler(
       { peek: true },
-      makeCtx({ publisher: { redis } }),
+      makeCtx({ publisher: { redis, id: 'run-1', user: 'owner' } }),
     );
     const payload = JSON.parse(result.content[0].text);
     expect(payload.events).toHaveLength(1);

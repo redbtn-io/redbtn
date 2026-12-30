@@ -1,3 +1,4 @@
+import { buildRedrunHeaders } from '../../run/identity';
 /**
  * redrun_deploy — Native Tool
  *
@@ -36,18 +37,9 @@ function getRedrunBaseUrl(): string {
   return (process.env.REDRUN_API_URL || '').replace(/\/$/, '');
 }
 
-function buildRedrunHeaders(): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const apiKey = process.env.REDRUN_API_KEY;
-  const userId = process.env.REDRUN_USER_ID;
-  if (apiKey) headers['x-api-key'] = apiKey;
-  if (userId) headers['x-user-id'] = userId;
-  return headers;
-}
-
-async function fetchWorkspace(baseUrl: string, workspaceId: string): Promise<AnyObject | null> {
+async function fetchWorkspace(baseUrl: string, workspaceId: string, headers: Record<string, string>): Promise<AnyObject | null> {
   const res = await fetch(`${baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}`, {
-    headers: buildRedrunHeaders(),
+    headers,
   });
   if (!res.ok) return null;
   return res.json() as Promise<AnyObject>;
@@ -99,11 +91,11 @@ const redrunDeployTool: NativeToolDefinition = {
       };
     }
 
-    const headers = buildRedrunHeaders();
+    const headers = buildRedrunHeaders(_context);
     const wsUrl = `${baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}`;
 
     // Step 0: fetch workspace to verify it exists and check if git-sourced
-    const ws = await fetchWorkspace(baseUrl, workspaceId);
+    const ws = await fetchWorkspace(baseUrl, workspaceId, headers);
     if (!ws) {
       return {
         content: [{ type: 'text', text: JSON.stringify({ error: `Workspace ${workspaceId} not found or API unreachable`, code: 'NOT_FOUND' }) }],
@@ -156,7 +148,7 @@ const redrunDeployTool: NativeToolDefinition = {
       pollCount++;
 
       try {
-        const current = await fetchWorkspace(baseUrl, workspaceId);
+        const current = await fetchWorkspace(baseUrl, workspaceId, headers);
         if (!current) continue;
 
         buildState = current.buildState ?? 'unknown';
@@ -182,7 +174,7 @@ const redrunDeployTool: NativeToolDefinition = {
         steps.push('start: kicked (was stopped after build)');
         // brief re-poll
         await sleep(5000);
-        const final = await fetchWorkspace(baseUrl, workspaceId);
+        const final = await fetchWorkspace(baseUrl, workspaceId, headers);
         if (final) {
           runtimeStatus = final.appRuntime?.status ?? runtimeStatus;
           domain = final.appRuntime?.domain || final.appRuntime?.exposedUrl || domain;

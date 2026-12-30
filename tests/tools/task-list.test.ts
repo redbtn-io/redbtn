@@ -11,7 +11,7 @@ import type { AgentTask } from '../../src/lib/tools/native/_task-helpers';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'run-test-' + Date.now(),
     nodeId: 'test-node',
@@ -225,7 +225,7 @@ describe('task_list — happy path', () => {
 
     const ctx = makeMockContext({
       runId: 'run-yyy',
-      state: { conversationId: 'conv-zzz' } as any,
+      publisher: { user: 'user-1', conversationId: 'conv-zzz' },
     });
     await taskListTool.handler({ scope: 'conversation' }, ctx);
     expect(observedNs).toBe('agent-tasks:conv-zzz');

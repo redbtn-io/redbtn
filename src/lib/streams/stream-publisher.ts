@@ -128,7 +128,7 @@ export interface StreamEventPublisherOptions {
   /** TTL for the session state key (default: 1 hour) */
   stateTtl?: number;
   /** Owner user ID (for archive jobs) */
-  userId?: string;
+  userId: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -140,7 +140,7 @@ export interface StreamEventPublisherOptions {
  *
  * Usage:
  * ```typescript
- * const publisher = new StreamEventPublisher({ redis, sessionId, streamId, provider });
+ * const publisher = new StreamEventPublisher({ redis, sessionId, streamId, provider, userId });
  * await publisher.sessionStart(streamId, provider);
  * await publisher.sessionReady();
  * // ... during session ...
@@ -162,7 +162,7 @@ export class StreamEventPublisher {
   private readonly stateKey: string;
   private readonly eventsTtl: number;
   private readonly stateTtl: number;
-  private readonly userId?: string;
+  private readonly userId: string;
 
   constructor(options: StreamEventPublisherOptions) {
     this.redis = options.redis;
@@ -176,6 +176,8 @@ export class StreamEventPublisher {
     this.stateTtl = options.stateTtl ?? StreamSessionConfig.STATE_TTL_SECONDS;
     this.userId = options.userId;
   }
+
+  get user(): string { return this.userId; }
 
   // ── Lifecycle ──────────────────────────────────────────────────────────────
 

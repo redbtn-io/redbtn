@@ -54,6 +54,14 @@ export {
 } from './types';
 
 export {
+  checkpointScope,
+  initializeRunState,
+  RunStateConflictError,
+  type InitializeRunStateResult,
+  type RunOwner,
+} from './run-state';
+
+export {
   RunPublisher,
   type RunPublisherOptions,
   type RunSubscription,
@@ -193,3 +201,7 @@ export {
   type AdmissionDecision,
   type TryAcquireOptions,
 } from './automation-concurrency';
+
+export { withRunPublisher, createRunIdentity } from './identity';
+
+export { prepareRunJob, prepareWorkerRun, type RunJob } from './job';

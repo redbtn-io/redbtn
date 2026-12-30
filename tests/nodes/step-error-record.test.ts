@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user_1');
+
 /**
  * Step error records: `state.data._stepErrors[<outputField>]`.
  *

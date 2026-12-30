@@ -154,7 +154,7 @@ async function simulateRunAgent(opts: SimOpts = {}) {
           tools,
           systemPrompt,
           userPrompt,
-          workspaceId: String(state.data.workspaceId || ''),
+          workspaceId: String(resolveValue(step.config.workspaceId, state) || ''),
           workspaceMode: String(state.data.workspaceMode || ''),
           checkoutKey: String(state.data.checkoutKey || ''),
         };
@@ -376,8 +376,8 @@ describe('run-agent.graph.json — workspace & library selection', () => {
     expect(docCall.parameters.content).toContain('doc_csv');
 
     // Workspace binding cleared at end.
-    expect(r1.state.data.workspaceId).toBe('');
-    expect(r1.state.data.ws).toBe('');
+    expect(r1.state.data.workspaceId).toBeUndefined();
+    expect(r1.state.data.ws).toBeUndefined();
     expect(r1.state.data.workspaceMode).toBe('');
     expect(r1.state.data.checkoutKey).toBe('');
   });
@@ -715,7 +715,7 @@ describe('run-agent.graph.json — truthful failures', () => {
     expect(r.nextNode).toBe('error_handler');
     expect(r.state.data.error).toMatch(/WorkspaceSpawnError/);
     expect(r.state.data.response).toBe('');
-    expect(r.state.data.workspaceId).toBe('');
+    expect(r.state.data.workspaceId).toBeUndefined();
 
     const docCall = r.toolCalls.find((c) => c.toolName === 'add_document')!;
     expect(docCall.parameters.content).toContain('Failed:');
@@ -731,7 +731,7 @@ describe('run-agent.graph.json — truthful failures', () => {
     expect(r.nextNode).toBe('error_handler');
     expect(r.state.data.error).toMatch(/no output/i);
     expect(r.state.data.response).toBe('');
-    expect(r.state.data.workspaceId).toBe('');
+    expect(r.state.data.workspaceId).toBeUndefined();
 
     const docCall = r.toolCalls.find((c) => c.toolName === 'add_document')!;
     expect(docCall.parameters.content).toContain('Failed:');

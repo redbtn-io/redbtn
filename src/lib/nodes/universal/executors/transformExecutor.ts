@@ -1,10 +1,12 @@
+import { serverIdentity, withServerIdentity, globalStateOptions } from '../../../run/identity';
+import { ReservedFieldError, stepUpdates } from '../../../run/state-updates';
 /**
  * Transform Step Executor
  *
  * Executes data transformations on arrays and objects.
  * Supports map, filter, and select operations with template rendering.
  */
-import { renderTemplate, resolveValue } from '../templateRenderer';
+import { renderTemplate, renderWithOperands, resolveValue } from '../templateRenderer';
 import { extractJSON } from '../../../utils/json-extractor';
 // `../../../globalState` is a plain re-export of the GlobalStateClient class —
 // no module-level side effects, so a static import is safe. It used to be a
@@ -34,10 +36,8 @@ const DEBUG = false;
  * @returns Partial state with output field set to transformed data
  */
 export async function executeTransform(config: TransformStepConfig, state: any): Promise<Partial<any>> {
-    console.log('[TransformExecutor] ====== STARTING TRANSFORM ======');
-    console.log('[TransformExecutor] Operation:', config.operation);
-    console.log('[TransformExecutor] InputField:', config.inputField);
-    console.log('[TransformExecutor] OutputField:', config.outputField);
+    const server = serverIdentity(state);
+    if (server) return withServerIdentity(server, () => executeTransform(config, state));
     try {
         // Atomic global counter. `increment` / `decrement` whose input AND
         // output are the same `globalState.<namespace>.<key>` used to be a
@@ -51,10 +51,7 @@ export async function executeTransform(config: TransformStepConfig, state: any):
         if (atomicCounter && (config.operation === 'increment' || config.operation === 'decrement')) {
             const amount = resolveStepAmount(config, state);
             const delta = config.operation === 'increment' ? amount : -amount;
-            const client = getGlobalStateClient({
-                userId: state.data?.userId || state.userId,
-                workflowId: state.data?.graphId || state.graphId,
-            });
+            const client = getGlobalStateClient(globalStateOptions());
             const res = await client.increment(atomicCounter.namespace, atomicCounter.key, delta, {
                 initial: 0,
                 onNonNumber: 'reset',
@@ -88,10 +85,7 @@ export async function executeTransform(config: TransformStepConfig, state: any):
                 if (DEBUG)
                     console.log(`[TransformExecutor] Auto-detected global state read: ${namespace}.${key}`);
                 // Pass userId for authentication
-                const client = getGlobalStateClient({
-                    userId: state.data?.userId || state.userId,
-                    workflowId: state.data?.graphId || state.graphId,
-                });
+                const client = getGlobalStateClient(globalStateOptions());
                 inputData = await client.getValue(namespace, key);
             } else {
                 // Get input data from state (handles nested paths)
@@ -208,10 +202,7 @@ export async function executeTransform(config: TransformStepConfig, state: any):
             if (DEBUG)
                 console.log(`[TransformExecutor] Auto-detected global state: ${namespace}.${key}`);
             // Route to global state storage - pass userId for authentication
-            const client = getGlobalStateClient({
-                userId: state.data?.userId || state.userId,
-                workflowId: state.data?.graphId || state.graphId,
-            });
+            const client = getGlobalStateClient(globalStateOptions());
             const success = await client.setValue(namespace, key, result, {
                 description: config.description,
                 ttlSeconds: config.ttlSeconds,
@@ -235,6 +226,8 @@ export async function executeTransform(config: TransformStepConfig, state: any):
         // Skipped when outputField already starts with `shared.` /
         // `globalState.` — those have explicit storage layers handled
         // above and dual-writing would just thrash Redis.
+        const updates = stepUpdates(config.outputField ? { [config.outputField]: result }
+            : result && typeof result === 'object' && !Array.isArray(result) ? result : { result }, [], state);
         const autoPublisher = getRunPublisher(state);
         if (
             config.outputField &&
@@ -244,30 +237,16 @@ export async function executeTransform(config: TransformStepConfig, state: any):
             !config.outputField.startsWith('globalState.')
         ) {
             try {
-                await autoPublisher.setAutoStateField(config.outputField, result);
+                await autoPublisher.setAutoStateField(Object.keys(updates)[0], Object.values(updates)[0]);
                 if (DEBUG) console.log(`[TransformExecutor] Auto-mirrored ${config.outputField} → autoState`);
             } catch (err) {
                 console.warn(`[TransformExecutor] Auto-mirror failed for ${config.outputField}:`, err);
             }
         }
 
-        // Return output field.
-        // If an outputField is provided, keep the existing behavior and return
-        // a single-field partial state. If no outputField is provided and the
-        // result is an object, return that object directly so a single transform
-        // step can set multiple fields (useful for initializing/incrementing
-        // multiple state keys in one step). Otherwise, fall back to wrapping
-        // the primitive result into a `result` field.
-        if (config.outputField) {
-            return { [config.outputField]: result };
-        }
-        if (result && typeof result === 'object' && !Array.isArray(result)) {
-            // Return object directly as partial state
-            return result;
-        }
-        // Fallback for primitives when no outputField specified
-        return { result };
+        return updates;
     } catch (error) {
+        if (error instanceof ReservedFieldError) throw error;
         throw new Error(`Transform step failed: ${error instanceof Error ? error.message : String(error)}`);
     }
 }
@@ -318,7 +297,7 @@ function executeFilterOperation(config: TransformStepConfig, inputData: any, sta
         const itemState = { ...state, item, index };
         // Render condition template
         // Template can use {{state.item.xxx}} or {{state.index}}
-        const conditionStr = renderTemplate(config.filterCondition!, itemState);
+        const conditionStr = renderWithOperands(config.filterCondition!, itemState);
         // Evaluate condition (basic evaluation)
         return evaluateCondition(conditionStr);
     });
@@ -373,8 +352,8 @@ function getNestedProperty(obj: any, path: string): any {
  * @param conditionStr - Condition string to evaluate
  * @returns Boolean result
  */
-function evaluateCondition(conditionStr: string): boolean {
-    const trimmed = conditionStr.trim();
+function evaluateCondition({ source, restore }: ReturnType<typeof renderWithOperands>): boolean {
+    const trimmed = source.trim();
     // Boolean literals
     if (trimmed === 'true') return true;
     if (trimmed === 'false') return false;
@@ -383,8 +362,8 @@ function evaluateCondition(conditionStr: string): boolean {
     const match = trimmed.match(comparisonRegex);
     if (match) {
         const [, left, operator, right] = match;
-        const leftNum = parseFloat(left.trim());
-        const rightNum = parseFloat(right.trim());
+        const leftNum = parseFloat(restore(left).trim());
+        const rightNum = parseFloat(restore(right).trim());
         if (!isNaN(leftNum) && !isNaN(rightNum)) {
             switch (operator) {
                 case '>': return leftNum > rightNum;
@@ -397,7 +376,8 @@ function evaluateCondition(conditionStr: string): boolean {
         }
     }
     // Default: treat non-empty string as true
-    return trimmed.length > 0 && trimmed !== '0';
+    const value = restore(trimmed).trim();
+    return value.length > 0 && value !== '0' && value !== 'false';
 }
 
 /**
@@ -547,7 +527,7 @@ function executeAppendOperation(config: TransformStepConfig, inputData: any, sta
     }
     // Check if condition is provided (optional)
     if (config.condition) {
-        const conditionStr = renderTemplate(config.condition, state);
+        const conditionStr = renderWithOperands(config.condition, state);
         const shouldAppend = evaluateCondition(conditionStr);
         if (!shouldAppend) {
             // Condition is false, return array unchanged
@@ -852,10 +832,7 @@ async function executeSetGlobalOperation(config: TransformStepConfig, inputData:
         console.warn(`[SetGlobalOperation] No value to set for ${namespace}.${key}`);
         return { _globalStateSet: false };
     }
-    const client = getGlobalStateClient({
-        userId: state.data?.userId || state.userId,
-        workflowId: state.data?.graphId || state.graphId,
-    });
+    const client = getGlobalStateClient(globalStateOptions());
     const success = await client.setValue(namespace, key, valueToSet, {
         description: config.description,
         ttlSeconds: config.ttlSeconds,
@@ -897,10 +874,7 @@ async function executeGetGlobalOperation(config: TransformStepConfig, state: any
     // Resolve templates in namespace and key (type-preserving)
     const namespace = resolveValue(config.namespace, state);
     const key = resolveValue(config.key, state);
-    const client = getGlobalStateClient({
-        userId: state.data?.userId || state.userId,
-        workflowId: state.data?.graphId || state.graphId,
-    });
+    const client = getGlobalStateClient(globalStateOptions());
     const value = await client.getValue(namespace, key);
     if (DEBUG)
         console.log(`[GetGlobalOperation] Got ${namespace}.${key}`);

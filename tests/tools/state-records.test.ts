@@ -23,7 +23,7 @@ const BASE = 'http://test-webapp.example';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'test-run',
     nodeId: 'test-node',
@@ -122,7 +122,7 @@ describe('create_state_record', () => {
 
     await createStateRecord.handler(
       { namespace: 'ns', data: { x: 1 } },
-      makeMockContext({ state: { authToken: 'tok-123', userId: 'user-1' } }),
+      makeMockContext({ publisher: { authToken: 'tok-123', user: 'user-1' } }),
     );
 
     const headers = fetchMock.mock.calls[0][1].headers;

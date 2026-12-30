@@ -13,7 +13,7 @@ import statePatchTool from '../../src/lib/tools/native/state-patch';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -96,7 +96,7 @@ describe('state_patch — happy path', () => {
     expect(body.tags).toContain('c');
   });
 
-  test('forwards Authorization header when authToken in state', async () => {
+  test('forwards Authorization header when authToken on publisher', async () => {
     let observedHeaders: Record<string, string> | undefined;
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       observedHeaders = (init?.headers || {}) as Record<string, string>;
@@ -104,7 +104,7 @@ describe('state_patch — happy path', () => {
     }) as unknown as typeof globalThis.fetch;
 
     const ctx = makeMockContext({
-      state: { authToken: 'pat_test_token', userId: 'user-123' } as any,
+      publisher: { authToken: 'pat_test_token', user: 'user-123' },
     });
     await statePatchTool.handler(
       { namespace: 'ns', key: 'k', ops: [{ op: 'set', path: '/', value: 1 }] },

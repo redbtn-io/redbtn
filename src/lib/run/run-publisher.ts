@@ -1,3 +1,4 @@
+import { channelKey } from '../channel';
 /**
  * RunPublisher
  *
@@ -20,6 +21,7 @@
  * @module lib/run/run-publisher
  */
 import { resolveResponseKind } from '../conversation/response-kind';
+import { initializeRunState, RunStateConflictError, matchesRunOwner, type RunOwner, writeRunState } from './run-state';
 import type { Redis } from 'ioredis';
 import {
   readSharedState,
@@ -41,6 +43,7 @@ import {
 import { releaseConversationPointerIfOwner } from './orphan-reaper';
 import {
   touchRunProgress,
+  mirrorRunProgress,
   type AutomationRunsCollection,
   type GenerationsCollection,
 } from './progress-heartbeat';
@@ -56,7 +59,6 @@ import {
   type AttachmentKind,
   RunKeys,
   RunConfig,
-  createInitialRunState,
   createNodeProgress,
   createToolExecution,
 } from './types';
@@ -147,13 +149,12 @@ function getArchiveQueue(name: string, _redis: unknown, prefix: string): Instanc
 /**
  * Options for RunPublisher constructor
  */
-export interface RunPublisherOptions {
+export interface RunPublisherOptions extends RunOwner {
+  secretsIdentity?: 'owner' | 'caller';
   /** Redis client instance */
   redis: Redis;
   /** Unique run identifier */
   runId: string;
-  /** User executing the run */
-  userId: string;
   /**
    * Optional agent/graph id used as the conversation participant in multi-agent
    * chats. When set, this value is stamped onto the persisted assistant message
@@ -204,6 +205,11 @@ export interface RunSubscription {
 export class RunPublisher {
   private readonly redis: Redis;
   private readonly runId: string;
+  private retry = false;
+  get resuming(): boolean { return this.retry; }
+  private trimmedLogIndex = false;
+  readonly owner: RunOwner;
+  readonly secretsIdentity?: 'owner' | 'caller';
   private readonly userId: string;
   /** Agent id for multi-agent attribution — stamped onto persisted messages. */
   private readonly agentId?: string;
@@ -252,7 +258,13 @@ export class RunPublisher {
   constructor(options: RunPublisherOptions) {
     this.redis = options.redis;
     this.runId = options.runId;
-    this.userId = options.userId;
+    const { userId, connectionIdentityUserId, connectionOrgId, secretsOrgId, runsAsIdentityId, orgStamp } = options;
+    this.owner = Object.freeze({
+      userId, connectionIdentityUserId, connectionOrgId, secretsOrgId, runsAsIdentityId,
+      orgStamp: orgStamp && Object.freeze({ ...orgStamp }),
+    });
+    this.userId = userId;
+    this.secretsIdentity = options.secretsIdentity;
     this.agentId = options.agentId;
     this.automationRunId = options.automationRunId;
     this.automationRunsCollection = options.automationRunsCollection;
@@ -378,6 +390,10 @@ export class RunPublisher {
     return (toolId && this.toolSegmentIds.get(toolId)) || this.convMessageId;
   }
 
+  get conversationId(): string | undefined {
+    return this.state?.conversationId;
+  }
+
   get user(): string {
     return this.userId;
   }
@@ -406,6 +422,7 @@ export class RunPublisher {
         message: params.message,
         category: params.category,
         scope: {
+          userId: this.userId,
           conversationId: this.state?.conversationId,
           generationId: this.runId,
         },
@@ -418,6 +435,12 @@ export class RunPublisher {
         // exactly the same thing. See lib/utils/clamp-for-log.
         metadata: clampForLog(redactSensitive(meta)),
       });
+      // RedLog refreshes the scope TTL on every append, even after individual
+      // entries expire. Keep the newest IDs for continuously active accounts.
+      if (!this.trimmedLogIndex) {
+        this.trimmedLogIndex = true;
+        await this.redis.ltrim(channelKey(`redlog:logs:userId:${this.userId}`), -10_000, -1);
+      }
     } catch (error) {
       if (DEBUG) console.error('[RunPublisher] redlog error:', error);
     }
@@ -475,15 +498,17 @@ export class RunPublisher {
     if (triggerType && !(input as Record<string, any>)._trigger) {
       resolvedInput = { ...input, _trigger: { type: triggerType } };
     }
-    this.state = createInitialRunState({
+    const initial = await initializeRunState(this.redis, {
       runId: this.runId,
-      userId: this.userId,
+      ...this.owner,
       graphId,
       graphName,
       input: resolvedInput,
       conversationId,
-    });
-    await this.saveState();
+    }, this.stateTtl);
+    if (initial.status === 'conflict') throw new RunStateConflictError();
+    this.retry = initial.status === 'retry';
+    this.state = initial.state;
     if (isUsableConversationId(conversationId)) {
       await this.redis.set(RunKeys.conversationRun(conversationId), this.runId, 'EX', this.stateTtl);
       // Create ConversationPublisher for forwarding events to the chat UI
@@ -994,8 +1019,7 @@ export class RunPublisher {
     this.ensureInitialized();
     this.state!.status = 'running';
     this.state!.graph.entryNodeId = entryNodeId;
-    await this.saveState();
-    await this.publish({
+    await this.saveProgress({
       type: 'graph_start',
       runId: this.runId,
       graphId: this.state!.graphId,
@@ -1011,8 +1035,7 @@ export class RunPublisher {
     const duration = Date.now() - this.state!.startedAt;
     if (exitNodeId) this.state!.graph.exitNodeId = exitNodeId;
     if (nodesExecuted !== undefined) this.state!.graph.nodesExecuted = nodesExecuted;
-    await this.saveState();
-    await this.publish({
+    await this.saveProgress({
       type: 'graph_complete',
       exitNodeId,
       nodesExecuted: this.state!.graph.nodesExecuted,
@@ -1040,8 +1063,7 @@ export class RunPublisher {
     if (DEBUG) {
       try { console.log(`[RunPublisher] nodeStart run=${this.runId} node=${nodeId}`); } catch (_e) { /* ignore */ }
     }
-    await this.saveState();
-    await this.publish({ type: 'node_start', runId: this.runId, nodeId, nodeType, nodeName, timestamp });
+    await this.saveProgress({ type: 'node_start', runId: this.runId, nodeId, nodeType, nodeName, timestamp });
     await this.persistLog({
       level: 'info',
       category: 'node',
@@ -1060,8 +1082,7 @@ export class RunPublisher {
     if (nodeProgress) {
       nodeProgress.steps.push({ name: step, timestamp: Date.now(), data: options?.data });
     }
-    await this.saveState();
-    await this.publish({
+    await this.saveProgress({
       type: 'node_progress',
       nodeId,
       step,
@@ -1099,8 +1120,7 @@ export class RunPublisher {
     if (output) {
       this.state!.output.data = { ...this.state!.output.data, ...output };
     }
-    await this.saveState();
-    await this.publish({
+    await this.saveProgress({
       type: 'node_complete',
       nodeId,
       nextNodeId,
@@ -1123,8 +1143,7 @@ export class RunPublisher {
       nodeProgress.error = error;
       nodeProgress.completedAt = Date.now();
     }
-    await this.saveState();
-    await this.publish({ type: 'node_error', nodeId, error, timestamp: Date.now() });
+    await this.saveProgress({ type: 'node_error', nodeId, error, timestamp: Date.now() });
     await this.persistLog({
       level: 'error',
       category: 'node',
@@ -1398,11 +1417,10 @@ export class RunPublisher {
     const subgraph = options?.subgraph;
     const tool = createToolExecution({ toolId, toolName, toolType, subgraph });
     this.state!.tools.push(tool);
-    await this.saveState();
     const ts = Date.now();
     const triggeredBy = options?.triggeredBy ?? 'step';
     const neuronStepId = options?.neuronStepId;
-    await this.publish({
+    await this.saveProgress({
       type: 'tool_start',
       toolId,
       toolName,
@@ -1447,10 +1465,9 @@ export class RunPublisher {
     if (tool) {
       tool.steps.push({ name: step, timestamp: Date.now(), progress: options?.progress, data: options?.data });
     }
-    await this.saveState();
     const ts = Date.now();
     const subgraph = tool?.subgraph;
-    await this.publish({ type: 'tool_progress', toolId, step, progress: options?.progress, data: options?.data, ...(subgraph ? { subgraph } : {}), timestamp: ts });
+    await this.saveProgress({ type: 'tool_progress', toolId, step, progress: options?.progress, data: options?.data, ...(subgraph ? { subgraph } : {}), timestamp: ts });
     // Forward to conversation stream
     if (this.convPublisher) {
       this.convPublisher.publishToolEvent(this.runId, this.toolSegmentIds.get(toolId) ?? this.convMessageId ?? "", {
@@ -1480,12 +1497,11 @@ export class RunPublisher {
       tool.duration = Date.now() - tool.startedAt;
       tool.result = result;
     }
-    await this.saveState();
     const ts = Date.now();
     const triggeredBy = options?.triggeredBy ?? 'step';
     const neuronStepId = options?.neuronStepId;
     const subgraph = tool?.subgraph;
-    await this.publish({
+    await this.saveProgress({
       type: 'tool_complete', toolId, result, metadata,
       triggeredBy, neuronStepId, ...(subgraph ? { subgraph } : {}), timestamp: ts,
     });
@@ -1521,12 +1537,11 @@ export class RunPublisher {
       tool.completedAt = Date.now();
       tool.error = error;
     }
-    await this.saveState();
     const ts = Date.now();
     const triggeredBy = options?.triggeredBy ?? 'step';
     const neuronStepId = options?.neuronStepId;
     const subgraph = tool?.subgraph;
-    await this.publish({
+    await this.saveProgress({
       type: 'tool_error', toolId, error,
       triggeredBy, neuronStepId, ...(subgraph ? { subgraph } : {}), timestamp: ts,
     });
@@ -1592,9 +1607,10 @@ export class RunPublisher {
   // ===========================================================================
 
   async getState(): Promise<RunState | null> {
-    const data = await this.redis.get(RunKeys.state(this.runId));
-    if (!data) return null;
-    return JSON.parse(data);
+    const [owner, data] = await this.redis.mget(RunKeys.owner(this.runId), RunKeys.state(this.runId));
+    if (!data || (owner !== null && !matchesRunOwner(owner, this.owner))) return null;
+    const saved = JSON.parse(data) as RunState;
+    return saved?.userId === this.userId && saved.runId === this.runId ? saved : null;
   }
 
   getCachedState(): RunState | null {
@@ -1646,25 +1662,37 @@ export class RunPublisher {
 
   private async saveState(): Promise<void> {
     if (!this.state) return;
-    await this.redis.set(RunKeys.state(this.runId), JSON.stringify(this.state), 'EX', this.stateTtl);
+    if (this.state.userId !== this.userId || this.state.runId !== this.runId ||
+        await writeRunState(this.redis, this.state, this.stateTtl, this.owner) === 'conflict') {
+      throw new RunStateConflictError();
+    }
   }
 
-  async publish(event: RunEvent): Promise<void> {
+  private async saveProgress(event: RunEvent): Promise<void> {
+    const now = new Date();
+    this.state!.lastProgressAt = now.toISOString();
+    await this.saveState();
+    await this.publish(event, now);
+  }
+
+  async publish(event: RunEvent, savedAt?: Date): Promise<void> {
     const channel = RunKeys.stream(this.runId);
     const eventsKey = RunKeys.events(this.runId);
     const pub = new StreamPublisher({ redis: this.redis, channel, eventsKey, ttl: this.stateTtl });
     await pub.publish(event as any);
     if (isProgressEvent(event)) {
-      const heartbeat = await touchRunProgress({
+      const progress = {
         redis: this.redis,
         runId: this.runId,
+        ...this.owner,
         automationRunId: this.automationRunId,
         automationRunsCollection: this.automationRunsCollection,
         generationId: this.generationId,
         generationsCollection: this.generationsCollection,
         stateTtlSeconds: this.stateTtl,
-      });
-      if (this.state && heartbeat.redisUpdated) {
+      };
+      const heartbeat = savedAt ? await mirrorRunProgress(progress, savedAt, true) : await touchRunProgress(progress);
+      if (!savedAt && this.state && heartbeat.redisUpdated) {
         this.state.lastProgressAt = heartbeat.lastProgressAt;
       }
       // Keep this run's automation concurrency slot alive. A live run must never
@@ -1876,7 +1904,8 @@ function stripNonSerialisableStateFields(
 
 /**
  * Publish a terminal `run_error` + `run_failed` event WITHOUT a RunPublisher
- * instance.
+ * instance. Older workers may omit the owner when a saved run exists.
+ * Conflicts leave existing streams untouched. Unreserved jobs can still report failure.
  *
  * Use this from callers that may fail BEFORE they manage to initialise a
  * RunPublisher (e.g. the engine's `run()` entry point throwing from
@@ -1896,49 +1925,73 @@ export async function publishRunError(
   redis: Redis,
   runId: string,
   error: string,
-  options?: {
+  options: Partial<RunOwner> & {
     errorStack?: string;
     stateTtl?: number;
-    userId?: string;
     graphId?: string;
     conversationId?: string;
-  },
+    messageId?: string;
+    requireFullOwner?: boolean;
+  } = {},
 ): Promise<void> {
-  const ttl = options?.stateTtl ?? RunConfig.STATE_TTL_SECONDS;
+  const ttl = options.stateTtl ?? RunConfig.STATE_TTL_SECONDS;
   const truncatedStack =
     options?.errorStack && options.errorStack.length > 4000
       ? options.errorStack.slice(0, 4000) + '\n...[truncated]'
       : options?.errorStack;
   const ts = Date.now();
 
-  // Best-effort: update run state so status probes observe `error`.
+  // A conflicting run owns its stream. Notify only a distinct requesting
+  // chat, and only if its pointer still identifies this delivery.
+  const refuseChat = async (saved?: RunState | null) => {
+    const { conversationId, userId } = options;
+    if (!userId || !isUsableConversationId(conversationId) || conversationId === saved?.conversationId) return;
+    if (!await releaseConversationPointerIfOwner(redis, conversationId, runId)) return;
+    const chat = createConversationPublisher({ redis, conversationId, userId });
+    await chat.publishRunError(runId, options.messageId ?? '', 'This job could not start. Please submit it again.');
+    await chat.publishPresence(runId, 'idle');
+  };
   try {
     const existingRaw = await redis.get(RunKeys.state(runId));
     const existing = existingRaw ? (JSON.parse(existingRaw) as RunState) : null;
-    const errorState: Partial<RunState> = {
-      runId,
-      userId: options?.userId ?? existing?.userId ?? 'unknown',
-      graphId: options?.graphId ?? existing?.graphId ?? 'unknown',
-      graphName: existing?.graphName ?? options?.graphId ?? 'unknown',
-      conversationId: options?.conversationId ?? existing?.conversationId,
-      status: 'error',
-      error,
-      startedAt: existing?.startedAt ?? ts,
-      completedAt: ts,
-      input: existing?.input ?? {},
-      output: existing?.output ?? { content: '', thinking: '', data: {} },
-      graph: existing?.graph ?? { executionPath: [], nodesExecuted: 0, nodeProgress: {} },
-      tools: existing?.tools ?? [],
-    };
-    await redis.set(RunKeys.state(runId), JSON.stringify(errorState), 'EX', ttl);
-    const convId = options?.conversationId ?? existing?.conversationId;
+    const userId = options.userId ?? existing?.userId;
+    // A worker may fail before reservation. Wake its subscribers without
+    // inventing an owner or overwriting a different delivery.
+    if (!userId && (existingRaw || await redis.get(RunKeys.owner(runId)))) return;
+    if (existing && (existing.runId !== runId || existing.userId !== userId)) return await refuseChat(existing);
+    if (userId) {
+      const errorState: RunState = {
+        runId,
+        userId,
+        graphId: options?.graphId ?? existing?.graphId ?? 'unknown',
+        graphName: existing?.graphName ?? options?.graphId ?? 'unknown',
+        conversationId: options?.conversationId ?? existing?.conversationId,
+        status: 'error',
+        error,
+        startedAt: existing?.startedAt ?? ts,
+        completedAt: ts,
+        input: existing?.input ?? {},
+        output: existing?.output ?? { content: '', thinking: '', data: {} },
+        graph: existing?.graph ?? { executionPath: [], nodesExecuted: 0, nodeProgress: {} },
+        tools: existing?.tools ?? [],
+      };
+      const status = existingRaw
+        ? await writeRunState(redis, errorState, ttl, { ...options, userId }, options.requireFullOwner ? 'fail-exact' : 'fail-saved', existingRaw)
+        : await writeRunState(redis, errorState, ttl, { ...options, userId });
+      if (status === 'conflict') {
+        console.error('[publishRunError] Cannot confirm owner for run', runId);
+        return await refuseChat(existing);
+      }
+    }
+    const convId = existing?.conversationId ?? options.conversationId;
     if (convId) {
       // Compare-and-delete: only clear the pointer while it still names this run,
       // so a run that already took over the conversation keeps its live pointer.
       await releaseConversationPointerIfOwner(redis, convId, runId);
     }
-  } catch {
-    // non-fatal — the pub/sub terminal event is what unblocks consumers
+  } catch (err) {
+    console.error('[publishRunError] Unable to save failure for run', runId, err);
+    return;
   }
 
   // Publish BOTH terminal events through StreamPublisher (keeps events log

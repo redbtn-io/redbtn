@@ -1,3 +1,6 @@
+import { useRun } from '../setup/run';
+useRun('user-1', { id: 'run-1' });
+
 /**
  * Per-installation GitHub tokens — the engine half.
  *
@@ -61,6 +64,8 @@ const workspaceDb = (doc: Record<string, unknown>) =>
 
 const WS_DOC = {
   workspaceId: 'ws_abc',
+  activeCheckouts: [{ runId: 'run-1', checkoutId: 'chk_1', environmentId: 'env_1', nodeId: '10.100.0.8',
+    mode: 'branch', checkoutKey: 'card-42', leaseExpiresAt: Date.now() + 60000 }],
   userId: 'user-1',
   config: { gitRepoUrl: 'https://github.com/redbtn-io/webapp.git', gitBranch: 'beta' },
 };

@@ -10,7 +10,7 @@ import endStreamSessionTool from '../../src/lib/tools/native/end-stream-session'
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -156,7 +156,7 @@ describe('end_stream_session — happy path', () => {
 
     await endStreamSessionTool.handler(
       { sessionId: 's' },
-      makeMockContext({ state: { authToken: 'tok-z', userId: 'user-y' } }),
+      makeMockContext({ publisher: { authToken: 'tok-z', user: 'user-y' } }),
     );
     expect(capturedHeaders['Authorization']).toBe('Bearer tok-z');
     expect(capturedHeaders['X-User-Id']).toBe('user-y');

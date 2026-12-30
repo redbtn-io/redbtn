@@ -92,7 +92,7 @@ function makeTool(
       required,
     },
     async bindTarget(args, context) {
-      const userId = String(resolveRunUserId(context) || context?.state?.options?.userId || '').trim();
+      const userId = String(resolveRunUserId(context) || '').trim();
       if (!userId) throw new DeviceError('device_failed', 'No userId available for device access.');
       const target = pickDevice(await listDevices(userId), args?.device);
       verifyLoanConnector({ ...target, kind: 'device', userId }, userId);
@@ -127,7 +127,7 @@ function makeTool(
 
 async function guarded(context: NativeToolContext, act: (userId: string) => Promise<unknown>): Promise<NativeMcpResult> {
   try {
-    const userId = String(resolveRunUserId(context) || context?.state?.options?.userId || '').trim();
+    const userId = String(resolveRunUserId(context) || '').trim();
     if (!userId) throw new DeviceError('device_failed', 'No userId available in run context; cannot target any device.');
     return textResult({ ok: true, ...((await act(userId)) as AnyObject) });
   } catch (err) {

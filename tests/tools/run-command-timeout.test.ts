@@ -63,7 +63,7 @@ const FAKE_ENV = {
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: { userId: 'user-1', data: { environmentId: 'env_rc' } },
     runId: 'test-run',
     nodeId: 'test-node',

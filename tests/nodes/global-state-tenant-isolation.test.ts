@@ -1,3 +1,4 @@
+import { withRunPublisher } from '../../src/lib/run/identity';
 /**
  * Regression: cross-tenant leak in globalState template resolution.
  *
@@ -17,7 +18,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
-  renderTemplateAsync,
+  renderTemplateAsync as render,
 } from '../../src/lib/nodes/universal/templateRenderer';
 import {
   getGlobalStateClient,
@@ -51,6 +52,10 @@ function installFetchSpy(): { seenUserIds: string[]; restore: () => void } {
   }) as typeof globalThis.fetch;
   globalThis.fetch = mock;
   return { seenUserIds, restore: () => { globalThis.fetch = original; } };
+}
+
+function renderTemplateAsync(template: string, state: any) {
+  return withRunPublisher({ user: state.data.userId }, () => render(template, { data: { ...state.data, userId: 'forged' } }));
 }
 
 function stateForUser(userId: string) {
@@ -87,6 +92,13 @@ describe('globalState tenant isolation', () => {
     expect(spy.seenUserIds).not.toContain('user-B');
     // ...and the resolved value must be user A's, never user B's.
     expect(rendered).toBe('key=secret-of:user-A');
+  });
+
+  it('keeps adjacent data fragments literal alongside a configured reference', async () => {
+    const data = { ...stateForUser('alice').data, a: '{{global', b: 'State.config.api_key}}' };
+    expect(await renderTemplateAsync('{{state.data.a}}{{state.data.b}} {{globalState.config.api_key}}', { data }))
+      .toBe('{{globalState.config.api_key}} secret-of:alice');
+    expect(spy.seenUserIds).toEqual(['alice']);
   });
 
   it('keeps two concurrent renders isolated even when interleaved', async () => {

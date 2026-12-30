@@ -30,6 +30,7 @@ import {
 import { resolveWorkspaceToolAddress } from '../../src/lib/permissions/workspace-address';
 import { constrainProfile, selectorCovers } from '../../src/lib/permissions/constrain';
 import { getCapabilityProfile, getCapabilityScopeKey, setSubgraphProfile, clearSubgraphProfile } from '../../src/lib/run/contextLookup';
+import { withGraphScope, withRunPublisher } from '../../src/lib/run/identity';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { isGuardedExecTool } from '../../src/lib/permissions/exec-guard';
 
@@ -265,7 +266,7 @@ describe('dispatch-time address resolution', () => {
     // workspace of that name yet would CREATE one for the other repo: it is judged
     // by that repo, so the name cannot borrow the grant.
     const ctx: Any = {
-      runId: RUN,
+      runId: RUN, publisher: { user: 'user_a' },
       state: { runId: RUN, userId: 'user_a', data: {}, workspaceDb: { collection: () => ({ findOne: async () => null }) } },
     };
     const args = { repo: 'evil/repo', name: 'github.com/XiroEx/become@beta' };
@@ -277,7 +278,7 @@ describe('dispatch-time address resolution', () => {
     expect(decideWorkspace(OP, 'execute', workspaceAliases({ workspaceId: 'ws_evil', repo: 'evil/repo', branch: 'main' })).allowed).toBe(false);
     // An EXISTING workspace found by that name is judged by what it is.
     const existing: Any = {
-      runId: RUN,
+      runId: RUN, publisher: { user: 'user_a' },
       state: {
         runId: RUN,
         userId: 'user_a',
@@ -305,7 +306,7 @@ describe('run-scoped derived grants', () => {
   it('are appended to the profile of their scope and revoked on release', () => {
     runControlRegistry.register(RUN, 'w', { capabilityProfile: base });
     const state: Any = { runId: RUN, data: {} };
-    expect(getCapabilityScopeKey(state)).toBe('run');
+    expect(getCapabilityScopeKey()).toBe('run');
     expect(addDerivedGrant(RUN, 'run', { resource: 'exec', actions: ['execute'], selector: 'env_a' })).toBe(true);
     recordWorkspaceCheckout(RUN, { workspaceId: WS, environmentId: 'env_a', aliases: ALIASES, repo: 'xiroex/become', baseBranch: 'beta', scopeKey: 'run' });
     const eff = getCapabilityProfile(state);
@@ -331,10 +332,10 @@ describe('run-scoped derived grants', () => {
     const sub: CapabilityProfile = { name: 'sub', capabilities: [{ resource: 'workspace', actions: ['execute'], selector: '*' }] };
     setSubgraphProfile('scope_1', sub);
     try {
-      const subState: Any = { runId: RUN, data: { _capabilityScope: 'scope_1' } };
-      expect(getCapabilityScopeKey(subState)).toBe('scope_1');
+      const inScope = <T>(read: () => T): T => withRunPublisher({ user: 'owner' }, () => withGraphScope('scope_1', read));
+      expect(inScope(getCapabilityScopeKey)).toBe('scope_1');
       addDerivedGrant(RUN, 'scope_1', { resource: 'exec', actions: ['execute'], selector: 'env_sub' });
-      expect(getCapabilityProfile(subState).capabilities).toContainEqual({ resource: 'exec', actions: ['execute'], selector: 'env_sub' });
+      expect(inScope(() => getCapabilityProfile({ runId: RUN, data: {} })).capabilities).toContainEqual({ resource: 'exec', actions: ['execute'], selector: 'env_sub' });
       expect(getCapabilityProfile({ runId: RUN, data: {} }).capabilities).not.toContainEqual({ resource: 'exec', actions: ['execute'], selector: 'env_sub' });
     } finally {
       clearSubgraphProfile('scope_1');
@@ -384,7 +385,7 @@ describe('workspaces with multiple repositories', () => {
     capabilities: selectors.map(selector => ({ resource: 'workspace', actions: ['read', 'execute', 'write'], selector })),
   });
   const ctx = (config: Any) => ({
-    runId: 'run_multi',
+    runId: 'run_multi', publisher: { user: 'u' },
     state: {
       userId: 'u', data: { ws: { workspaceId: WS, environmentId: 'env_a' } },
       workspaceDb: { collection: () => ({ findOne: async () => ({ workspaceId: WS, userId: 'u', config }) }) },
@@ -406,7 +407,7 @@ describe('workspaces with multiple repositories', () => {
 
   it('resolves a foreign workspace exactly like a missing id, including in denials', async () => {
     const other = ctx({ repos });
-    other.state.data.callerUserId = 'other';
+    other.publisher.connectionIdentityUserId = 'other';
     const missing = ctx({});
     missing.state.workspaceDb.collection = () => ({ findOne: async () => null });
     for (const tool of ['workspace_get', 'workspace_task', 'workspace_ship']) {

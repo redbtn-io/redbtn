@@ -51,7 +51,7 @@ const WEBAPP = 'http://test-webapp.example';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-int', authToken: 'tok-int' },
     state: {},
     runId: 'integration-' + Date.now(),
     nodeId: 'integration-node',

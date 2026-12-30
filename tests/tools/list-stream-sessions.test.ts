@@ -16,7 +16,7 @@ import listStreamSessionsTool from '../../src/lib/tools/native/list-stream-sessi
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -179,7 +179,7 @@ describe('list_stream_sessions — fast path (streamId)', () => {
 
     await listStreamSessionsTool.handler(
       { streamId: 'x' },
-      makeMockContext({ state: { authToken: 'tok-q', userId: 'user-r' } }),
+      makeMockContext({ publisher: { authToken: 'tok-q', user: 'user-r' } }),
     );
     expect(capturedHeaders['Authorization']).toBe('Bearer tok-q');
     expect(capturedHeaders['X-User-Id']).toBe('user-r');

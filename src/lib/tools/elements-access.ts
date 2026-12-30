@@ -1,20 +1,27 @@
 import { tools, buildGuidance, type ToolName } from '@redbtn/elements/agent';
 import type { CapabilityProfile, CapabilityResource } from '../permissions/types';
-import { RUN_SCOPE } from '../permissions/workspace-grants';
 import { isFailClosedResource } from '../permissions/enforce';
 import { decide } from '../permissions/matcher';
-import { getCapabilityProfile, getCapabilityScopeKey } from '../run/contextLookup';
+import { getCapabilityProfile } from '../run/contextLookup';
 import { runControlRegistry } from '../run/RunControlRegistry';
-import { buildHeaders, getBaseUrl } from './state-records-http';
+import { buildElementsHeaders, runIdentity } from '../run/identity';
+import { getBaseUrl } from './state-records-http';
 import type { NativeToolContext } from './native-registry';
 
 type State = NativeToolContext['state'];
 export const isElementsTool = (name: string): name is ToolName => tools.some(t => t.name === name);
 
+/** Keep the outer function name for the model protocol only. */
+export function toolLogName(name: string, args: unknown): string {
+  const inner = (args as State)?.name;
+  return name === 'call_tool' && typeof inner === 'string' && /^[a-zA-Z0-9_.-]{1,160}$/.test(inner.trim())
+    ? inner.trim() : name;
+}
+
 export function toolLogInput(name: string, args: unknown) {
   // Meta dispatch can wrap an entire Elements request in args.
   const nested = (args as State)?.toolName;
-  return isElementsTool(name) || (name === 'invoke_tool' && typeof nested === 'string' && isElementsTool(nested.trim()))
+  return isElementsTool(toolLogName(name, args)) || (name === 'invoke_tool' && typeof nested === 'string' && isElementsTool(nested.trim()))
     ? undefined : args;
 }
 
@@ -79,31 +86,27 @@ function dataGrants(profile: CapabilityProfile | undefined, names: readonly stri
   return entries;
 }
 
-export function elementsAccess(state: State, listed: boolean, toolId?: string | null, names: readonly string[] = []) {
-  const runId = state.runId || state.data?.runId;
-  const run = runControlRegistry.get(runId);
+export function elementsAccess(state: State, listed: boolean, toolId?: string | null,
+  names: readonly string[] = [], context?: NativeToolContext) {
+  const principal = runIdentity(context);
+  if (!principal?.runId || !principal.conversationId) return;
+  const run = runControlRegistry.get(principal.runId);
   const identity = run?.elements;
-  if (!run || !identity?.userId || !identity.conversationId || identity.mode === 'off') return;
+  if (!run || !identity || identity.mode === 'off' ||
+      identity.userId !== principal.actor || identity.conversationId !== principal.conversationId) return;
   const messageId = run.runPublisher?.messageForTool?.(toolId);
   if (!messageId) return;
 
   // Never accept a profile from writable state as an attachment.
-  const scope = getCapabilityScopeKey(state);
-  const profile = scope !== RUN_SCOPE || run.capabilityProfile ? getCapabilityProfile(state) : undefined;
+  const profile = getCapabilityProfile();
   if (profile ? !decide(profile, 'elements', 'execute', 'chat').allowed : !listed) return;
   const canvas = identity.mode !== 'chat' && (!profile || decide(profile, 'elements', 'execute', 'canvas').allowed);
   const mode = canvas ? 'canvas' : 'chat';
   const sources = dataGrants(profile, names, identity.userId);
 
-  const headers = buildHeaders({ state });
-  // Never elevate a bearer or fall back after a rejected request.
-  if (headers.Authorization) delete headers['X-Internal-Key'];
-  else if (!headers['X-Internal-Key']) return;
-  headers['X-User-Id'] = identity.userId;
-  headers['X-Run-Id'] = run.runId;
-  headers['X-Message-Id'] = messageId;
+  const headers = buildElementsHeaders(context ?? {}, run.runId, messageId, identity.agentId);
+  if (!headers) return;
   headers['X-Elements-Mode'] = mode;
-  if (identity.agentId) headers['X-Agent-Id'] = identity.agentId;
   if (sources.length && !headers.Authorization) headers['X-Elements-Data'] = sources.join(',');
   const input = state.data?.input;
   const width = identity.innerWidth ?? input?.innerWidth ?? input?.width;

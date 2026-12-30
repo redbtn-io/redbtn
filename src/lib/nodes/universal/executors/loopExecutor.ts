@@ -1,3 +1,4 @@
+import { applicationFields, keepDirectWrites, recordData } from '../../../run/state-updates';
 /**
  * Loop Step Executor
  *
@@ -38,7 +39,7 @@ function convertFlatToNested(flat: Record<string, any>): Record<string, any> {
             // Navigate/create nested structure
             for (let i = 0; i < parts.length - 1; i++) {
                 const part = parts[i];
-                if (!(part in current)) {
+                if (!Object.prototype.hasOwnProperty.call(current, part) || !current[part] || typeof current[part] !== 'object') {
                     current[part] = {};
                 }
                 current = current[part];
@@ -56,9 +57,10 @@ function convertFlatToNested(flat: Record<string, any>): Record<string, any> {
  */
 function deepMergeInPlace(target: Record<string, any>, source: Record<string, any>): void {
     for (const key of Object.keys(source)) {
+        if (key === '__proto__') continue;
         if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key])) {
             // Recursively merge nested objects
-            if (!target[key]) {
+            if (!Object.prototype.hasOwnProperty.call(target, key) || !target[key] || typeof target[key] !== 'object') {
                 target[key] = {};
             }
             deepMergeInPlace(target[key], source[key]);
@@ -154,6 +156,8 @@ export async function executeLoop(
     // reads the registry first and falls back to `state.runPublisher` for
     // direct/test callers.
     const loopPublisher = getRunPublisher(loopState);
+    // Top-level fields that steps of this loop returned.
+    const written = new Set<string>();
     while (iteration < maxIterations && !exitConditionMet) {
         iteration++;
         console.log(`[LoopExecutor] ====== ITERATION ${iteration}/${maxIterations} ======`);
@@ -227,9 +231,16 @@ export async function executeLoop(
                     }
                 };
                 // Execute step
-                const stepUpdate = await executeStep(step, iterationState, parameters);
+                const dataBefore = recordData(iterationState.data, loopState.data);
+                let stepUpdate: Partial<any> = {};
+                try {
+                    stepUpdate = await executeStep(step, iterationState, parameters);
+                } finally {
+                    keepDirectWrites(loopState.data ??= {}, dataBefore, iterationState.data, stepUpdate);
+                }
                 // Convert flat dot-notation keys to nested and deep merge
                 const nestedUpdate = convertFlatToNested(stepUpdate);
+                for (const key of Object.keys(nestedUpdate)) written.add(key);
                 deepMergeInPlace(loopState, nestedUpdate);
                 if (DEBUG) {
                     console.log(`[LoopExecutor] Iteration ${iteration}, Step ${stepNumber} completed.`, `Updated:`, Object.keys(stepUpdate).join(', '));
@@ -286,7 +297,10 @@ export async function executeLoop(
     // Do NOT spread entire loopState (contains infrastructure like mcpClient, logger, etc.)
     const infrastructureKeys = ['mcpClient', 'logger', 'neuronRegistry', 'memory',
         // 'messageQueue' removed in v0.0.51-alpha — no longer in graph state
-        'userId', 'accountTier', 'options', 'query', 'data']; // IMPORTANT: Don't return 'data' directly - it overwrites parent state!
+        'data']; // IMPORTANT: Don't return 'data' directly - it overwrites parent state!
+    // These came in with the state. They are only an output of this loop when
+    // one of its steps returned them.
+    const inheritedKeys = ['userId', 'callerUserId', 'runId', 'accountTier', 'options', 'query'];
     const result: Record<string, any> = {
         loopIterations: iteration,
         loopExitConditionMet: exitConditionMet,
@@ -294,8 +308,9 @@ export async function executeLoop(
     };
     // Copy only data fields (not infrastructure) from loop state
     // IMPORTANT: Only include fields with defined values to avoid overwriting graph state with undefined
-    for (const key in loopState) {
-        if (!infrastructureKeys.includes(key) && !key.startsWith('_')) {
+    for (const key of Object.keys(loopState)) {
+        if (!infrastructureKeys.includes(key) && !key.startsWith('_') &&
+            (!inheritedKeys.includes(key) || written.has(key))) {
             const value = loopState[key];
             // Skip undefined values - let LangGraph preserve existing state values
             if (value !== undefined) {
@@ -305,7 +320,7 @@ export async function executeLoop(
     }
     // Handle data field separately - return as dot-notation updates to preserve parent state
     if (loopState.data && typeof loopState.data === 'object') {
-        for (const dataKey in loopState.data) {
+        for (const dataKey of Object.keys(loopState.data)) {
             if (loopState.data[dataKey] !== undefined) {
                 result[`data.${dataKey}`] = loopState.data[dataKey];
             }
@@ -313,13 +328,15 @@ export async function executeLoop(
     }
     if (DEBUG)
         console.log('[LoopExecutor] Returning fields:', Object.keys(result).join(', '));
-    // Add accumulator array if used
+    const updates = applicationFields(result);
+    // Accumulators are new writes, not inherited state. Return them for
+    // the same validation as any other step output.
     if (accumulatorField) {
         const accumulatorArrayField = `${accumulatorField}Array`;
-        result[accumulatorArrayField] = accumulatorArray;
-        result[`${accumulatorField}Count`] = accumulatorArray.length;
+        updates[accumulatorArrayField] = accumulatorArray;
+        updates[`${accumulatorField}Count`] = accumulatorArray.length;
     }
-    return result;
+    return updates;
 }
 
 /**

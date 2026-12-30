@@ -591,6 +591,7 @@ export type RunEventType = RunEvent['type'];
 export const RunKeys = {
   /** Run state: `run:{runId}` */
   state: (runId: string) => `run:${runId}`,
+  owner: (runId: string) => `run:owner:${runId}`,
   /** Pub/sub channel: `run:stream:{runId}` */
   stream: (runId: string) => `run:stream:${runId}`,
   /** Event log list: `run:events:{runId}` - stores all events for replay */
@@ -648,7 +649,7 @@ export const RunKeys = {
   recovery: (runId: string) => `run:recovery:${runId}`,
   /**
    * Interrupt-continuation records: `run:step-resume:{runId}` (hash, field =
-   * step key). Each neuron step writes its in-flight transcript here (API
+   * owner and step key). Each neuron step writes its in-flight transcript here (API
    * tool-loop messages, or the CLI session + transcript) so that a run started
    * with `resumeFromRunId` can CONTINUE that step instead of starting over.
    * See lib/run/step-resume.ts. Redis-only, TTL'd.

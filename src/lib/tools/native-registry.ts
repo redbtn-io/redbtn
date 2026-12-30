@@ -9,11 +9,17 @@
  * is required downstream.
  */
 
+<<<<<<< HEAD
 import { loanConnector } from '../environments/loan-connector';
 import { environmentLoans, type EnvironmentLoans, type LoanTarget } from '../permissions/environment-loans';
 import { workspaceCopy } from './native/workspace-copy';
 import { registerElements } from './native/elements';
 import { runControlRegistry } from '../run/RunControlRegistry';
+=======
+import { callTool, searchTools } from './all/meta';
+import { registerElements } from './native/elements';
+import { currentInvocation, RunAccessError, runIdentity, withDispatcher } from '../run/identity';
+>>>>>>> origin/pr711
 import { getCapabilityProfile } from '../run/contextLookup';
 import { enforceToolCapability, isFailClosedResource } from '../permissions/enforce';
 import { CapabilityDeniedError } from '../permissions/types';
@@ -157,6 +163,17 @@ export interface NativeToolContext {
    * `REDRUN_URL`, `STT_URL`, ...) is deliberately not on it.
    */
   untrustedCaller?: boolean;
+  /** Trusted hooks supplied by a live session, never read from model arguments. */
+  meta?: {
+    mintGatewayToken: () => string;
+    allow: (source: 'native' | 'gateway', namespace: string, name: string) => boolean;
+    prepareNative: (name: string, args: AnyObject) => Promise<AnyObject>;
+    /** A voice session can join an existing request once the gateway target is known. */
+    claimGatewayCall?: (namespace: string, name: string, args: AnyObject) => boolean;
+  };
+  listComputers?: () => Promise<Array<{ environmentId: string; name: string; online: boolean }>>;
+  /** A graph author chose a caller bearer. Never substitute the run token if it is missing. */
+  requireToolAuthorization?: boolean;
   /** Callback for real-time chunk interception (used by stream parsers) */
   onChunk?: (chunk: string, stream: 'stdout' | 'stderr') => void;
   /**
@@ -482,6 +499,27 @@ export class NativeToolRegistry {
    *     LLM can adapt rather than crashing the run.
    */
   async callTool(name: string, args: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
+    try {
+      // A desktop requires the original agent invocation or an authenticated
+      // stream. Re-entering a run by its dispatcher ID would lose that distinction.
+      if (name === 'private_desktop') return await this.dispatch(name, args, context);
+      // The gateway pair must not use the legacy { state } server-handler shortcut.
+      const gateway = name === 'search_tools' || name === 'call_tool';
+      const dispatcher = gateway ? { runId: context.runId, publisher: context.publisher } : context;
+      return await withDispatcher(dispatcher, () => {
+        if (gateway && !runIdentity()) throw new RunAccessError('No trusted gateway caller available.');
+        // Native handlers also use context.runId directly. Keep it aligned
+        // with the invocation that supplied the identity and permissions.
+        const runId = currentInvocation()?.run.runId;
+        return this.dispatch(name, args, runId && runId !== context.runId ? { ...context, runId } : context);
+      });
+    } catch (err) {
+      if (err instanceof RunAccessError) return { isError: true, content: [{ type: 'text', text: err.message }] };
+      throw err;
+    }
+  }
+
+  private async dispatch(name: string, args: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
     const tool = this.tools.get(name);
     if (!tool) throw new Error(`Native tool not found: ${name}`);
 
@@ -511,8 +549,7 @@ export class NativeToolRegistry {
       const id = context?.state?.data?.environmentId || (name === 'view_image' ? context?.state?.parameters?.environmentId : undefined);
       if (typeof id === 'string' && id) args = { ...args, environmentId: id };
     }
-    // save_file_to_library's environment is strictly platform-pinned from run
-    // state; discard any caller-supplied environmentId before gating and audit.
+    // Match the file reader's selection from state before gating and audit.
     if (name === 'save_file_to_library') {
       const pinnedEnv = resolvePinnedEnvironmentId(context?.state);
       args = { ...(args ?? {}) };
@@ -567,6 +604,7 @@ export class NativeToolRegistry {
       // enforcement entirely for unprofiled runs and defeated fail-closed.)
       enforceToolCapability(profile ?? null, name, args ?? {}, resolved ?? undefined);
     } catch (err) {
+      if (err instanceof RunAccessError) throw err;
       if (err instanceof CapabilityDeniedError) {
         if (err.resource === 'elements') {
           return { isError: true, content: [{ type: 'text', text: 'Use only the Elements mode granted to this conversation.' }] };
@@ -689,7 +727,12 @@ export function getNativeRegistry(): NativeToolRegistry {
  */
 function registerBuiltinTools(registry: NativeToolRegistry): void {
   registerElements(registry);
+<<<<<<< HEAD
   registry.register('workspace_copy', workspaceCopy);
+=======
+  registry.register('search_tools', searchTools);
+  registry.register('call_tool', callTool);
+>>>>>>> origin/pr711
   try {
     // SSH Shell — requires ssh2 package
     // eslint-disable-next-line @typescript-eslint/no-require-imports

@@ -26,7 +26,7 @@ function png(w: number, h: number): Buffer {
 }
 
 function ctx(state: Record<string, unknown> = { userId: 'user_a' }): NativeToolContext {
-  return { publisher: null, state, runId: 'r', nodeId: 'n', toolId: 't', abortSignal: null } as NativeToolContext;
+  return { publisher: { user: 'user_a' }, state, runId: 'r', nodeId: 'n', toolId: 't', abortSignal: null } as NativeToolContext;
 }
 
 let session: { exec: ReturnType<typeof vi.fn>; sftpRead: ReturnType<typeof vi.fn>; sftpStat: ReturnType<typeof vi.fn> };

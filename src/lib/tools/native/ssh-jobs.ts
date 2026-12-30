@@ -1,3 +1,4 @@
+import { resolveRunUserIdOrEmpty } from '../../run/identity';
 /**
  * ssh_jobs — Native System Tool (Env Phase D — process pack)
  *
@@ -76,13 +77,6 @@ function validationError(message: string, code = 'VALIDATION'): NativeMcpResult 
   };
 }
 
-function resolveUserId(context: NativeToolContext): string {
-  const state = (context?.state ?? {}) as AnyObject;
-  // Delegated caller identity first (run-as-caller): SSH session ownership
-  // must follow the identity whose environment/credentials opened it.
-  return String(state.callerUserId || state?.data?.callerUserId || state.userId || state?.data?.userId || '');
-}
-
 const sshJobs: NativeToolDefinition = {
   description:
     'List all jobs the engine knows about for a managed Environment. Reads the Redis-backed per-environment job index; does NOT issue any SSH commands. For up-to-the-second job status, follow up with ssh_tail. Jobs older than 24h with no activity are auto-pruned.',
@@ -106,10 +100,10 @@ const sshJobs: NativeToolDefinition = {
       return validationError('environmentId is required and must be a string');
     }
 
-    const userId = resolveUserId(context);
+    const userId = resolveRunUserIdOrEmpty(context);
     if (!userId) {
       return validationError(
-        'ssh_jobs requires a userId in graph state — got empty.',
+        'ssh_jobs requires a userId in the run context — got empty.',
         'MISSING_USER',
       );
     }
@@ -139,7 +133,7 @@ const sshJobs: NativeToolDefinition = {
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const redis: any = await getRedisClient();
-      raw = (await redis.hgetall(jobsHashKey(environmentId))) ?? {};
+      raw = (await redis.hgetall(jobsHashKey(environmentId, userId))) ?? {};
     } catch (redisErr: unknown) {
       const msg = redisErr instanceof Error ? redisErr.message : String(redisErr);
       console.warn(`[ssh_jobs] Redis HGETALL failed for env=${environmentId}: ${msg}`);

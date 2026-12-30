@@ -13,7 +13,7 @@ import getGlobalSchemaTool from '../../src/lib/tools/native/get-global-schema';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -216,7 +216,7 @@ describe('get_global_schema — happy path', () => {
     });
   });
 
-  test('forwards Authorization header when authToken in state', async () => {
+  test('forwards Authorization header when authToken on publisher', async () => {
     let observedHeaders: Record<string, string> | undefined;
     globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       observedHeaders = (init?.headers || {}) as Record<string, string>;
@@ -224,7 +224,7 @@ describe('get_global_schema — happy path', () => {
     }) as unknown as typeof globalThis.fetch;
 
     const ctx = makeMockContext({
-      state: { authToken: 'pat_test_token', userId: 'user-123' } as any,
+      publisher: { authToken: 'pat_test_token', user: 'user-123' },
     });
     await getGlobalSchemaTool.handler({ namespace: 'ns' }, ctx);
     expect(observedHeaders?.['Authorization']).toBe('Bearer pat_test_token');

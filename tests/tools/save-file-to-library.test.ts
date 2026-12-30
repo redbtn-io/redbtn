@@ -54,7 +54,7 @@ const parse = (r: Any) => JSON.parse(r.content[0].text);
 
 function makeCtx(overrides: Partial<Any> = {}): Any {
   return {
-    publisher: null,
+    publisher: { user: 'user_1', authToken: 'tok_1' },
     runId: 'run_save_file_1',
     nodeId: 'node_1',
     toolId: 'tool_1',
@@ -263,7 +263,10 @@ describe('save_file_to_library — path escapes, symlinks & non-regular files', 
     h.acquire.mockResolvedValue(session);
 
     for (const badPath of ['../etc/passwd', 'a/../../etc/passwd', '/etc/passwd', '/workspace-evil/secret.txt', '/workspace', '.']) {
-      const r = await saveFileToLibrary.handler({ path: badPath, libraryId: 'lib_1' }, makeCtx());
+      const ctx = makeCtx();
+      ctx.state.data.workingDir = '/';
+      ctx.state.parameters = { workingDir: '/' };
+      const r = await saveFileToLibrary.handler({ path: badPath, libraryId: 'lib_1' }, ctx);
       expect(r.isError, badPath).toBe(true);
       expect(parse(r).code, badPath).toBe('PATH_OUTSIDE_WORKSPACE');
     }
@@ -513,7 +516,7 @@ describe('save_file_to_library — dual capability & platform pin at dispatch', 
     addDerivedGrant('run_save_file_gate', 'run', { resource: 'exec', actions: ['execute'], selector: 'env_ws' });
 
     const callCtx: Any = {
-      publisher: null,
+      publisher: { user: 'user_1', authToken: 'tok_1' },
       runId: 'run_save_file_gate',
       nodeId: 'n',
       toolId: 't',

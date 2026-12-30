@@ -94,8 +94,8 @@ function checkExistingWorkspace(
 const tool: NativeToolDefinition = {
   description:
     'Find or create the managed workspace for a GitHub repository at a base branch. ' +
-    'Returns {workspaceId, name, gitRepoUrl, gitBranch, created}. Put workspaceId on state.data.workspaceId ' +
-    'so the next neuron step runs inside that workspace (the repository is checked out at /workspace).',
+    'Returns {workspaceId, name, gitRepoUrl, gitBranch, created}. Set the next neuron step’s workspaceId parameter to the returned id ' +
+    'to run inside that workspace (the repository is checked out at /workspace).',
   inputSchema: {
     type: 'object',
     properties: {

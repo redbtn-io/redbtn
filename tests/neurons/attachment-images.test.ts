@@ -35,10 +35,21 @@ describe('hubAttachmentId', () => {
 });
 
 describe('resolveImageAttachments', () => {
+  const approved = { userId: 'u1', authorizedAttachmentIds: new Set([hubRef.attachmentId]) };
+
+  it('requires authorization for the exact hub id even with a run user and service key', async () => {
+    const fetchFn = vi.fn();
+    for (const opts of [{ userId: 'u1' }, { ...approved, userId: undefined },
+      { userId: 'u1', authorizedAttachmentIds: new Set(['different']) }]) {
+      expect(await resolveImageAttachments([hubRef], { ...opts, serviceKey: 'k', fetchFn })).toEqual([]);
+    }
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
   it('fetches a hub image with the service key on behalf of the user and returns a data url', async () => {
     const fetchFn = vi.fn(async () => okResponse(tinyPng()));
     const out = await resolveImageAttachments([hubRef], {
-      fetchFn: fetchFn as any, baseUrl: 'http://hub:3000/', serviceKey: 'k', userId: 'u1',
+      ...approved, fetchFn: fetchFn as any, baseUrl: 'http://hub:3000/', serviceKey: 'k',
     });
     expect(fetchFn).toHaveBeenCalledTimes(1);
     const [url, init] = fetchFn.mock.calls[0] as any;
@@ -52,7 +63,7 @@ describe('resolveImageAttachments', () => {
   it('does not fetch when nothing needs resolving', async () => {
     const fetchFn = vi.fn();
     const list = [{ kind: 'image' as const, url: 'https://cdn.example.com/x.png' }, { kind: 'document' as const, url: '/api/v1/attachments/att_doc' }];
-    const out = await resolveImageAttachments(list, { fetchFn: fetchFn as any, serviceKey: 'k' });
+    const out = await resolveImageAttachments(list, { ...approved, fetchFn: fetchFn as any, serviceKey: 'k' });
     expect(fetchFn).not.toHaveBeenCalled();
     expect(out).toBe(list);
   });
@@ -60,20 +71,20 @@ describe('resolveImageAttachments', () => {
   it('drops an image the hub refuses, keeps the rest', async () => {
     const fetchFn = vi.fn(async () => new Response('{}', { status: 404 }));
     const other = { kind: 'image' as const, url: 'https://cdn.example.com/x.png' };
-    const out = await resolveImageAttachments([hubRef, other], { fetchFn: fetchFn as any, serviceKey: 'k' });
+    const out = await resolveImageAttachments([hubRef, other], { ...approved, fetchFn: fetchFn as any, serviceKey: 'k' });
     expect(out).toEqual([other]);
   });
 
   it('drops hub images when no service key is configured', async () => {
     const fetchFn = vi.fn();
-    const out = await resolveImageAttachments([hubRef], { fetchFn: fetchFn as any, serviceKey: '' });
+    const out = await resolveImageAttachments([hubRef], { ...approved, fetchFn: fetchFn as any, serviceKey: '' });
     expect(fetchFn).not.toHaveBeenCalled();
     expect(out).toEqual([]);
   });
 
   it('drops bytes that are not an image', async () => {
     const fetchFn = vi.fn(async () => okResponse(Buffer.from('<html>nope</html>')));
-    const out = await resolveImageAttachments([hubRef], { fetchFn: fetchFn as any, serviceKey: 'k' });
+    const out = await resolveImageAttachments([hubRef], { ...approved, fetchFn: fetchFn as any, serviceKey: 'k' });
     expect(out).toEqual([]);
   });
 });

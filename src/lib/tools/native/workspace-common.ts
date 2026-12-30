@@ -1,3 +1,4 @@
+import { runIdentity } from '../../run/identity';
 /**
  * Shared plumbing for the managed-workspace tools (`workspace_for_repo`,
  * `workspace_by_name`, `workspace_ship`, `workspace_merge`).
@@ -54,35 +55,7 @@ export function resolveLifecycleQueue(context: NativeToolContext): LifecycleQueu
   return (context?.state?.workspaceQueue as LifecycleQueue | undefined) || bullLifecycleQueue;
 }
 
-/**
- * The identity these tools ACT AS.
- *
- * Run-as-caller delegation (docs/RUN-AS-CALLER-DELEGATION-SPEC.md): an
- * automation declared `executionIdentity:'caller'` + `callerInvokable` is
- * triggered by somebody who is not its owner, the hub puts that VERIFIED
- * caller on the run, and `buildInitialState` mirrors it onto state as
- * `callerUserId` (top level and `data.callerUserId`). The spec's rule is that
- * CONNECTIONS, ENVIRONMENTS and SECRETS resolve as the caller while LLM access,
- * tier gating and metering stay on the owner.
- *
- * A managed workspace is squarely on the caller's side of that line: it is a
- * checkout of the caller's repository, reached with the caller's GitHub App
- * installation, on a container that runs the caller's code. Before this
- * preferred `callerUserId`, a delegated board dispatch found or created the
- * OWNER's workspace and asked the hub for the OWNER's installation, so the run
- * shipped with the owner's repositories and credentials — the exact inversion
- * the spec exists to prevent. Same precedence as ssh_shell / ssh_tail /
- * ssh_kill, which already read `state.callerUserId || state.userId`.
- *
- * Undelegated runs have no `callerUserId` and fall through to the owner chain,
- * so nothing about a normal run changes.
- *
- * The rule itself lives in `./_run-identity.ts` — the environment file/exec
- * tools (`run_command`, `read_file`, `write_file`, `edit_file`, `list_dir`,
- * `glob`, `grep_files`, `ssh_copy`, the desktop tools) need the same
- * precedence and must not import the workspace/BullMQ stack to get it. This
- * export is kept because the spec and the workspace tests name it.
- */
+// Workspaces and GitHub installations belong to the acting principal.
 export function resolveRunUserId(context: NativeToolContext): string | null {
   return sharedResolveRunUserId(context);
 }
@@ -114,28 +87,15 @@ export function resolveRunOwnerUserId(context: NativeToolContext): string | null
  * which is otherwise unrecoverable once the job leaves the engine.
  */
 export function resolveDelegatedFromUserId(context: NativeToolContext): string | null {
-  const s = context?.state;
-  const caller = s?.callerUserId || s?.data?.callerUserId;
+  const caller = runIdentity(context)?.connectionIdentityUserId;
   if (typeof caller !== 'string' || !caller) return null;
   const owner = resolveRunOwnerUserId(context);
   return owner && owner !== caller ? owner : null;
 }
 
-/**
- * The run OWNER's account tier, which decides the storage tier of any workspace
- * this run creates (see `lib/workspaces/tiers.ts`). The run path already put it
- * on state as `data.accountTier`; without it a managed workspace created for a
- * paying account would be provisioned as Free.
- *
- * Stays the OWNER's tier on a delegated run, and deliberately so: the storage
- * this workspace consumes is billed to the account whose automation asked for
- * it, and tier gating is one of the three things
- * docs/RUN-AS-CALLER-DELEGATION-SPEC.md keeps on the owner. The caller decides
- * WHICH repository is checked out; the owner's plan decides how much of it is
- * kept.
- */
+// Tier and metering stay with the owner on delegated runs.
 export function resolveRunAccountTier(context: NativeToolContext): number | undefined {
-  const tier = context?.state?.data?.accountTier;
+  const tier = runIdentity(context)?.accountTier;
   return typeof tier === 'number' && Number.isFinite(tier) ? tier : undefined;
 }
 
@@ -210,10 +170,12 @@ export async function noteShippedPullRequest(
   try {
     const db = resolveWorkspaceDb(context);
     if (!db) return;
+    const identity = runIdentity(context);
+    if (!identity?.runId) return;
     await new WorkspaceRepository(db as any).noteCheckoutShip(workspaceId, checkoutId, {
       prUrl,
       mergedSha,
-    });
+    }, { userId: identity.actor, runId: identity.runId });
   } catch (err: unknown) {
     console.warn(
       '[workspace] could not record the pull request on the checkout:',

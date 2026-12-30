@@ -37,7 +37,7 @@ const WEBAPP = 'http://test-webapp.example';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-int', authToken: 'tok-int' },
     state: {},
     runId: 'integration-' + Date.now(),
     nodeId: 'integration-node',
@@ -302,7 +302,7 @@ describe('task pack integration — registration + chained execution', () => {
     const registry = getNativeRegistry();
     const ctx = makeMockContext({
       runId: 'run-iso',
-      state: { conversationId: 'conv-iso' } as any,
+      publisher: { user: 'user-int', conversationId: 'conv-iso' },
     });
 
     // Create one task in run scope, one in conversation scope

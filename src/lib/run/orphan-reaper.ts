@@ -77,6 +77,7 @@
  *
  * @module lib/run/orphan-reaper
  */
+import { randomUUID } from 'node:crypto';
 import type { Redis } from 'ioredis';
 import { RunConfig, RunKeys, type RunStatus } from './types';
 import { classifyRunProgressStaleness } from './progress-contract';
@@ -389,14 +390,14 @@ export function buildTerminalSet(
  * its SET, only for stale cleanup to replace it with `interrupted`.
  */
 const CLAIM_TERMINAL_STATE_SCRIPT = `
-  local current = redis.call("get", KEYS[1])
-  if current then
-    local ok, state = pcall(cjson.decode, current)
-    if ok and type(state) == "table" and
-      (state.status == "completed" or state.status == "error" or state.status == "interrupted") then
-      redis.call("expire", KEYS[1], tonumber(ARGV[2]))
-      return current
+  if redis.call("exists", KEYS[1]) == 0 then return nil end
+  if ARGV[3] == '' then
+    if redis.call("exists", KEYS[2]) == 1 or redis.call("get", KEYS[1]) ~= ARGV[5] then
+      return redis.call("get", KEYS[1])
     end
+  else
+    if redis.call("get", KEYS[2]) ~= ARGV[3] then return redis.call("get", KEYS[1]) end
+    redis.call("set", KEYS[2], ARGV[4], "EX", tonumber(ARGV[2]))
   end
   redis.call("set", KEYS[1], ARGV[1], "EX", tonumber(ARGV[2]))
   return ARGV[1]
@@ -441,11 +442,15 @@ export async function markRunTerminal(options: MarkRunTerminalOptions): Promise<
   // terminal check atomically with its write.
   const stateKey = RunKeys.state(runId);
   let existing: Record<string, any> | null = null;
+  let owner: string | null = null;
+  let rawState: string | null = null;
   try {
-    const rawState = await redis.get(stateKey);
+    owner = await redis.get(RunKeys.owner(runId));
+    rawState = await redis.get(stateKey);
     existing = rawState ? JSON.parse(rawState) : null;
-  } catch {
-    existing = null;
+  } catch (err) {
+    console.warn(`[orphan-reaper] Unable to read the current run ${runId}:`, err);
+    return { runId, durableModified: 0, redisCleaned: false, durableFailed: false };
   }
 
   const proposedState = {
@@ -458,26 +463,33 @@ export async function markRunTerminal(options: MarkRunTerminalOptions): Promise<
 
   let terminalState: Record<string, any> = proposedState;
   if (existing && asTerminalRunStatus(existing.status)) {
-    // The run already has its verdict, so there is nothing to claim. The claim
-    // script decodes the whole state inside Redis, and no other client is served
-    // while it does: 0.9 s for a 121 MB state. Only keep the verdict from
-    // expiring until the durable stores have it.
+    // Keep both keys available until the durable stores have the verdict.
     terminalState = existing;
     try {
+      await redis.expire(RunKeys.owner(runId), RunConfig.STATE_TTL_SECONDS);
       await redis.expire(stateKey, RunConfig.STATE_TTL_SECONDS);
     } catch { /* it still has the rest of its hour */ }
   } else {
+    // With an empty cache, reconcile durable records only. A synthetic
+    // interrupted state would block the worker rebuilding its reservation.
     try {
       const selected = await redis.eval(
         CLAIM_TERMINAL_STATE_SCRIPT,
-        1,
+        2,
         stateKey,
+        RunKeys.owner(runId),
         JSON.stringify(proposedState),
         String(RunConfig.STATE_TTL_SECONDS),
+        owner ?? '',
+        owner ? owner.slice(0, owner.lastIndexOf(':') + 1) + randomUUID() : '',
+        owner ? '' : rawState ?? '',
       );
       if (typeof selected === 'string') {
         const parsed = JSON.parse(selected) as Record<string, any>;
-        if (asTerminalRunStatus(parsed.status)) terminalState = parsed;
+        if (!asTerminalRunStatus(parsed.status)) {
+          return { runId, durableModified: 0, redisCleaned: false, durableFailed: false };
+        }
+        terminalState = parsed;
       }
     } catch (err) {
       // Do not fall back to a non-atomic SET or a durable terminal write. A later

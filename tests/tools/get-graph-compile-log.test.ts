@@ -14,7 +14,7 @@ import getGraphCompileLogTool from '../../src/lib/tools/native/get-graph-compile
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
   return {
-    publisher: null,
+    publisher: { user: 'user-1' },
     state: {},
     runId: 'test-run-' + Date.now(),
     nodeId: 'test-node',
@@ -149,7 +149,7 @@ describe('get_graph_compile_log — happy path', () => {
 
     await getGraphCompileLogTool.handler(
       { graphId: 'g1' },
-      makeMockContext({ state: { authToken: 'tok-x', userId: 'user-2' } }),
+      makeMockContext({ publisher: { authToken: 'tok-x', user: 'user-2' } }),
     );
     expect(capturedHeaders['Authorization']).toBe('Bearer tok-x');
     expect(capturedHeaders['X-User-Id']).toBe('user-2');

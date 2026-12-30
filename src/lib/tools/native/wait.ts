@@ -53,7 +53,7 @@ function validationError(message: string): NativeMcpResult {
 
 /**
  * Resolve the run-level AbortSignal in the same order as the `delay` step:
- *   1. RunControlRegistry by state.runId / context.runId  (canonical, survives
+ *   1. RunControlRegistry by context.runId  (canonical, survives
  *      checkpoint serialization)
  *   2. context.abortSignal                                (passed by direct
  *                                                          callers / tests)
@@ -71,10 +71,7 @@ function resolveAbortSignal(context: NativeToolContext): AbortSignal | undefined
     const mod = require('../../run/RunControlRegistry');
     const registry = mod?.runControlRegistry;
     if (registry && typeof registry.get === 'function') {
-      const stateRunId =
-        (context.state as AnyObject | null | undefined)?.runId ||
-        (context.state as AnyObject | null | undefined)?.data?.runId;
-      const runId = context.runId || stateRunId;
+      const runId = context.runId;
       const ctx = registry.get(runId);
       const signal = ctx?.controller?.signal as AbortSignal | undefined;
       if (signal) return signal;
