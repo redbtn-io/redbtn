@@ -159,6 +159,8 @@ export interface NativeToolContext {
     mintGatewayToken: () => string;
     allow: (source: 'native' | 'gateway', namespace: string, name: string) => boolean;
     prepareNative: (name: string, args: AnyObject) => Promise<AnyObject>;
+    /** A voice session can join an existing request once the gateway target is known. */
+    claimGatewayCall?: (namespace: string, name: string, args: AnyObject) => boolean;
   };
   listComputers?: () => Promise<Array<{ environmentId: string; name: string; online: boolean }>>;
   /** A graph author chose a caller bearer. Never substitute the run token if it is missing. */

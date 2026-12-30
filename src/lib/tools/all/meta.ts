@@ -128,6 +128,11 @@ export const callTool: NativeToolDefinition = {
     const problem = problems(tool, args);
     if (problem) return invalid(problem);
     if (context.abortSignal?.aborted) return json({ error: 'Cancelled.' }, true);
+    // A bare name, a provider and a full namespace may all resolve to the
+    // same action. Match only after permissions, routing and validation.
+    if (!native && context.meta?.claimGatewayCall?.(tool.namespace, name, args) === false) {
+      return json({ error: 'No new gateway call was made. Wait for the pending result.' }, true);
+    }
     console.log('[call_tool] dispatch', address(tool), context.runId ?? context.state.sessionId);
     try {
       // Keep the voice signer local to the two gateway operations.

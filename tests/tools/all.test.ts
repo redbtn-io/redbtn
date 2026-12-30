@@ -406,6 +406,29 @@ it('uses the session policy in both discovery and execution, without passing a s
   expect(JSON.stringify(ctx.state)).not.toContain(token);
 });
 
+it('offers only resolved and validated gateway calls to the voice session before sending', async () => {
+  const ctx = context();
+  const fetcher = fakeGateway([{ ...fixture[0], inputSchema: schema }]);
+  const claim = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+  ctx.meta = {
+    mintGatewayToken: () => token, allow: () => true, prepareNative: async (_name, args) => args,
+    claimGatewayCall: claim,
+  };
+  const name = 'gmail_messages_list';
+  const args = { to: 'fixture' };
+  await call(ctx, { name: 'demo', args });
+  await call(ctx, { name, args: {} });
+  await call(ctx, { name, args, namespace: 'other/default' });
+  expect(claim).not.toHaveBeenCalled();
+  fetcher.mockClear();
+  expect(parse(await call(ctx, { name, args }))).toEqual({ ok: true });
+  for (const namespace of ['google', 'google/gmail']) {
+    expect((await call(ctx, { name, namespace, args })).isError).toBe(true);
+  }
+  expect(claim.mock.calls).toEqual(Array(3).fill(['google/gmail', name, args]));
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
 it('keeps distinct gateway desktop tools and routes machine, hiding settings and alert aliases', async () => {
   const ctx = context();
   const fetcher = fakeGateway(['desktop_alert', 'desktop_window', 'desktop_set_settings', 'desktop_get_settings'].map(name => ({
