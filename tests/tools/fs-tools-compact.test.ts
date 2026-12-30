@@ -184,7 +184,9 @@ describe('grep_files — ignore dirs, filesOnly, multi-path/pattern, dedup', () 
     const exec = vi.fn()
       .mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 1, durationMs: 1, truncated: false }) // no rg
       .mockResolvedValueOnce({
-        stdout: 'src/app.ts:5:const needle = 1;\nnode_modules/pkg/index.js:2:const needle = 2;\n',
+        stdout:
+          Array.from({ length: 40 }, (_, i) => `node_modules/pkg-${i}/index.js:2:const needle = ${i};`).join('\n') +
+          '\nsrc/app.ts:5:const needle = 1;\n',
         stderr: '', exitCode: 0, durationMs: 1, truncated: false,
       });
     fakeAcquire({ exec });

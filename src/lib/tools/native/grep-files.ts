@@ -98,7 +98,12 @@ function truncateLine(line: string, patternRe: RegExp | null): string {
  * Parse `rg --json` line-delimited output into matches, deduplicating `(file, line)`
  * and overlapping context lines so no line is emitted twice.
  */
-function parseRgJson(stdout: string, contextLines: number, maxCollect: number): GrepMatch[] {
+function parseRgJson(
+  stdout: string,
+  contextLines: number,
+  maxCollect: number,
+  ignoredSet: ReadonlySet<string>,
+): GrepMatch[] {
   const matches: GrepMatch[] = [];
   const seenLinesByFile = new Map<string, Set<number>>();
   const markSeen = (file: string, lineNum: number): boolean => {
@@ -132,6 +137,7 @@ function parseRgJson(stdout: string, contextLines: number, maxCollect: number): 
       continue;
     }
     if (type === 'context' && contextLines > 0) {
+      if (ignoredSet.size > 0 && pathHasIgnoredSegment(lastFile, ignoredSet)) continue;
       const text = entry.data?.lines?.text;
       const lineNum = typeof entry.data?.line_number === 'number' ? entry.data.line_number : -1;
       if (typeof text === 'string') {
@@ -148,6 +154,10 @@ function parseRgJson(stdout: string, contextLines: number, maxCollect: number): 
     }
     if (type === 'match') {
       const file = entry.data?.path?.text || lastFile || '';
+      if (ignoredSet.size > 0 && pathHasIgnoredSegment(file, ignoredSet)) {
+        pendingContextBefore = [];
+        continue;
+      }
       const lineNumber = typeof entry.data?.line_number === 'number' ? entry.data.line_number : 0;
       if (lineNumber > 0 && !markSeen(file, lineNumber)) {
         pendingContextBefore = [];
@@ -177,7 +187,12 @@ function parseRgJson(stdout: string, contextLines: number, maxCollect: number): 
  * Parse `grep -rn -H` output into matches, deduplicating `(file, line)` and
  * overlapping context lines so no line is emitted twice.
  */
-function parseGrepOutput(stdout: string, contextLines: number, maxCollect: number): GrepMatch[] {
+function parseGrepOutput(
+  stdout: string,
+  contextLines: number,
+  maxCollect: number,
+  ignoredSet: ReadonlySet<string>,
+): GrepMatch[] {
   const matches: GrepMatch[] = [];
   const seenLinesByFile = new Map<string, Set<number>>();
   const markSeen = (file: string, lineNum: number): boolean => {
@@ -207,6 +222,7 @@ function parseGrepOutput(stdout: string, contextLines: number, maxCollect: numbe
       }
       if (!m) continue;
       const file = m[1];
+      if (ignoredSet.size > 0 && pathHasIgnoredSegment(file, ignoredSet)) continue;
       const lineNumber = parseInt(m[2], 10);
       const content = m[3];
       if (!markSeen(file, lineNumber)) continue;
@@ -471,14 +487,10 @@ const grepFilesTool: NativeToolDefinition = {
       );
     }
 
-    // ── Parse + filter ignored segments (also covers mocked sessions) ──────
-    let parsed = useRg
-      ? parseRgJson(result.stdout, filesOnly ? 0 : contextLines, filesOnly ? 10_000 : collectCap)
-      : parseGrepOutput(result.stdout, filesOnly ? 0 : contextLines, filesOnly ? 10_000 : collectCap);
-
-    if (ignoredSet.size > 0) {
-      parsed = parsed.filter((m) => !pathHasIgnoredSegment(m.file, ignoredSet));
-    }
+    // ── Parse + filter ignored segments before counting toward collectCap ──
+    const parsed = useRg
+      ? parseRgJson(result.stdout, filesOnly ? 0 : contextLines, filesOnly ? 10_000 : collectCap, ignoredSet)
+      : parseGrepOutput(result.stdout, filesOnly ? 0 : contextLines, filesOnly ? 10_000 : collectCap, ignoredSet);
 
     const scopeKey = dedupScopeKey(context, args.environmentId);
     const queryKey = JSON.stringify({ patterns, targets, contextLines, maxResults, offset, filesOnly, includeIgnored });
