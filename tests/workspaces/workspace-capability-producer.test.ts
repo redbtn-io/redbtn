@@ -155,3 +155,19 @@ describe('workspace producer + derived grants', () => {
     expect(h.inStep).toEqual([{ allowed: false, other: false }]);
   });
 });
+
+it('cannot derive exec from one repository in a multi-repository workspace', async () => {
+  runControlRegistry.register(RUN, 'test', { capabilityProfile: {
+    name: 'app', capabilities: [{ resource: 'workspace', actions: ['execute'], selector: 'acme/app' }],
+  } });
+  const state = makeState();
+  state.workspaceDb.collection = () => ({ findOne: async () => ({
+    workspaceId: 'ws_cap', activeCheckouts: [],
+    config: { gitRepoUrl: 'https://github.com/acme/app', repos: [
+      { url: 'https://github.com/acme/app', branch: 'beta', path: 'app' },
+      { url: 'https://github.com/tools/api', branch: 'main', path: 'api' },
+    ] },
+  }) });
+  await expect(executeNeuron(step, state)).rejects.toThrow(/does not allow execute/);
+  expect(h.acquired).toBe(0);
+});
