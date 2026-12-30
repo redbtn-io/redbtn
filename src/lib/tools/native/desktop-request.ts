@@ -41,6 +41,7 @@
  *   REDIS_URL — Redis connection (default redis://localhost:6379)
  */
 
+import { loanConnector } from '../../environments/loan-connector';
 import { randomUUID } from 'crypto';
 import Redis from 'ioredis';
 
@@ -384,6 +385,7 @@ export async function requestDesktop(args: RequestDesktopArgs): Promise<Computer
       sub
         .subscribe(replyChannel)
         .then(() => {
+          checkLoanRelay(userId, installId);
           const message = JSON.stringify({ kind: 'computer', id, request: args.request });
           return pub.publish(cmdChannel, message);
         })
@@ -430,6 +432,15 @@ export async function requestDesktop(args: RequestDesktopArgs): Promise<Computer
 }
 
 
+// A cancellation or connector change can race the subscription handshake.
+// Permit only the cleanup key release of a device_key already in flight.
+function checkLoanRelay(userId: string, installId: string, cleanup = false) {
+  const loan = loanConnector.getStore();
+  if (!loan) return;
+  if (loan.target.userId !== userId || loan.target.installId !== installId) throw new Error('Wrong lent connector.');
+  if (!cleanup) loan.signal.throwIfAborted();
+}
+
 export interface RequestDesktopRawArgs {
   userId: string;
   kind: string;
@@ -449,6 +460,10 @@ export interface RequestDesktopRawArgs {
  * { ok:false, error:{ code:'desktop_failed', message } } on any failure.
  */
 export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<AnyObject> {
+  const loan = loanConnector.getStore();
+  if (loan && args.kind === 'exec') {
+    args = { ...args, abortSignal: args.abortSignal ? AbortSignal.any([loan.signal, args.abortSignal]) : loan.signal };
+  }
   const id = args.id || randomUUID();
   const timeoutMs =
     typeof args.timeoutMs === 'number' && Number.isFinite(args.timeoutMs) && args.timeoutMs > 0
@@ -518,6 +533,7 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
       sub
         .subscribe(...channels)
         .then(() => {
+          checkLoanRelay(userId, installId, args.kind === 'device' && args.payload?.request?.cmd === 'key_up');
           if (args.abortSignal) {
             if (args.abortSignal.aborted) {
               void pub.publish(cmdChannel, JSON.stringify({ kind: 'exec_cancel', id }));

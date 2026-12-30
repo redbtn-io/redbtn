@@ -26,6 +26,7 @@ import { randomUUID } from 'node:crypto';
 import { endPrivateDesktopAgents } from '../../../run/private-desktops';
 import { runControlRegistry } from '../../../run/RunControlRegistry';
 import { getRunPublisher, getNeuronRegistry, getMcpClient, getGraphRegistry, getMeteringClient, getCapabilityProfile, getCapabilityScopeKey } from '../../../run/contextLookup';
+import { environmentLoans } from '../../../permissions/environment-loans';
 import { decideWorkspace, workspaceGroups, addDerivedGrant, recordWorkspaceCheckout, revokeCheckoutGrants, repoSlug, listShippedPullRequests } from '../../../permissions/workspace-grants';
 import { listSavedLibraryFiles } from '../../../tools/native/library-upload';
 import { CapabilityDeniedError } from '../../../permissions/types';
@@ -537,6 +538,8 @@ async function attachRunArtifacts(state: any, partial: Partial<any>): Promise<Pa
     state.data?.ws?.repos?.length > 1, resolveRunUserId({ state }),
   );
   const savedFiles = listSavedLibraryFiles(runId);
+  const usage = environmentLoans(state)?.report();
+  if (usage) partial = { ...partial, 'data._environmentUsage': usage };
   if (shippedPrs.length === 0 && savedFiles.length === 0) return partial;
   const out: Record<string, any> = { ...partial };
   if (shippedPrs.length > 0) {
@@ -566,7 +569,18 @@ export async function executeNeuron(rawConfig: NeuronStepConfig, state: any): Pr
   // every path below — the API tool loop, every CLI executor's run bridge,
   // retries and the fallback neuron — reads `config.tools`, so they all get
   // the same merged list from the same moment of run state.
-  const merged = await applyToolsFrom(rawConfig, state);
+  let merged = await applyToolsFrom(rawConfig, state);
+  const loans = environmentLoans(state);
+  if (loans && rawConfig.outputField === 'data.agentOutput') {
+    merged = {
+      ...merged,
+      tools: [...new Set([...(merged.tools ?? []), ...loans.tools])],
+      systemPrompt: (merged.systemPrompt ?? '').replace(
+        '{{state.data.agentContext.boundary}}',
+        'Keep the project in this container. There is no',
+      ) + '\n\n' + loans.prompt(),
+    };
+  }
   const config = await prepareElements(merged, rawConfig, state);
 
   // If error handling configured, wrap execution
@@ -2565,11 +2579,12 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         const schemaProps = (resolved.inputSchema as any)?.properties as Record<string, unknown> | undefined;
         // Auto-inject environmentId: check state.parameters first, then state.data
         const envId = stateParams?.environmentId || stateData?.environmentId;
-        if (envId && schemaProps?.environmentId && !parsedArgs.environmentId) {
+        const named = environmentLoans(state)?.tools.includes(toolName);
+        if (!named && envId && schemaProps?.environmentId && !parsedArgs.environmentId) {
           parsedArgs.environmentId = envId;
         }
         const workDir = stateParams?.workingDir || stateData?.workingDir;
-        if (workDir && schemaProps?.workingDir && !parsedArgs.workingDir) {
+        if ((!named || parsedArgs.environmentId === envId) && workDir && schemaProps?.workingDir && !parsedArgs.workingDir) {
           parsedArgs.workingDir = workDir;
         }
       }

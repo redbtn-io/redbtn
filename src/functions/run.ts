@@ -16,6 +16,8 @@ import { loadAccountDoc } from '../lib/accounts/account-doc';
 import type { Red } from '../index';
 import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
+import { EnvironmentTurns } from '../lib/run/environment-turns';
+import { startLoans, withEnvironmentRun } from '../lib/permissions/environment-loans';
 import { endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/private-desktops';
 import { runControlRegistry, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
@@ -2088,6 +2090,10 @@ export async function run(
 
   let initialState: any;
   try {
+    if (actualGraphId === 'run-agent' && input.use !== undefined && !(Array.isArray(input.use) && input.use.length === 0)) {
+      await startLoans(runCtx, input.use, options, input, key => redis.exists(key),
+        new EnvironmentTurns(runLock, runCtx.controller.signal, message => publisher.status('waiting', message)));
+    }
     initialState = buildInitialState(
       red, input, options, userSettings, runId, publisher, abortController, previousRun,
     );
@@ -2138,6 +2144,7 @@ export async function run(
     // Unregister AFTER the interrupt subscriber has stopped accepting
     // messages. If we unregistered first, an interrupt arriving in the gap
     // would find no context and ack:false even though the run was healthy.
+    await runCtx.environmentLoans?.turns.close();
     await endPrivateDesktopAgents(runCtx);
     runControlRegistry.unregister(runId);
     await lock.release();
@@ -2149,7 +2156,8 @@ export async function run(
       try {
         console.log(`[run] ${new Date().toISOString()} Starting execution for run ${runId}`);
         return await executeWithRunProgressWatchdog(
-          () => withPrivateDesktopRun(runCtx, () => executeStreaming(red, compiledGraph, initialState, publisher, userSettings)),
+          () => withEnvironmentRun(runCtx, () => withPrivateDesktopRun(runCtx,
+            () => executeStreaming(red, compiledGraph, initialState, publisher, userSettings))),
           {
             runId,
             publisher,
@@ -2166,7 +2174,8 @@ export async function run(
   } else {
     try {
       return await executeWithRunProgressWatchdog(
-        () => withPrivateDesktopRun(runCtx, () => executeNonStreaming(red, compiledGraph, initialState, publisher, userSettings)),
+        () => withEnvironmentRun(runCtx, () => withPrivateDesktopRun(runCtx,
+            () => executeNonStreaming(red, compiledGraph, initialState, publisher, userSettings))),
         {
           runId,
           publisher,

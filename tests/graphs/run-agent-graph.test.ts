@@ -227,6 +227,7 @@ describe('run-agent.graph.json — schema, parameters & validation', () => {
     expect(schema.map((f) => f.key)).toEqual([
       'task',
       'where',
+      'use',
       'neuronId',
       'openPullRequest',
       'libraryId',
@@ -238,6 +239,7 @@ describe('run-agent.graph.json — schema, parameters & validation', () => {
       label: 'Where should it work?',
       required: false,
     });
+    expect(fields.use).toMatchObject({ type: 'environments', required: false });
     expect(fields.repo).toBeUndefined();
     expect(fields.branch).toBeUndefined();
     expect(fields.workspace).toBeUndefined();
@@ -301,6 +303,21 @@ describe('run-agent.graph.json — schema, parameters & validation', () => {
 });
 
 describe('run-agent.graph.json — workspace & library selection', () => {
+  it('keeps no-use reports unchanged and includes actual usage beside the agent’s change summary', async () => {
+    const input = { task: 'Playtest' };
+    const normal = await simulateRunAgent({ input });
+    expect(normal.state.data.outcome.body).not.toContain('Environments used');
+    expect(normal.state.data.outcome.metadata.environments).toBeUndefined();
+    const used = [{ environment: 'PC [env_a]', operations: ['desktop_click', 'write_file game.log'] }];
+    const result = await simulateRunAgent({ input, agent: ({ state }) => {
+      state.data._environmentUsage = used;
+      return { output: 'PC — removed the test folder.' };
+    } });
+    expect(result.state.data.outcome.body).toContain('PC [env_a] — attempted desktop_click, write_file game.log');
+    expect(result.state.data.outcome.body).toContain('removed the test folder');
+    expect(result.state.data.outcome.metadata.environments).toEqual(used);
+  });
+
   it('with repo + openPullRequest=yes: uses workspace_for_repo, branch mode with unique run key, includes workspace_ship, links PR & files in report', async () => {
     const r1 = await simulateRunAgent({
       runId: 'run_1001_alpha',

@@ -20,6 +20,7 @@ import {
     clearSubgraphProfile,
     getOverrideCeiling,
 } from '../../../run/contextLookup';
+import { withEnvironmentRun } from '../../../permissions/environment-loans';
 import { withPrivateDesktopScope } from '../../../run/private-desktops';
 import { intersectProfiles } from '../../../permissions/constrain';
 import { resolveCapabilityProfile } from '../../../permissions/resolve';
@@ -410,8 +411,8 @@ export async function executeGraph(
 
     let result: any;
     const t0 = Date.now();
-    const invoke = () => withPrivateDesktopScope(capabilityScopeId,
-        () => compiledGraph.graph.invoke(subInput, invokeConfig));
+    const invoke = () => withEnvironmentRun(undefined, () => withPrivateDesktopScope(capabilityScopeId,
+        () => compiledGraph.graph.invoke(subInput, invokeConfig)));
 
     try {
         if (timeout && timeout > 0) {

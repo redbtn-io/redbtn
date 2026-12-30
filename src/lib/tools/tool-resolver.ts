@@ -19,6 +19,7 @@
  */
 
 import type { ToolRef } from '../nodes/universal/types';
+import { environmentLoans } from '../permissions/environment-loans';
 import { getNativeRegistry } from './native-registry';
 import { markStateModelDriven } from './caller-trust';
 import { getMcpClient, getGraphRegistry } from '../run/contextLookup';
@@ -452,13 +453,21 @@ export async function resolveTools(
   state: Record<string, unknown>,
 ): Promise<ResolvedTool[]> {
   const out: ResolvedTool[] = [];
+  const loans = environmentLoans(state);
   const normalized = refs.map(normalise);
   const listedTools = normalized.filter(t => t.source === 'native').map(t => t.name);
   for (const norm of normalized) {
     switch (norm.source) {
-      case 'native':
-        out.push(resolveNative(norm.name, norm.descriptionOverride, listedTools));
+      case 'native': {
+        const tool = resolveNative(norm.name, norm.descriptionOverride, listedTools);
+        if (loans) {
+          tool.inputSchema = loans.schema(tool.name, tool.inputSchema, (state.data as any)?.environmentId);
+          if (tool.name === 'device_describe') tool.description = 'Show the selected device and permitted commands without querying firmware.';
+          if (tool.name === 'device_run') tool.description = 'Send one permitted keyboard or mouse command to the connected host.';
+        }
+        out.push(tool);
         break;
+      }
       case 'mcp':
         out.push(resolveMcp(norm.name, norm.descriptionOverride, state));
         break;

@@ -773,6 +773,29 @@ describe('CLI neuron tool parity', () => {
 // =============================================================================
 
 describe('environmentId pin', () => {
+  it('preserves only explicitly lent destinations across the real CLI socket', async () => {
+    const { EnvironmentLoans, withEnvironmentRun } = await import('../../src/lib/permissions/environment-loans');
+    const run = runControlRegistry.get(RUN_ID)!;
+    const turns = { use: async (_id: string, _label: string, _screen: boolean, fn: any) => fn(), close: async () => {} };
+    run.environmentLoans = new EnvironmentLoans(run, [{
+      environmentId: 'env_pc', userId: 'u-test', kind: 'cli', installId: 'relay', name: 'PC', tools: ['run_command'],
+    }], turns as any);
+    const { bridge: b } = await withEnvironmentRun(run, () => start({ maxToolIterations: 8 }));
+    const c = await client(b);
+    const list = await c.send('tools/list');
+    const cmd = list.result.tools.find((t: any) => t.name === 'run_command');
+    expect(cmd.inputSchema.properties.environmentId.enum).toEqual([ENV_ID, 'env_pc']);
+    expect(cmd.inputSchema.required).toContain('environmentId');
+    const call = (environmentId?: string) => c.send('tools/call', {
+      name: 'run_command', arguments: { environmentId, command: 'whoami' },
+    });
+    expect((await call('env_pc')).result.isError).toBeFalsy();
+    expect(received[0].args).toEqual({ command: 'whoami', environmentId: 'env_pc' });
+    expect((await call('env_other')).result.isError).toBe(true);
+    expect((await call()).result.isError).toBe(true);
+    expect(received).toHaveLength(1);
+  });
+
   it('removes environmentId from every served schema', async () => {
     const { bridge: b } = await start();
     const c = await client(b);

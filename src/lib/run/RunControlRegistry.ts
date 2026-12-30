@@ -218,6 +218,7 @@ export interface RunControlContext {
    * Process-local and cleared with the context, like everything here.
    */
   workspaceGrants?: unknown;
+  environmentLoans?: import('../permissions/environment-loans').EnvironmentLoans;
   /**
    * Set when a graceful stop (steering) is requested. Step executors and
    * universalNode check this between steps and halt at the next safe boundary,
@@ -434,6 +435,7 @@ export class RunControlRegistry {
   unregister(runId: string): void {
     const ctx = this.contexts.get(runId);
     if (!ctx) return;
+    void ctx.environmentLoans?.turns.close();
     ctx.neuronCalls.clear();
     ctx.onCancelCallbacks.clear();
     this.contexts.delete(runId);

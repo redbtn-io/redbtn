@@ -42,6 +42,7 @@
  * @module lib/environments/EnvironmentManager
  */
 
+import { loanConnector } from './loan-connector';
 import { EnvironmentSession, type SshClientFactory, type OnExecCompleteHandler } from './EnvironmentSession';
 import { DesktopAgentSession } from './DesktopAgentSession';
 import { BrowserSession } from './BrowserSession';
@@ -185,6 +186,21 @@ export class EnvironmentManager {
    */
   async acquire(env: IEnvironment, sshKey: string, userId: string): Promise<IEnvironmentSession> {
     const id = env.environmentId;
+
+    // A pooled session keyed only by environmentId can still point at an
+    // earlier installation. Push sessions have no socket and are cheap.
+    const binding = loanConnector.getStore();
+    if (binding) {
+      binding.signal.throwIfAborted();
+      const { target } = binding;
+      if (target.environmentId !== id || target.userId !== userId ||
+          (target.kind !== 'desktop-agent' && target.kind !== 'cli')) {
+        throw new Error('Invalid lent machine.');
+      }
+      const session = new DesktopAgentSession(env, userId, target.installId, resolveDesktopRelayTimeoutMs(env.idleTimeoutMs));
+      await session.open();
+      return session;
+    }
 
     // 1. Warm path — live session already in the pool.
     const existing = this.sessions.get(id);

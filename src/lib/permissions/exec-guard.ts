@@ -28,6 +28,7 @@
  */
 
 import type { NativeToolContext } from '../tools/native-registry';
+import { loanConnector } from '../environments/loan-connector';
 import { getDataToolRule, PRIVATE_DESKTOP_ADDRESS } from './tool-map';
 import { isFailClosedResource } from './enforce';
 import { resolveWebappBase, buildAuthHeaders, resolveField } from './persist-denial';
@@ -138,7 +139,7 @@ export async function runExecGuard(
   // previously-ungated exec users aren't broken during migration. The KILL
   // SWITCH is NOT relaxed — it's an explicit operator emergency stop, orthogonal
   // to the migration.
-  const shadow = !privateDesktop && process.env.PERMISSIONS_SHADOW === 'true';
+  const shadow = !privateDesktop && !loanConnector.getStore() && process.env.PERMISSIONS_SHADOW === 'true';
   if (privateDesktop && !r) throw new Error('Private desktop guard unavailable.');
 
   // ── Gate 8a: kill switch. Fail-closed on a genuine flag; if Redis is

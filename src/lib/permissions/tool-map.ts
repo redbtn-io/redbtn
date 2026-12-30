@@ -392,6 +392,7 @@ export const DATA_TOOL_RULES: Record<string, DataToolRule> = {
   // Reading/writing files on a machine you can exec on is not a meaningfully
   // separate authority, so file ops share the single `execute` verb (split into
   // exec:read/exec:write later only if finer control is wanted).
+  workspace_copy: { resource: 'exec', action: 'execute', extract: envId },
   run_command: { resource: 'exec', action: 'execute', extract: envId },
   // ── Managed workspaces (`workspace` resource, FAIL-CLOSED; 0.0.296) ───────
   // Keyed by the WORKSPACE (ws_ id / its configured owner/repo[@branch]),
