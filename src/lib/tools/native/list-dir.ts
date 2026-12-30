@@ -1,30 +1,12 @@
 /**
  * List Dir — Native FS Tool (Env Phase C — fs pack)
  *
- * Enumerate entries in a directory on a managed Environment. For
- * non-recursive listings the tool uses the EnvironmentSession's SFTP
- * `readdir` (one round-trip, structured stat metadata included). For
- * recursive listings it walks via SFTP with bounded depth and a default
- * ignore set (`.git`, `node_modules`, `.next`, `dist`) so the tool doesn't
- * spin for hours on a sprawling repo.
- *
- * Spec: ENVIRONMENT-HANDOFF.md §2 Phase C / §4.1
- *   - inputs:  environmentId (required), path (required), recursive? (default false),
- *              ignore?: string[], maxEntries? (default 500)
- *   - output:  { entries: [{ name, type, size?, modifiedAt? }] }
- *
- * Implementation:
- *   - Non-recursive: single sftpReaddir call. Map each entry to
- *     { name, type, size, modifiedAt } using the discriminator the session
- *     already produces.
- *   - Recursive: BFS walk with maxEntries cap. Each subdir traversal also
- *     uses sftpReaddir. Names matching any default-or-user ignore pattern
- *     skip both inclusion AND descent.
- *   - Ignore patterns are matched as plain strings against the basename of
- *     each entry (NOT the full path). A simple equals-check covers the
- *     usual `.git`, `node_modules`, etc. without needing a full glob engine.
- *   - Recursive output paths are joined with `/` from the supplied root, so
- *     callers see them relative to the root they asked about.
+ * Enumerate entries in one or more directories on a managed Environment via
+ * SFTP. Leaves noisy folders (`node_modules`, `.git`, `dist`, ...) out unless
+ * asked for, enforces sensible entry limits with pagination (`offset` /
+ * `maxEntries`) and a clear note how to get more, returns compact name strings
+ * by default for model callers (`details: true` for sizes/timestamps), and
+ * avoids repeating unchanged listings in the same model run unless `force: true`.
  */
 
 import { reads } from '../tool-annotations';
@@ -32,16 +14,28 @@ import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '.
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
+import { isModelCaller } from '../caller-trust';
+import {
+  checkAndRecordQueryResult,
+  dedupScopeKey,
+  DEFAULT_IGNORED_DIRS,
+  resolveIgnoredDirs,
+} from './_fs-helpers';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
 
 interface ListDirArgs {
   environmentId: string;
-  path: string;
+  path?: string;
+  paths?: string[];
   recursive?: boolean;
   ignore?: string[];
+  includeIgnored?: boolean;
   maxEntries?: number;
+  offset?: number;
+  details?: boolean;
+  force?: boolean;
 }
 
 interface DirEntry {
@@ -51,10 +45,10 @@ interface DirEntry {
   modifiedAt: string;
 }
 
-const DEFAULT_MAX_ENTRIES = 500;
+const DEFAULT_MAX_ENTRIES = 100;
 const MAX_MAX_ENTRIES = 5000;
-const DEFAULT_IGNORE = ['.git', 'node_modules', '.next', 'dist'];
 const MAX_RECURSE_DEPTH = 16;
+const MAX_PATHS = 20;
 
 function validationError(message: string): NativeMcpResult {
   return {
@@ -73,41 +67,192 @@ function toolError(code: string, message: string, extra?: AnyObject): NativeMcpR
   };
 }
 
+function formatCompactEntry(e: DirEntry): string {
+  if (e.type === 'dir') return `${e.name}/`;
+  if (e.type === 'link') return `${e.name}@`;
+  return e.name;
+}
+
+interface ListedDirectory {
+  path: string;
+  entries: DirEntry[] | string[];
+  total: number;
+  truncated: boolean;
+  nextOffset?: number;
+  skipped?: string[];
+  note?: string;
+}
+
+async function listOneDir(params: {
+  session: { sftpReaddir: (dir: string) => Promise<{ name: string; type: 'file' | 'dir' | 'link' | 'other'; size: number; modifiedAt: Date }[]> };
+  dirPath: string;
+  recursive: boolean;
+  ignoreSet: ReadonlySet<string>;
+  maxEntries: number;
+  offset: number;
+  details: boolean;
+}): Promise<ListedDirectory> {
+  const { session, dirPath, recursive, ignoreSet, maxEntries, offset, details } = params;
+
+  const readLevel = async (dir: string) => {
+    try {
+      return await session.sftpReaddir(dir);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw Object.assign(new Error(`Failed to read directory ${dir}: ${msg}`), {
+        code: /ENOENT|No such file/i.test(msg) ? 'NOT_FOUND' : 'SFTP_READDIR_FAILED',
+      });
+    }
+  };
+
+  const collected: DirEntry[] = [];
+  const skipped = new Set<string>();
+  let seenCount = 0;
+  let truncated = false;
+  const needCount = offset + maxEntries;
+
+  const pushEntry = (entry: DirEntry): boolean => {
+    if (seenCount < offset) {
+      seenCount++;
+      return true;
+    }
+    if (collected.length >= maxEntries) {
+      truncated = true;
+      return false;
+    }
+    collected.push(entry);
+    seenCount++;
+    return true;
+  };
+
+  if (!recursive) {
+    const raw = await readLevel(dirPath);
+    for (const e of raw) {
+      if (ignoreSet.has(e.name)) {
+        skipped.add(e.name);
+        continue;
+      }
+      const ok = pushEntry({
+        name: e.name,
+        type: e.type,
+        size: e.size,
+        modifiedAt: e.modifiedAt.toISOString(),
+      });
+      if (!ok) break;
+    }
+    // Check if there were more non-ignored entries beyond offset+maxEntries when loop hit cap cleanly.
+    if (!truncated && seenCount >= needCount) {
+      const remaining = raw.filter((e) => !ignoreSet.has(e.name)).length;
+      if (remaining > needCount) truncated = true;
+    }
+  } else {
+    const queue: { rel: string; depth: number }[] = [{ rel: '', depth: 0 }];
+    while (queue.length > 0 && !truncated) {
+      const { rel, depth } = queue.shift()!;
+      const fullDir = rel === '' ? dirPath : `${dirPath.replace(/\/+$/, '')}/${rel}`;
+      let raw;
+      try {
+        raw = await readLevel(fullDir);
+      } catch (err: unknown) {
+        if (rel === '') throw err;
+        continue;
+      }
+      for (const e of raw) {
+        if (ignoreSet.has(e.name)) {
+          if (rel === '') skipped.add(e.name);
+          continue;
+        }
+        const relPath = rel === '' ? e.name : `${rel}/${e.name}`;
+        const ok = pushEntry({
+          name: relPath,
+          type: e.type,
+          size: e.size,
+          modifiedAt: e.modifiedAt.toISOString(),
+        });
+        if (!ok) break;
+        if (e.type === 'dir' && depth + 1 < MAX_RECURSE_DEPTH) {
+          queue.push({ rel: relPath, depth: depth + 1 });
+        }
+      }
+    }
+  }
+
+  const nextOffset = truncated ? offset + collected.length : undefined;
+  const note = truncated
+    ? `Showing ${collected.length} entries (from offset ${offset}). Pass offset: ${nextOffset}, a higher maxEntries, or a narrower path for more.`
+    : undefined;
+
+  return {
+    path: dirPath,
+    entries: details ? collected : collected.map(formatCompactEntry),
+    total: collected.length,
+    truncated,
+    ...(nextOffset !== undefined ? { nextOffset } : {}),
+    ...(skipped.size > 0 && !details ? { skipped: [...skipped] } : {}),
+    ...(note ? { note } : {}),
+  };
+}
+
 const listDirTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'List directory entries on a managed Environment via SFTP. Returns name, type (file/dir/link/other), size, and modifiedAt for each entry. Recursive mode walks subdirectories with sane defaults (.git/node_modules/.next/dist ignored). Capped at maxEntries (default 500). Requires environmentId.',
+    `List one or more directories (skips node_modules/.git/dist by default; limit ${DEFAULT_MAX_ENTRIES}); pass \`paths\` to batch listings, \`details: true\` for sizes/mtime, or \`offset\` to page.`,
   server: 'fs',
   inputSchema: {
     type: 'object',
     properties: {
       environmentId: {
         type: 'string',
-        description: 'ID of the managed Environment configured under /api/v1/environments. Required.',
+        description: 'ID of the managed Environment.',
       },
       path: {
         type: 'string',
-        description: 'Absolute path to the directory on the remote machine.',
+        description: 'Absolute directory path to list (omit when using `paths`).',
+      },
+      paths: {
+        type: 'array',
+        items: { type: 'string' },
+        description: `Multiple directory paths to list in one call (up to ${MAX_PATHS}).`,
       },
       recursive: {
         type: 'boolean',
-        description: 'When true, walks subdirectories. Default false (single-level listing).',
+        description: 'Walk subdirectories recursively. Default false.',
         default: false,
       },
       ignore: {
         type: 'array',
         items: { type: 'string' },
-        description: `Names to skip (matched against entry basename). Adds to the default skip list: ${DEFAULT_IGNORE.join(', ')}.`,
+        description: `Additional basenames to skip (merged with defaults: ${DEFAULT_IGNORED_DIRS.slice(0, 6).join(', ')}, ...).`,
+      },
+      includeIgnored: {
+        type: 'boolean',
+        description: 'Include default-ignored folders like node_modules, .git, and dist. Default false.',
+        default: false,
       },
       maxEntries: {
         type: 'integer',
-        description: `Cap on total entries returned. Defaults to ${DEFAULT_MAX_ENTRIES}. Hard cap ${MAX_MAX_ENTRIES}.`,
+        description: `Max entries returned (default ${DEFAULT_MAX_ENTRIES}, max ${MAX_MAX_ENTRIES}).`,
         minimum: 1,
         maximum: MAX_MAX_ENTRIES,
         default: DEFAULT_MAX_ENTRIES,
       },
+      offset: {
+        type: 'integer',
+        description: 'Skip this many entries for pagination. Default 0.',
+        minimum: 0,
+        default: 0,
+      },
+      details: {
+        type: 'boolean',
+        description: 'Include { name, type, size, modifiedAt } objects instead of compact names (default false for models, true for graph steps).',
+      },
+      force: {
+        type: 'boolean',
+        description: 'Return listing even if unchanged since an identical call earlier in this run.',
+        default: false,
+      },
     },
-    required: ['environmentId', 'path'],
+    required: ['environmentId'],
   },
 
   async handler(rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
@@ -117,9 +262,29 @@ const listDirTool: NativeToolDefinition = {
     if (!args.environmentId || typeof args.environmentId !== 'string') {
       return validationError('environmentId is required and must be a string');
     }
-    if (!args.path || typeof args.path !== 'string') {
-      return validationError('path is required and must be a string');
+
+    const targets: string[] = [];
+    if (args.path !== undefined) {
+      if (typeof args.path !== 'string' || args.path.length === 0) {
+        return validationError('path must be a non-empty string');
+      }
+      targets.push(args.path);
     }
+    if (args.paths !== undefined) {
+      if (!Array.isArray(args.paths) || args.paths.length === 0 || !args.paths.every((p) => typeof p === 'string' && p.length > 0)) {
+        return validationError('paths, when provided, must be a non-empty array of strings');
+      }
+      if (args.paths.length > MAX_PATHS) {
+        return validationError(`paths supports at most ${MAX_PATHS} entries`);
+      }
+      for (const p of args.paths) {
+        if (!targets.includes(p)) targets.push(p);
+      }
+    }
+    if (targets.length === 0) {
+      return validationError('path or paths is required');
+    }
+
     const recursive = args.recursive === true;
     if (args.ignore !== undefined) {
       if (!Array.isArray(args.ignore) || !args.ignore.every((p) => typeof p === 'string')) {
@@ -133,17 +298,17 @@ const listDirTool: NativeToolDefinition = {
       }
       maxEntries = args.maxEntries;
     }
+    let offset = 0;
+    if (args.offset !== undefined) {
+      if (typeof args.offset !== 'number' || !Number.isInteger(args.offset) || args.offset < 0) {
+        return validationError('offset must be a non-negative integer');
+      }
+      offset = args.offset;
+    }
+    const includeIgnored = args.includeIgnored === true;
+    const force = args.force === true;
+    const details = typeof args.details === 'boolean' ? args.details : !isModelCaller(context);
 
-    const ignoreSet = new Set<string>([...DEFAULT_IGNORE, ...(args.ignore ?? [])]);
-
-    // ── userId source — the DELEGATED caller first (state.callerUserId, set by
-    // buildInitialState iff the run executes as executionIdentity:'caller'),
-    // then the run owner. An environment and its SSH key are caller-side
-    // resources under docs/RUN-AS-CALLER-DELEGATION-SPEC.md, exactly as for the
-    // ssh_* tools. Resolving only the owner here is what denied every file/exec
-    // tool on a delegated run with ENV_ACCESS_DENIED while ssh_run_async on the
-    // SAME environment worked (run_1789534315735_ixbvhn, 2026-09-16).
-    // Undelegated runs carry no callerUserId, so they are unchanged.
     const userId = resolveRunUserIdOrEmpty(context);
     if (!userId) {
       return toolError('NO_USER', 'list_dir requires a userId in graph state — got empty. This usually means the tool was invoked outside a run context.');
@@ -171,105 +336,105 @@ const listDirTool: NativeToolDefinition = {
       });
     }
 
-    // ── Read entries ───────────────────────────────────────────────────────
-    const entries: DirEntry[] = [];
-    let truncated = false;
+    const scopeKey = dedupScopeKey(context, args.environmentId);
+    const queryKey = JSON.stringify({ targets, recursive, ignore: args.ignore ?? [], includeIgnored, maxEntries, offset, details });
 
-    /**
-     * Read one directory level via SFTP. Catches ENOENT for graceful errors.
-     */
-    const readLevel = async (dir: string): Promise<{ name: string; type: 'file' | 'dir' | 'link' | 'other'; size: number; modifiedAt: Date }[]> => {
+    // ── Single-directory path (preserves exact response shape) ─────────────
+    if (!args.paths && targets.length === 1) {
+      const dirPath = targets[0];
+      const ignoreSet = new Set(resolveIgnoredDirs([dirPath], includeIgnored, args.ignore ?? []));
+      let listed: ListedDirectory;
       try {
-        return await session.sftpReaddir(dir);
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw Object.assign(new Error(`Failed to read directory ${dir}: ${msg}`), {
-          code: /ENOENT|No such file/i.test(msg) ? 'NOT_FOUND' : 'SFTP_READDIR_FAILED',
+        listed = await listOneDir({
+          session,
+          dirPath,
+          recursive,
+          ignoreSet,
+          maxEntries,
+          offset,
+          details,
         });
-      }
-    };
-
-    if (!recursive) {
-      // Single-level: flat readdir. Apply ignore filter but keep ordering as
-      // the server returned it (alphabetical on most servers).
-      let raw;
-      try {
-        raw = await readLevel(args.path);
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         const code = (err as { code?: string })?.code || 'SFTP_READDIR_FAILED';
-        return toolError(code, msg, { environmentId: args.environmentId, path: args.path });
+        return toolError(code, msg, { environmentId: args.environmentId, path: dirPath });
       }
-      for (const e of raw) {
-        if (ignoreSet.has(e.name)) continue;
-        entries.push({
-          name: e.name,
-          type: e.type,
-          size: e.size,
-          modifiedAt: e.modifiedAt.toISOString(),
+
+      const payload = {
+        entries: listed.entries,
+        total: listed.total,
+        truncated: listed.truncated,
+        ...(listed.nextOffset !== undefined ? { nextOffset: listed.nextOffset } : {}),
+        ...(listed.skipped ? { skipped: listed.skipped } : {}),
+        ...(listed.note ? { note: listed.note } : {}),
+        path: dirPath,
+        recursive,
+        environmentId: args.environmentId,
+      };
+      const payloadText = JSON.stringify(payload);
+
+      if (scopeKey && !force && checkAndRecordQueryResult(scopeKey, 'list_dir', queryKey, payloadText)) {
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              unchanged: true,
+              total: listed.total,
+              path: dirPath,
+              note: 'Unchanged since earlier list_dir call in this run; pass force: true to repeat.',
+              environmentId: args.environmentId,
+            }),
+          }],
+        };
+      }
+
+      return { content: [{ type: 'text', text: payloadText }] };
+    }
+
+    // ── Multi-directory path ───────────────────────────────────────────────
+    const directories: AnyObject[] = [];
+    for (const dirPath of targets) {
+      const ignoreSet = new Set(resolveIgnoredDirs([dirPath], includeIgnored, args.ignore ?? []));
+      try {
+        const listed = await listOneDir({
+          session,
+          dirPath,
+          recursive,
+          ignoreSet,
+          maxEntries,
+          offset,
+          details,
         });
-        if (entries.length >= maxEntries) {
-          truncated = true;
-          break;
-        }
-      }
-    } else {
-      // Recursive: BFS walk. The queue holds (dirRelativeToRoot, depth) pairs.
-      // We always include directories themselves in the output (so callers
-      // can distinguish empty dirs from files), then enqueue them for further
-      // walk if depth allows.
-      const queue: { rel: string; depth: number }[] = [{ rel: '', depth: 0 }];
-      while (queue.length > 0) {
-        const { rel, depth } = queue.shift()!;
-        const fullDir = rel === '' ? args.path : `${args.path.replace(/\/+$/, '')}/${rel}`;
-        let raw;
-        try {
-          raw = await readLevel(fullDir);
-        } catch (err: unknown) {
-          // For the root, propagate as a tool error — the user gave us a bad
-          // path. For sub-dirs, log and continue (one bad sub-dir shouldn't
-          // abort the whole walk).
-          if (rel === '') {
-            const msg = err instanceof Error ? err.message : String(err);
-            const code = (err as { code?: string })?.code || 'SFTP_READDIR_FAILED';
-            return toolError(code, msg, { environmentId: args.environmentId, path: args.path });
-          }
-          continue;
-        }
-        for (const e of raw) {
-          if (ignoreSet.has(e.name)) continue;
-          const relPath = rel === '' ? e.name : `${rel}/${e.name}`;
-          entries.push({
-            name: relPath,
-            type: e.type,
-            size: e.size,
-            modifiedAt: e.modifiedAt.toISOString(),
-          });
-          if (entries.length >= maxEntries) {
-            truncated = true;
-            break;
-          }
-          if (e.type === 'dir' && depth + 1 < MAX_RECURSE_DEPTH) {
-            queue.push({ rel: relPath, depth: depth + 1 });
-          }
-        }
-        if (truncated) break;
+        directories.push(listed);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const code = (err as { code?: string })?.code || 'SFTP_READDIR_FAILED';
+        directories.push({ path: dirPath, error: msg, code });
       }
     }
 
-    return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify({
-          entries,
-          total: entries.length,
-          truncated,
-          path: args.path,
-          recursive,
-          environmentId: args.environmentId,
-        }),
-      }],
+    const payload = {
+      directories,
+      totalDirectories: directories.length,
+      recursive,
+      environmentId: args.environmentId,
     };
+    const payloadText = JSON.stringify(payload);
+    if (scopeKey && !force && checkAndRecordQueryResult(scopeKey, 'list_dir', queryKey, payloadText)) {
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            unchanged: true,
+            totalDirectories: directories.length,
+            note: 'Unchanged since earlier list_dir call in this run; pass force: true to repeat.',
+            environmentId: args.environmentId,
+          }),
+        }],
+      };
+    }
+
+    return { content: [{ type: 'text', text: payloadText }] };
   },
 };
 

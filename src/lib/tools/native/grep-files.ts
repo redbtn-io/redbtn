@@ -1,24 +1,12 @@
 /**
  * Grep Files — Native FS Tool (Env Phase C — fs pack)
  *
- * Search file contents for a regex pattern across files on a managed
- * Environment. Prefers ripgrep (`rg`) for speed and structured JSON output;
- * falls back to `grep -rn` when ripgrep isn't installed (parses the
- * `path:line:content` format instead).
- *
- * Spec: ENVIRONMENT-HANDOFF.md §2 Phase C / §4.1
- *   - inputs:  environmentId (required), pattern (required), path?,
- *              contextLines? (default 0), maxResults? (default 100)
- *   - output:  { matches: [{ file, line, content, context? }] }
- *
- * Implementation:
- *   - One probe SSH call: `command -v rg`. If present, run rg with
- *     `--json --no-heading --line-number` and parse line-delimited JSON. If
- *     not, fall back to `grep -rn -E -H` (recursive + line-number + extended-
- *     regex + always show filename) and parse `<file>:<line>:<content>`.
- *   - `contextLines` maps to `-A N -B N` for grep (or `--context N` for rg).
- *   - `maxResults` caps the count both at the rg/grep level (`-m`) and after
- *     parse for safety.
+ * Search file contents for one or more regex patterns across one or more paths
+ * on a managed Environment. Prefers ripgrep (`rg`) and falls back to
+ * `grep -rn`. Leaves noisy directories (`node_modules`, `.git`, `dist`, ...)
+ * out unless explicitly asked for, caps results and line lengths with a clear
+ * note how to get more, deduplicates overlapping matches/context, and avoids
+ * repeating unchanged results in the same model run unless `force: true`.
  */
 
 import { destroys } from '../tool-annotations';
@@ -26,16 +14,28 @@ import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '.
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
+import {
+  checkAndRecordQueryResult,
+  dedupScopeKey,
+  pathHasIgnoredSegment,
+  resolveIgnoredDirs,
+} from './_fs-helpers';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
 
 interface GrepFilesArgs {
   environmentId: string;
-  pattern: string;
+  pattern?: string;
+  patterns?: string[];
   path?: string;
+  paths?: string[];
   contextLines?: number;
   maxResults?: number;
+  offset?: number;
+  filesOnly?: boolean;
+  includeIgnored?: boolean;
+  force?: boolean;
 }
 
 interface GrepMatch {
@@ -46,8 +46,13 @@ interface GrepMatch {
 }
 
 const DEFAULT_CONTEXT_LINES = 0;
-const DEFAULT_MAX_RESULTS = 100;
+const DEFAULT_MAX_RESULTS = 30;
 const MAX_MAX_RESULTS = 1000;
+const DEFAULT_MAX_CHARS = 10_000;
+const EXPLICIT_MAX_CHARS = 24_000;
+const MAX_LINE_CHARS = 240;
+const MAX_PATTERNS = 20;
+const MAX_PATHS = 20;
 
 function validationError(message: string): NativeMcpResult {
   return {
@@ -67,26 +72,49 @@ function toolError(code: string, message: string, extra?: AnyObject): NativeMcpR
 }
 
 /**
- * Quote a string for safe interpolation inside single-quoted bash. We close
- * the surrounding quote, insert the literal `'`, and reopen — a standard
- * shell idiom: `'foo'\''bar'` produces `foo'bar`.
+ * Quote a string for safe interpolation inside single-quoted bash.
  */
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+/** Truncate an overly long matched/context line, keeping text near the first match. */
+function truncateLine(line: string, patternRe: RegExp | null): string {
+  if (line.length <= MAX_LINE_CHARS) return line;
+  if (patternRe) {
+    const m = patternRe.exec(line);
+    if (m && m.index >= 0) {
+      const start = Math.max(0, m.index - Math.floor(MAX_LINE_CHARS / 3));
+      const end = Math.min(line.length, start + MAX_LINE_CHARS);
+      const prefix = start > 0 ? '…' : '';
+      const suffix = end < line.length ? `…[+${line.length - end}c]` : '';
+      return `${prefix}${line.slice(start, end)}${suffix}`;
+    }
+  }
+  return `${line.slice(0, MAX_LINE_CHARS)}…[+${line.length - MAX_LINE_CHARS}c]`;
+}
+
 /**
- * Parse `rg --json` line-delimited output into our match shape. Each line is a
- * JSON object with `type` discriminator; we only care about `type:"match"`
- * (and optionally `type:"context"` when contextLines > 0).
+ * Parse `rg --json` line-delimited output into matches, deduplicating `(file, line)`
+ * and overlapping context lines so no line is emitted twice.
  */
-function parseRgJson(stdout: string, contextLines: number, maxResults: number): GrepMatch[] {
+function parseRgJson(stdout: string, contextLines: number, maxCollect: number): GrepMatch[] {
   const matches: GrepMatch[] = [];
-  // Buffered context lines per file — we accumulate them and attach when we
-  // see the next match for the same file.
+  const seenLinesByFile = new Map<string, Set<number>>();
+  const markSeen = (file: string, lineNum: number): boolean => {
+    let set = seenLinesByFile.get(file);
+    if (!set) {
+      set = new Set();
+      seenLinesByFile.set(file, set);
+    }
+    if (set.has(lineNum)) return false;
+    set.add(lineNum);
+    return true;
+  };
+
   let lastMatch: GrepMatch | null = null;
   let lastFile = '';
-  let pendingContextBefore: string[] = [];
+  let pendingContextBefore: Array<{ lineNum: number; text: string }> = [];
 
   for (const rawLine of stdout.split('\n')) {
     if (!rawLine.trim()) continue;
@@ -99,19 +127,21 @@ function parseRgJson(stdout: string, contextLines: number, maxResults: number): 
     const type = entry.type;
     if (type === 'begin') {
       lastFile = entry.data?.path?.text || lastFile;
+      lastMatch = null;
       pendingContextBefore = [];
       continue;
     }
     if (type === 'context' && contextLines > 0) {
       const text = entry.data?.lines?.text;
+      const lineNum = typeof entry.data?.line_number === 'number' ? entry.data.line_number : -1;
       if (typeof text === 'string') {
-        // Strip trailing newline rg includes
         const cleaned = text.replace(/\n$/, '');
+        if (lineNum > 0 && !markSeen(lastFile, lineNum)) continue;
         if (lastMatch) {
           if (!lastMatch.context) lastMatch.context = [];
           lastMatch.context.push(cleaned);
         } else {
-          pendingContextBefore.push(cleaned);
+          pendingContextBefore.push({ lineNum, text: cleaned });
         }
       }
       continue;
@@ -119,16 +149,20 @@ function parseRgJson(stdout: string, contextLines: number, maxResults: number): 
     if (type === 'match') {
       const file = entry.data?.path?.text || lastFile || '';
       const lineNumber = typeof entry.data?.line_number === 'number' ? entry.data.line_number : 0;
+      if (lineNumber > 0 && !markSeen(file, lineNumber)) {
+        pendingContextBefore = [];
+        continue;
+      }
       const text = entry.data?.lines?.text;
       const content = typeof text === 'string' ? text.replace(/\n$/, '') : '';
       const m: GrepMatch = { file, line: lineNumber, content };
       if (contextLines > 0 && pendingContextBefore.length > 0) {
-        m.context = [...pendingContextBefore];
+        m.context = pendingContextBefore.map((c) => c.text);
         pendingContextBefore = [];
       }
       matches.push(m);
       lastMatch = m;
-      if (matches.length >= maxResults) break;
+      if (matches.length >= maxCollect) break;
       continue;
     }
     if (type === 'end') {
@@ -140,22 +174,29 @@ function parseRgJson(stdout: string, contextLines: number, maxResults: number): 
 }
 
 /**
- * Parse `grep -rn -H` output into our match shape. Each match line is
- * `<file>:<line>:<content>`. Context lines (when -A/-B is used) appear with
- * `<file>-<line>-<content>` (note the dash separator) and are interleaved
- * with `--` group separators between matches.
+ * Parse `grep -rn -H` output into matches, deduplicating `(file, line)` and
+ * overlapping context lines so no line is emitted twice.
  */
-function parseGrepOutput(stdout: string, contextLines: number, maxResults: number): GrepMatch[] {
+function parseGrepOutput(stdout: string, contextLines: number, maxCollect: number): GrepMatch[] {
   const matches: GrepMatch[] = [];
-  // grep separates groups with a literal `--` line when context is enabled.
+  const seenLinesByFile = new Map<string, Set<number>>();
+  const markSeen = (file: string, lineNum: number): boolean => {
+    let set = seenLinesByFile.get(file);
+    if (!set) {
+      set = new Set();
+      seenLinesByFile.set(file, set);
+    }
+    if (set.has(lineNum)) return false;
+    set.add(lineNum);
+    return true;
+  };
+
   const groups = contextLines > 0 ? stdout.split(/^--$/m) : [stdout];
   for (const group of groups) {
     const lines = group.split('\n').filter((l) => l.length > 0);
     const groupMatches: GrepMatch[] = [];
     let groupContext: string[] = [];
     for (const line of lines) {
-      // Match line: file:line:content. Use a non-greedy match on the file +
-      // line then take the rest as content (so colons in content are kept).
       const matchRe = /^([^:]+):(\d+):(.*)$/;
       const ctxRe = /^([^:]+)-(\d+)-(.*)$/;
       let m = matchRe.exec(line);
@@ -168,18 +209,15 @@ function parseGrepOutput(stdout: string, contextLines: number, maxResults: numbe
       const file = m[1];
       const lineNumber = parseInt(m[2], 10);
       const content = m[3];
+      if (!markSeen(file, lineNumber)) continue;
       if (isMatch) {
         const entry: GrepMatch = { file, line: lineNumber, content };
-        if (contextLines > 0) {
-          if (groupContext.length > 0) {
-            entry.context = [...groupContext];
-            groupContext = [];
-          }
+        if (contextLines > 0 && groupContext.length > 0) {
+          entry.context = [...groupContext];
+          groupContext = [];
         }
         groupMatches.push(entry);
       } else if (contextLines > 0) {
-        // Context line — attach to the most recent match in the group, or
-        // buffer until the first match arrives.
         if (groupMatches.length > 0) {
           const last = groupMatches[groupMatches.length - 1];
           if (!last.context) last.context = [];
@@ -189,52 +227,83 @@ function parseGrepOutput(stdout: string, contextLines: number, maxResults: numbe
         }
       }
     }
-    for (const m of groupMatches) {
-      if (matches.length >= maxResults) break;
-      matches.push(m);
+    for (const gm of groupMatches) {
+      if (matches.length >= maxCollect) break;
+      matches.push(gm);
     }
-    if (matches.length >= maxResults) break;
+    if (matches.length >= maxCollect) break;
   }
-  return matches.slice(0, maxResults);
+  return matches.slice(0, maxCollect);
 }
 
 const grepFilesTool: NativeToolDefinition = {
   // The remote search command can interpret the caller-supplied path as an option.
   annotations: destroys(),
   description:
-    'Search file contents on a managed Environment for a regex pattern. Uses ripgrep when available (much faster) and falls back to grep -rn. Returns up to maxResults matches with optional surrounding context lines. Requires environmentId.',
+    `Search files by regex (skips node_modules/.git/dist by default; limit ${DEFAULT_MAX_RESULTS}); use \`filesOnly: true\` to locate files first, or \`paths\`/\`patterns\` to batch searches.`,
   server: 'fs',
   inputSchema: {
     type: 'object',
     properties: {
       environmentId: {
         type: 'string',
-        description: 'ID of the managed Environment configured under /api/v1/environments. Required.',
+        description: 'ID of the managed Environment.',
       },
       pattern: {
         type: 'string',
-        description: 'Regex pattern to search for (PCRE-style for ripgrep; POSIX extended for grep fallback). E.g. "TODO|FIXME" or "function\\s+\\w+".',
+        description: 'Regex pattern to search for (omit when using `patterns`).',
+      },
+      patterns: {
+        type: 'array',
+        items: { type: 'string' },
+        description: `Multiple regex patterns to search in one call (up to ${MAX_PATTERNS}).`,
       },
       path: {
         type: 'string',
-        description: 'Optional file or directory to search within. Defaults to the environment\'s workingDir.',
+        description: 'Optional file or directory to search within. Defaults to workingDir.',
+      },
+      paths: {
+        type: 'array',
+        items: { type: 'string' },
+        description: `Multiple files or directories to search in one call (up to ${MAX_PATHS}).`,
       },
       contextLines: {
         type: 'integer',
-        description: `Number of context lines to include before AND after each match. Defaults to ${DEFAULT_CONTEXT_LINES} (no context).`,
+        description: `Context lines before and after each match (0..50, default ${DEFAULT_CONTEXT_LINES}).`,
         minimum: 0,
         maximum: 50,
         default: DEFAULT_CONTEXT_LINES,
       },
       maxResults: {
         type: 'integer',
-        description: `Maximum number of matches to return. Defaults to ${DEFAULT_MAX_RESULTS}. Hard cap ${MAX_MAX_RESULTS}.`,
+        description: `Max matches to return (default ${DEFAULT_MAX_RESULTS}, max ${MAX_MAX_RESULTS}).`,
         minimum: 1,
         maximum: MAX_MAX_RESULTS,
         default: DEFAULT_MAX_RESULTS,
       },
+      offset: {
+        type: 'integer',
+        description: 'Skip this many matches for pagination. Default 0.',
+        minimum: 0,
+        default: 0,
+      },
+      filesOnly: {
+        type: 'boolean',
+        description: 'Return only matching file paths and per-file match counts (cheapest way to locate files).',
+        default: false,
+      },
+      includeIgnored: {
+        type: 'boolean',
+        description: 'Search inside ignored folders like node_modules, .git, and dist. Default false.',
+        default: false,
+      },
+      force: {
+        type: 'boolean',
+        description: 'Return results even if unchanged since an identical search earlier in this run.',
+        default: false,
+      },
     },
-    required: ['environmentId', 'pattern'],
+    required: ['environmentId'],
   },
 
   async handler(rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
@@ -244,15 +313,54 @@ const grepFilesTool: NativeToolDefinition = {
     if (!args.environmentId || typeof args.environmentId !== 'string') {
       return validationError('environmentId is required and must be a string');
     }
-    if (!args.pattern || typeof args.pattern !== 'string') {
-      return validationError('pattern is required and must be a string');
+
+    const patterns: string[] = [];
+    if (args.pattern !== undefined) {
+      if (typeof args.pattern !== 'string' || args.pattern.length === 0) {
+        return validationError('pattern must be a non-empty string');
+      }
+      patterns.push(args.pattern);
     }
-    if (args.pattern.length > 1024) {
-      return validationError('pattern is too long (>1024 chars)');
+    if (args.patterns !== undefined) {
+      if (!Array.isArray(args.patterns) || args.patterns.length === 0 || !args.patterns.every((p) => typeof p === 'string' && p.length > 0)) {
+        return validationError('patterns, when provided, must be a non-empty array of strings');
+      }
+      if (args.patterns.length > MAX_PATTERNS) {
+        return validationError(`patterns supports at most ${MAX_PATTERNS} entries`);
+      }
+      for (const p of args.patterns) {
+        if (!patterns.includes(p)) patterns.push(p);
+      }
     }
-    if (args.path !== undefined && (typeof args.path !== 'string' || args.path.length === 0)) {
-      return validationError('path, when provided, must be a non-empty string');
+    if (patterns.length === 0) {
+      return validationError('pattern or patterns is required');
     }
+    for (const p of patterns) {
+      if (p.length > 1024) {
+        return validationError('pattern is too long (>1024 chars)');
+      }
+    }
+
+    const targets: string[] = [];
+    if (args.path !== undefined) {
+      if (typeof args.path !== 'string' || args.path.length === 0) {
+        return validationError('path, when provided, must be a non-empty string');
+      }
+      targets.push(args.path);
+    }
+    if (args.paths !== undefined) {
+      if (!Array.isArray(args.paths) || args.paths.length === 0 || !args.paths.every((p) => typeof p === 'string' && p.length > 0)) {
+        return validationError('paths, when provided, must be a non-empty array of strings');
+      }
+      if (args.paths.length > MAX_PATHS) {
+        return validationError(`paths supports at most ${MAX_PATHS} entries`);
+      }
+      for (const p of args.paths) {
+        if (!targets.includes(p)) targets.push(p);
+      }
+    }
+    if (targets.length === 0) targets.push('.');
+
     let contextLines = DEFAULT_CONTEXT_LINES;
     if (args.contextLines !== undefined) {
       if (typeof args.contextLines !== 'number' || !Number.isInteger(args.contextLines) || args.contextLines < 0 || args.contextLines > 50) {
@@ -260,6 +368,7 @@ const grepFilesTool: NativeToolDefinition = {
       }
       contextLines = args.contextLines;
     }
+    const explicitMax = args.maxResults !== undefined;
     let maxResults = DEFAULT_MAX_RESULTS;
     if (args.maxResults !== undefined) {
       if (typeof args.maxResults !== 'number' || !Number.isInteger(args.maxResults) || args.maxResults < 1 || args.maxResults > MAX_MAX_RESULTS) {
@@ -267,15 +376,17 @@ const grepFilesTool: NativeToolDefinition = {
       }
       maxResults = args.maxResults;
     }
+    let offset = 0;
+    if (args.offset !== undefined) {
+      if (typeof args.offset !== 'number' || !Number.isInteger(args.offset) || args.offset < 0) {
+        return validationError('offset must be a non-negative integer');
+      }
+      offset = args.offset;
+    }
+    const filesOnly = args.filesOnly === true;
+    const includeIgnored = args.includeIgnored === true;
+    const force = args.force === true;
 
-    // ── userId source — the DELEGATED caller first (state.callerUserId, set by
-    // buildInitialState iff the run executes as executionIdentity:'caller'),
-    // then the run owner. An environment and its SSH key are caller-side
-    // resources under docs/RUN-AS-CALLER-DELEGATION-SPEC.md, exactly as for the
-    // ssh_* tools. Resolving only the owner here is what denied every file/exec
-    // tool on a delegated run with ENV_ACCESS_DENIED while ssh_run_async on the
-    // SAME environment worked (run_1789534315735_ixbvhn, 2026-09-16).
-    // Undelegated runs carry no callerUserId, so they are unchanged.
     const userId = resolveRunUserIdOrEmpty(context);
     if (!userId) {
       return toolError('NO_USER', 'grep_files requires a userId in graph state — got empty. This usually means the tool was invoked outside a run context.');
@@ -313,23 +424,25 @@ const grepFilesTool: NativeToolDefinition = {
     }
 
     // ── Build the search command ───────────────────────────────────────────
-    const target = args.path ?? '.';
-    const quotedPattern = shellQuote(args.pattern);
-    const quotedTarget = shellQuote(target);
+    const ignoredDirs = resolveIgnoredDirs(targets, includeIgnored);
+    const ignoredSet = new Set(ignoredDirs);
+    const patternFlags = patterns.map((p) => `-e ${shellQuote(p)}`).join(' ');
+    const targetArgs = targets.map(shellQuote).join(' ');
+    // Collect one extra past offset+maxResults so we know whether more exist.
+    const collectCap = Math.min(MAX_MAX_RESULTS + 1, offset + maxResults + 1);
+    const perFileCap = filesOnly ? MAX_MAX_RESULTS : collectCap;
 
     let command: string;
     if (useRg) {
-      // ripgrep with structured output. --no-heading keeps the JSON event
-      // stream uniform; --line-number is implicit in --json but explicit
-      // for clarity. -m maxResults bounds the work rg does.
-      const ctxFlag = contextLines > 0 ? `--context ${contextLines} ` : '';
-      command = `rg --json --line-number --no-heading -m ${maxResults} ${ctxFlag}-e ${quotedPattern} ${quotedTarget}`;
+      const ctxFlag = !filesOnly && contextLines > 0 ? `--context ${contextLines} ` : '';
+      const ignoreFlags = includeIgnored
+        ? '--no-ignore --hidden '
+        : ignoredDirs.map((d) => `--glob ${shellQuote(`!${d}/**`)}`).join(' ') + (ignoredDirs.length ? ' ' : '');
+      command = `rg --json --line-number --no-heading -m ${perFileCap} ${ignoreFlags}${ctxFlag}${patternFlags} ${targetArgs}`;
     } else {
-      // grep fallback: -r recursive, -n line numbers, -H always print
-      // filename, -E extended regex, -m max-count per file (we apply the
-      // global cap during parse). Context flags only emitted when needed.
-      const ctxFlag = contextLines > 0 ? `-A ${contextLines} -B ${contextLines} ` : '';
-      command = `grep -r -n -H -E -m ${maxResults} ${ctxFlag}-e ${quotedPattern} ${quotedTarget}`;
+      const ctxFlag = !filesOnly && contextLines > 0 ? `-A ${contextLines} -B ${contextLines} ` : '';
+      const excludeFlags = ignoredDirs.map((d) => `--exclude-dir=${shellQuote(d)}`).join(' ') + (ignoredDirs.length ? ' ' : '');
+      command = `grep -r -n -H -E -m ${perFileCap} ${excludeFlags}${ctxFlag}${patternFlags} ${targetArgs}`;
     }
 
     // ── Exec ────────────────────────────────────────────────────────────────
@@ -340,46 +453,145 @@ const grepFilesTool: NativeToolDefinition = {
       const msg = err instanceof Error ? err.message : String(err);
       return toolError('GREP_FAILED', `Search exec failed: ${msg}`, {
         environmentId: args.environmentId,
-        pattern: args.pattern,
+        pattern: patterns.length === 1 ? patterns[0] : patterns,
         engine: useRg ? 'rg' : 'grep',
       });
     }
 
-    // grep returns exit code 1 when there are no matches — that's not an
-    // error, just an empty result. rg returns 1 likewise. Anything ≥2 is a
-    // real failure.
     if (result.exitCode !== 0 && result.exitCode !== 1) {
       return toolError(
         'GREP_FAILED',
         `Search command exited with code ${result.exitCode}: ${result.stderr || result.stdout}`,
         {
           environmentId: args.environmentId,
-          pattern: args.pattern,
+          pattern: patterns.length === 1 ? patterns[0] : patterns,
           exitCode: result.exitCode,
           engine: useRg ? 'rg' : 'grep',
         },
       );
     }
 
-    // ── Parse output ───────────────────────────────────────────────────────
-    const matches = useRg
-      ? parseRgJson(result.stdout, contextLines, maxResults)
-      : parseGrepOutput(result.stdout, contextLines, maxResults);
+    // ── Parse + filter ignored segments (also covers mocked sessions) ──────
+    let parsed = useRg
+      ? parseRgJson(result.stdout, filesOnly ? 0 : contextLines, filesOnly ? 10_000 : collectCap)
+      : parseGrepOutput(result.stdout, filesOnly ? 0 : contextLines, filesOnly ? 10_000 : collectCap);
 
-    return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify({
-          matches,
-          total: matches.length,
-          truncated: matches.length >= maxResults,
-          pattern: args.pattern,
-          path: target,
-          engine: useRg ? 'rg' : 'grep',
-          environmentId: args.environmentId,
-        }),
-      }],
+    if (ignoredSet.size > 0) {
+      parsed = parsed.filter((m) => !pathHasIgnoredSegment(m.file, ignoredSet));
+    }
+
+    const scopeKey = dedupScopeKey(context, args.environmentId);
+    const queryKey = JSON.stringify({ patterns, targets, contextLines, maxResults, offset, filesOnly, includeIgnored });
+
+    // ── filesOnly mode ─────────────────────────────────────────────────────
+    if (filesOnly) {
+      const counts = new Map<string, number>();
+      for (const m of parsed) {
+        counts.set(m.file, (counts.get(m.file) ?? 0) + 1);
+      }
+      const allFiles = [...counts.entries()].map(([file, count]) => ({ file, matches: count }));
+      const paged = allFiles.slice(offset, offset + maxResults);
+      const truncated = offset + paged.length < allFiles.length || result.truncated;
+      const nextOffset = truncated ? offset + paged.length : undefined;
+      const payload = {
+        files: paged,
+        totalFiles: allFiles.length,
+        totalMatches: parsed.length,
+        truncated,
+        ...(nextOffset !== undefined ? { nextOffset } : {}),
+        ...(truncated
+          ? { note: `Showing ${paged.length} of ${allFiles.length} files. Pass offset: ${nextOffset} or narrow path/pattern.` }
+          : {}),
+        pattern: patterns.length === 1 ? patterns[0] : patterns,
+        path: targets.length === 1 ? targets[0] : targets,
+        engine: useRg ? 'rg' : 'grep',
+        environmentId: args.environmentId,
+      };
+      const payloadText = JSON.stringify(payload);
+      if (scopeKey && !force && checkAndRecordQueryResult(scopeKey, 'grep_files', queryKey, payloadText)) {
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              unchanged: true,
+              totalFiles: allFiles.length,
+              totalMatches: parsed.length,
+              note: 'Unchanged since earlier grep_files call in this run; pass force: true to repeat.',
+              environmentId: args.environmentId,
+            }),
+          }],
+        };
+      }
+      return { content: [{ type: 'text', text: payloadText }] };
+    }
+
+    // ── Standard match mode with line-length + total-char budget ───────────
+    let highlightRe: RegExp | null = null;
+    try {
+      highlightRe = new RegExp(patterns[0]);
+    } catch {
+      highlightRe = null;
+    }
+
+    const charBudget = force ? 64_000 : explicitMax ? EXPLICIT_MAX_CHARS : DEFAULT_MAX_CHARS;
+    const sliced = parsed.slice(offset);
+    const outMatches: GrepMatch[] = [];
+    let charsUsed = 0;
+    let charCapped = false;
+
+    for (let i = 0; i < sliced.length && outMatches.length < maxResults; i++) {
+      const m = sliced[i];
+      const entry: GrepMatch = {
+        file: m.file,
+        line: m.line,
+        content: force ? m.content : truncateLine(m.content, highlightRe),
+        ...(m.context && m.context.length > 0
+          ? { context: force ? m.context : m.context.map((c) => truncateLine(c, null)) }
+          : {}),
+      };
+      const entryChars = JSON.stringify(entry).length;
+      if (outMatches.length > 0 && charsUsed + entryChars > charBudget) {
+        charCapped = true;
+        break;
+      }
+      outMatches.push(entry);
+      charsUsed += entryChars;
+    }
+
+    const hasMore = charCapped || parsed.length > offset + outMatches.length || outMatches.length >= maxResults || result.truncated;
+    const nextOffset = hasMore ? offset + outMatches.length : undefined;
+    const note = hasMore
+      ? `Showing ${outMatches.length} match${outMatches.length === 1 ? '' : 'es'}${charCapped ? ' (size cap)' : ''}. Pass offset: ${nextOffset}, narrow path/pattern, or use filesOnly: true.`
+      : undefined;
+
+    const payload = {
+      matches: outMatches,
+      total: outMatches.length,
+      truncated: hasMore,
+      ...(nextOffset !== undefined ? { nextOffset } : {}),
+      ...(note ? { note } : {}),
+      pattern: patterns.length === 1 ? patterns[0] : patterns,
+      path: targets.length === 1 ? targets[0] : targets,
+      engine: useRg ? 'rg' : 'grep',
+      environmentId: args.environmentId,
     };
+    const payloadText = JSON.stringify(payload);
+
+    if (scopeKey && !force && checkAndRecordQueryResult(scopeKey, 'grep_files', queryKey, payloadText)) {
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            unchanged: true,
+            total: outMatches.length,
+            note: 'Unchanged since earlier grep_files call in this run; pass force: true to repeat.',
+            environmentId: args.environmentId,
+          }),
+        }],
+      };
+    }
+
+    return { content: [{ type: 'text', text: payloadText }] };
   },
 };
 

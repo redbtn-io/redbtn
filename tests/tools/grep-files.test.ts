@@ -62,8 +62,10 @@ afterEach(() => {
 });
 
 describe('grep_files — schema', () => {
-  test('requires envId + pattern', () => {
-    expect(grepFilesTool.inputSchema.required).toEqual(['environmentId', 'pattern']);
+  test('requires envId (pattern or patterns validated at runtime)', () => {
+    expect(grepFilesTool.inputSchema.required).toEqual(['environmentId']);
+    expect(grepFilesTool.inputSchema.properties.pattern).toBeDefined();
+    expect(grepFilesTool.inputSchema.properties.patterns).toBeDefined();
     expect(grepFilesTool.server).toBe('fs');
   });
 });

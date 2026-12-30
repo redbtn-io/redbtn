@@ -1,26 +1,12 @@
 /**
  * Glob — Native FS Tool (Env Phase C — fs pack)
  *
- * Find files matching a shell glob pattern (with `**` recursion support) on a
- * managed Environment. Uses SSH exec under the hood — bash with `globstar`,
- * `dotglob`, and `nullglob` enabled — because SFTP itself has no glob
- * primitive and translating arbitrary shell patterns into SFTP walk + filter
- * is more error-prone than just letting bash do its job.
- *
- * Spec: ENVIRONMENT-HANDOFF.md §2 Phase C / §4.1
- *   - inputs:  environmentId (required), pattern (required), basePath?
- *   - output:  { paths: [...], total }
- *
- * Implementation:
- *   - Builds `cd <basePath || .> && bash -c 'shopt -s globstar dotglob nullglob; printf "%s\\n" <pattern>'`
- *     so:
- *       - `globstar` enables `**` to match any number of directory levels
- *       - `dotglob` includes hidden files (matches Claude Code's expectation)
- *       - `nullglob` returns empty when no matches (instead of literal pattern)
- *   - Pattern is single-quoted in the shell command to prevent the local shell
- *     from expanding it before the remote bash sees it. Pattern itself is
- *     allow-listed to printable ASCII + glob meta-chars to keep injection out.
- *   - Caps total at MAX_RESULTS so a `**` against /usr doesn't OOM the worker.
+ * Find files matching one or more shell glob patterns (with `**` recursion)
+ * on a managed Environment. Leaves noisy folders (`node_modules`, `.git`,
+ * `dist`, ...) out unless explicitly asked for, enforces sensible limits with
+ * pagination (`offset` / `limit`) and a clear note how to get more,
+ * deduplicates matches across patterns, and avoids repeating unchanged results
+ * in the same model run unless `force: true`.
  */
 
 import { reads } from '../tool-annotations';
@@ -28,17 +14,30 @@ import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '.
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
+import {
+  checkAndRecordQueryResult,
+  dedupScopeKey,
+  pathHasIgnoredSegment,
+  resolveIgnoredDirs,
+} from './_fs-helpers';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
 
 interface GlobArgs {
   environmentId: string;
-  pattern: string;
+  pattern?: string;
+  patterns?: string[];
   basePath?: string;
+  limit?: number;
+  offset?: number;
+  includeIgnored?: boolean;
+  force?: boolean;
 }
 
+const DEFAULT_LIMIT = 100;
 const MAX_RESULTS = 1000;
+const MAX_PATTERNS = 20;
 const GLOB_SAFE_PATTERN = /^[A-Za-z0-9_./*?[\]{}!@,~+\-=:#% ^]+$/;
 
 function validationError(message: string): NativeMcpResult {
@@ -61,25 +60,53 @@ function toolError(code: string, message: string, extra?: AnyObject): NativeMcpR
 const globTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'Find files on a managed Environment matching a shell glob pattern (supports `**` recursion, hidden files included). Returns up to 1000 paths. Optionally scope to a basePath. Requires environmentId.',
+    `Find files by glob pattern (skips node_modules/.git/dist by default; limit ${DEFAULT_LIMIT}); pass \`patterns\` to match several globs in one call, or \`offset\` to page.`,
   server: 'fs',
   inputSchema: {
     type: 'object',
     properties: {
       environmentId: {
         type: 'string',
-        description: 'ID of the managed Environment configured under /api/v1/environments. Required.',
+        description: 'ID of the managed Environment.',
       },
       pattern: {
         type: 'string',
-        description: 'Shell glob pattern. Supports `*`, `?`, `**` (any depth via globstar), `[abc]`, `{a,b,c}`. E.g. "src/**/*.ts" or "*.md". Limited to printable safe chars to prevent shell injection.',
+        description: 'Shell glob pattern supporting `*`, `?`, `**`, `[abc]`, `{a,b}` (omit when using `patterns`).',
+      },
+      patterns: {
+        type: 'array',
+        items: { type: 'string' },
+        description: `Multiple glob patterns to match in one call (up to ${MAX_PATTERNS}; results deduplicated).`,
       },
       basePath: {
         type: 'string',
-        description: 'Optional working directory to glob from. Defaults to the environment\'s workingDir (or the SSH user\'s home).',
+        description: 'Optional working directory to glob from. Defaults to environment workingDir.',
+      },
+      limit: {
+        type: 'integer',
+        description: `Max paths to return (default ${DEFAULT_LIMIT}, max ${MAX_RESULTS}).`,
+        minimum: 1,
+        maximum: MAX_RESULTS,
+        default: DEFAULT_LIMIT,
+      },
+      offset: {
+        type: 'integer',
+        description: 'Skip this many matching paths for pagination. Default 0.',
+        minimum: 0,
+        default: 0,
+      },
+      includeIgnored: {
+        type: 'boolean',
+        description: 'Include matches inside default-ignored folders like node_modules, .git, and dist. Default false.',
+        default: false,
+      },
+      force: {
+        type: 'boolean',
+        description: 'Return paths even if unchanged since an identical glob earlier in this run.',
+        default: false,
       },
     },
-    required: ['environmentId', 'pattern'],
+    required: ['environmentId'],
   },
 
   async handler(rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
@@ -89,27 +116,56 @@ const globTool: NativeToolDefinition = {
     if (!args.environmentId || typeof args.environmentId !== 'string') {
       return validationError('environmentId is required and must be a string');
     }
-    if (!args.pattern || typeof args.pattern !== 'string') {
-      return validationError('pattern is required and must be a string');
+
+    const patterns: string[] = [];
+    if (args.pattern !== undefined) {
+      if (typeof args.pattern !== 'string' || args.pattern.length === 0) {
+        return validationError('pattern must be a non-empty string');
+      }
+      patterns.push(args.pattern);
     }
-    if (args.pattern.length > 512) {
-      return validationError('pattern is too long (>512 chars)');
+    if (args.patterns !== undefined) {
+      if (!Array.isArray(args.patterns) || args.patterns.length === 0 || !args.patterns.every((p) => typeof p === 'string' && p.length > 0)) {
+        return validationError('patterns, when provided, must be a non-empty array of strings');
+      }
+      if (args.patterns.length > MAX_PATTERNS) {
+        return validationError(`patterns supports at most ${MAX_PATTERNS} entries`);
+      }
+      for (const p of args.patterns) {
+        if (!patterns.includes(p)) patterns.push(p);
+      }
     }
-    if (!GLOB_SAFE_PATTERN.test(args.pattern)) {
-      return validationError('pattern contains characters that are not allowed (only printable safe chars + glob meta)');
+    if (patterns.length === 0) {
+      return validationError('pattern or patterns is required');
+    }
+    for (const p of patterns) {
+      if (p.length > 512) {
+        return validationError('pattern is too long (>512 chars)');
+      }
+      if (!GLOB_SAFE_PATTERN.test(p)) {
+        return validationError('pattern contains characters that are not allowed (only printable safe chars + glob meta)');
+      }
     }
     if (args.basePath !== undefined && (typeof args.basePath !== 'string' || args.basePath.length === 0)) {
       return validationError('basePath, when provided, must be a non-empty string');
     }
+    let limit = DEFAULT_LIMIT;
+    if (args.limit !== undefined) {
+      if (typeof args.limit !== 'number' || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > MAX_RESULTS) {
+        return validationError(`limit must be an integer in 1..${MAX_RESULTS}`);
+      }
+      limit = args.limit;
+    }
+    let offset = 0;
+    if (args.offset !== undefined) {
+      if (typeof args.offset !== 'number' || !Number.isInteger(args.offset) || args.offset < 0) {
+        return validationError('offset must be a non-negative integer');
+      }
+      offset = args.offset;
+    }
+    const includeIgnored = args.includeIgnored === true;
+    const force = args.force === true;
 
-    // ── userId source — the DELEGATED caller first (state.callerUserId, set by
-    // buildInitialState iff the run executes as executionIdentity:'caller'),
-    // then the run owner. An environment and its SSH key are caller-side
-    // resources under docs/RUN-AS-CALLER-DELEGATION-SPEC.md, exactly as for the
-    // ssh_* tools. Resolving only the owner here is what denied every file/exec
-    // tool on a delegated run with ENV_ACCESS_DENIED while ssh_run_async on the
-    // SAME environment worked (run_1789534315735_ixbvhn, 2026-09-16).
-    // Undelegated runs carry no callerUserId, so they are unchanged.
     const userId = resolveRunUserIdOrEmpty(context);
     if (!userId) {
       return toolError('NO_USER', 'glob requires a userId in graph state — got empty. This usually means the tool was invoked outside a run context.');
@@ -138,13 +194,20 @@ const globTool: NativeToolDefinition = {
     }
 
     // ── Build the bash glob command ────────────────────────────────────────
-    // Pattern is single-quoted so the local shell doesn't expand it. The
-    // remote bash gets `printf "%s\n" pattern` with shopt enabling globstar
-    // (** recursion), dotglob (hidden files), nullglob (empty list when no
-    // match instead of the literal pattern echoing back).
-    const quotedPattern = `'${args.pattern.replace(/'/g, `'\\''`)}'`;
-    const bashScript = `shopt -s globstar dotglob nullglob; printf "%s\\n" ${quotedPattern}`;
-    // Wrap the whole bash script in single quotes for the outer shell.
+    const targetsForIgnore = args.basePath ? [...patterns, args.basePath] : patterns;
+    const ignoredDirs = resolveIgnoredDirs(targetsForIgnore, includeIgnored);
+    const ignoredSet = new Set(ignoredDirs);
+
+    // Emit each pattern through bash globstar/dotglob/nullglob. Patterns are
+    // already allow-listed by GLOB_SAFE_PATTERN (no quotes, $, backticks, or
+    // shell operators). Filter ignored directories on the remote side via awk
+    // (always exit 0) so noisy trees like node_modules never bloat SSH output.
+    const patternArgs = patterns.map((p) => p.replace(/ /g, '\\ ')).join(' ');
+    const filterPipe =
+      ignoredDirs.length > 0
+        ? ` | awk '!(/(^|\\/)(${ignoredDirs.map((d) => d.replace(/\./g, '\\.')).join('|')})(\\/|$)/)'`
+        : '';
+    const bashScript = `shopt -s globstar dotglob nullglob; printf "%s\\n" ${patternArgs}${filterPipe}`;
     const escapedBash = bashScript.replace(/'/g, `'\\''`);
     const command = `bash -c '${escapedBash}'`;
 
@@ -156,49 +219,73 @@ const globTool: NativeToolDefinition = {
       const msg = err instanceof Error ? err.message : String(err);
       return toolError('GLOB_FAILED', `Glob exec failed: ${msg}`, {
         environmentId: args.environmentId,
-        pattern: args.pattern,
+        pattern: patterns.length === 1 ? patterns[0] : patterns,
       });
     }
 
     if (result.exitCode !== 0) {
-      // Bash returns non-zero only when the script itself fails (syntax,
-      // missing bash, etc.). nullglob means no-match is exit 0 with empty
-      // stdout. Surface stderr if present.
       return toolError(
         'GLOB_FAILED',
         `Glob command exited with code ${result.exitCode}: ${result.stderr || result.stdout}`,
         {
           environmentId: args.environmentId,
-          pattern: args.pattern,
+          pattern: patterns.length === 1 ? patterns[0] : patterns,
           exitCode: result.exitCode,
         },
       );
     }
 
-    // ── Parse stdout into paths ────────────────────────────────────────────
-    const allPaths = result.stdout
-      .split('\n')
-      .map((p) => p.trim())
-      .filter((p) => p.length > 0);
+    // ── Parse, deduplicate, and filter ignored segments ────────────────────
+    const seen = new Set<string>();
+    const allPaths: string[] = [];
+    for (const rawLine of result.stdout.split('\n')) {
+      const p = rawLine.trim();
+      if (!p) continue;
+      if (ignoredSet.size > 0 && pathHasIgnoredSegment(p, ignoredSet)) continue;
+      if (seen.has(p)) continue;
+      seen.add(p);
+      allPaths.push(p);
+    }
 
     const totalRaw = allPaths.length;
-    const truncated = totalRaw > MAX_RESULTS;
-    const paths = truncated ? allPaths.slice(0, MAX_RESULTS) : allPaths;
+    const paths = allPaths.slice(offset, offset + limit);
+    const truncated = offset + paths.length < totalRaw || result.truncated;
+    const nextOffset = truncated ? offset + paths.length : undefined;
+    const note = truncated
+      ? `Showing ${paths.length} of ${totalRaw} paths (from offset ${offset}). Pass offset: ${nextOffset}, a higher limit, or a narrower pattern.`
+      : undefined;
 
-    return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify({
-          paths,
-          total: paths.length,
-          totalRaw,
-          truncated,
-          pattern: args.pattern,
-          basePath: args.basePath,
-          environmentId: args.environmentId,
-        }),
-      }],
+    const payload = {
+      paths,
+      total: paths.length,
+      totalRaw,
+      truncated,
+      ...(nextOffset !== undefined ? { nextOffset } : {}),
+      ...(note ? { note } : {}),
+      pattern: patterns.length === 1 ? patterns[0] : patterns,
+      basePath: args.basePath,
+      environmentId: args.environmentId,
     };
+    const payloadText = JSON.stringify(payload);
+
+    const scopeKey = dedupScopeKey(context, args.environmentId);
+    const queryKey = JSON.stringify({ patterns, basePath: args.basePath ?? '', limit, offset, includeIgnored });
+    if (scopeKey && !force && checkAndRecordQueryResult(scopeKey, 'glob', queryKey, payloadText)) {
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            unchanged: true,
+            total: paths.length,
+            totalRaw,
+            note: 'Unchanged since earlier glob call in this run; pass force: true to repeat.',
+            environmentId: args.environmentId,
+          }),
+        }],
+      };
+    }
+
+    return { content: [{ type: 'text', text: payloadText }] };
   },
 };
 
