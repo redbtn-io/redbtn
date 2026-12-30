@@ -10,6 +10,7 @@
  */
 
 import { registerElements } from './native/elements';
+import { RunAccessError, withDispatcher } from '../run/identity';
 import { getCapabilityProfile } from '../run/contextLookup';
 import { enforceToolCapability, isFailClosedResource } from '../permissions/enforce';
 import { CapabilityDeniedError } from '../permissions/types';
@@ -478,6 +479,18 @@ export class NativeToolRegistry {
    *     LLM can adapt rather than crashing the run.
    */
   async callTool(name: string, args: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
+    try {
+      // A desktop requires the original agent invocation or an authenticated
+      // stream. Re-entering a run by its dispatcher ID would lose that distinction.
+      if (name === 'private_desktop') return await this.dispatch(name, args, context);
+      return await withDispatcher(context, () => this.dispatch(name, args, context));
+    } catch (err) {
+      if (err instanceof RunAccessError) return { isError: true, content: [{ type: 'text', text: err.message }] };
+      throw err;
+    }
+  }
+
+  private async dispatch(name: string, args: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
     const tool = this.tools.get(name);
     if (!tool) throw new Error(`Native tool not found: ${name}`);
 
@@ -502,8 +515,7 @@ export class NativeToolRegistry {
       const id = context?.state?.data?.environmentId || (name === 'view_image' ? context?.state?.parameters?.environmentId : undefined);
       if (typeof id === 'string' && id) args = { ...args, environmentId: id };
     }
-    // save_file_to_library's environment is strictly platform-pinned from run
-    // state; discard any caller-supplied environmentId before gating and audit.
+    // Match the file reader's selection from state before gating and audit.
     if (name === 'save_file_to_library') {
       const pinnedEnv = resolvePinnedEnvironmentId(context?.state);
       args = { ...(args ?? {}) };
@@ -538,6 +550,7 @@ export class NativeToolRegistry {
       // enforcement entirely for unprofiled runs and defeated fail-closed.)
       enforceToolCapability(profile ?? null, name, args ?? {}, resolved ?? undefined);
     } catch (err) {
+      if (err instanceof RunAccessError) throw err;
       if (err instanceof CapabilityDeniedError) {
         if (err.resource === 'elements') {
           return { isError: true, content: [{ type: 'text', text: 'Use only the Elements mode granted to this conversation.' }] };

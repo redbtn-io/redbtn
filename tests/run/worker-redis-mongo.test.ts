@@ -1,3 +1,4 @@
+import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { channelKey } from '../../src/lib/channel';
 import { randomUUID } from 'node:crypto';
 import Redis from 'ioredis';
@@ -68,6 +69,14 @@ describe.runIf(socket && uri)('worker with Redis and MongoDB', () => {
       expect(invoke.mock.calls[0][1].configurable).toMatchObject(checkpointScope(caller));
       expect((await redis.lrange(RunKeys.events(id), 0, -1)).map(e => JSON.parse(e).type)).not.toContain('run_error');
       expect(await redis.exists(lock)).toBe(1);
+      // Simulate lock expiry while the first delivery is still executing.
+      const original = runControlRegistry.get(id);
+      expect(original).toBeDefined();
+      await redis.del(lock);
+      await expect(run(red, {}, opts)).rejects.toThrow(/Run already active/);
+      expect(await redis.exists(lock)).toBe(0);
+      expect(runControlRegistry.get(id)).toBe(original);
+      expect((await redis.lrange(RunKeys.events(id), 0, -1)).map(e => JSON.parse(e).type)).toContain('run_error');
     } finally {
       finish();
     }
@@ -102,6 +111,24 @@ describe.runIf(socket && uri)('worker with Redis and MongoDB', () => {
     const snapshot = await resume(caller);
     expect(snapshot?.state).toMatchObject({ data: { answer: 9, input: { _secrets: { A: 'fresh' } } } });
     expect(JSON.stringify(snapshot)).not.toContain('previous-value');
+  });
+
+  it('recovers legacy checkpoints using the live Redis envelope when runEvents is absent', async () => {
+    const prior = randomUUID();
+    const saver = new MongoCheckpointer();
+    await saver.put({ configurable: { user_id: 'owner', thread_id: prior } },
+      { id: randomUUID(), v: 1, ts: new Date().toISOString(), channel_versions: {}, versions_seen: {},
+        channel_values: { data: { userId: 'other', task: 'continue' } }, pending_sends: [] }, { step: 1 }, {});
+    await mongoose.connection.db!.collection('graphcheckpoints').updateOne({ threadId: prior }, { $unset: { userId: 1 } });
+    const resume = (user: string) => loadPreviousRunSnapshot(prior, user, redis, undefined, {});
+    expect(await resume('owner')).toBeNull();
+    try {
+      await redis.set(RunKeys.state(prior), JSON.stringify({ runId: prior, userId: 'owner' }));
+      expect(await resume('other')).toBeNull();
+      expect((await resume('owner'))?.state.data).toMatchObject({ userId: 'other', task: 'continue' });
+    } finally {
+      await redis.del(RunKeys.state(prior));
+    }
   });
 
   it('trims the user log index after appending a run log', async () => {

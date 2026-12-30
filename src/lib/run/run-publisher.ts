@@ -1893,8 +1893,8 @@ function stripNonSerialisableStateFields(
 
 /**
  * Publish a terminal `run_error` + `run_failed` event WITHOUT a RunPublisher
- * instance. Pass the execution owner in options.userId. Missing or
- * conflicting ownership suppresses both the write and the events.
+ * instance. Older workers may omit the owner when a saved run exists.
+ * Missing or conflicting ownership suppresses both the write and the events.
  *
  * Use this from callers that may fail BEFORE they manage to initialise a
  * RunPublisher (e.g. the engine's `run()` entry point throwing from
@@ -1914,14 +1914,13 @@ export async function publishRunError(
   redis: Redis,
   runId: string,
   error: string,
-  options: RunOwner & {
+  options: Partial<RunOwner> & {
     errorStack?: string;
     stateTtl?: number;
     graphId?: string;
     conversationId?: string;
-  },
+  } = {},
 ): Promise<void> {
-  if (!options?.userId) throw new TypeError('publishRunError requires userId');
   const ttl = options.stateTtl ?? RunConfig.STATE_TTL_SECONDS;
   const truncatedStack =
     options?.errorStack && options.errorStack.length > 4000
@@ -1933,10 +1932,15 @@ export async function publishRunError(
   try {
     const existingRaw = await redis.get(RunKeys.state(runId));
     const existing = existingRaw ? (JSON.parse(existingRaw) as RunState) : null;
-    if (existing && existing.userId !== options.userId) return;
+    const userId = options.userId ?? existing?.userId;
+    if (!userId) {
+      console.error('[publishRunError] No saved owner for run', runId);
+      return;
+    }
+    if (existing && (existing.runId !== runId || existing.userId !== userId)) return;
     const errorState: RunState = {
       runId,
-      userId: options.userId,
+      userId,
       graphId: options?.graphId ?? existing?.graphId ?? 'unknown',
       graphName: existing?.graphName ?? options?.graphId ?? 'unknown',
       conversationId: options?.conversationId ?? existing?.conversationId,
@@ -1949,15 +1953,22 @@ export async function publishRunError(
       graph: existing?.graph ?? { executionPath: [], nodesExecuted: 0, nodeProgress: {} },
       tools: existing?.tools ?? [],
     };
-    if (await writeRunState(redis, errorState, ttl, options) === 'conflict') return;
+    const status = options.userId
+      ? await writeRunState(redis, errorState, ttl, { ...options, userId })
+      : await writeRunState(redis, errorState, ttl, { userId }, 'fail-saved', existingRaw!);
+    if (status === 'conflict') {
+      console.error('[publishRunError] Cannot confirm owner for run', runId);
+      return;
+    }
     const convId = options?.conversationId ?? existing?.conversationId;
     if (convId) {
       // Compare-and-delete: only clear the pointer while it still names this run,
       // so a run that already took over the conversation keeps its live pointer.
       await releaseConversationPointerIfOwner(redis, convId, runId);
     }
-  } catch {
-    return; // Cannot establish ownership.
+  } catch (err) {
+    console.error('[publishRunError] Unable to save failure for run', runId, err);
+    return;
   }
 
   // Publish BOTH terminal events through StreamPublisher (keeps events log

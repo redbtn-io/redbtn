@@ -95,12 +95,45 @@ point. Supply any verified delegation, organization and conversation fields
 on that publisher. Never construct it from tool arguments or graph data.
 Calls that require an account fail without a trusted source.
 
-Run fields in prompts are read-only mirrors. The engine logs and drops
-writes to reserved fields, including inside an entire data update. To
-select a workspace dynamically, set the neuron step's workspaceId to a
-template referencing the selection result. Refresh installed copies of
-run-agent, workspace-task and autonomous-workspace-agent from the bundled
-definitions when upgrading.
+For example, a Studio preview or a stream callback with an authenticated
+account can invoke a node directly.
+
+```ts
+await withRunPublisher({ user: authenticatedUserId }, () => universalNode(nodeState))
+```
+
+Pass `userId` when constructing a stream publisher used for account tools.
+A standalone Global State client can instead use a login token alone. The
+no-options helpers need a bound user. Never pass graph data as client options.
+
+## Step outputs and target checks
+
+Steps can write `data.userId`, `data.token`, `data.identity`, `data.runId`
+and other application values. Subsequent templates see those values. The
+server binds the owner, acting principal and job separately in `run/identity.ts`.
+A reserved write fails the step and names the field. The reserved paths in
+`run/state-updates.ts` cover prototype keys, engine bookkeeping and root
+service handles. A loop or child graph returning inherited bookkeeping is
+a snapshot. Each step inside it is checked when it executes.
+
+Paths below are relative to `src/lib`. Tool arguments can also be rendered
+from any field by a template. The native registry checks the grant for the
+resolved target, then the handler checks access locally or via the hub.
+
+| Selection | Consumers and checks |
+| --- | --- |
+| `workspaceId`, `ws`, `workspaceCheckout`, `checkoutId` and `environmentId` in data or parameters | `nodes/universal/executors/neuronExecutor.ts` acquires for the actor or checks workspace ownership, run, live lease and supplied checkout/environment before binding. An explicit workspace step template is also supported. Use `data.workspaceId` for mixed worker versions. `attachRunArtifacts` uses `workspaces/workspace-pull-requests.ts` to scope history by actor and run. |
+| `data.ws` for shipping and merge history | `permissions/workspace-address.ts` resolves the grant. `tools/native/workspace-ship.ts` checks the actor and active checkout, then routes to the stored node and working copy. Both ship and `workspace-merge.ts` call `workspace-common.ts` to update the matching owner, run and checkout in `WorkspaceRepository.noteCheckoutShip`. |
+| Standalone environment, including `data.ws.environmentId` | The neuron tool loop and the Claude Code, Agy, Codex, Copilot and OpenCode executors pass the selected environment to tools through the resolver or `mcp/run-bridge.ts`. Workspace tree hints set local display paths. `tools/native-registry.ts` supplies defaults for `run-command.ts`, `view-image.ts` and `save-file-to-library.ts` (via `library-upload.ts`). These handlers and the file and SSH tools call `environments/loadAndResolveEnvironment.ts` with the actor before opening a session. Private environments require ownership. |
+| `runId` and `previousRun.runId` | `run/contextLookup.ts` uses the bound registration for infrastructure, grants, signals, tools and artifacts. A standalone state ID cannot select someone else's registered publisher. `run/step-resume.ts` keys and verifies transcripts with the owner and delegation. `get-run.ts` calls the owner-scoped hub route. `read-component-events.ts` checks the saved owner for overrides. `get-workspace-task.ts` checks the owner and acting workspace principal. |
+| Chat and thread | `push-message.ts` defaults to the bound chat. Named destinations need owner or member access in `_conversation-access.ts`, as for `store-message.ts`. `get-context.ts` checks read access. `tools/elements-access.ts` checks the registered turn against the actor and conversation. Child checkpoint threads in `graphExecutor.ts` use fresh IDs and the bound owner. |
+| Stream and session | `push-stream-event.ts` accepts an argument, input, trigger metadata or the session on state. It sends the bound user to the stream-events route. Start, get, list and end session tools use the hub's authenticated stream routes. `run/private-desktops.ts` checks the dispatcher's stream and session pair or current run registration before forwarding the actor. |
+
+The hub routes live in the web app repository. The engine tests use HTTP
+fixtures to verify the outgoing principal and refusal handling. To repeat
+the node comparisons, unpack the published alpha inside the checkout and
+set `REDBTN_ALPHA_DIR` to its package directory when running
+`tests/graphs/step-state-compatibility.test.ts`.
 
 ## Run reservation and continuation
 
@@ -118,15 +151,19 @@ definitions when upgrading.
   for the state TTL and cannot check historical archives.
 * The worker must treat `RUN_STATE_CONFLICT` from publisher initialization
   as terminal for that job without writing an error to that run. Pass the
-  required `userId` and the same delegation and organization fields to
-  `publishRunError` on other failures. Use the guarded helper for
+  `userId` and the same delegation and organization fields to
+  `publishRunError` on other failures. Older calls without a user recover
+  the owner from the saved Redis run envelope and compare it on write.
+  Missing ownership is logged. Use the guarded helper for
   any worker-side initialization. Never follow a conflict with a plain SET.
 * In both automation and chat dispatch, call `verifyRunReadAccess` for
   `resumeFromRunId` before enqueue and check execution-owner compatibility.
   Keep caller access checks even for runs with the same execution owner.
   Redis stores a small owner record and revision at `run:owner:{runId}`.
   State and reservation expire together. A live state without the owner record
-  cannot be claimed. Let old reservations drain before cutover.
+  cannot be claimed by a new job. For a legacy checkpoint without an
+  owner column or a run event, continuation can use a matching live
+  Redis owner for that exact thread on an undelegated run.
   A retry starts a fresh replay list. For direct checkpoint operations,
   use `configurable: { user_id: owner.userId, ...checkpointScope(owner) }`. The checkpointer propagates both in its returned
   configs. The engine checks the saved identity after cache expiry and
@@ -182,7 +219,7 @@ job from its original sources and recheck the attachment IDs.
 Connection and provider IDs are rendered from graph configuration in
 `connectionExecutor.ts` and `toolExecutor.ts`. `ConnectionManager` checks
 the selected identity. Environment and workspace selection in
-`neuronExecutor.ts` uses step configuration, node parameters or a verified checkout. An ordinary input
+`neuronExecutor.ts` uses step configuration, node parameters or step data. An ordinary input
 field is nested under `state.data.input`. File and library tools require
 explicit invocation and retain their permission and identity checks.
 No generic resolver scans these input IDs. A graph that deliberately maps

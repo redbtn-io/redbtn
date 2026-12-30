@@ -286,15 +286,13 @@ export class RunControlRegistry {
   private static readonly TOMBSTONE_TTL_MS = 15 * 60 * 1000;
 
   /**
-   * Create + register a new control context for a run. Idempotent — if a
-   * context already exists for `runId` it's returned as-is (the engine
-   * handles run-id collisions at a higher layer).
+   * A second delivery carrying its own identity cannot replace an active run.
    *
    * The optional `infra` argument attaches run-scoped infrastructure objects
    * (RunPublisher, NeuronRegistry, etc.) — see `RunControlContext` docstring
    * for why these live here instead of in graph state. When `register()` is
-   * called a second time for the same runId, infra objects in the second
-   * call merge into the existing context (subgraphs inherit the parent's
+   * called again to attach services without a new identity, those services
+   * merge into the existing context (subgraphs inherit the parent's
    * registry without needing a new registration).
    */
   register(

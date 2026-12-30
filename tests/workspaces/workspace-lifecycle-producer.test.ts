@@ -7,6 +7,7 @@
  * executes for real without Redis.
  */
 import { describe, it, expect, afterAll, beforeEach, vi } from 'vitest';
+import { withRunPublisher } from '../../src/lib/run/identity';
 import { MongoClient, Db } from 'mongodb';
 import {
   acquireWorkspace,
@@ -106,12 +107,11 @@ describe('acquireWorkspace (producer)', () => {
           resource: 'workspace' as const, selector, actions: ['execute' as const, 'write' as const],
         })) },
       };
-      await expect(acquireWorkspaceForStep(state)).rejects.toThrow(/team\/new.*team\/secret/);
-      const address = await resolveWorkspaceToolAddress('workspace_ship', {}, { runId, state } as any);
+      await expect(withRunPublisher({ user: userId, id: runId }, () => acquireWorkspaceForStep(state))).rejects.toThrow(/team\/new.*team\/secret/);
+      const address = await resolveWorkspaceToolAddress('workspace_ship', {}, { runId, state, publisher: { user: userId } } as any);
       expect(() => enforceToolCapability(state.capabilityProfile, 'workspace_ship', {}, address!))
         .toThrow(/team\/new.*team\/secret/);
-      state.userId = 'other';
-      await expect(acquireWorkspaceForStep(state)).rejects.toThrow(/not found/i);
+      await expect(withRunPublisher({ user: 'other', id: runId }, () => acquireWorkspaceForStep(state))).rejects.toThrow(/not found/i);
     } finally {
       await session.release({ skipSnapshot: true });
     }

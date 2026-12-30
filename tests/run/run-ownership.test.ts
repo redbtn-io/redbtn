@@ -14,7 +14,7 @@ describe('run state ownership', () => {
   it('creates state, permits owner retries and leaves other or unverifiable records unchanged', async () => {
     const values = new Map<string, string>();
     const redis = { eval: runStateEval(values) } as any;
-    expect((await initializeRunState(redis, params)).status).toBe('created');
+    expect((await initializeRunState(redis, { ...params, userId: ' owner ', connectionIdentityUserId: '' })).status).toBe('created');
     expect((await initializeRunState(redis, { ...params, input: {} })).status).toBe('retry');
     expect(JSON.parse(values.get(key)!).input).toEqual({});
     for (const prior of [values.get(key)!, '{}', 'invalid', 'null']) {
@@ -24,8 +24,40 @@ describe('run state ownership', () => {
     }
   });
 
-  it('requires an explicit server identity on the early failure path', async () => {
-    await expect(publishRunError({} as any, 'r', 'oops', {} as any)).rejects.toThrow(/userId/);
+  it('recovers the saved owner for older workers and publishes both failure events', async () => {
+    const values = new Map<string, string>();
+    const redis = { get: async (k: string) => values.get(k), eval: runStateEval(values), publish: vi.fn() } as any;
+    await initializeRunState(redis, params);
+    await publishRunError(redis, 'r', 'oops');
+    expect(JSON.parse(values.get(key)!)).toMatchObject({ userId: 'owner', status: 'error', error: 'oops' });
+    expect(redis.publish.mock.calls.map(([, event]: string[]) => JSON.parse(event).type)).toEqual(['run_error', 'run_failed']);
+  });
+
+  it.runIf(process.env.TEST_REDIS_SOCKET)('fails a pre-claim run only while the original envelope still exists', async () => {
+    const redis = new Redis({ path: process.env.TEST_REDIS_SOCKET });
+    const runId = randomUUID();
+    const saved = JSON.stringify({ ...params, runId });
+    try {
+      await redis.set(RunKeys.state(runId), saved);
+      await publishRunError(redis, runId, 'legacy');
+      const state = JSON.parse((await redis.get(RunKeys.state(runId)))!);
+      expect(state).toMatchObject({ userId: 'owner', status: 'error', error: 'legacy' });
+      expect(await redis.llen(RunKeys.events(runId))).toBe(2);
+      expect(await writeRunState(redis, state, 60, params, 'fail-saved', saved)).toBe('conflict');
+    } finally {
+      await redis.del(RunKeys.state(runId), RunKeys.owner(runId), RunKeys.events(runId));
+      redis.disconnect();
+    }
+  });
+
+  it('reports missing ownership without publishing an unclaimed event', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const redis = { get: async () => null, publish: vi.fn() };
+    try {
+      await publishRunError(redis as any, 'r', 'oops');
+      expect(log).toHaveBeenCalledWith(expect.stringMatching(/owner/), 'r');
+      expect(redis.publish).not.toHaveBeenCalled();
+    } finally { log.mockRestore(); }
   });
 
   it('refuses publisher initialization and fallback events before any side effect on conflict', async () => {
@@ -109,6 +141,10 @@ describe('run state ownership', () => {
       expect(await redis.get(state)).toBe(JSON.stringify(initial.state));
       expect((await initializeRunState(redis, { ...params, ...client, runId })).status).toBe('retry');
       expect(await redis.llen(events)).toBe(0);
+      await publishRunError(redis, runId, 'old worker');
+      expect(await redis.llen(events)).toBe(2);
+      expect(await writeRunState(redis, initial.state, 300, other)).toBe('conflict');
+      expect(await writeRunState(redis, initial.state, 300, client)).toBe('retry');
     } finally {
       await redis.del(state, owner, events);
       redis.disconnect();

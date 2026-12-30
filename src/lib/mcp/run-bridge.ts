@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { requireRunIdentity } from '../run/identity';
+import { requireRunIdentity, withDispatcher } from '../run/identity';
 /**
  * Per-run MCP tool bridge (Unix domain socket, nonce-gated).
  *
@@ -1600,7 +1600,7 @@ export async function startRunToolBridge(
 
   // A socket callback can run on an async resource created outside this
   // invocation. Bind the run and subgraph scope when the bridge starts.
-  const dispatchRequest = AsyncLocalStorage.bind(handleRequest);
+  const dispatchRequest = withDispatcher({ runId }, () => AsyncLocalStorage.bind(handleRequest));
   server.on('connection', (socket) => {
     // Belt for `maxConnections` above: the ceiling is enforced twice, once by
     // Node against its own connection count and once against the set we hold.

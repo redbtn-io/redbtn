@@ -170,10 +170,12 @@ export async function noteShippedPullRequest(
   try {
     const db = resolveWorkspaceDb(context);
     if (!db) return;
+    const identity = runIdentity(context);
+    if (!identity?.runId) return;
     await new WorkspaceRepository(db as any).noteCheckoutShip(workspaceId, checkoutId, {
       prUrl,
       mergedSha,
-    });
+    }, { userId: identity.actor, runId: identity.runId });
   } catch (err: unknown) {
     console.warn(
       '[workspace] could not record the pull request on the checkout:',

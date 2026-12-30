@@ -277,10 +277,8 @@ function bindExistingCheckout(state: any, workspace: IWorkspace, checkout: IWork
  * or the engine worker itself) while the model was told its tree was
  * /workspace, and the executors then mkdir'd that tree on the host (48a P0-7).
  *
- * Precedence:
- * 1. Explicit state.parameters.environmentId or state.data.environmentId
- * 2. Embedded checkout info on state.data.ws / state.data.workspaceCheckout
- * 3. Active checkout looked up from WorkspaceRepository via workspaceId
+ * A standalone environment is checked by the tools that access it. When
+ * a workspace is named, all supplied hints must match its live checkout.
  */
 export async function resolveWorkspaceEnvironment(state: any): Promise<string | undefined> {
   if (!state || typeof state !== 'object') return undefined;
@@ -297,10 +295,7 @@ export async function resolveWorkspaceEnvironment(state: any): Promise<string | 
   const explicitEnv = state.parameters?.environmentId || state.data?.environmentId;
   const embedded = state.data?.ws ?? state.data?.workspaceCheckout ?? state.parameters?.workspaceCheckout;
   const checkoutId = state.parameters?.checkoutId || state.data?.checkoutId || embedded?.checkoutId;
-  if (explicitEnv && !embedded?.environmentId && !checkoutId) {
-    if (workspaceId) setWorkspaceWorkingDir(state);
-    return explicitEnv;
-  }
+  if (explicitEnv && !workspaceId) return explicitEnv;
 
   if (workspaceId) {
     const runId = resolveRunId(state);
@@ -309,7 +304,7 @@ export async function resolveWorkspaceEnvironment(state: any): Promise<string | 
     if (repo && typeof repo.getWorkspace === 'function') {
       try {
         const ws = await repo.getWorkspace(workspaceId);
-        if (!ws || !ws.userId || ws.userId !== resolveRunUserId()) throw new WorkspaceNotFoundError(workspaceId);
+        if (!ws || ws.workspaceId !== workspaceId || !ws.userId || ws.userId !== resolveRunUserId()) throw new WorkspaceNotFoundError(workspaceId);
         if (runId) {
           const checkout = ws.activeCheckouts?.find((c: IWorkspaceCheckout) =>
             c.runId === runId && (!checkoutId || c.checkoutId === checkoutId) &&
@@ -380,8 +375,7 @@ function workspaceWaitMs(state: any): number {
  * job, so the redrun worker listened on a queue with no producer (48a).
  *
  * Ownership:
- *   - An explicit `environmentId` on state wins; the caller is pinning a target
- *     and owns its lifecycle. No session, nothing to release.
+ *   - An explicit environment for a workspace must match the held checkout.
  *   - An existing checkout for this run (state.data.ws / an active checkout in
  *     Mongo) means an OUTER owner holds it — bind to it, do not release it.
  *   - Otherwise this step owns the checkout for its duration.
@@ -398,11 +392,11 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
   if (!workspaceId) return null;
 
   const embedded = state.data?.ws ?? state.data?.workspaceCheckout ?? state.parameters?.workspaceCheckout;
-  if (embedded?.environmentId || embedded?.checkoutId || state.data?.checkoutId || state.parameters?.checkoutId) {
+  if (embedded?.environmentId || embedded?.checkoutId || state.data?.checkoutId || state.parameters?.checkoutId ||
+      state.parameters?.environmentId || state.data?.environmentId) {
     await resolveWorkspaceEnvironment(state);
     return null;
   }
-  if (state.parameters?.environmentId || state.data?.environmentId) return null;
   const db = getWorkspaceDb(state);
   if (!db) return null;
 

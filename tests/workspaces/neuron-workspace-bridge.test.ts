@@ -147,6 +147,7 @@ describe('PR 5: MCP Run-Bridge & Neuron Workspace Binding', () => {
   describe('resolveWorkspaceEnvironment', () => {
     it('returns explicit environmentId if already present on state', async () => {
       const state = {
+        ...heldWorkspace('ws_123', 'env_explicit_param'),
         parameters: { environmentId: 'env_explicit_param' },
         data: { workspaceId: 'ws_123' },
       };

@@ -1,4 +1,4 @@
-import { serviceHeaders } from '../run/identity';
+import { runIdentity, globalStateOptions, serviceHeaders } from '../run/identity';
 /**
  * Global State Client for AI Library
  *
@@ -27,7 +27,9 @@ export class GlobalStateClient {
   }
 
   private getHeaders(): Record<string, string> {
-    return serviceHeaders(this.userId ?? '', 'application/json', this.authToken, this.internalKey);
+    if (this.userId) return serviceHeaders(this.userId, 'application/json', this.authToken, this.internalKey);
+    if (this.authToken?.trim()) return { 'Content-Type': 'application/json', Authorization: 'Bearer ' + this.authToken };
+    throw new TypeError('Global state requires a userId or an authToken.');
   }
 
   async getValue(namespace: string, key: string): Promise<any> {
@@ -35,8 +37,9 @@ export class GlobalStateClient {
     const cached = this.cache.get(cacheKey);
     if (cached && Date.now() - cached.timestamp < this.cacheTTLMs) return cached.value;
 
+    const headers = this.getHeaders();
     try {
-      const response = await fetch(`${this.baseUrl}/api/v1/state/namespaces/${namespace}/values/${key}`, { headers: this.getHeaders() });
+      const response = await fetch(`${this.baseUrl}/api/v1/state/namespaces/${namespace}/values/${key}`, { headers });
       if (!response.ok) { if (response.status === 404) return undefined; throw new Error(`Failed: ${response.statusText}`); }
       const data = await response.json();
       this.cache.set(cacheKey, { value: data.value, timestamp: Date.now() });
@@ -48,8 +51,9 @@ export class GlobalStateClient {
   }
 
   async getNamespaceValues(namespace: string): Promise<Record<string, any>> {
+    const headers = this.getHeaders();
     try {
-      const response = await fetch(`${this.baseUrl}/api/v1/state/namespaces/${namespace}/values`, { headers: this.getHeaders() });
+      const response = await fetch(`${this.baseUrl}/api/v1/state/namespaces/${namespace}/values`, { headers });
       if (!response.ok) { if (response.status === 404) return {}; throw new Error(`Failed: ${response.statusText}`); }
       const data = await response.json();
       for (const [key, value] of Object.entries(data.values || {})) {
@@ -64,11 +68,12 @@ export class GlobalStateClient {
 
   async setValue(namespace: string, key: string, value: any, options?: { description?: string; ttlSeconds?: number }): Promise<boolean | undefined> {
     const modifiedBy = this.workflowId ? `workflow:${this.workflowId}` : 'system';
+    const headers = this.getHeaders();
     const maxRetries = 3;
     for (let attempt = 0; attempt < maxRetries; attempt++) {
       try {
         const response = await fetch(`${this.baseUrl}/api/v1/state/namespaces/${namespace}/values`, {
-          method: 'POST', headers: this.getHeaders(),
+          method: 'POST', headers,
           body: JSON.stringify({ key, value, description: options?.description, ttlSeconds: options?.ttlSeconds, modifiedBy }),
         });
         if (!response.ok) { const error = await response.json().catch(() => ({})); throw new Error((error as any).message || `Failed: ${response.statusText}`); }
@@ -106,12 +111,13 @@ export class GlobalStateClient {
     options?: { initial?: number; onNonNumber?: 'error' | 'reset'; ttlSeconds?: number; description?: string },
   ): Promise<{ supported: false } | { supported: true; ok: true; value: number } | { supported: true; ok: false; error: string }> {
     const modifiedBy = this.workflowId ? `workflow:${this.workflowId}` : 'system';
+    const headers = this.getHeaders();
     try {
       const response = await fetch(
         `${this.baseUrl}/api/v1/state/namespaces/${encodeURIComponent(namespace)}/values/${encodeURIComponent(key)}/atomic`,
         {
           method: 'POST',
-          headers: this.getHeaders(),
+          headers,
           body: JSON.stringify({
             op: 'increment',
             by,
@@ -141,8 +147,9 @@ export class GlobalStateClient {
   }
 
   async deleteValue(namespace: string, key: string): Promise<boolean> {
+    const headers = this.getHeaders();
     try {
-      const response = await fetch(`${this.baseUrl}/api/v1/state/namespaces/${namespace}/values/${key}`, { method: 'DELETE', headers: this.getHeaders() });
+      const response = await fetch(`${this.baseUrl}/api/v1/state/namespaces/${namespace}/values/${key}`, { method: 'DELETE', headers });
       if (!response.ok && response.status !== 404) throw new Error(`Failed: ${response.statusText}`);
       this.cache.delete(`${namespace}.${key}`);
       return true;
@@ -184,6 +191,7 @@ export function getGlobalStateClient(options?: Record<string, any>): GlobalState
   // caller-owned client (captured locally by the caller before any await).
   // Only the ambient, identity-less client is memoised.
   if (options) return new GlobalStateClient(options);
+  if (runIdentity()) return new GlobalStateClient(globalStateOptions());
   if (!defaultClient) defaultClient = new GlobalStateClient();
   return defaultClient;
 }
