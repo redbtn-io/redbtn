@@ -430,6 +430,19 @@ export async function requestDesktop(args: RequestDesktopArgs): Promise<Computer
 }
 
 
+/** The connector's answer to `exec_status`: what became of a request it was sent. */
+export type ExecStatus = 'running' | 'done' | 'unknown';
+
+/** An open round trip, handed to `onOpen`. It can ask about or cancel the request, never send it again. */
+export interface RelayLink {
+  /** False while the request is still waiting for a hub to take it: it cannot have run. */
+  isDelivered(): boolean;
+  /** False when no hub was listening: nobody got the frame. */
+  send(kind: 'exec_status' | 'exec_cancel'): Promise<boolean>;
+  /** Stop waiting. A request nobody received yet will not be sent any more. */
+  close(): void;
+}
+
 export interface RequestDesktopRawArgs {
   userId: string;
   kind: string;
@@ -439,6 +452,49 @@ export interface RequestDesktopRawArgs {
   id?: string;
   onChunk?: (chunk: { stream: 'stdout' | 'stderr'; chunk: string; seq: number }) => void;
   abortSignal?: AbortSignal;
+  /**
+   * How long to wait for a hub when NOBODY received the request (Redis counts
+   * the receivers of a PUBLISH, so zero is proof that it did not run). 0, the
+   * default, publishes once and waits out the timeout.
+   */
+  deliveryWaitMs?: number;
+  onOpen?: (link: RelayLink) => void;
+  onStatus?: (status: ExecStatus) => void;
+  /** Asked when the timeout has passed; true keeps the answer channel open a little longer. */
+  keepWaiting?: () => boolean;
+}
+
+/** Pause between two looks at something we wait for: a hub to listen, or `keepWaiting`. */
+const WAIT_STEP_MS = 1_000;
+
+/**
+ * The status in an `exec_status` answer, or null for any other frame. It comes
+ * back under the request's own id, so it must never be taken for the result.
+ */
+function readExecStatus(parsed: AnyObject): ExecStatus | null {
+  if (parsed.kind !== 'exec_status' && parsed.kind !== 'exec_status_result') return null;
+  const status = parsed.status ?? parsed.state ?? parsed.result?.status;
+  return status === 'running' || status === 'done' || status === 'unknown' ? status : null;
+}
+
+/** How many running numbers to remember. A resent part is never this far behind. */
+const SEEN_PARTS_MAX = 4_096;
+
+/** Tells a new output part from one that was sent again, by its running number `n`. */
+function createPartFilter(): (n: unknown) => boolean {
+  const seen = new Set<number>();
+  let forgotten = -Infinity;
+  return (n) => {
+    if (typeof n !== 'number') return true; // an older connector does not number its parts
+    if (n <= forgotten || seen.has(n)) return false;
+    seen.add(n);
+    if (seen.size > SEEN_PARTS_MAX) {
+      const oldest = seen.values().next().value as number;
+      seen.delete(oldest);
+      forgotten = Math.max(forgotten, oldest);
+    }
+    return true;
+  };
 }
 
 /**
@@ -447,6 +503,9 @@ export interface RequestDesktopRawArgs {
  * the FULL parsed reply object (passthrough — exec_result carries `result`,
  * settings_result carries `settings`). Fail-safe: never throws; returns
  * { ok:false, error:{ code:'desktop_failed', message } } on any failure.
+ *
+ * The request reaches the connector AT MOST ONCE. It is published again only
+ * after a PUBLISH that provably had no receiver.
  */
 export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<AnyObject> {
   const id = args.id || randomUUID();
@@ -471,15 +530,20 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
   let abortListener: (() => void) | null = null;
   try {
     const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-    pub = new Redis(redisUrl, { maxRetriesPerRequest: 3 });
+    // No automatic resend: after a dropped Redis connection ioredis would publish
+    // an unconfirmed command a second time, and it would run twice.
+    pub = new Redis(redisUrl, { maxRetriesPerRequest: 3, autoResendUnfulfilledCommands: false });
     sub = new Redis(redisUrl, { maxRetriesPerRequest: null });
     const result = await new Promise<AnyObject>((resolve) => {
       let settled = false;
       let timer: NodeJS.Timeout | null = null;
+      let retryTimer: NodeJS.Timeout | null = null;
+      const isNewPart = createPartFilter();
       const finish = (value: AnyObject): void => {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
+        if (retryTimer) clearTimeout(retryTimer);
         if (abortListener && args.abortSignal) {
           args.abortSignal.removeEventListener('abort', abortListener);
         }
@@ -494,7 +558,7 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
         }
         if (!parsed || typeof parsed !== 'object') return;
         if (channel === streamChannel) {
-          if (args.onChunk && parsed.kind === 'exec_chunk') {
+          if (args.onChunk && parsed.kind === 'exec_chunk' && isNewPart(parsed.n)) {
             args.onChunk({
               stream: parsed.stream === 'stderr' ? 'stderr' : 'stdout',
               chunk: typeof parsed.chunk === 'string' ? parsed.chunk : '',
@@ -506,6 +570,11 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
         if (args.kind === 'exec' && parsed.kind === 'ack') {
           return;
         }
+        if (parsed.kind === 'exec_status' || parsed.kind === 'exec_status_result') {
+          const status = readExecStatus(parsed);
+          if (status) args.onStatus?.(status);
+          return;
+        }
         const isCancelled =
           parsed.error?.code === 'command_cancelled' ||
           parsed.error?.message === 'Command killed by interrupt' ||
@@ -514,41 +583,82 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
         finish({ ...parsed, ok });
       });
 
+      const send = async (frame: AnyObject): Promise<boolean> =>
+        (await pub.publish(cmdChannel, JSON.stringify(frame))) !== 0;
+      const cancelled = {
+        ok: false,
+        error: { code: 'command_cancelled', message: 'Command killed by interrupt' },
+        result: { exitCode: 130, failed: true },
+      };
+
+      const startTimeout = (): void => {
+        if (settled) return;
+        if (timer) clearTimeout(timer);
+        const giveUp = (): void => {
+          if (args.keepWaiting?.()) {
+            timer = setTimeout(giveUp, WAIT_STEP_MS);
+            return;
+          }
+          finish({
+            ok: false,
+            error: { code: 'desktop_failed', message: `No desktop responded within ${timeoutMs}ms (is redAgent running?)` },
+          });
+        };
+        timer = setTimeout(giveUp, timeoutMs);
+      };
+
+      let delivered = true; // until a PUBLISH says otherwise
+      const deliver = async (): Promise<void> => {
+        if (settled) return;
+        const giveUpAt = Date.now() + (args.deliveryWaitMs ?? 0);
+        delivered = await send({ kind: args.kind, id, ...(args.payload || {}) });
+        if (delivered || !args.deliveryWaitMs) return;
+        if (timer) clearTimeout(timer); // nothing runs yet, so there is no answer to be late
+        while (!delivered) {
+          await new Promise<void>((r) => { retryTimer = setTimeout(r, WAIT_STEP_MS); });
+          if (settled) return;
+          // Never delivered, so there is nothing to cancel on the far side.
+          if (args.abortSignal?.aborted) return finish(cancelled);
+          if (Date.now() >= giveUpAt) {
+            return finish({
+              ok: false,
+              error: {
+                code: 'ENV_OFFLINE',
+                message: `No hub took the ${args.kind} request within ${args.deliveryWaitMs}ms, so it was not run`,
+              },
+            });
+          }
+          delivered = await send({ kind: args.kind, id, ...(args.payload || {}) });
+        }
+        startTimeout(); // the far side starts its own clock only now
+      };
+
       const channels = args.onChunk ? [replyChannel, streamChannel] : [replyChannel];
       sub
         .subscribe(...channels)
         .then(() => {
           if (args.abortSignal) {
             if (args.abortSignal.aborted) {
-              void pub.publish(cmdChannel, JSON.stringify({ kind: 'exec_cancel', id }));
-              finish({
-                ok: false,
-                error: { code: 'command_cancelled', message: 'Command killed by interrupt' },
-                result: { exitCode: 130, failed: true },
-              });
+              void send({ kind: 'exec_cancel', id }).catch(() => undefined);
+              finish(cancelled);
               return;
             } else {
-              abortListener = () => {
-                if (pub) {
-                  void pub.publish(cmdChannel, JSON.stringify({ kind: 'exec_cancel', id }));
-                }
-              };
+              abortListener = () => void send({ kind: 'exec_cancel', id }).catch(() => undefined);
               args.abortSignal.addEventListener('abort', abortListener, { once: true });
             }
           }
-          const message = JSON.stringify({ kind: args.kind, id, ...(args.payload || {}) });
-          return pub.publish(cmdChannel, message);
+          args.onOpen?.({
+            isDelivered: () => delivered,
+            send: (kind) => send({ kind, id }),
+            close: () => finish({ ok: false, error: { code: 'desktop_failed', message: 'No longer waited for' } }),
+          });
+          return deliver();
         })
         .catch((err: unknown) => {
           const m = err instanceof Error ? err.message : String(err);
           finish({ ok: false, error: { code: 'desktop_failed', message: `transport error: ${m}` } });
         });
-      timer = setTimeout(() => {
-        finish({
-          ok: false,
-          error: { code: 'desktop_failed', message: `No desktop responded within ${timeoutMs}ms (is redAgent running?)` },
-        });
-      }, timeoutMs);
+      startTimeout();
     });
     return result;
   } catch (err: unknown) {

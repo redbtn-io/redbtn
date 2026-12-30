@@ -1,0 +1,303 @@
+/**
+ * A lane must not notice a restart of the hub.
+ *
+ * The runner drops off the hub, is back within seconds, and the command it was
+ * running went on. These tests replace the hub under a `DesktopAgentSession`
+ * (the real session, the real relay, the real presence probe) and look at three
+ * things: the result is the one the command would have had without the restart,
+ * the command ran exactly once, and when the result really is lost the error
+ * says that the command may have run.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { RedisClient, RedisStandIn, HubStandIn, ConnectorStandIn, type ScriptedCommand } from './_relay-world';
+
+const world = vi.hoisted(() => ({ redis: null as any, options: [] as any[] }));
+vi.mock('ioredis', () => {
+  const Client = function (_url: string, options: unknown) {
+    world.options.push(options);
+    return new RedisClient(world.redis);
+  };
+  return { default: Client };
+});
+// The probe loads ioredis with `require`, which the mock above does not reach.
+vi.mock('../../src/lib/environments/desktop-presence', async (original) => {
+  const real = await original<typeof import('../../src/lib/environments/desktop-presence')>();
+  return {
+    ...real,
+    probeDesktopPresence: (args: Parameters<typeof real.probeDesktopPresence>[0]) =>
+      real.probeDesktopPresence(args, () => new RedisClient(world.redis)),
+  };
+});
+
+import { COMMAND_LOST, DesktopAgentSession, ENV_OFFLINE } from '../../src/lib/environments/DesktopAgentSession';
+import { buildEnv } from './_helpers';
+
+const ADDRESS = { userId: 'user_1', installId: 'cli-abc' };
+const MIN = 60_000;
+const FIVE_MINUTES: ScriptedCommand = { ms: 5 * MIN, parts: Array.from({ length: 30 }, (_, i) => `line ${i}\n`) };
+
+let redis: RedisStandIn;
+let hub: HubStandIn;
+let connector: ConnectorStandIn;
+let hubKnows: boolean;
+
+function start(
+  commands: Record<string, ScriptedCommand>,
+  knows: { hub?: boolean; connector?: boolean } = {},
+): DesktopAgentSession {
+  hubKnows = knows.hub ?? true;
+  connector = new ConnectorStandIn(commands, { resultAck: knows.connector ?? true });
+  startHub();
+  connector.connect();
+  const env = buildEnv({ environmentId: 'env_runner', kind: 'cli', ...ADDRESS, lastSeenAt: new Date() });
+  return new DesktopAgentSession(env, ADDRESS.userId, ADDRESS.installId, 10 * MIN);
+}
+function startHub(): void {
+  hub = new HubStandIn(redis, ADDRESS, { resultAck: hubKnows });
+  connector.hubUp = hub;
+}
+/** Replace the hub: the old process goes now, the new one is up `downMs` later. */
+function replaceHub(downMs: number, opts = { forgets: true }): void {
+  connector.hubUp = null;
+  hub.stop(opts);
+  setTimeout(startHub, downMs);
+}
+/** Run `op` and keep how it ended, so that a rejection never goes unhandled while time passes. */
+function watch<T>(op: Promise<T>): { value?: T; error?: any; at?: number } {
+  const seen: { value?: T; error?: any; at?: number } = {};
+  op.then((v) => { seen.value = v; seen.at = Date.now(); }, (e) => { seen.error = e; seen.at = Date.now(); });
+  return seen;
+}
+const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  redis = world.redis = new RedisStandIn();
+});
+afterEach(() => { vi.useRealTimers(); });
+
+describe('a command that runs across a restart of the hub', () => {
+  const combinations = [
+    { hub: true, connector: true },
+    { hub: true, connector: false },
+    { hub: false, connector: true },
+    { hub: false, connector: false },
+  ];
+  for (const knows of combinations) {
+    const name = `${knows.connector ? 'new' : 'old'} connector, ${knows.hub ? 'new' : 'old'} hub`;
+
+    it(`${name}: five minutes, hub replaced three times, same result, run once`, async () => {
+      const session = start({ build: FIVE_MINUTES }, knows);
+      const undisturbed = watch(session.exec('build'));
+      await pass(5 * MIN + 1_000);
+
+      const parts: string[] = [];
+      const disturbed = watch(session.exec('build', { onChunk: (c) => parts.push(c.chunk) }));
+      for (let i = 0; i < 3; i++) {
+        await pass(MIN);
+        replaceHub(15_000);
+      }
+      await pass(5 * MIN);
+
+      expect(disturbed.error).toBeUndefined();
+      expect(disturbed.value).toEqual(undisturbed.value);
+      expect(connector.runs).toEqual(['build', 'build']);
+      expect(new Set(parts).size).toBe(parts.length);
+      // Only a pair that both keep the parts loses none of them.
+      if (knows.hub && knows.connector) expect(parts.join('')).toBe(disturbed.value!.stdout);
+    });
+  }
+
+  it('that ends while the hub is away delivers its result after the runner is back', async () => {
+    const session = start({ test: { ms: 60_000, parts: ['ok'], exitCode: 3 } });
+    const seen = watch(session.exec('test'));
+    await pass(50_000);
+    replaceHub(40_000);
+    await pass(80_000);
+    expect(seen.value).toMatchObject({ stdout: 'ok', exitCode: 3 });
+    expect(connector.runs).toEqual(['test']);
+  });
+
+  it('is not given up at its own time limit while the hub is away', async () => {
+    const session = start({ test: { ms: 60_000, parts: ['ok'] } });
+    // The engine would stop listening after 60 + 30 s; the runner is back after ~103 s.
+    const seen = watch(session.exec('test', { timeout: 60_000 }));
+    await pass(40_000);
+    replaceHub(60_000);
+    await pass(90_000);
+    expect(seen.value).toMatchObject({ stdout: 'ok', exitCode: 0 });
+  });
+
+  it('gets a cancel that was sent into the gap', async () => {
+    const session = start({ build: FIVE_MINUTES });
+    const stop = new AbortController();
+    const seen = watch(session.exec('build', { abortSignal: stop.signal }));
+    await pass(MIN);
+    replaceHub(20_000);
+    stop.abort();
+    await pass(50_000);
+    expect(connector.cancelled).toHaveLength(1);
+    expect(seen.error).toMatchObject({ code: 'command_cancelled' });
+  });
+});
+
+describe('a result that does not come after the gap', () => {
+  it('is asked about once per gap, 30 seconds after the machine is back', async () => {
+    const session = start({ build: FIVE_MINUTES });
+    const seen = watch(session.exec('build'));
+    await pass(MIN);
+    replaceHub(10_000);
+    await pass(40_000);
+    expect(redis.sent('exec_status')).toHaveLength(0);
+    await pass(15_000);
+    expect(redis.sent('exec_status')).toHaveLength(1);
+    await pass(5 * MIN);
+    expect(redis.sent('exec_status')).toHaveLength(1);
+    expect(seen.value?.exitCode).toBe(0);
+  });
+
+  it('"unknown" is an error that says the command may have run', async () => {
+    const session = start({ build: FIVE_MINUTES });
+    const seen = watch(session.exec('build'));
+    await pass(MIN);
+    connector.forget(); // the container was restarted along with the connection
+    replaceHub(10_000);
+    await pass(70_000);
+    expect(seen.error).toMatchObject({ name: 'DesktopAgentError', code: COMMAND_LOST });
+    expect(seen.error.message).toMatch(/may have run/);
+    expect(connector.runs).toEqual(['build']);
+  });
+
+  // Neither side keeps the result unless both do, and then it is as it was
+  // before: lost. The question gets no answer, so the time limit decides.
+  for (const knows of [{ hub: true, connector: false }, { hub: false, connector: true }, { hub: false, connector: false }]) {
+    const name = `${knows.connector ? 'new' : 'old'} connector, ${knows.hub ? 'new' : 'old'} hub`;
+    it(`${name}: the time limit decides, and the error says it may have run`, async () => {
+      const session = start({ test: { ms: 60_000 } }, knows);
+      const seen = watch(session.exec('test', { timeout: 2 * MIN }));
+      await pass(55_000);
+      replaceHub(20_000); // the result falls into the gap
+      await pass(80_000);
+      expect(redis.sent('exec_status')).toHaveLength(1);
+      expect(seen.at).toBeUndefined();
+      await pass(2 * MIN);
+      expect(seen.error).toMatchObject({ code: 'desktop_failed' });
+      expect(seen.error.message).toMatch(/may have run/);
+      expect(connector.runs).toEqual(['test']);
+    });
+  }
+});
+
+describe('a new command while the hub is away', () => {
+  it('waits for the machine and runs once', async () => {
+    const session = start({ ls: { ms: 100, parts: ['a'] } });
+    replaceHub(60_000);
+    const seen = watch(session.exec('ls'));
+    await pass(59_000);
+    expect(seen.at).toBeUndefined();
+    await pass(40_000);
+    expect(seen.value?.stdout).toBe('a');
+    expect(connector.runs).toEqual(['ls']);
+  });
+
+  it('is offered again when presence still says "there" but no hub took it', async () => {
+    const session = start({ ls: { ms: 100, parts: ['a'] } });
+    // The hub was killed, so its presence key lives on for up to 70 s.
+    replaceHub(20_000, { forgets: false });
+    const seen = watch(session.exec('ls'));
+    await pass(19_000);
+    expect(redis.sent('exec')).toHaveLength(0);
+    await pass(20_000);
+    expect(seen.value?.stdout).toBe('a');
+    expect(redis.sent('exec')).toHaveLength(1);
+    expect(connector.runs).toEqual(['ls']);
+  });
+
+  it('the time it waits does not count against its own limit', async () => {
+    const session = start({ slow: { ms: 50_000, parts: ['a'] } });
+    replaceHub(40_000, { forgets: false });
+    const seen = watch(session.exec('slow', { timeout: 55_000 }));
+    await pass(140_000);
+    expect(seen.value?.stdout).toBe('a');
+  });
+
+  it('that is stopped while it waits never runs', async () => {
+    const session = start({ ls: { ms: 100 } });
+    replaceHub(30_000, { forgets: false });
+    const stop = new AbortController();
+    const seen = watch(session.exec('ls', { abortSignal: stop.signal }));
+    await pass(5_000);
+    stop.abort();
+    await pass(2 * MIN);
+    expect(seen.error).toMatchObject({ code: 'command_cancelled' });
+    expect(connector.runs).toEqual([]);
+  });
+});
+
+describe('a machine that stays away', () => {
+  it('fails a running command after 90 seconds, and says it may have run', async () => {
+    const session = start({ build: FIVE_MINUTES });
+    const seen = watch(session.exec('build'));
+    await pass(MIN);
+    replaceHub(10 * MIN);
+    await pass(80_000);
+    expect(seen.at).toBeUndefined();
+    await pass(30_000);
+    expect(seen.error).toMatchObject({ code: ENV_OFFLINE });
+    expect(seen.error.message).toMatch(/may have run/);
+  });
+
+  it('fails a new command after 90 seconds and the next one at once; neither runs later', async () => {
+    const session = start({ ls: { ms: 100 } });
+    replaceHub(5 * MIN);
+    const first = watch(session.exec('ls'));
+    await pass(80_000);
+    expect(first.at).toBeUndefined();
+    await pass(15_000);
+    expect(first.error).toMatchObject({ code: ENV_OFFLINE });
+    const second = watch(session.exec('ls'));
+    await pass(100);
+    expect(second.error).toMatchObject({ code: ENV_OFFLINE });
+    await pass(10 * MIN);
+    expect(connector.runs).toEqual([]);
+  });
+
+  it('a request no hub ever took says that it was not run, and is not sent afterwards', async () => {
+    const session = start({ ls: { ms: 100 } });
+    hub.stop({ forgets: false });
+    connector.hubUp = null;
+    const keepKey = setInterval(() => redis.set('desktop:presence:user_1:cli-abc', 70_000), 10_000);
+    const seen = watch(session.exec('ls'));
+    await pass(95_000);
+    expect(seen.error).toMatchObject({ code: ENV_OFFLINE });
+    expect(seen.error.message).toMatch(/was not run/);
+    clearInterval(keepKey);
+    startHub();
+    await pass(5 * MIN);
+    expect(connector.runs).toEqual([]);
+  });
+});
+
+describe('the wire', () => {
+  it('drops an output part it has seen, whatever order they come in, and keeps unnumbered ones', async () => {
+    const session = start({ build: FIVE_MINUTES });
+    const parts: string[] = [];
+    const seen = watch(session.exec('build', { onChunk: (c) => parts.push(c.chunk) }));
+    await pass(1);
+    const id = redis.sent('exec')[0].id;
+    const part = (chunk: string, n?: number) =>
+      redis.publish(`desktop:stream:${id}`, JSON.stringify({ kind: 'exec_chunk', id, stream: 'stdout', chunk, seq: 0, n }));
+    part('b', 101); part('a', 100); part('b', 101); part('a', 100); part('x'); part('x');
+    await pass(1);
+    expect(parts).toEqual(['b', 'a', 'x', 'x']);
+    expect(seen.at).toBeUndefined();
+  });
+
+  it('does not let ioredis publish an unconfirmed command a second time', async () => {
+    const session = start({ ls: { ms: 100 } });
+    world.options.length = 0;
+    void watch(session.exec('ls'));
+    await pass(1_000);
+    expect(world.options).toContainEqual(expect.objectContaining({ autoResendUnfulfilledCommands: false }));
+  });
+});

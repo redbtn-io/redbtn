@@ -14,7 +14,8 @@
  * ("blocked, stop" vs "slow, maybe retry").
  *
  * The mid-flight case is the one the pre-flight check alone cannot cover: the
- * connector was live when the op started and died while it waited.
+ * connector was live when the op started and died while it waited. There a short
+ * absence is no verdict yet (hub-restart.test.ts), a long one is.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
@@ -24,7 +25,8 @@ vi.mock('../../src/lib/tools/native/desktop-request', () => ({
 }));
 
 const probe = vi.fn();
-vi.mock('../../src/lib/environments/desktop-presence', () => ({
+vi.mock('../../src/lib/environments/desktop-presence', async (original) => ({
+  ...(await original<object>()),
   probeDesktopPresence: (...a: unknown[]) => probe(...a),
 }));
 
@@ -34,6 +36,7 @@ import {
   LIVENESS_POLL_MS,
   offlineMessage,
 } from '../../src/lib/environments/DesktopAgentSession';
+import { PRESENCE_GAP_MS } from '../../src/lib/environments/desktop-presence';
 import type { IEnvironment } from '../../src/lib/environments/types';
 import { buildEnv } from './_helpers';
 
@@ -125,19 +128,19 @@ describe('DesktopAgentSession — offline environments', () => {
     expect(raw).not.toHaveBeenCalled();
   });
 
-  it('a connector that dies MID-op is caught within one poll interval, not at the relay timeout', async () => {
+  it('a connector that dies MID-op is caught once the gap is a verdict, not at the relay timeout', async () => {
     vi.useFakeTimers();
-    // Live at dispatch, gone by the first in-flight poll — the redeploy case.
+    // Live at dispatch, gone by the first in-flight poll, and it stays gone.
     probe.mockResolvedValueOnce(online).mockResolvedValue(offline);
     raw.mockImplementation(() => new Promise(() => { /* the 630 s wait */ }));
 
     const pending = session().exec('sleep 600');
     const assertion = expect(pending).rejects.toMatchObject({ code: ENV_OFFLINE });
 
-    await vi.advanceTimersByTimeAsync(LIVENESS_POLL_MS + 10);
+    await vi.advanceTimersByTimeAsync(LIVENESS_POLL_MS + PRESENCE_GAP_MS + 10);
     await assertion;
     // It never reached the relay's own timeout.
-    expect(LIVENESS_POLL_MS).toBeLessThan(630_000);
+    expect(LIVENESS_POLL_MS + PRESENCE_GAP_MS).toBeLessThan(630_000);
   });
 
   it('an op that finishes before the first poll settles normally, poller cleaned up', async () => {
