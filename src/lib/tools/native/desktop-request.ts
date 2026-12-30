@@ -460,7 +460,7 @@ export interface RequestDesktopRawArgs {
   onOpen?: (link: RelayLink) => void;
   onStatus?: (status: ExecStatus) => void;
   /** Asked when the timeout has passed; true keeps the answer channel open a little longer. */
-  keepWaiting?: () => boolean;
+  keepWaiting?: () => boolean | Promise<boolean>;
 }
 
 /** Pause between two looks at something we wait for: a hub to listen, or `keepWaiting`. */
@@ -471,7 +471,6 @@ const WAIT_STEP_MS = 1_000;
  * back under the request's own id, so it must never be taken for the result.
  */
 function readExecStatus(parsed: AnyObject): ExecStatus | null {
-  if (parsed.kind !== 'exec_status' && parsed.kind !== 'exec_status_result') return null;
   const status = parsed.status ?? parsed.state ?? parsed.result?.status;
   return status === 'running' || status === 'done' || status === 'unknown' ? status : null;
 }
@@ -546,6 +545,7 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
           return;
         }
         if (!parsed || typeof parsed !== 'object') return;
+        if (settled || (parsed.id !== undefined && parsed.id !== id)) return;
         if (channel === streamChannel) {
           if (args.onChunk && parsed.kind === 'exec_chunk') {
             if (typeof parsed.n === 'number') {
@@ -563,7 +563,8 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
         if (args.kind === 'exec' && parsed.kind === 'ack') {
           return;
         }
-        if (parsed.kind === 'exec_status' || parsed.kind === 'exec_status_result') {
+        const kind = parsed.kind ?? parsed.type;
+        if (kind === 'exec_status' || kind === 'exec_status_result') {
           const status = readExecStatus(parsed);
           if (status) args.onStatus?.(status);
           return;
@@ -587,8 +588,10 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
       const startTimeout = (): void => {
         if (settled) return;
         if (timer) clearTimeout(timer);
-        const giveUp = (): void => {
-          if (args.keepWaiting?.()) {
+        const giveUp = async (): Promise<void> => {
+          const wait = await args.keepWaiting?.();
+          if (settled) return;
+          if (wait) {
             timer = setTimeout(giveUp, WAIT_STEP_MS);
             return;
           }

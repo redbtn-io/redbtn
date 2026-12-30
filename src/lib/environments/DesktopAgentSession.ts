@@ -348,11 +348,8 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
         how();
       };
 
-      const ask = (): void => {
-        askAt = null;
-        const retry = () => { if (!away) askAt = Date.now() + GAP_POLL_MS; };
-        link?.send('exec_status').then((heard) => { if (!heard) retry(); }, retry);
-      };
+      let checking: Promise<void> | undefined;
+      let awaitingStatus = false;
 
       const look = async (): Promise<void> => {
         const result = await this.probeLiveness().catch(() => null);
@@ -361,6 +358,7 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
         if (result?.verdict === 'offline') {
           away = hadGap = true;
           askAt = null;
+          awaitingStatus = false;
           if (this.absentForMs() >= PRESENCE_GAP_MS) {
             const err = this.offlineError();
             err.message += link?.isDelivered() === false
@@ -372,23 +370,42 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
           this.absence = null;
           if (away) {
             away = false;
-            askAt = now + STATUS_AFTER_GAP_MS;
-            holdUntil = askAt + RELAY_GRACE_MS;
+            holdUntil = now + STATUS_AFTER_GAP_MS + RELAY_GRACE_MS;
+            if (kind === 'exec' && link?.isDelivered()) askAt = now + STATUS_AFTER_GAP_MS;
             // A cancel sent during the gap reached nobody.
             if (extra?.abortSignal?.aborted) link?.send('exec_cancel').catch(() => undefined);
           }
-          if (askAt !== null && now >= askAt) ask();
+          if (askAt !== null && now >= askAt) {
+            askAt = null;
+            awaitingStatus = true;
+            // Ask once. A lost status response or an old connector leaves
+            // the original relay deadline as the backstop.
+            link?.send('exec_status').catch(() => undefined);
+          }
         }
-        schedule();
+      };
+
+      // The relay deadline can fall between polls. Share any probe in
+      // progress and check once more before closing the reply channel.
+      const check = (): Promise<void> => {
+        if (checking) return checking;
+        if (timer) clearTimeout(timer);
+        checking = look().finally(() => {
+          checking = undefined;
+          if (!settled) schedule();
+        });
+        return checking;
       };
 
       const schedule = (): void => {
-        timer = setTimeout(() => void look(), away || askAt !== null ? GAP_POLL_MS : LIVENESS_POLL_MS);
+        timer = setTimeout(() => void check(), away || askAt !== null ? GAP_POLL_MS : LIVENESS_POLL_MS);
         // Never let the poller hold the process open on its own.
         timer.unref?.();
       };
 
       const onStatus = (status: ExecStatus): void => {
+        if (!awaitingStatus) return;
+        awaitingStatus = false;
         if (status === 'unknown') {
           settle(() => reject(new DesktopAgentError(COMMAND_LOST,
             `The connection to environment ${this.environmentId} was interrupted and the machine no longer knows ` +
@@ -409,7 +426,11 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
         onChunk: extra?.onChunk,
         abortSignal: extra?.abortSignal,
         deliveryWaitMs: PRESENCE_GAP_MS,
-        keepWaiting: () => away || Date.now() < holdUntil,
+        keepWaiting: async () => {
+          if (away || Date.now() < holdUntil) return true;
+          await check();
+          return away || Date.now() < holdUntil;
+        },
         onOpen: (opened) => {
           link = opened;
           if (settled) opened.close();

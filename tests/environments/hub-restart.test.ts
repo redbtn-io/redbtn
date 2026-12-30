@@ -138,6 +138,25 @@ describe('a command that runs across a restart of the hub', () => {
     expect(connector.runs).toEqual(['test']);
   });
 
+  it('checks presence at the deadline even if the next scheduled poll is later', async () => {
+    // A short sftp request can reach its deadline before the first poll.
+    start({});
+    const env = buildEnv({ kind: 'cli', ...ADDRESS });
+    const session = new DesktopAgentSession(env, ADDRESS.userId, ADDRESS.installId, 5_000);
+    const seen = watch(session.sftpRead('/file'));
+    await pass(1_000);
+    const id = redis.sent('sftp_read')[0].id;
+    replaceHub(10_000);
+    await pass(17_000);
+    expect(seen.at).toBeUndefined();
+    await pass(30_000);
+    expect(redis.sent('exec_status')).toHaveLength(0);
+    hub.receive({ kind: 'sftp_read_result', id, ok: true, result: { contentB64: 'b2s=' } });
+    await pass(1);
+    expect(seen.value?.toString()).toBe('ok');
+    expect(redis.sent('sftp_read')).toHaveLength(1);
+  });
+
   it('gets a cancel that was sent into the gap', async () => {
     const session = start({ build: FIVE_MINUTES });
     const stop = new AbortController();
@@ -164,6 +183,61 @@ describe('a result that does not come after the gap', () => {
     await pass(5 * MIN);
     expect(redis.sent('exec_status')).toHaveLength(1);
     expect(seen.value?.exitCode).toBe(0);
+  });
+
+  it('does not repeat an unanswered status question or mistake other frames for the result', async () => {
+    const session = start({ build: FIVE_MINUTES });
+    const seen = watch(session.exec('build'));
+    await pass(5_000);
+    const id = redis.sent('exec')[0].id;
+    const reply = (frame: object) => redis.publish(`desktop:reply:${id}`, JSON.stringify(frame));
+    reply({ kind: 'exec_status', id, status: 'unknown' }); // unsolicited
+    replaceHub(10_000);
+    await pass(20_000);
+    const publish = redis.publish.bind(redis);
+    const spy = vi.spyOn(redis, 'publish').mockImplementation((channel, message) => {
+      if (JSON.parse(message).kind === 'exec_status') throw new Error('publish outcome uncertain');
+      return publish(channel, message);
+    });
+    await pass(MIN);
+    expect(spy.mock.calls.filter(([, message]) => JSON.parse(message).kind === 'exec_status')).toHaveLength(1);
+    spy.mockRestore();
+    reply({ kind: 'exec_status_result', id: 'wrong', status: 'unknown' });
+    reply({ type: 'exec_status', id, status: 'running' });
+    reply({ kind: 'ack', id });
+    await pass(1);
+    expect(seen.at).toBeUndefined();
+    await pass(5 * MIN);
+    expect(seen.value?.stdout).toBe(FIVE_MINUTES.parts!.join(''));
+    expect(connector.runs).toEqual(['build']);
+  });
+
+  it('keeps the original subscription for done and the resent result', async () => {
+    const session = start({ test: { ms: 12_000, parts: ['ok'] } });
+    const seen = watch(session.exec('test'));
+    await pass(5_000);
+    const id = redis.sent('exec')[0].id;
+    replaceHub(10_000);
+    await pass(11_000);
+    // Lose the first result on re-registration before the hub can claim or ack it.
+    const forward = hub.receive.bind(hub);
+    let dropped = false;
+    vi.spyOn(hub, 'receive').mockImplementation(frame => {
+      if (frame.kind === 'exec_result' && !dropped) {
+        dropped = true;
+        return;
+      }
+      forward(frame);
+    });
+    await pass(45_000);
+    expect(dropped).toBe(true);
+    expect(redis.sent('exec_status')).toEqual([{ kind: 'exec_status', id }]);
+    expect(redis.published.filter(p => p.channel === `desktop:reply:${id}`).map(p => p.frame)).toEqual([
+      { kind: 'exec_status', id, status: 'done' },
+      expect.objectContaining({ kind: 'exec_result', id, resent: true }),
+    ]);
+    expect(seen.value?.stdout).toBe('ok');
+    expect(connector.runs).toEqual(['test']);
   });
 
   it('"unknown" is an error that says the command may have run', async () => {
@@ -316,6 +390,23 @@ describe('the wire', () => {
     await pass(1);
     expect(parts).toEqual(['b', 'a', 'x', 'x']);
     expect(seen.at).toBeUndefined();
+  });
+
+  it('drops replays without discarding unseen lower numbers on long streams', async () => {
+    const session = start({ build: FIVE_MINUTES });
+    const parts: string[] = [];
+    watch(session.exec('build', { onChunk: c => parts.push(c.chunk) }));
+    await pass(1);
+    const id = redis.sent('exec')[0].id;
+    const part = (n: number) => redis.publish(`desktop:stream:${id}`,
+      JSON.stringify({ kind: 'exec_chunk', id, stream: 'stdout', n, chunk: String(n) }));
+    for (let n = 1; n <= 4100; n++) part(n);
+    part(0);
+    part(1);
+    part(4100);
+    await pass(1);
+    expect(parts).toHaveLength(4101);
+    expect(parts.at(-1)).toBe('0');
   });
 
   it('does not let ioredis publish an unconfirmed command a second time', async () => {
