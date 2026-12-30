@@ -181,13 +181,13 @@ const readFileTool: NativeToolDefinition = {
     // Prefix each line with its 1-indexed line number + tab.
     const asked = lines.slice(sliceStart, sliceEnd).map((line, idx) => `${sliceStart + idx + 1}\t${line}`);
     const numbered = isModelCaller(context)
-      ? linesThatFit(asked, limitFor(context, args.limit === undefined ? LIMITS.answer : LIMITS.asked))
+      ? linesThatFit(asked, limitFor(context, LIMITS.answer))
       : asked;
 
     const lineCount = numbered.length;
     const nextOffset = sliceStart + lineCount;
     const note = lineCount < asked.length
-      ? `Lines ${sliceStart + 1}-${nextOffset} of ${totalLines}: more would be too long for one answer. Go on with offset ${nextOffset}.`
+      ? `Lines ${sliceStart + 1}-${nextOffset} of ${totalLines}: more would be too long for one answer. Go on with offset ${nextOffset}, or search it with grep_files.`
       : numbered[0] !== asked[0] ? 'This line is too long for one answer. Read the rest of it with run_command, for example cut -c.' : undefined;
 
     return {

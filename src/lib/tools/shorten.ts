@@ -12,17 +12,16 @@ import { redactOutput } from '../utils/redact-sensitive';
 import { FAILURE_LINES, matchesAny, PROGRESS_LINES } from './output-patterns';
 
 /**
- * In characters. About five times the average answer in production
- * (run_command 834 tokens, read_file 2,093, grep_files 1,919 on 2026-12-30), so
- * an ordinary task needs no second call and only the few huge answers are cut.
+ * In characters, about ten times the average answer in production (run_command
+ * 834 tokens, read_file 2,093, grep_files 1,919 on 2026-12-30): an ordinary
+ * task needs no second call, only the few huge answers are cut. A second call
+ * for the rest costs more than it saves, see tests/compat/compare.mjs.
  */
 export const LIMITS = {
   /** What a command printed: both streams together. */
-  output: 20_000,
-  /** Files, searches, listings, records. */
-  answer: 40_000,
-  /** A part of a file the model asked for with `limit`. */
-  asked: 100_000,
+  output: 30_000,
+  /** What a model asked to see: files, searches, listings, records, JSON, diffs. */
+  answer: 80_000,
   /** All the text of one tool result in the engine's own tool loop. */
   loop: 8_000,
 };
@@ -69,8 +68,12 @@ export function fit<T>(items: T[], max: number): T[] {
 
 // ── Output of commands ───────────────────────────────────────────────────────
 
-/** JSON, diffs and patches may be cut, but no line in them is noise. */
-const isData = (text: string) => /^\s*[[{]/.test(text) || /^(?:diff --git |@@ -\d|\+\+\+ |--- )/m.test(text);
+/** JSON, also one record per line, and diffs: read as a whole, and no line in them is noise. */
+export function isData(text: string): boolean {
+  if (/^(?:diff --git |\+\+\+ \S)/m.test(text.split('\n', 40).join('\n'))) return true;
+  if (!/^\s*[[{]/.test(text)) return false;
+  return [text, text.trimStart().split('\n', 1)[0]].some((json) => { try { return Boolean(JSON.parse(json)); } catch { return false; } });
+}
 
 /** What makes a line one of many: being progress, or being the same sentence again. Table rows and code are neither. */
 function noise(line: string): string | undefined {
@@ -117,19 +120,18 @@ function failuresIn(part: string, max: number, firstLine?: number): string {
 /**
  * Output of a command, already masked, cut to about `max` characters: its
  * beginning, what failed in the part left out, and most of all its end.
- * `whole` says where all of it is.
+ * `whole` says where all of it is; `numbered` that line numbers are the same there.
  */
-export function shortenOutput(text: string, max: number, whole: string): string {
+export function shortenOutput(text: string, max: number, whole: string, numbered = true): string {
   if (text.length <= max) return text;
   const tidy = withoutNoise(text);
-  if (tidy.length <= max) return `[... only repeated lines are left out below. ${whole} ...]\n${tidy}`;
+  if (tidy.length <= max) return `[... only progress and repeated lines are left out below. ${whole} ...]\n${tidy}`;
   const room = Math.max(max - MARKS, 100);
   let [head, middle, tail] = split(tidy, room * 0.4, room * 0.6);
   let failures = failuresIn(middle, room);
   if (failures) {
     [head, middle, tail] = split(tidy, room * 0.25, room * 0.45);
-    // Line numbers are those of the saved output, so only when no line was dropped before.
-    failures = failuresIn(middle, room * 0.3, tidy === text && head.endsWith('\n') ? lineCount(head) + 1 : undefined);
+    failures = failuresIn(middle, room * 0.3, numbered && tidy === text && head.endsWith('\n') ? lineCount(head) + 1 : undefined);
   }
   const mark = `[... ${count(lineCount(middle), 'line')} (${count(middle.length, 'character')}) left out here. ${whole} ...]`;
   return `${head}${mark}${head.endsWith('\n') || failures ? '\n' : ''}${failures}${tail}`;

@@ -51,7 +51,7 @@ const onlyCut = (short: string, original: string) => {
   }
   return 'ok';
 };
-const LOG = Array.from({ length: 6000 }, (_, i) => `2026-12-30 12:00:${i} worker ${i} did its part`);
+const LOG = Array.from({ length: 6000 }, (_, i) => `2026-12-30 12:00:${i} worker ${i} did its part of the work, and well`);
 
 beforeEach(() => {
   session.sent.length = 0;
@@ -138,14 +138,20 @@ describe('run_command for a model', () => {
   });
 
   test.each([
-    ['JSON', JSON.stringify(Array.from({ length: 3000 }, () => ({ status: 'waiting for it', n: 0 })), null, 2)],
-    ['JSON in one line', JSON.stringify(Array.from({ length: 3000 }, (_, i) => ({ id: i, text: 'error: none' })))],
-    ['a diff', `diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,4000 +1,4000 @@\n${'+same line again\n'.repeat(4000)}`],
-    ['code', Array.from({ length: 1500 }, (_, i) => `  if (x === ${i}) {\r\n    throw new Error('no');\r\n  }`).join('\r\n')],
+    ['JSON', JSON.stringify(Array.from({ length: 9000 }, () => ({ status: 'waiting for it', n: 0 })), null, 2)],
+    ['JSON in one line', JSON.stringify(Array.from({ length: 9000 }, (_, i) => ({ id: i, text: 'error: none' })))],
+    ['a diff', `diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,4000 +1,4000 @@\n${'+same line again\n'.repeat(9000)}`],
+    ['code', Array.from({ length: 2500 }, (_, i) => `  if (x === ${i}) {\r\n    throw new Error('no');\r\n  }`).join('\r\n')],
   ])('%s is only cut, with a mark', async (_name, text) => {
     const { stdout } = await model(runCommand, { command: print(text) });
     expect(stdout).toMatch(/left out/);
     expect(onlyCut(stdout.replace(/^\d+: /gm, ''), text)).toBe('ok');
+  });
+
+  test('JSON and diffs up to the size of a file are whole', async () => {
+    const json = JSON.stringify(Array.from({ length: 1000 }, (_, i) => ({ id: i, name: 'a name' })), null, 1);
+    expect(json.length).toBeGreaterThan(LIMITS.output);
+    expect((await model(runCommand, { command: print(json) })).stdout).toBe(json);
   });
 
   test('progress and repeated lines make room when an output is too long', async () => {
@@ -258,7 +264,6 @@ describe('files, searches and listings for a model', () => {
     expect(first.note).toContain(`offset ${first.lineCount}`);
     expect((await model(readFile, { path: at('long.log') })).content).toBe(first.content);
     expect((await model(readFile, { path: at('long.log'), offset: first.lineCount, limit: 1 })).content).toBe(`${first.lineCount + 1}\t${LOG[first.lineCount]}`);
-    expect((await model(readFile, { path: at('long.log'), limit: 1500 })).lineCount).toBe(1500); // asked for, and given
   });
 
   test('read_file cuts only a line that is too long by itself', async () => {
@@ -292,7 +297,7 @@ describe('files, searches and listings for a model', () => {
 
   test('list_dir gives sizes and dates as long as they fit', async () => {
     mkdirSync(at('many'));
-    for (let i = 0; i < 480; i++) writeFileSync(at(`many/${'some-longer-name-'.repeat(2)}${i}.txt`), '');
+    for (let i = 0; i < 480; i++) writeFileSync(at(`many/${'some-longer-name-'.repeat(7)}${i}.txt`), '');
     expect((await model(listDir, { path: session.root })).entries[0]).toHaveProperty('size');
     const names = await model(listDir, { path: at('many') });
     expect(names.entries).toHaveLength(480);
@@ -304,7 +309,7 @@ describe('records for a model', () => {
   const answer = (payload: object, args = {}, extra = {}) => recordAnswer(payload as any, args, context('model', extra)).content[0].text;
 
   test('whole when ordinary, or when asked for', () => {
-    const small = { run: { status: 'completed', output: 'x'.repeat(30_000) } };
+    const small = { run: { status: 'completed', output: 'x'.repeat(70_000) } };
     expect(answer(small)).toBe(JSON.stringify(small));
     const huge = { logs: LOG };
     expect(answer(huge, { full: true })).toBe(JSON.stringify(huge));

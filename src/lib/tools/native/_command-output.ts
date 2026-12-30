@@ -9,7 +9,7 @@ import type { IEnvironmentSession } from '../../environments/IEnvironmentSession
 import type { ExecResult } from '../../environments/types';
 import type { NativeToolContext } from '../native-registry';
 import { redactOutput } from '../../utils/redact-sensitive';
-import { LIMITS, limitFor, shortenOutput } from '../shorten';
+import { isData, LIMITS, limitFor, shortenOutput } from '../shorten';
 
 /** Kept of a stream: this much of its beginning, and this much of its end. */
 const KEPT = 500_000;
@@ -103,10 +103,11 @@ async function saved(session: IEnvironmentSession | null, runId: string, text: s
 /** Where the whole output is, for the mark in a text that was cut. */
 export const wholeIn = (file: string) => `All of it is in ${file}: search it with run_command, for example grep -n or sed -n '100,200p'.`;
 
-/** Both streams share the limit: a long one gets at least half, and whatever the other leaves. */
-export function limits(context: NativeToolContext, stdout: number, stderr: number): { stdout: number; stderr: number } {
+/** Both streams share the limit: a long one gets at least half, and whatever the other leaves. Data gets what a file does. */
+export function limits(context: NativeToolContext, stdout: string, stderr: string): { stdout: number; stderr: number } {
   const all = limitFor(context, LIMITS.output);
-  return { stdout: Math.max(all / 2, all - stderr), stderr: Math.max(all / 2, all - stdout) };
+  const of = (text: string, other: string) => (isData(text) ? limitFor(context, LIMITS.answer) : Math.max(all / 2, all - other.length));
+  return { stdout: of(stdout, stderr), stderr: of(stderr, stdout) };
 }
 
 /** What a model gets of the two streams of a command. Without a session a long one is cut and not saved. */
@@ -121,7 +122,7 @@ export async function outputForModel(
     return parts.map(readable).join(`[... ${lost.toLocaleString('en-US')} characters left out, too many to keep ...]\n`);
   };
   const all = { stdout: text(streams.stdout), stderr: text(streams.stderr) };
-  const max = limits(context, all.stdout.length, all.stderr.length);
+  const max = limits(context, all.stdout, all.stderr);
   const cut = async (name: 'stdout' | 'stderr') => {
     if (all[name].length <= max[name]) return all[name];
     const file = await saved(session, context.runId ?? randomUUID(), all[name]);

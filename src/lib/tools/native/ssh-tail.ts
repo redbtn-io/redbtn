@@ -202,10 +202,10 @@ function tailsForModel(jobId: string, read: JobRead, lines: number, context: Nat
   };
   const stdout = last(read.stdout, 'out', read.sizes[0]);
   const stderr = last(read.stderr, 'err', read.sizes[1]);
-  const max = limits(context, stdout.length, stderr.length);
+  const max = limits(context, stdout, stderr);
   return {
-    stdout: shortenOutput(stdout, max.stdout, wholeIn(`/tmp/${jobId}_out`)),
-    stderr: shortenOutput(stderr, max.stderr, wholeIn(`/tmp/${jobId}_err`)),
+    stdout: shortenOutput(stdout, max.stdout, wholeIn(`/tmp/${jobId}_out`), false),
+    stderr: shortenOutput(stderr, max.stderr, wholeIn(`/tmp/${jobId}_err`), false),
   };
 }
 
