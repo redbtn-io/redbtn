@@ -12,6 +12,7 @@ export class Lane {
   lastActivity = Date.now();
   private askedAt?: number;
   private ask?: () => void;
+  private unwinding = false;
   private cleanups = new Set<() => Promise<void>>();
   readonly reports: string[] = [];
 
@@ -24,6 +25,8 @@ export class Lane {
   }
 
   activity(): void {
+    // A tool error caused by cancelling the silent attempt is not a reply.
+    if (this.unwinding) return;
     this.lastActivity = Date.now();
     this.askedAt = undefined;
   }
@@ -41,11 +44,14 @@ export class Lane {
    * the SAME checkout after unwinding the silent attempt. Never run two
    * writers concurrently. The run-level signal still wins during check-in. */
   async agent<T>(signal: AbortSignal | undefined, turn: (signal: AbortSignal, checkIn: boolean) => Promise<T>): Promise<T> {
-    let checkIn = false;
+    let checkIn = this.askedAt !== undefined;
     for (;;) {
       const attempt = new AbortController();
       const combined = signal ? AbortSignal.any([signal, attempt.signal]) : attempt.signal;
-      this.ask = () => attempt.abort(CHECK_IN);
+      this.ask = () => {
+        this.unwinding = true;
+        attempt.abort(CHECK_IN);
+      };
       try {
         const result = await turn(combined, checkIn);
         if (!attempt.signal.aborted || signal?.aborted) return result;
@@ -53,6 +59,7 @@ export class Lane {
         if (!attempt.signal.aborted || signal?.aborted) throw error;
       } finally {
         this.ask = undefined;
+        this.unwinding = false;
       }
       checkIn = true;
     }

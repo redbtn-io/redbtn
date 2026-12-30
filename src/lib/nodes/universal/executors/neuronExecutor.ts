@@ -967,6 +967,11 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
   }
 }
 
+function hasModelOutput(chunk: any): boolean {
+  return !!(chunk?.content?.length || chunk?.tool_call_chunks?.length || chunk?.tool_calls?.length ||
+    chunk?.additional_kwargs?.reasoning_content);
+}
+
 async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSignal?: AbortSignal): Promise<Partial<any>> {
   try {
     // Get neuron registry from run-context registry (with state fallback for tests)
@@ -1830,6 +1835,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
           }
 
           const chunk = iterResult.value;
+          if (hasModelOutput(chunk)) laneFor(callRunId)?.activity();
           chunkCount++;
 
           streamUsage = addStreamUsage(streamUsage, chunk);
@@ -2363,7 +2369,7 @@ export async function collectToolTurn(
       }
       if (next.done) break;
       const chunk = next.value;
-      if (chunk?.content || chunk?.tool_call_chunks?.length || chunk?.additional_kwargs?.reasoning_content) activity?.();
+      if (hasModelOutput(chunk)) activity?.();
       turn = turn ? turn.concat(chunk) : chunk;
       usage = addStreamUsage(usage, chunk);
       text += textOf(chunk?.content ?? '');
@@ -2753,6 +2759,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       }
 
       // Emit tool_start
+      lane?.activity();
       if (runPublisher) {
         const subgraphTag = resolveSubgraphTag(state);
         await runPublisher.toolStart(toolId, displayName, resolved?.source ?? 'native', {
@@ -2809,6 +2816,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         result = abortSignal?.aborted ? INTERRUPTED_TOOL_RESULT : { error: errMsg, _toolError: true };
         lastToolResult = result;
       } finally {
+        if (!abortSignal?.aborted) lane?.activity();
         if (onCancelHandler && runCtx?.controller?.signal) {
           try { runCtx.controller.signal.removeEventListener('abort', onCancelHandler); } catch { /* ignore */ }
         }

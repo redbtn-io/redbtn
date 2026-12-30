@@ -152,6 +152,53 @@ describe('run progress watchdog', () => {
     vi.restoreAllMocks();
   });
 
+  it('keeps an opted-in graph alive across wall limits and checks once after genuine silence', async () => {
+    const { run, getRunConfigTimeoutMs } = await import('../../src/functions/run');
+    const { laneFor } = await import('../../src/lib/run/lane');
+    const { redis, values } = makeRedis();
+    const runId = 'run-long';
+    const turns: boolean[] = [];
+    const graph = {
+      config: { name: 'Any graph', config: { lane: true, timeout: 1 }, nodes: [{ id: 'start' }] },
+      graph: {
+        async *streamEvents(state: any) {
+          await laneFor(runId)!.agent(state._abortController.signal, (signal, checkIn) => {
+            turns.push(checkIn);
+            return new Promise<void>(resolve => signal.addEventListener('abort', () => {
+              laneFor(runId)?.activity(); // cancellation noise
+              resolve();
+            }, { once: true }));
+          });
+        },
+      },
+    };
+    expect(getRunConfigTimeoutMs(graph)).toBe(0);
+    expect(getRunConfigTimeoutMs({ config: { config: { timeout: 1 } } })).toBe(1000);
+    const result = await run(makeRed(graph, redis) as any, { message: 'go' }, {
+      userId: 'user-1', graphId: 'arbitrary', runId, conversationId: 'conv-long', stream: true,
+    });
+    if (!('completion' in result)) throw new Error('expected streaming');
+    const advance = (minutes: number) => vi.advanceTimersByTimeAsync(minutes * 60_000);
+    await advance(20);
+    expect(turns).toEqual([false]);
+    for (const event of [
+      { type: 'chunk', content: 'working' }, { type: 'tool_start' },
+      { type: 'tool_output', data: { chunk: 'bytes' } }, { type: 'tool_complete' },
+    ]) {
+      await result.publisher.publish(event as any);
+      await advance(40);
+      expect(turns).toEqual([false]);
+    }
+    await result.publisher.refreshProgress();
+    await advance(5);
+    expect(turns).toEqual([false, true]);
+    await advance(5);
+    expect((await result.completion).error).toContain('made no progress');
+    expect(turns).toEqual([false, true]);
+    expect(laneFor(runId)).toBeUndefined();
+    expect(values.has(RunKeys.lock('conv-long'))).toBe(false);
+  });
+
   it('fails a wedged streaming iterator, emits terminal events, and releases the lock', async () => {
     const { run } = await import('../../src/functions/run');
     const { redis, values, lists } = makeRedis();

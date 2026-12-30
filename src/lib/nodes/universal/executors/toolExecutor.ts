@@ -17,6 +17,7 @@ import { runControlRegistry } from '../../../run/RunControlRegistry';
 import { conversationOfCall } from '../../../run/pin-identity';
 import { awaitWithCancelGrace } from '../../../run/tool-cancel';
 import { getRunPublisher, getMcpClient, getConnectionManager, getGraphRegistry, getMeteringClient } from '../../../run/contextLookup';
+import { laneFor } from '../../../run/lane';
 import { ToolHangError, withToolIdleWatchdog, type ToolIdleWatchdogHandle } from '../../../tools/tool-idle-watchdog';
 import { getNativeRegistry } from '../../../tools/native-registry';
 import { resolveToolStepTrust } from '../../../tools/caller-trust';
@@ -326,7 +327,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                             getRunSignal(state),
                             runPublisher || null,
                             toolId,
-                            resolveMcpToolIdleTimeoutMs(config),
+                            laneFor(state.runId || state.data?.runId) ? 0 : resolveMcpToolIdleTimeoutMs(config),
                         );
                     }
                     throw new Error(`Tool "${toolName}" not available in parser context`);
@@ -665,7 +666,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                             config.toolName,
                             renderedParams,
                             nativeContext,
-                            resolveNativeToolIdleTimeoutMs(config),
+                            laneFor(state.runId || state.data?.runId) ? 0 : resolveNativeToolIdleTimeoutMs(config),
                         ),
                         getRunSignal(state),
                         { toolName: displayName },
@@ -795,7 +796,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                         getRunSignal(state),
                         runPublisher || null,
                         toolId,
-                        resolveMcpToolIdleTimeoutMs(config),
+                        laneFor(state.runId || state.data?.runId) ? 0 : resolveMcpToolIdleTimeoutMs(config),
                     ),
                     getRunSignal(state),
                     { toolName: config.toolName },

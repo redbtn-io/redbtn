@@ -146,7 +146,7 @@ const runCommandTool: NativeToolDefinition = {
       },
       timeout: {
         type: 'integer',
-        description: `Hard timeout in milliseconds; the command is killed when it elapses. Defaults to ${DEFAULT_TIMEOUT_MS} when omitted. Raise it for a slow build, or use ssh_run_async for anything genuinely long-running.`,
+        description: `Hard timeout in milliseconds; the command is killed when it elapses. When omitted, lanes monitor inactivity and other runs default to ${DEFAULT_TIMEOUT_MS}. Raise it for a slow build, or use ssh_run_async for anything genuinely long-running.`,
         minimum: 100,
       },
       env: {
@@ -205,7 +205,7 @@ const runCommandTool: NativeToolDefinition = {
 
     const command = args.command;
     const workingDir = args.cwd;
-    // Omitted timeout = DEFAULT_TIMEOUT_MS, NOT "unbounded" (see the constant).
+    // Lanes use command CPU and output under the run watchdog unless a caller sets a deadline.
     const lane = laneFor(context.runId ?? state?.runId);
     const timeout = args.timeout ?? (lane ? 0 : DEFAULT_TIMEOUT_MS);
     const envVars = args.env;
