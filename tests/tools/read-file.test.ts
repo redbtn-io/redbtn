@@ -187,7 +187,7 @@ describe('read_file — happy path', () => {
     expect(body.content).toBe('');
   });
 
-  test('refuses state.data.userId when publisher is missing', async () => {
+  test('accepts state.data.userId in a standalone server call', async () => {
     vi.mocked(loadAndResolveEnvironment).mockClear();
     fakeAcquire({ sftpRead: vi.fn().mockResolvedValue(Buffer.from('hi', 'utf8')) });
     const r = await readFileTool.handler(
@@ -201,8 +201,8 @@ describe('read_file — happy path', () => {
         abortSignal: null,
       },
     );
-    expect(r.isError).toBe(true);
-    expect(loadAndResolveEnvironment).not.toHaveBeenCalled();
+    expect(r.isError).toBeFalsy();
+    expect(loadAndResolveEnvironment).toHaveBeenCalledWith('env_test', 'user_a');
   });
 });
 

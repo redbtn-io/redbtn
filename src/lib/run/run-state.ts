@@ -123,11 +123,12 @@ export async function initializeRunState(
   redis: Pick<Redis, 'eval' | 'set'>,
   params: Parameters<typeof createInitialRunState>[0] & RunOwner,
   ttl: number = RunConfig.STATE_TTL_SECONDS,
+  resetReplay = true,
 ): Promise<InitializeRunStateResult> {
   // Queue producers and workers must derive the same claim.
   const { userId, connectionIdentityUserId } = createRunIdentity(params);
   params = { ...params, userId, connectionIdentityUserId };
   const state = createInitialRunState(params);
-  const status = await writeRunState(redis, state, ttl, params, 'init');
+  const status = await writeRunState(redis, state, ttl, params, resetReplay ? 'init' : 'save');
   return status === 'conflict' ? { status } : { status, state };
 }

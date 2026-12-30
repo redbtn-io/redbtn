@@ -152,7 +152,12 @@ export class RunLock {
 
   async isHeldByRun(conversationId: string, runId: string, agentId?: string): Promise<boolean> {
     const token = await this.redis.get(RunKeys.lock(conversationId, agentId));
-    return !!token?.startsWith(deliveryPrefix(runId));
+    if (!token || token.startsWith('"')) return !!token?.startsWith(deliveryPrefix(runId));
+    // Alpha locks are opaque nonces. Its publisher owns the pointer and run envelope.
+    const [pointer, raw] = await this.redis.mget(RunKeys.conversationRun(conversationId), RunKeys.state(runId));
+    if (pointer !== runId || !raw) return false;
+    const state = JSON.parse(raw);
+    return state.runId === runId && (state.status === 'running' || state.status === 'pending');
   }
 
   async isLocked(conversationId: string, agentId?: string): Promise<boolean> {

@@ -95,7 +95,7 @@ jobs:
           set -eu
           mkdir -p node_modules/.redbtn-alpha
           cd node_modules/.redbtn-alpha
-          archive=$(npm pack --silent --ignore-scripts @redbtn/redbtn@0.0.353-alpha)
+          archive=$(npm pack --silent --ignore-scripts @redbtn/redbtn@0.0.354-alpha)
           tar -xzf "$archive"
           echo "REDBTN_ALPHA_DIR=$PWD/package" >> "$GITHUB_ENV"
 

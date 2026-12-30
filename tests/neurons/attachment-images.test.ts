@@ -39,7 +39,7 @@ describe('resolveImageAttachments', () => {
 
   it('requires authorization for the exact hub id even with a run user and service key', async () => {
     const fetchFn = vi.fn();
-    for (const opts of [{ userId: 'u1' }, { ...approved, userId: undefined },
+    for (const opts of [{ userId: 'u1', authorizedAttachmentIds: new Set<string>() }, { ...approved, userId: undefined },
       { userId: 'u1', authorizedAttachmentIds: new Set(['different']) }]) {
       expect(await resolveImageAttachments([hubRef], { ...opts, serviceKey: 'k', fetchFn })).toEqual([]);
     }

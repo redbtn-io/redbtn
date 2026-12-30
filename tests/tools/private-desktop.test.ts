@@ -169,7 +169,7 @@ describe('private desktop identity and lifecycle', () => {
 
   it('scopes streams by trusted session and preserves image input for voice', async () => {
     for (const sessionId of ['session', 'other']) {
-      const result = await call({ action: 'screenshot' }, stream(sessionId));
+      const result = await call({ action: 'screenshot' }, { ...stream(sessionId), publisher: sessionId === 'session' ? null : stream().publisher });
       expect(posts().at(-1)?.identity).toEqual({ kind: 'stream', streamId: 'stream', sessionId, agentId: 'voice' });
       expect(JSON.parse((result.content[0] as any).text).image).toEqual(image);
     }
@@ -180,7 +180,7 @@ describe('private desktop identity and lifecycle', () => {
     const invalid = [
       { ...s, privateDesktopStream: undefined }, { ...s, runId: 'run' }, { ...s, privateDesktopAgentId: 'other' },
       { ...s, state: { ...s.state, sessionId: 'other' } }, { ...s, state: { ...s.state, streamId: 'other' } },
-      { ...s, publisher: null }, { ...s, state: { ...s.state, data: { runId: 'run' } } },
+      { ...s, publisher: null, state: { ...s.state, userId: undefined } }, { ...s, state: { ...s.state, data: { runId: 'run' } } },
       { ...context, privateDesktopAgentId: undefined, nodeId: null }, { ...context, runId: null },
       { ...context, runId: 'other' },
       { ...context, abortSignal: AbortSignal.abort() },

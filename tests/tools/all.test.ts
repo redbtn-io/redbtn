@@ -314,15 +314,15 @@ it('uses the neuron bearer only at the exact HTTPS gateway and never follows red
   });
 });
 
-it.each(['echo', 'escaped echo', 'redirect', 'throw'])('keeps credentials private on %s', async mode => {
+it.each(['echo', 'escaped echo', 'text echo', 'redirect', 'throw'])('keeps credentials private on %s', async mode => {
   const ctx = context();
   const logs = ['log', 'warn', 'error'].map(key => vi.spyOn(console, key as 'log').mockImplementation(() => {}));
   const fetcher = fakeGateway(undefined, reply({ error: token }));
   await search(ctx);
   const before = fetcher.mock.calls.length;
-  if (mode === 'escaped echo') {
+  if (mode === 'escaped echo' || mode === 'text echo') {
     const encoded = JSON.stringify({ data: token }).replace('rpat_', '\\u0072pat_');
-    fetcher.mockResolvedValueOnce(Response.json({ result: { content: [{ type: 'text', text: encoded }] } }));
+    fetcher.mockResolvedValueOnce(Response.json({ result: { content: [{ type: 'text', text: (mode === 'text echo' ? 'Prefix ' : '') + encoded }] } }));
   }
   if (mode === 'redirect') fetcher.mockResolvedValueOnce(Response.redirect('https://elsewhere.invalid'));
   if (mode === 'throw') fetcher.mockRejectedValueOnce(new Error(token));

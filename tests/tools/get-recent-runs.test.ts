@@ -129,7 +129,7 @@ describe('get_recent_runs — user identity', () => {
     expect(body.error).toMatch(/not found/);
   });
 
-  test('refuses state.userId when publisher identity is unavailable', async () => {
+  test('uses the server account outside a run', async () => {
     const r = await getRecentRunsTool.handler(
       { graphId: 'graph-secure' },
       makeMockContext({
@@ -137,8 +137,8 @@ describe('get_recent_runs — user identity', () => {
       }),
     );
 
-    expect(r.isError).toBe(true);
-    expect(r.content[0].text).toMatch(/No userId/);
+    expect(r.isError).toBeFalsy();
+    expect(r.content[0].text).toContain('run-owner-1');
   });
 });
 

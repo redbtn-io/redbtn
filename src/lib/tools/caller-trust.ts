@@ -1,3 +1,4 @@
+import { runIdentity } from '../run/identity';
 /**
  * Caller trust for native tool calls.
  *
@@ -244,6 +245,7 @@ export function findInterpolatedUrlParam(
  *     never clear it.
  */
 export function isModelDrivenState(state: unknown): boolean {
+  if (runIdentity()?.modelDriven) return true;
   if (!state || typeof state !== 'object') return false;
   const s = state as AnyObject;
   return (
@@ -298,6 +300,14 @@ export function resolveToolStepTrust(args: {
       untrustedCaller: true,
       reason: 'running inside a model-invoked graph-as-tool',
     };
+  }
+  // Look through both dispatchers before interpolation erases provenance.
+  const params = args.configParams as AnyObject | undefined;
+  const target = args.toolName === 'invoke_tool' ? params?.toolName :
+    args.toolName === 'call_tool' ? params?.name : args.toolName;
+  if (isTemplatedValue(target) || (['invoke_graph', 'trigger_automation', 'start_stream_session'].includes(target?.trim?.()) &&
+      isTemplatedValue(JSON.stringify(params)))) {
+    return { untrustedCaller: true, reason: 'invocation parameters were interpolated from run state' };
   }
   const param = findInterpolatedUrlParam(args.toolName, args.configParams, args.renderedParams);
   if (param) {

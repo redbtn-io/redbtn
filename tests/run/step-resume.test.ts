@@ -47,6 +47,22 @@ function fakeRedis() {
 }
 
 describe('transcripts', () => {
+  it('keeps numbered prose and CLI sessions, scrubbing resolved values from both formats', async () => {
+    const redis = fakeRedis();
+    const state = { data: { input: { _secrets: { A: '1', B: 'private-value' } } } };
+    const create = (kind: 'cli' | 'api') => withRunPublisher({ user: 'u', id: kind }, () =>
+      StepResumeTracker.create(state, {}, kind, undefined, { redis }));
+    const api = await create('api');
+    await api.checkpoint([new HumanMessage('Step 1: private-value')]);
+    const saved = await loadStepResume(redis, 'api', api.stepKey, 'u');
+    expect(saved?.messages?.[0].content).toBe('Step 1: [redacted]');
+    const cli = await create('cli');
+    await cli.recordInterruptedCli('claude-code', 'session', { file: packFile(Buffer.from('Step 1: private-value')) });
+    const record = await loadStepResume(redis, 'cli', cli.stepKey, 'u');
+    expect(record?.sessionId).toBe('session');
+    expect(unpackFile(record!.files!.file).toString()).toBe('Step 1: [redacted]');
+  });
+
   it('a tool call without a result gets a synthetic "interrupted before completion" result', () => {
     const t = toStoredTranscript([
       new SystemMessage('sys'),

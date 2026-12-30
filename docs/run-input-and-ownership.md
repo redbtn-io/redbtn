@@ -1,5 +1,20 @@
 # Run input and ownership contract
 
+## Choosing the input contract
+
+The presence of `runtimeInput`, even `{}`, selects the split contract below.
+Without it the engine uses the merged input as 0.0.354-alpha did. It applies
+schema defaults only for usable chat IDs, then conversation inputs, automation
+mappings and the job input. It resolves secrets before state. Saved automation
+and conversation overrides take precedence over merged overrides. The engine
+does not infer where values in a merged job came from. It logs each legacy
+producer once per process by trigger, source and dispatch type.
+
+In both formats missing or expired state expands to an empty string.
+Split jobs report unavailable explicitly named secrets. Merged jobs keep the
+alpha behavior, including refusals for missing delegated and organization secrets.
+Run identity and the restrictions on child dispatch apply to both formats.
+
 ## Enqueuing a run
 
 The web app and scheduler call `prepareRunJob` from `@redbtn/redbtn`.
@@ -75,7 +90,9 @@ For authenticated hub images, verify that the sender can supply the specific
 attachment to this run. Send those IDs separately as server-only
 `authorizedAttachmentIds?: string[]`. Check the canonical ID in the hub URL,
 including when both an ID and a URL exist. The hub still checks the run
-owner at fetch time. Omit unverified IDs. Inline data and external image
+owner at fetch time. Include verified IDs from earlier messages when sending
+history. The worker passes an empty allowlist if a split job omits the list.
+Merged jobs retain the hub's existing on-behalf-of check. Inline data and external image
 URLs require no internal file read.
 
 ## Consumer changes in redbtn-io/redworker
@@ -126,15 +143,11 @@ await withRunPublisher({ user: authenticatedUserId }, () => universalNode(nodeSt
 
 Pass `userId` to the `RunPublisher` constructor. A plain publisher object
 exposes the authenticated ID as `user`.
-The server-only compatibility callers are Studio node and step previews
-(`universalNode`, model, tool, connection, transform and graph executors),
-Global State template rendering and prefetch, and local native handler calls
-with only `{ state }`, including `write_log` and account tools. These may use
-server-built `state.userId` or `state.data.userId` outside a run. Standalone
-RedRun tools also accept `REDRUN_USER_ID`. Keep HTTP, socket and stream
-payloads out of this compatibility path. Bind the authenticated publisher
-before dispatch, including callbacks and preview routes that accept external
-state. Always pass `configurable.user_id` and `thread_id` to the Mongo saver.
+Outside a run, server-built contexts for direct web routes, Studio, workers,
+CLI bridges and voice sessions can still supply identity through state, even
+when `publisher` and `runId` are null. Keep HTTP, socket and model payloads out
+of that server context. Prefer an authenticated publisher for new dispatchers.
+A standalone Mongo saver without `user_id` operates on unstamped records only.
 A standalone Global State client can instead use a login token alone. The
 no-options helpers need a bound user. Never pass graph data as client options.
 
@@ -162,7 +175,7 @@ return withRunPublisher(publisher, () => registry.callTool(name, call.args, {
 
 Alternatively, pass that same object as `context.publisher` on each direct
 call. Keep the session fields in state for tools that use them as targets.
-State alone cannot authenticate a gateway call or grant access. Keep the
+Keep the
 signer and policy hooks on `context.meta` for `search_tools` and `call_tool`.
 Mint a short-lived bearer for the verified actor. Never accept a signer,
 token, profile or delegation from the client, model or tool arguments.
@@ -191,7 +204,10 @@ of a child graph, the run to continue from and the chat of the run: a graph can
 store and read values under these names, and none of them is taken from state.
 The scope travels with the execution, also outside a run. In a session a child
 graph can narrow the session's profile, never widen it.
-Parser steps never supply an identity, not even outside a run.
+Standalone voice dispatch uses its server-provided parent context. In a run
+parser outputs cannot change the bound identity. Child graphs owned by the
+same user and system graphs inherit secrets when the selection is omitted.
+Other graphs receive only explicitly selected names. An empty list selects none.
 
 A step may also write into `state.data` directly, at any depth. The next step and
 node see it, whichever step of the node or loop wrote it and also when the step
@@ -255,40 +271,42 @@ set `REDBTN_ALPHA_DIR` to its package directory when running
   both run and user IDs match and the envelope is unchanged. Older checkpoints,
   transcripts and logs require matching server records in Redis or MongoDB.
   Modern records must match the full delegation and organization scope.
-  A retry starts a fresh replay list. For direct checkpoint operations,
+  A queue reservation starts a fresh replay list. Initializing the worker
+  publisher preserves events already published. For direct checkpoint operations,
   use `configurable: { user_id: owner.userId, ...checkpointScope(owner) }`. The checkpointer propagates both in its returned
   configs. The engine checks the saved identity after cache expiry and
   scopes step transcripts to it too. A continuation uses the newly enriched
   job's credentials. Retain the original configuration sources for that job.
-  A CLI session used with a secret map starts fresh on continuation. The API
-  path also starts fresh if its transcript contains a resolved credential.
-  Both paths keep ordinary application history. The log index retains the
-  newest 10,000 entries per execution owner at the first trim of each run.
+  The saver checks older conversation checkpoints against the conversation
+  owner if the run envelope has expired. It selects the newest applicable
+  checkpoint across both formats, including pending writes from either.
+  API and CLI transcripts keep ordinary history and redact resolved secrets.
+  The log index retains the newest 10,000 entries per execution owner at the
+  first trim of each run.
 
-## Release order
+## Rolling deployment
 
-1. Publish the engine package.
-2. Release the web app with the dual job shape above. Keep the old merged
-   `input` for every live worker. Include `runtimeInput` even for empty
-   requests, `storedInput` for verified settings and `authorizedAttachmentIds`
-   for approved images. Reserve with the same identity the worker will use.
-3. Drain pre-transition waiting, delayed, in-flight and retry jobs. Recreate
-   repeating jobs from their original configuration. Verify that new jobs
-   retain the sibling fields across retries.
-4. Release the worker with the new reader. The previous worker's behavior
-   stays in effect until this cutover. Verify chat model selection, an
-   approved hub image and an automation using a stored secret.
-5. Once every consumer understands the split, remove the merged copy from
-   producers. Continue sending `runtimeInput` for empty requests.
+Workers can upgrade while producers still submit merged jobs. Keep sending
+`input` alongside the split fields while alpha workers can receive jobs.
+Only upgraded workers enforce the split. Refresh repeatable schedules at
+the producer when the original settings are available. Use the legacy
+producer logs to track remaining callers.
 
-### If an old job still arrives
+Both versions use the same conversation lock. An upgraded worker recognizes
+a duplicate delivery to a running alpha job by its conversation pointer
+and run envelope. On alpha workers, use `lockBusyRetry` for deliveries
+that may overlap a live run. Alpha otherwise reports a busy lock as a
+run error even on a duplicate.
 
-Ordinary merged jobs from older producers remain usable. A job that
-needs saved model settings or placeholder resolution without a source
-split fails with a message asking the operator to recreate the job.
-Reload verified settings from their original source, including saved chat
-fields and repeatable schedules. Explicit runtime text remains literal.
-Check schedules without a chat as well. Graph defaults now apply to them.
+Alpha workers use one Redis field per node and step index. The newest
+transcript remains at that field for rollback. When parent and child steps
+share an index, the new engine also keeps their distinct histories. An
+alpha reader can see only the most recent one.
+
+After `npm run build`, run `npm test` to replay the published comparison.
+Regenerate its fixture with `node tests/compat/record-alpha.cjs`. For the
+live restart tests, also set `TEST_REDIS_URL`, `TEST_MONGO_URI` and
+`REDBTN_ALPHA_DIR` (an unpacked alpha package under the checkout).
 
 ## Checks
 

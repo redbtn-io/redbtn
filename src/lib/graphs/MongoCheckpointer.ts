@@ -1,5 +1,5 @@
 import { ownsLegacyRun } from '../run/legacy-owner';
-import { currentInvocation } from '../run/identity';
+import { currentInvocation, runIdentity } from '../run/identity';
 import { restoreRunChannels, restoreRunWrite } from '../run/state-updates';
 /**
  * MongoDB Checkpointer for LangGraph
@@ -137,7 +137,7 @@ function getCheckpointModel(): any {
     return mongoose.models.GraphCheckpoint;
   }
   const schema = new mongoose.Schema({
-    userId: { type: String, required: true },
+    userId: String,
     runOwner: String,
     conversationId: { type: String, required: true, index: true },
     threadId: { type: String, required: true, index: true },
@@ -159,7 +159,7 @@ function getWritesModel(): any {
     return mongoose.models.GraphCheckpointWrite;
   }
   const schema = new mongoose.Schema({
-    userId: { type: String, required: true },
+    userId: String,
     runOwner: String,
     conversationId: { type: String, required: true, index: true },
     threadId: { type: String, required: true, index: true },
@@ -184,8 +184,20 @@ function getWritesModel(): any {
 
 // Owner-only records have no runOwner column. Never include another
 // delegation's checkpoints or pending writes in the same query.
-function checkpointOwnerFilter(runOwner?: string) {
-  return { runOwner: runOwner ?? { $exists: false } };
+const legacy = { userId: { $exists: false }, runOwner: { $exists: false } };
+
+function scoped(userId?: string, runOwner?: string) {
+  return userId ? { userId, runOwner: runOwner ?? { $exists: false } } : legacy;
+}
+
+function candidates(userId?: string, runOwner?: string) {
+  return userId ? { $or: [scoped(userId, runOwner), legacy] } : legacy;
+}
+
+// A standalone saver without an account can only operate on the old, unstamped format.
+function validOwner(userId?: string, runOwner?: string) {
+  return userId === undefined ? !runOwner && !currentInvocation() && !runIdentity()
+    : typeof userId === 'string' && !!userId.trim();
 }
 
 // Only the owner column written by the saver is authoritative. Legacy
@@ -201,13 +213,14 @@ interface VerifiedThread { userId: string; threadId: string; runId?: string }
 async function ownsCheckpoint(doc: any, userId: string, threadId: string, runOwner?: string, verified?: VerifiedThread): Promise<boolean> {
   if (doc.userId !== undefined) return doc.runOwner === runOwner && checkpointBelongsTo(userId, doc.userId);
   if (doc.runOwner !== undefined) return false;
+  if (userId === undefined) return validOwner(userId, runOwner);
   const active = currentInvocation();
   const id = active?.identity;
   const retry = id?.userId === userId && (id.threadId || id.runId) === threadId && active?.run.runPublisher?.resuming;
   const trusted = verified?.threadId === threadId && verified.userId === userId;
   const runId = trusted ? verified.runId ?? threadId : retry ? id?.runId ?? threadId : threadId;
   if (runId !== threadId && !await ownsLegacyRun(threadId, userId, runOwner, undefined, true)) return false;
-  return ownsLegacyRun(runId, userId, runOwner, undefined, !!(trusted || retry));
+  return ownsLegacyRun(runId, userId, runOwner, undefined, !!(trusted || retry), doc.conversationId);
 }
 
 export class MongoCheckpointer extends BaseCheckpointSaver {
@@ -255,18 +268,15 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
     const runOwner = config.configurable?.run_owner;
     const checkpointNs = config.configurable?.checkpoint_ns ?? '';
     const checkpointId = getCheckpointId(config);
-    if (typeof userId !== 'string' || !userId.trim() || typeof threadId !== 'string' || !threadId ||
+    if (!validOwner(userId, runOwner) || typeof threadId !== 'string' || !threadId ||
         typeof conversationId !== 'string' || !conversationId) return undefined;
     try {
       const CheckpointModel = getCheckpointModel();
       const WritesModel = getWritesModel();
-      const find = (owner: unknown) => {
-        const query = { ...checkpointOwnerFilter(owner === userId ? runOwner : undefined), userId: owner, conversationId, threadId, checkpointNs };
-        return checkpointId
-          ? CheckpointModel.findOne({ ...query, checkpointId }).lean()
-          : CheckpointModel.findOne(query).sort({ checkpointId: -1 }).lean();
-      };
-      const doc = await find(userId) ?? await find({ $exists: false });
+      const query = { ...candidates(userId, runOwner), conversationId, threadId, checkpointNs };
+      const doc = checkpointId
+        ? await CheckpointModel.findOne({ ...query, checkpointId }).lean()
+        : await CheckpointModel.findOne(query).sort({ checkpointId: -1 }).lean();
       if (!doc || !(await ownsCheckpoint(doc, userId, threadId, runOwner, this.verified))) return undefined;
       const checkpointBytes = Buffer.from(doc.checkpoint, 'base64');
       const metadataBytes = Buffer.from(doc.metadata, 'base64');
@@ -282,9 +292,10 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
         console.error(`[MongoCheckpointer] Refusing corrupted checkpoint for thread ${threadId} (checkpointId=${doc.checkpointId}): deserialized to ${typeof deserializedCheckpoint}. Falling back to emptyCheckpoint.`);
         return undefined;
       }
-      const writeDocs = await WritesModel.find({ ...checkpointOwnerFilter(doc.runOwner), userId: doc.userId ?? { $exists: false }, conversationId, threadId, checkpointNs, checkpointId: doc.checkpointId }).lean();
+      const writeDocs = await WritesModel.find({ ...candidates(userId, runOwner), conversationId, threadId, checkpointNs, checkpointId: doc.checkpointId }).lean();
       const pendingWrites = await Promise.all(
-        writeDocs.filter((w: any) => w.userId === doc.userId && w.runOwner === doc.runOwner).map(async (w: any) => {
+        writeDocs.filter((w: any) => (w.userId === undefined && w.runOwner === undefined) ||
+            (w.userId === userId && w.runOwner === runOwner)).map(async (w: any) => {
           const valueBytes = Buffer.from(w.value, 'base64');
           const deserializedValue = await this._restore(await this.serde.loadsTyped('json', valueBytes));
           return [w.taskId, w.channel, restoreRunWrite(w.channel, deserializedValue)];
@@ -311,16 +322,14 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
     const { conversationId, threadId } = this._getIds(config);
     const userId = config.configurable?.user_id;
     const runOwner = config.configurable?.run_owner;
-    const scope = checkpointOwnerFilter(runOwner);
     const checkpointNs = config.configurable?.checkpoint_ns;
     const checkpointId = config.configurable?.checkpoint_id;
-    if (typeof userId !== 'string' || !userId.trim() || typeof threadId !== 'string' || !threadId ||
+    if (!validOwner(userId, runOwner) || typeof threadId !== 'string' || !threadId ||
         typeof conversationId !== 'string' || !conversationId) return;
     try {
       const CheckpointModel = getCheckpointModel();
       const WritesModel = getWritesModel();
-      const query: any = { conversationId, threadId,
-        $or: [{ ...scope, userId }, { ...checkpointOwnerFilter(), userId: { $exists: false } }] };
+      const query: any = { conversationId, threadId, ...candidates(userId, runOwner) };
       if (checkpointNs !== undefined) query.checkpointNs = checkpointNs;
       if (checkpointId !== undefined) query.checkpointId = checkpointId;
       const { before, limit, filter } = options ?? {};
@@ -348,9 +357,10 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
           continue;
         }
         if (filter && !Object.entries(filter).every(([k, v]) => (deserializedMetadata as any)[k] === v)) continue;
-        const writeDocs = await WritesModel.find({ ...checkpointOwnerFilter(doc.runOwner), userId: doc.userId ?? { $exists: false }, conversationId, threadId, checkpointNs: doc.checkpointNs, checkpointId: doc.checkpointId }).lean();
+        const writeDocs = await WritesModel.find({ ...candidates(userId, runOwner), conversationId, threadId, checkpointNs: doc.checkpointNs, checkpointId: doc.checkpointId }).lean();
         const pendingWrites = await Promise.all(
-          writeDocs.filter((w: any) => w.userId === doc.userId && w.runOwner === doc.runOwner).map(async (w: any) => {
+          writeDocs.filter((w: any) => (w.userId === undefined && w.runOwner === undefined) ||
+            (w.userId === userId && w.runOwner === runOwner)).map(async (w: any) => {
             const valueBytes = Buffer.from(w.value, 'base64');
             const deserializedValue = await this._restore(await this.serde.loadsTyped('json', valueBytes));
             return [w.taskId, w.channel, restoreRunWrite(w.channel, deserializedValue)];
@@ -373,16 +383,23 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
     }
   }
 
+  // An alpha row can already occupy the unique key, even while Mongo is
+  // still building the index. Verify it before allowing the upsert to match it.
+  private async upsert(model: any, key: any, update: any, userId?: string, runOwner?: string) {
+    let filter = scoped(userId, runOwner);
+    if (userId && await model.exists?.({ ...key, ...legacy })) {
+      if (!await ownsCheckpoint(key, userId, key.threadId, runOwner, this.verified)) return;
+      filter = legacy;
+    }
+    await model.findOneAndUpdate({ ...filter, ...key }, update, { upsert: true });
+  }
+
   async put(config: any, checkpoint: any, metadata: any, _newVersions?: any): Promise<any> {
     const { conversationId, threadId } = this._getIds(config);
     const userId = config.configurable?.user_id;
     const runOwner = config.configurable?.run_owner;
-    const scope = checkpointOwnerFilter(runOwner);
     const checkpointNs = config.configurable?.checkpoint_ns ?? '';
-    if (typeof userId !== 'string' || !userId.trim()) {
-      console.warn('[MongoCheckpointer] Skipping checkpoint without user_id');
-      return config;
-    }
+    if (!validOwner(userId, runOwner)) return config;
     if (!threadId || !conversationId) throw new Error('[MongoCheckpointer] put() called without thread_id/conversation_id in config.configurable');
     try {
       const CheckpointModel = getCheckpointModel();
@@ -397,10 +414,10 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
       const metadataStr = Buffer.from(metadataBytes).toString('base64');
       const parentCheckpointId = config.configurable?.checkpoint_id ?? null;
       if (!oversized('put(checkpoint)', threadId, checkpointStr.length + metadataStr.length)) {
-        await CheckpointModel.findOneAndUpdate(
-          { ...scope, userId, conversationId, threadId, checkpointNs, checkpointId: checkpoint.id },
+        await this.upsert(CheckpointModel,
+          { conversationId, threadId, checkpointNs, checkpointId: checkpoint.id },
           { $set: { runOwner, userId, conversationId, threadId, checkpointNs, checkpointId: checkpoint.id, parentCheckpointId, checkpoint: checkpointStr, metadata: metadataStr, createdAt: new Date() } },
-          { upsert: true, new: true }
+          userId, runOwner
         );
       }
       return { configurable: { user_id: userId, ...(runOwner && { run_owner: runOwner }), conversation_id: conversationId, thread_id: threadId, checkpoint_ns: checkpointNs, checkpoint_id: checkpoint.id } };
@@ -419,10 +436,9 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
     const { conversationId, threadId } = this._getIds(config);
     const userId = config.configurable?.user_id;
     const runOwner = config.configurable?.run_owner;
-    const scope = checkpointOwnerFilter(runOwner);
     const checkpointNs = config.configurable?.checkpoint_ns ?? '';
     const checkpointId = config.configurable?.checkpoint_id;
-    if (typeof userId !== 'string' || !userId.trim()) return;
+    if (!validOwner(userId, runOwner)) return;
     if (!threadId || !conversationId) throw new Error('[MongoCheckpointer] putWrites() called without thread_id/conversation_id in config.configurable');
     if (!checkpointId) throw new Error('[MongoCheckpointer] putWrites() called without checkpoint_id in config.configurable');
     try {
@@ -436,10 +452,10 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
             const valueStr = Buffer.from(valueBytes).toString('base64');
             if (oversized(`putWrites(${channel})`, threadId, valueStr.length)) return;
             const resolvedIdx = WRITES_IDX_MAP[channel] ?? idx;
-            await WritesModel.findOneAndUpdate(
-              { ...scope, userId, conversationId, threadId, checkpointNs, checkpointId, taskId, idx: resolvedIdx },
+            await this.upsert(WritesModel,
+              { conversationId, threadId, checkpointNs, checkpointId, taskId, idx: resolvedIdx },
               { $setOnInsert: { runOwner, userId, conversationId, threadId, checkpointNs, checkpointId, taskId, idx: resolvedIdx, channel, value: valueStr, createdAt: new Date() } },
-              { upsert: true }
+              userId, runOwner
             );
           } catch (error) {
             // A single pending write is independently best-effort. Containing
@@ -456,11 +472,12 @@ export class MongoCheckpointer extends BaseCheckpointSaver {
   }
 
   async deleteThread(threadId: string, conversationId?: string, userId?: string, runOwner?: string): Promise<void> {
-    if (typeof userId !== 'string' || !userId.trim()) return;
+    if (!validOwner(userId, runOwner)) return;
     try {
       const CheckpointModel = getCheckpointModel();
       const WritesModel = getWritesModel();
-      const query: any = { userId, threadId, ...checkpointOwnerFilter(runOwner) };
+      const includeLegacy = !userId || await ownsCheckpoint({ conversationId }, userId, threadId, runOwner, this.verified);
+      const query: any = { threadId, ...(includeLegacy ? candidates(userId, runOwner) : scoped(userId, runOwner)) };
       if (conversationId) query.conversationId = conversationId;
       await Promise.all([
         CheckpointModel.deleteMany(query),

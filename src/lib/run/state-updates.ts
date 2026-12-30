@@ -26,6 +26,13 @@ const containers = new Set(['data', 'input', 'data.input', 'parameters', 'data.p
 const own = (obj: any, key: string) => obj != null && Object.prototype.hasOwnProperty.call(obj, key);
 const object = (v: unknown): v is Fields => !!v && typeof v === 'object' && !Array.isArray(v);
 
+// VM expressions and null-prototype dictionaries can copy the same JSON fields.
+export function plainRecord(value: unknown): boolean {
+  if (!object(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || Object.getPrototypeOf(proto) === null;
+}
+
 function blocked(parts: string[]): boolean {
   if (parts.includes('__proto__')) return true;
   const offset = parts[0] === 'data' ? 1 : 0;
@@ -95,7 +102,7 @@ function validateUpdate(update: Fields, prefix: string[], includeRecords: boolea
         if (!own(prior, part)) throw new ReservedFieldError(field);
         prior = prior![part];
       }
-      if (isDeepStrictEqual(prior, value)) continue;
+      if (isDeepStrictEqual(prior, value, { skipPrototype: true })) continue;
       throw new ReservedFieldError(field);
     }
     result[alias ? 'data.' + key : key] = object(value) && containers.has(field)
@@ -114,7 +121,7 @@ export function recordData(data: Fields = {}, live?: Fields, updates: Fields = {
   if (data !== live) for (const key of Object.keys(data)) {
     const value = data[key];
     if (!object(value) || value === live?.[key] || value === updates['data.' + key] || seen.has(value) ||
-        ![Object.prototype, null].includes(Object.getPrototypeOf(value))) continue;
+        !plainRecord(value)) continue;
     seen.add(value);
     merged.set(key, recordData(value, object(live?.[key]) ? live![key] : undefined, {}, seen));
   }

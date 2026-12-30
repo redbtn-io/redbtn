@@ -172,7 +172,7 @@ describe('fetch_url — run-owner auth attachment', () => {
   });
 
   test('refuses internal requests without a trusted identity', async () => {
-    const res = await fetchUrlTool.handler({ url: 'https://app.redbtn.io/health' }, ctx({}));
+    const res = await fetchUrlTool.handler({ url: 'https://app.redbtn.io/health' }, { ...ctx({}), state: {} });
     expect(res.isError).toBe(true);
     expect(captured).toHaveLength(0);
   });

@@ -1,4 +1,4 @@
-import { serverIdentity, withServerIdentity, boundPublisher, requireRunIdentity, runIdentity } from '../../../run/identity';
+import { currentInvocation, serverIdentity, withServerIdentity, boundPublisher, requireRunIdentity, runIdentity } from '../../../run/identity';
 /**
  * Tool Step Executor
  *
@@ -19,7 +19,7 @@ import { awaitWithCancelGrace } from '../../../run/tool-cancel';
 import { resolveRunId, getRunPublisher, getMcpClient, getConnectionManager, getGraphRegistry, getMeteringClient } from '../../../run/contextLookup';
 import { ToolHangError, withToolIdleWatchdog, type ToolIdleWatchdogHandle } from '../../../tools/tool-idle-watchdog';
 import { getNativeRegistry } from '../../../tools/native-registry';
-import { isTemplatedValue, resolveToolStepTrust } from '../../../tools/caller-trust';
+import { resolveToolStepTrust } from '../../../tools/caller-trust';
 import { isUsableConversationId } from '../../../conversation/conversation-id';
 import type { ToolStepConfig } from '../types';
 
@@ -253,10 +253,10 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
         try {
             const Redis = require('ioredis');
             const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-            streamRedis = new Redis(redisUrl);
-            // Determine target conversationId
-            const targetConvId = requireRunIdentity().conversationId;
+            const targetConvId = streamTarget === true || currentInvocation()
+                ? runIdentity()?.conversationId : String(streamTarget);
             if (isUsableConversationId(targetConvId)) {
+                streamRedis = new Redis(redisUrl);
                 const { createConversationPublisher } = require('../../../conversation/index.js');
                 convPublisher = createConversationPublisher({
                     redis: streamRedis,
@@ -268,6 +268,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
             }
         } catch (err: any) {
             console.warn('[ToolExecutor] Failed to set up streamToConversation:', err.message);
+            await closeStreamRedis();
             convPublisher = null;
             streamMessageId = null;
         }
@@ -427,8 +428,6 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
             }
         } catch (err: any) {
             console.warn('[ToolExecutor] streamToConversation forward failed:', err.message);
-        } finally {
-            try { if (streamRedis) await streamRedis.quit(); } catch { /* ignore */ }
         }
     }
 
@@ -438,9 +437,12 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
         try {
             await convPublisher.completeMessage(streamMessageId, '[tool execution failed]');
         } catch { /* ignore */ }
-        finally {
-            try { if (streamRedis) await streamRedis.quit(); } catch { /* ignore */ }
-        }
+    }
+
+    async function closeStreamRedis() {
+        if (!streamRedis) return;
+        try { await streamRedis.quit(); } catch { streamRedis.disconnect(); }
+        streamRedis = null;
     }
 
     try {
@@ -630,12 +632,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                 listedTools: [config.toolName],
                 callId,
                 abortSignal: getRunSignal(state) || null,
-                untrustedCaller: trust.untrustedCaller ||
-                    (config.toolName === 'invoke_graph' && (
-                        isTemplatedValue(config.parameters.graphId) ||
-                        isTemplatedValue(config.parameters.input) ||
-                        isTemplatedValue(JSON.stringify(config.parameters.input?._configOverrides))
-                    )),
+                untrustedCaller: trust.untrustedCaller,
                 onChunk,
                 credentials: resolvedCredentials,
             };
@@ -932,6 +929,8 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
             throw error;
         }
         throw new Error(`Tool step failed: ${errorMessage}`);
+    } finally {
+        await closeStreamRedis();
     }
 }
 
