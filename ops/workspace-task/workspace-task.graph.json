@@ -87,7 +87,7 @@
               "tools": [],
               "toolsFrom": "data.wsTools",
               "toolStrategy": "native",
-              "maxToolIterations": 250,
+              "maxToolIterations": 0,
               "temperature": 0.3,
               "timeoutMs": 7200000,
               "inactivityTimeout": 900000,
