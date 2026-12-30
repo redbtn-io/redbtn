@@ -11,7 +11,7 @@ import { executeTransform } from '../../src/lib/nodes/universal/executors/transf
 import { executeGraph } from '../../src/lib/nodes/universal/executors/graphExecutor';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { buildHeaders, createRunIdentity, runIdentity, resolveRunUserId, withDispatcher, withRunContext, withRunPublisher } from '../../src/lib/run/identity';
-import { restoreRunChannels, restoreRunWrite, stepUpdates } from '../../src/lib/run/state-updates';
+import { restoreRunChannels, restoreRunWrite, checkOutputField, stepUpdates } from '../../src/lib/run/state-updates';
 import { applyAutoStateOnto } from '../../src/lib/run/run-auto-state';
 import getGlobalState from '../../src/lib/tools/native/get-global-state';
 import fetchUrl from '../../src/lib/tools/native/fetch-url';
@@ -194,4 +194,13 @@ it('keeps identity header construction out of tools and executors', () => {
       || /\.\s*(?:set|append)\(\s*['"`]x-(user-id|internal-key|on-behalf-of-user)/i.test(code)) offenders.push(file);
   }
   expect(offenders).toEqual([]);
+});
+
+it('lets a node write data._trigger, which nothing in the engine reads, but not the slot in input', () => {
+  // redScan's five dispatcher nodes in production use it as an output field.
+  expect(() => checkOutputField('data._trigger')).not.toThrow();
+  expect(stepUpdates({ 'data._trigger': 'done' })).toEqual({ 'data._trigger': 'done' });
+  for (const field of ['data.input._trigger', 'input._trigger', 'data._secrets', 'data._configOverrides']) {
+    expect(() => checkOutputField(field)).toThrow('reserved');
+  }
 });

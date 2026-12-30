@@ -26,7 +26,9 @@ const object = (v: unknown): v is Fields => !!v && typeof v === 'object' && !Arr
 function blocked(parts: string[]): boolean {
   if (parts.some(p => unsafe.has(p))) return true;
   const [root, child] = parts[0] === 'data' ? parts.slice(1) : parts;
-  return services.has(parts[0]) || engine.has(root) || inputSlots.has(root) ||
+  // `data._trigger` is an ordinary value: the engine reads the slot in `input` only,
+  // and redScan's nodes write their dispatcher's answer to it.
+  return services.has(parts[0]) || engine.has(root) || (inputSlots.has(root) && root !== '_trigger') ||
     (['input', 'parameters'].includes(root) && (engine.has(child) || inputSlots.has(child)));
 }
 
