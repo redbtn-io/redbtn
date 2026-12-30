@@ -1,5 +1,5 @@
 import { appendEvent, nextSequence } from '../run/redis-events';
-import { mongo, waitForDatabase } from '../run/database-wait';
+import { mongo, waitForDatabase, waitForTerminalWrite } from '../run/database-wait';
 /**
  * ConversationPublisher -- publishes messages and events to a conversation stream.
  *
@@ -287,6 +287,7 @@ export class ConversationPublisher {
       ...(responseKind ? { responseKind } : {}),
       timestamp: Date.now(),
     }).catch(error => console.warn('[ConversationPublisher] Terminal delivery failed:', error));
+    await waitForTerminalWrite(delivery);
     // Persist whenever we have a messageId — runs can complete with empty
     // finalContent (tool-only outputs, voice paths, edge cases) and the
     // tools still need to land on the Mongo message. The archiver's $push
@@ -345,6 +346,7 @@ export class ConversationPublisher {
       ...(agentId ? { agentId } : {}),
       timestamp: Date.now(),
     }).catch(error => console.warn('[ConversationPublisher] Terminal delivery failed:', error));
+    await waitForTerminalWrite(delivery);
     // Persist when we have tools OR an agentId to stamp. Even with no tool
     // history, we need the message to carry the agentId attribution so reload
     // doesn't render a grey "Assistant" bubble for failed/interrupted agents.
@@ -397,6 +399,7 @@ export class ConversationPublisher {
       ...(agentId ? { agentId } : {}),
       timestamp: Date.now(),
     }).catch(error => console.warn('[ConversationPublisher] Terminal delivery failed:', error));
+    await waitForTerminalWrite(delivery);
 
     if (messageId) {
       try {
@@ -664,6 +667,7 @@ export class ConversationPublisher {
     try {
       const seqKey = `archive:seq:conv:${this.conversationId}`;
       const seq = await nextSequence(this.redis, seqKey, this.ttl);
+      if (!this.redis.options && seq === 1) await this.redis.expire(seqKey, this.ttl);
       // Strip base64 from attachment events -- archive references only
       let archiveEvent: Record<string, unknown> = event as unknown as Record<string, unknown>;
       if ((event as any).type === 'attachment' && (archiveEvent as any).base64) {

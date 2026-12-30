@@ -169,7 +169,11 @@ describe.skipIf(!installed('mongod') || !installed('redis-server'))('run databas
       },
       async callNeuron() {
         turns++;
-        return { content: 'answer', tool_calls: turns === 1 ? [{ name: 'count_once', args: {}, id: 'first' }] : [] };
+        return {
+          content: 'answer',
+          usage_metadata: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+          tool_calls: turns === 1 ? [{ name: 'count_once', args: {}, id: 'first' }] : [],
+        };
       },
     };
     const graphs = new GraphRegistry({});
@@ -218,6 +222,10 @@ describe.skipIf(!installed('mongod') || !installed('redis-server'))('run databas
         const calls = samples.map(([, fields]) => JSON.parse(fields[1]))
           .filter(sample => sample.runId === runId && sample.kind === 'neuron');
         expect(calls).toHaveLength(4);
+        expect(new Set(calls.map(call => call.idempotencyKey)).size).toBe(4);
+        for (const call of calls) {
+          expect(call.payload).toMatchObject({ inputTokens: 10, outputTokens: 2 });
+        }
       }, { timeout: Number(process.env.OUTAGE_LIMIT || 5000) });
       await Promise.all(log.mock.results.map(result => result.value));
       await vi.waitFor(async () => {
@@ -294,6 +302,32 @@ describe.skipIf(!installed('mongod') || !installed('redis-server'))('run databas
     for (const key of keys) expect(await redis.zscore(key, slot.runId)).toBeNull();
   });
 
+  it('appends in turn order before refreshing the hot list from MongoDB', async () => {
+    const conversationId = 'conv_' + crypto.randomUUID();
+    const conversations = mongoose.connection.db!.collection('user_conversations');
+    await conversations.insertOne({ conversationId, messages: [] });
+    const memory = new MemoryManager(process.env.REDIS_URL!);
+    const key = 'conversations:' + conversationId + ':messages';
+    const first = { id: 'first', role: 'user' as const, content: 'hello', timestamp: Date.now() };
+    const second = { ...first, id: 'second', content: 'again' };
+    try {
+      await memory.addMessage(conversationId, first);
+      // The refresh can repair a missing append. Inspect both stores before it runs.
+      const read = memory.getMessages.bind(memory);
+      vi.spyOn(memory, 'getMessages').mockImplementationOnce(async id => {
+        const stored = await conversations.findOne({ conversationId: id });
+        expect(stored!.messages.map((message: any) => message.id)).toEqual([first.id, second.id]);
+        const cached = await redis.lrange(key, 0, -1);
+        expect(cached.map(raw => JSON.parse(raw).id)).toEqual([first.id, second.id]);
+        return read(id);
+      });
+      await memory.addMessage(conversationId, second);
+      expect(memory.getMessages).toHaveBeenCalledOnce();
+    } finally {
+      await memory.close();
+    }
+  });
+
   it('repairs a lost SADD acknowledgement and atomically caches one message on replay', async () => {
     const conversationId = 'conv_' + crypto.randomUUID();
     const conversations = mongoose.connection.db!.collection('user_conversations');
@@ -347,6 +381,8 @@ describe.skipIf(!installed('mongod') || !installed('redis-server'))('run databas
       }, { timeout: 400 });
     } finally {
       mongo.kill('SIGCONT');
+      // The driver's heartbeat can take longer than serverSelectionTimeoutMS.
+      await vi.waitFor(() => mongoose.connection.db!.admin().ping(), { timeout: 5000 });
       vi.stubEnv('RUN_DB_WAIT_MS', process.env.OUTAGE_LIMIT || '5000');
     }
   });
@@ -409,6 +445,7 @@ describe.skipIf(!installed('mongod') || !installed('redis-server'))('run databas
     } finally {
       mongo.kill('SIGCONT');
       terminal.mockRestore();
+      await vi.waitFor(() => mongoose.connection.db!.admin().ping(), { timeout: 5000 });
       vi.stubEnv('RUN_DB_WAIT_MS', process.env.OUTAGE_LIMIT || '5000');
     }
   });

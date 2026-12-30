@@ -1,5 +1,5 @@
 import { appendEvent, nextSequence } from './redis-events';
-import { DatabaseUnavailableError, redisCall, waitForDatabase } from './database-wait';
+import { DatabaseUnavailableError, redisCall, waitForDatabase, waitForTerminalWrite } from './database-wait';
 /**
  * RunPublisher
  *
@@ -315,33 +315,41 @@ export class RunPublisher {
 
   get databaseTimedOut(): boolean { return this.deliveryExpired; }
 
-  /** Publish the verdict while the independent durable mirrors flush. */
+  /** Preserve terminal event order while both databases respond. */
   private async finishTerminal(
     event: RunEvent,
-    conversation: Promise<void>,
-    durable: Promise<void>,
+    forward: () => Promise<void>,
+    persist: () => Promise<void>,
   ): Promise<void> {
+    const deliver = async (task: Promise<unknown>) => {
+      try {
+        await task;
+      } catch (error) {
+        if (!(error instanceof DatabaseUnavailableError)) throw error;
+        this.deliveryExpired = true;
+        console.warn(`[RunPublisher] Terminal delivery for ${this.runId}:`, error);
+      }
+    };
+    // On responsive stores the UI sees message_stored before the run ends.
+    const writes: Promise<void>[] = [];
+    for (const start of [() => this.saveState(), persist, forward]) {
+      const write = deliver(start());
+      writes.push(write);
+      await waitForTerminalWrite(write);
+    }
     const conversationId = this.state!.conversationId;
     const clearPointer = conversationId
       ? redisCall(() => releaseConversationPointerIfOwner(this.redis, conversationId, this.runId))
       : Promise.resolve();
-    // Start both streams and slot release before waiting for either database.
     // A failed mirror cannot change the already-decided graph outcome.
     await Promise.all([
-      this.saveState(),
       this.publish(event),
-      conversation,
-      durable,
       this.releaseConcurrencySlot(),
       // Compare-and-delete protects the pointer of a superseding run.
       clearPointer,
       redisCall(() => deleteSharedState(this.redis, this.runId)),
       redisCall(() => deleteAutoState(this.redis, this.runId)),
-    ].map(task => task.catch(error => {
-      if (!(error instanceof DatabaseUnavailableError)) throw error;
-      this.deliveryExpired = true;
-      console.warn(`[RunPublisher] Terminal delivery for ${this.runId}:`, error);
-    })));
+    ].map(deliver).concat(writes));
   }
 
   /**
@@ -758,7 +766,7 @@ export class RunPublisher {
         ...(this.agentId ? { agentId: this.agentId } : {}),
       }).catch(() => {});
     }
-    const conversation = (async () => {
+    const conversation = async () => {
       // Forward to conversation stream
       if (this.convPublisher && this.convMessageId) {
         try {
@@ -794,7 +802,7 @@ export class RunPublisher {
           console.warn("[RunPublisher] Conv forward run_complete failed:", err);
         }
       }
-    })();
+    };
     await this.finishTerminal({
       type: 'run_complete',
       metadata: this.state!.metadata,
@@ -802,7 +810,7 @@ export class RunPublisher {
       output: eventOutput,
       exitCode,
       timestamp: Date.now(),
-    }, conversation, this.persistDurableTerminalStatus('completed'));
+    }, conversation, () => this.persistDurableTerminalStatus('completed'));
     const duration = this.state!.completedAt! - this.state!.startedAt;
     await this.persistLog({
       level: 'info',
@@ -847,7 +855,7 @@ export class RunPublisher {
         ...(this.agentId ? { agentId: this.agentId } : {}),
       }).catch(() => {});
     }
-    const conversation = (async () => {
+    const conversation = async () => {
       // Forward to conversation stream
       if (this.convPublisher && this.convMessageId) {
         try {
@@ -867,7 +875,7 @@ export class RunPublisher {
           console.warn("[RunPublisher] Conv forward run_error failed:", err);
         }
       }
-    })();
+    };
     await this.finishTerminal({
       type: 'run_error',
       error,
@@ -875,7 +883,7 @@ export class RunPublisher {
       runId: this.runId,
       exitCode: 1,
       timestamp: ts,
-    }, conversation, this.persistDurableTerminalStatus('error', error));
+    }, conversation, () => this.persistDurableTerminalStatus('error', error));
     // Alias event — publish both so any consumer listening for either name
     // resolves its wait. Webapp's dispatchToolCall already listens for both;
     // this future-proofs other consumers (e.g., logs page, chat UI).
@@ -925,7 +933,7 @@ export class RunPublisher {
         ...(this.agentId ? { agentId: this.agentId } : {}),
       }).catch(() => {});
     }
-    const conversation = (async () => {
+    const conversation = async () => {
       // Forward to conversation stream if present so chat UI can render the
       // interrupt indicator and stop showing the spinner.
       if (this.convPublisher && this.convMessageId) {
@@ -945,14 +953,14 @@ export class RunPublisher {
           console.warn("[RunPublisher] Conv forward run_interrupted failed:", err);
         }
       }
-    })();
+    };
     await this.finishTerminal({
       type: 'run_interrupted',
       runId: this.runId,
       reason,
       exitCode: 130,
       timestamp: ts,
-    }, conversation, this.persistDurableTerminalStatus('interrupted', this.state!.error));
+    }, conversation, () => this.persistDurableTerminalStatus('interrupted', this.state!.error));
     await this.persistLog({
       level: 'info',
       category: 'run',
@@ -1741,6 +1749,7 @@ export class RunPublisher {
     try {
       const seqKey = `archive:seq:run:${this.runId}`;
       const seq = await nextSequence(this.redis, seqKey, this.stateTtl);
+      if (!this.redis.options && seq === 1) await this.redis.expire(seqKey, this.stateTtl);
       // Strip base64 audio payload — archive metadata only by default
       let archiveEvent: Record<string, unknown> = event as unknown as Record<string, unknown>;
       if ((event as any).type === 'audio_chunk') {
