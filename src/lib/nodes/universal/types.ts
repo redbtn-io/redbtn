@@ -347,7 +347,10 @@ export interface NeuronStepConfig {
      * run without the token simply makes unauthenticated calls (the tool side
      * decides whether that is a 401).
      *
-     * NOTE: only honoured by the `native` toolStrategy loop. Deterministic
+     * Only the attached MCP server receives these headers. For native
+     * gateway tools, configuring Authorization requires a verified caller
+     * bearer from the server. State templates cannot supply that bearer.
+     * Only honoured by the `native` toolStrategy loop. Deterministic
      * `tool` steps continue to resolve credentials via ConnectionManager.
      */
     toolCredentials?: {

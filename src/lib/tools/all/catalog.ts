@@ -1,6 +1,5 @@
-import { runControlRegistry } from '../../run/RunControlRegistry';
-import { hasLegacyExecWildcard, RUN_SCOPE } from '../../permissions/workspace-grants';
-import { getCapabilityProfile, getCapabilityScopeKey } from '../../run/contextLookup';
+import { hasLegacyExecWildcard } from '../../permissions/workspace-grants';
+import { getCapabilityProfile } from '../../run/contextLookup';
 import { decide } from '../../permissions/matcher';
 import { isFailClosedResource } from '../../permissions/enforce';
 import { getDataToolRule } from '../../permissions/tool-map';
@@ -57,18 +56,14 @@ export function allowed(context: NativeToolContext, tool: Tool, profile: Capabil
 }
 
 export async function catalog(context: NativeToolContext, source?: string, namespace?: string): Promise<Catalog> {
-  const profile: CapabilityProfile | undefined = getCapabilityProfile(context.state);
+  const profile: CapabilityProfile | undefined = getCapabilityProfile();
   const registry = getNativeRegistry();
   if (profile && !decide(profile, 'tool', 'execute', 'call_tool').allowed) return { tools: [] };
-  // For a registered run, writable state cannot supply a missing grant.
-  // A trusted subgraph can have a profile even when the parent has none.
-  const run = runControlRegistry.get(context.runId ?? undefined);
-  const registered = !run || run.capabilityProfile || getCapabilityScopeKey(context.state) !== RUN_SCOPE;
-  const remote = source !== 'native' && registered && gatewayEnabled(profile)
+  const remote = source !== 'native' && gatewayEnabled(profile)
     ? gatewayCatalog(context) : Promise.resolve<Catalog>({ tools: [] });
   const native = source === 'gateway' ? [] : registry.listTools();
   const elements = native.some(t => isElementsTool(t.name)) &&
-    await elementsAvailable(elementsAccess(context.state, false, context.toolId, context.listedTools));
+    await elementsAvailable(elementsAccess(context.state, false, context.toolId, context.listedTools, context));
   const { tools, unavailable } = await remote;
   const all: Tool[] = native.filter(t => t.server !== 'meta' && canUseNative(t.name, profile) &&
     (!isElementsTool(t.name) || elements))

@@ -20,6 +20,10 @@ interface Subjects {
   agentId?: string;
   accountTier?: number;
   authToken?: string;
+  /** Verified bearer for the connection principal, separate from owner authentication. */
+  gatewayToken?: string;
+  sessionId?: string;
+  streamId?: string;
 }
 
 export type RunIdentity = Readonly<Subjects & { actor: string }>;
@@ -63,14 +67,15 @@ export function createRunIdentity(s: SubjectInput): RunIdentity {
     (typeof s.connectionIdentityUserId === 'string' && !s.connectionIdentityUserId.trim())
     ? undefined : subjectId(s.connectionIdentityUserId, 'connectionIdentityUserId');
   const { connectionOrgId, secretsOrgId, secretsIdentity,
-    runsAsIdentityId, conversationId, threadId, messageId, generationId, graphId, runId, agentId, accountTier, authToken } = s;
+    runsAsIdentityId, conversationId, threadId, messageId, generationId, graphId, runId, agentId, accountTier, authToken,
+    gatewayToken, sessionId, streamId } = s;
   const actor = connectionIdentityUserId ?? (connectionOrgId ? 'org:' + connectionOrgId : userId);
   if (connectionOrgId && (!valid(connectionOrgId) || actor !== 'org:' + connectionOrgId)) {
     throw new Error('Invalid run identity field connectionOrgId or connectionIdentityUserId');
   }
   return Object.freeze({ userId, actor, connectionIdentityUserId, connectionOrgId, secretsOrgId,
     secretsIdentity, runsAsIdentityId, conversationId, threadId, messageId, generationId, graphId, runId, agentId, accountTier, authToken,
-    orgStamp: s.orgStamp && Object.freeze({ ...s.orgStamp }) });
+    gatewayToken, sessionId, streamId, orgStamp: s.orgStamp && Object.freeze({ ...s.orgStamp }) });
 }
 
 interface Invocation {
@@ -145,6 +150,7 @@ function publisherIdentity(publisher: Publisher, runId?: string): RunIdentity {
     orgStamp: owner.orgStamp, runsAsIdentityId: owner.runsAsIdentityId,
     conversationId: publisher.conversationId, threadId: publisher.threadId,
     messageId: publisher.messageId, generationId: publisher.generationId, authToken: publisher.authToken,
+    gatewayToken: publisher.gatewayToken, sessionId: publisher.sessionId, streamId: publisher.streamId,
     graphId: publisher.graphId ?? publisher.state?.graphId, agentId: publisher.agentId, accountTier: publisher.accountTier,
   });
 }
@@ -222,6 +228,11 @@ export function childSubjects(context: RunIdentityContext) {
   return { connectionIdentityUserId, connectionOrgId, secretsOrgId, secretsIdentity, runsAsIdentityId, orgStamp };
 }
 
+/** Gateway requests take only a bearer. Never send hub service credentials. */
+export function gatewayHeaders(token: string) {
+  return { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+}
+
 export function serviceHeaders(userId: string, contentType: string | null = 'application/json',
   authToken?: string, key = process.env.INTERNAL_SERVICE_KEY): Record<string, string> {
   if (!valid(userId)) throw new Error('No trusted run userId available');
@@ -241,6 +252,17 @@ export function buildHeaders(context: RunIdentityContext, contentType: string | 
   const identity = requireRunIdentity(context);
   const userId = asActor ? identity.actor : identity.userId;
   return serviceHeaders(userId, contentType, userId === identity.userId ? identity.authToken : undefined);
+}
+
+/** The registered Elements turn supplies the message and agent for this request. */
+export function buildElementsHeaders(context: RunIdentityContext, runId: string, messageId: string, agentId?: string) {
+  const headers = buildHeaders(context, 'application/json', true);
+  if (headers.Authorization) delete headers['X-Internal-Key'];
+  else if (!headers['X-Internal-Key']) return;
+  headers['X-Run-Id'] = runId;
+  headers['X-Message-Id'] = messageId;
+  if (agentId) headers['X-Agent-Id'] = agentId;
+  return headers;
 }
 
 export function buildRedrunHeaders(context: RunIdentityContext) {

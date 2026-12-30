@@ -1,4 +1,5 @@
 import Ajv from 'ajv';
+import { runIdentity } from '../../run/identity';
 import { getCapabilityProfile } from '../../run/contextLookup';
 import { getNativeRegistry, type NativeToolDefinition } from '../native-registry';
 import { META_TOOL_NAMES } from '../native/list-available-tools';
@@ -99,7 +100,7 @@ export const callTool: NativeToolDefinition = {
     if (native) {
       tool = { name, source: 'native', namespace: native.server || 'system', description: native.description, inputSchema: native.inputSchema };
       if (native.server === 'meta' || (ns && ns !== tool.namespace) ||
-          !allowed(context, tool, getCapabilityProfile(context.state))) {
+          !allowed(context, tool, getCapabilityProfile())) {
         return json({ error: 'Unknown tool or permission denied.' }, true);
       }
     } else {
@@ -133,7 +134,8 @@ export const callTool: NativeToolDefinition = {
     if (!native && context.meta?.claimGatewayCall?.(tool.namespace, name, args) === false) {
       return json({ error: 'No new gateway call was made. Wait for the pending result.' }, true);
     }
-    console.log('[call_tool] dispatch', address(tool), context.runId ?? context.state.sessionId);
+    const identity = runIdentity(context);
+    console.log('[call_tool] dispatch', address(tool), identity?.runId ?? identity?.sessionId);
     try {
       // Keep the voice signer local to the two gateway operations.
       const inner = context.meta ? { ...context, meta: undefined } : context;

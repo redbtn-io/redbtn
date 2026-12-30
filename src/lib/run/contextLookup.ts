@@ -1,4 +1,4 @@
-import { currentInvocation, registeredIdentity, RunAccessError, runIdentity, runOwnerKey } from './identity';
+import { boundPublisher, currentInvocation, registeredIdentity, RunAccessError, runIdentity, runOwnerKey } from './identity';
 /**
  * Run-context lookup helpers.
  *
@@ -94,7 +94,16 @@ export function getMeteringClient(state: any): any | undefined {
  * resolver, NOT off graph state, so it survives checkpoint round-trips and
  * cannot be tampered with by anything that mutates LangGraph state.
  */
-export function getCapabilityProfile(state: any): any | undefined {
+export function getCapabilityProfile(state?: any): any | undefined {
+  // A standalone server dispatcher can supply its own policy. Never let
+  // session data select a graph or subgraph in place of that policy.
+  const active = currentInvocation();
+  if (!active) {
+    const publisher = boundPublisher();
+    if ((publisher?.sessionId || publisher?.capabilityProfile) && !runIdentity()?.runId) {
+      return publisher.capabilityProfile;
+    }
+  }
   // Live invocations carry the scope in async context. A graph cannot
   // select a different scope by writing to its checkpoint or its data.
   // Either way the profile comes back with the grants DERIVED for that scope
@@ -102,7 +111,6 @@ export function getCapabilityProfile(state: any): any | undefined {
   // allowed workspace adds exec:execute@<its environment>). An unprofiled run
   // stays unprofiled.
   const runId = resolveRunId(state);
-  const active = currentInvocation();
   const scope = active ? active.scope : state?.data?._capabilityScope;
   if (typeof scope === 'string' && subgraphProfiles.has(scope)) {
     return withDerivedGrants(subgraphProfiles.get(scope), runId, scope);

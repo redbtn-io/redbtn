@@ -11,7 +11,7 @@
 
 import { callTool, searchTools } from './all/meta';
 import { registerElements } from './native/elements';
-import { RunAccessError, withDispatcher } from '../run/identity';
+import { currentInvocation, RunAccessError, runIdentity, withDispatcher } from '../run/identity';
 import { getCapabilityProfile } from '../run/contextLookup';
 import { enforceToolCapability, isFailClosedResource } from '../permissions/enforce';
 import { CapabilityDeniedError } from '../permissions/types';
@@ -495,7 +495,16 @@ export class NativeToolRegistry {
       // A desktop requires the original agent invocation or an authenticated
       // stream. Re-entering a run by its dispatcher ID would lose that distinction.
       if (name === 'private_desktop') return await this.dispatch(name, args, context);
-      return await withDispatcher(context, () => this.dispatch(name, args, context));
+      // The gateway pair must not use the legacy { state } server-handler shortcut.
+      const gateway = name === 'search_tools' || name === 'call_tool';
+      const dispatcher = gateway ? { runId: context.runId, publisher: context.publisher } : context;
+      return await withDispatcher(dispatcher, () => {
+        if (gateway && !runIdentity()) throw new RunAccessError('No trusted gateway caller available.');
+        // Native handlers also use context.runId directly. Keep it aligned
+        // with the invocation that supplied the identity and permissions.
+        const runId = currentInvocation()?.run.runId;
+        return this.dispatch(name, args, runId && runId !== context.runId ? { ...context, runId } : context);
+      });
     } catch (err) {
       if (err instanceof RunAccessError) return { isError: true, content: [{ type: 'text', text: err.message }] };
       throw err;
