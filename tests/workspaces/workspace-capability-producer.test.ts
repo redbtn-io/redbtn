@@ -218,7 +218,7 @@ it('combines stored and current PRs when a new worker resumes the checkout', asy
   const doc = {
     workspaceId: 'ws_cap', userId: 'user-cap', config: { repos: pair },
     activeCheckouts: [{ runId: RUN, checkoutId: 'chk_cap', environmentId: 'env_ws_checkout',
-      leaseExpiresAt: new Date(Date.now() + 60000), repos: pair, prUrls: [prUrls[0]] }],
+      mode: 'branch', checkoutKey: 'card-1', leaseExpiresAt: new Date(Date.now() + 60000), repos: pair, prUrls: [prUrls[0]] }],
   };
   state.workspaceDb.collection = () => ({ findOne: async () => doc });
   recordShippedPullRequest(RUN, prUrls[1], { workspaceId: 'ws_cap', aliases: [], repo: 'tools/api' });
@@ -246,7 +246,7 @@ it.each([false, true])('refuses a foreign workspace before spawn or join (held %
   const state = makeState();
   state.data.callerUserId = 'another-user';
   const doc = await state.workspaceDb.collection().findOne();
-  if (held) doc.activeCheckouts.push({ runId: RUN, environmentId: 'env_ws_checkout', leaseExpiresAt: Date.now() + 60000 });
+  if (held) doc.activeCheckouts.push({ runId: RUN, environmentId: 'env_ws_checkout', mode: 'branch', checkoutKey: 'card-1', leaseExpiresAt: Date.now() + 60000 });
   state.workspaceDb.collection = () => ({ findOne: async () => doc });
   runControlRegistry.register(RUN, 'test', { capabilityProfile: {
     name: 'repo', capabilities: [{ resource: 'workspace', actions: ['execute'], selector: 'acme/app' }],
@@ -270,7 +270,7 @@ it('checks the actual held list before deriving exec for a narrower subgraph', a
   const state = makeState();
   const secret = { ...pair[0], path: 'secret', url: 'https://github.com/private/secret' };
   const mine = { runId: RUN, checkoutId: 'chk_cap', environmentId: 'env_ws_checkout',
-    leaseExpiresAt: Date.now() + 60000, repos: [...pair, secret] };
+    mode: 'branch', checkoutKey: 'card-1', leaseExpiresAt: Date.now() + 60000, repos: [...pair, secret] };
   state.workspaceDb.collection = () => ({ findOne: async () => ({
     workspaceId: 'ws_cap', userId: state.userId, config: { repos: pair }, activeCheckouts: [mine],
   }) });

@@ -1,4 +1,4 @@
-import { mongo } from '../run/database-wait';
+import { mongo, redisCall } from '../run/database-wait';
 /**
  * @file src/lib/memory.ts
  * @description Conversation memory management with MongoDB persistence and Redis caching.
@@ -61,6 +61,20 @@ export interface ConversationMetadata {
   title?: string; // Generated or user-set title
   titleSetByUser?: boolean; // Whether title was manually set by user
 }
+
+// Commit the index and bounded hot list together. Older writers could
+// leave an index entry without a message, or a list without an index.
+const CACHE_MESSAGE = `
+  redis.call('sadd', KEYS[2], ARGV[1])
+  redis.call('expire', KEYS[2], ARGV[3])
+  for _, raw in ipairs(redis.call('lrange', KEYS[1], 0, -1)) do
+    local ok, message = pcall(cjson.decode, raw)
+    if ok and type(message) == 'table' and message.id == ARGV[1] then return 0 end
+  end
+  redis.call('rpush', KEYS[1], ARGV[2])
+  redis.call('ltrim', KEYS[1], -tonumber(ARGV[4]), -1)
+  return 1
+`;
 
 export class MemoryManager {
   private redis: Redis;
@@ -218,90 +232,46 @@ export class MemoryManager {
       message.id = `msg_${Date.now()}_${Math.random().toString(36).substring(7)}`;
     }
 
-    // Atomic duplicate guard – only the first writer wins
-    let addedToIndex = 1;
-    try {
-      addedToIndex = await this.redis.sadd(idIndexKey, message.id);
-      await this.redis.expire(idIndexKey, this.MESSAGE_ID_INDEX_TTL);
-    } catch (error) {
-      console.warn('[Memory] Failed to update message id index:', error instanceof Error ? error.message : String(error));
-    }
-
-    if (addedToIndex === 0) {
-      console.log(`[Memory] Message ${message.id} already indexed for ${conversationId}, skipping duplicate`);
-      return;
-    }
-
-    // Secondary guard in case the ID index was flushed but the list already contains the message
-    const existingMessages = await this.redis.lrange(key, 0, -1);
-    const alreadyInList = existingMessages.some((msgJson: string) => {
+    // The Mongo predicate is the durable duplicate guard. A cache index
+    // hit (including a replayed SADD) cannot prove the message was saved.
+    const db = this.getMongoDb();
+    if (db) {
+      const filter = this.buildConversationFilter(conversationId);
       try {
-        const existingMsg = JSON.parse(msgJson);
-        return existingMsg.id === message.id;
-      } catch {
-        return false;
-      }
-    });
-
-    if (alreadyInList) {
-      console.log(`[Memory] Message ${message.id} already exists in Redis cache for ${conversationId}, skipping duplicate`);
-      return;
-    }
-
-    try {
-      // Store in MongoDB for persistence — atomic upsert into
-      // user_conversations.messages[]. The `'messages.id': { $ne: id }`
-      // filter makes concurrent writers with the same messageId safe:
-      // only the first push lands, subsequent ones are silent no-ops.
-      const db = this.getMongoDb();
-      if (db) {
-        const filter = this.buildConversationFilter(conversationId);
-        try {
-          await mongo(() => db.collection('user_conversations').updateOne(
-            { ...filter, 'messages.id': { $ne: message.id } },
-            {
-              $push: {
-                messages: {
-                  id: message.id,
-                  role: message.role,
-                  content: message.content,
-                  timestamp: new Date(message.timestamp),
-                  thinking: message.thinking ?? '',
-                  toolExecutions: message.toolExecutions ?? [],
-                  metadata: {},
-                },
+        await mongo(() => db.collection('user_conversations').updateOne(
+          { ...filter, 'messages.id': { $ne: message.id } },
+          {
+            $push: {
+              messages: {
+                id: message.id,
+                role: message.role,
+                content: message.content,
+                timestamp: new Date(message.timestamp),
+                thinking: message.thinking ?? '',
+                toolExecutions: message.toolExecutions ?? [],
+                metadata: {},
               },
-              $set: {
-                lastMessageAt: new Date(),
-                updatedAt: new Date(),
-              },
-            }
-          ));
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          console.error('[Memory] Failed to save message to MongoDB:', msg);
-          throw err; // Re-throw to trigger rollback
-        }
+            },
+            $set: {
+              lastMessageAt: new Date(),
+              updatedAt: new Date(),
+            },
+          }
+        ));
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error('[Memory] Failed to save message to MongoDB:', msg);
+        throw err;
       }
-
-      // Add to Redis (hot cache)
-      await this.redis.rpush(key, JSON.stringify(message));
-
-      // Trim Redis to keep only last 100 messages
-      const messageCount = await this.redis.llen(key);
-      if (messageCount > this.REDIS_MESSAGE_LIMIT) {
-        const trimCount = messageCount - this.REDIS_MESSAGE_LIMIT;
-        await this.redis.ltrim(key, trimCount, -1);
-        console.log(`[Memory] Trimmed ${trimCount} old messages from Redis cache for ${conversationId}`);
-      }
-
-      // Update metadata
-      await this.updateMetadata(conversationId);
-    } catch (error) {
-      // Roll back index entry so a retry can succeed
-      await this.redis.srem(idIndexKey, message.id);
-      throw error;
     }
+    const encoded = JSON.stringify(message);
+    await redisCall(() => this.redis.eval(
+      CACHE_MESSAGE, 2, key, idIndexKey, message.id!, encoded,
+      this.MESSAGE_ID_INDEX_TTL, this.REDIS_MESSAGE_LIMIT,
+    ));
+    // A replay may have committed the batch before losing the reply.
+    // Recompute counts from storage in both cases.
+    await this.updateMetadata(conversationId);
   }
 
   /**

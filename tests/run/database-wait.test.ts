@@ -62,3 +62,56 @@ it('keeps renewing while MongoDB stalls, even after a dropped Redis connection',
   await lease!.release();
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it('recognizes our token when ioredis replays SET NX before returning a reply', async () => {
+  let owner = '';
+  const client = {
+    set: vi.fn(async (_key, token) => {
+      owner ||= token;
+      return null;
+    }),
+    eval: vi.fn(async (_script, _count, _key, token) => Number(token === owner)),
+  };
+  const lock = new RunLock(client as any);
+  const lease = await lock.acquire('conv_replay', { autoRenew: false });
+  expect(lease?.token).toBe(owner);
+  expect(await lock.acquire('conv_replay', { autoRenew: false })).toBeNull();
+  await lease!.release();
+});
+
+it('announces one sustained outage in chat and one recovery across concurrent calls', async () => {
+  vi.stubEnv('RUN_DB_WAIT_MS', '120000');
+  const notify = vi.fn(async (_message: string) => {});
+  const context = { runId: 'chat', signal: new AbortController().signal, waiting: new Map(), fail: vi.fn(), notify };
+  let resume!: () => void;
+  const stalled = new Promise<void>(resolve => { resume = resolve; });
+  const calls = withRunDatabases(context, () => Promise.all([mongo(() => stalled), redisCall(() => stalled)]));
+  await vi.advanceTimersByTimeAsync(14999);
+  expect(notify).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(notify.mock.calls).toEqual([['Waiting for the database, nothing is lost']]);
+  resume();
+  await calls;
+  expect(notify).toHaveBeenCalledTimes(2);
+  expect(notify.mock.calls[1][0]).toMatch(/restored|continuing/i);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('keeps the original database error after the two-minute deadline without another recovery notice', async () => {
+  vi.stubEnv('RUN_DB_WAIT_MS', '120000');
+  const notify = vi.fn(async (_message: string) => {});
+  const fail = vi.fn();
+  const request = vi.fn(() => new Promise<never>(() => {}));
+  const run = { runId: 'late', signal: new AbortController().signal, waiting: new Map(), fail, notify };
+  const result = withRunDatabases(run, async () => {
+    await expect(mongo(request)).rejects.toThrow('MongoDB unavailable after 120000ms');
+    await expect(mongo(request)).rejects.toThrow('MongoDB unavailable after 120000ms');
+    await expect(redisCall(async () => 'ok')).resolves.toBe('ok');
+  });
+  await vi.advanceTimersByTimeAsync(120000);
+  await result;
+  expect(fail).toHaveBeenCalledOnce();
+  expect(request).toHaveBeenCalledOnce();
+  expect(notify).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});

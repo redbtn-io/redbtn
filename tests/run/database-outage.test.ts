@@ -1,3 +1,9 @@
+import { mongo as mongoRead } from '../../src/lib/run/database-wait';
+import { ConversationKeys } from '../../src/lib/conversation/types';
+import { MemoryManager } from '../../src/lib/memory/memory';
+import { RunPublisher } from '../../src/lib/run/run-publisher';
+import { AutomationConcurrencyLimiter } from '../../src/lib/run/automation-concurrency';
+import { once } from 'node:events';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -141,8 +147,12 @@ describe.skipIf(!installed('mongod') || !installed('redis-server'))('run databas
       if (where !== stage || recovery) return;
       if (control === 'cancel') setTimeout(() => runControlRegistry.cancel(runId, 'requested'), 300);
       const child = outage.startsWith('redis') ? cache : mongo;
-      child.kill(outage.endsWith('restart') ? 'SIGKILL' : 'SIGSTOP');
-      recovery = sleep(Number(process.env.OUTAGE_DOWN || duration)).then(() => {
+      // Wait for the old process to relinquish the port and AOF. A
+      // fixed delay alone is not a readiness barrier on a loaded worker.
+      const exited = outage.endsWith('restart') ? once(child, 'exit') : undefined;
+      child.kill(exited ? 'SIGKILL' : 'SIGSTOP');
+      recovery = sleep(Number(process.env.OUTAGE_DOWN || duration)).then(async () => {
+        await exited;
         restored = true;
         if (outage === 'restart') mongo = startMongo();
         else if (outage === 'redis-restart') cache = startRedis();
@@ -198,6 +208,9 @@ describe.skipIf(!installed('mongod') || !installed('redis-server'))('run databas
         return;
       }
       expect(result).toMatchObject({ status: 'completed', content: 'ok' });
+      // The command that resumed the graph may have used a different
+      // connection. Wait for the observer before checking its streams.
+      await vi.waitFor(() => redis.ping(), { timeout: 5000 });
       expect([turns, tools]).toEqual([4, 1]);
       if (outage === 'mongo') expect(renew).toHaveBeenCalled();
       await vi.waitFor(async () => {
@@ -205,14 +218,20 @@ describe.skipIf(!installed('mongod') || !installed('redis-server'))('run databas
         const calls = samples.map(([, fields]) => JSON.parse(fields[1]))
           .filter(sample => sample.runId === runId && sample.kind === 'neuron');
         expect(calls).toHaveLength(4);
-      });
+      }, { timeout: Number(process.env.OUTAGE_LIMIT || 5000) });
+      await Promise.all(log.mock.results.map(result => result.value));
       await vi.waitFor(async () => {
         const logs = await mongoose.connection.db!.collection('redlogs').find({ generationId: runId }).toArray();
-        // Count actual log calls below, including the last batch to flush.
-        expect(log.mock.calls.length).toBeGreaterThan(1);
-        expect(logs.length).toBe(log.mock.calls.length);
+        // The logger is shared by the suite. Late detached log calls from
+        // a preceding aborted run must not count towards this run's batch.
+        const expected = log.mock.calls
+          .map(([entry]) => entry)
+          .filter(entry => entry.scope?.generationId === runId)
+          .map(entry => entry.message).sort();
+        expect(expected.length).toBeGreaterThan(1);
+        expect(logs.map(doc => doc.message).sort()).toEqual(expected);
         expect(new Set(logs.map(doc => doc.logId)).size).toBe(logs.length);
-      }, {timeout: 3000});
+      }, { timeout: Number(process.env.OUTAGE_LIMIT || 5000) });
       const events = await redis.lrange(RunKeys.events(runId), 0, -1);
       expect(events.map(e => JSON.parse(e).type).filter(t => t === 'run_complete')).toHaveLength(1);
     } finally {
@@ -220,6 +239,7 @@ describe.skipIf(!installed('mongod') || !installed('redis-server'))('run databas
       renew.mockRestore();
       Object.assign(RunConfig, { LOCK_RENEWAL_INTERVAL_MS: normalInterval });
       await recovery;
+      if (outage.startsWith('redis')) await vi.waitFor(() => redis.ping(), { timeout: 5000 });
       redis.options.commandTimeout = commandTimeout;
       vi.stubEnv('RUN_DB_WAIT_MS', process.env.OUTAGE_LIMIT || '5000');
       vi.stubEnv('RUN_CONFIG_TIMEOUT_MS', '0');
@@ -236,6 +256,163 @@ describe.skipIf(!installed('mongod') || !installed('redis-server'))('run databas
   it('counts time spent waiting', () => exercise('api', 'mongo', 1200, 'timeout'));
   it('names MongoDB at the deadline', () => exercise('api', 'mongo', 1100, 'deadline'));
   it('names Redis at the deadline', () => exercise('api', 'redis', 1100, 'deadline'));
+  it('returns a startup error within one budget on a silent Redis socket and frees its token', async () => {
+    const runId = 'startup_' + crypto.randomUUID();
+    const stalled = new Redis(redisPort, '127.0.0.1', { maxRetriesPerRequest: null });
+    await stalled.ping();
+    vi.stubEnv('RUN_DB_WAIT_MS', '350');
+    cache.kill('SIGSTOP');
+    try {
+      const started = Date.now();
+      await expect(run({
+        redis: stalled, graphRegistry: { getGraph: async () => ({ config: { name: 'start', nodes: [] }, graph: {} }) },
+      } as any, {}, { userId, runId, graphId: 'start', stream: false })).rejects.toThrow(/Redis unavailable/);
+      expect(Date.now() - started).toBeLessThan(700);
+    } finally {
+      cache.kill('SIGCONT');
+      vi.stubEnv('RUN_DB_WAIT_MS', process.env.OUTAGE_LIMIT || '5000');
+      await stalled.ping();
+      stalled.disconnect();
+    }
+    await vi.waitFor(async () => expect(await redis.get(RunKeys.lock(runId))).toBeNull());
+  });
+
+  it('recovers an automation slot in both scopes after a restart during release', async () => {
+    const slot = { automationId: 'auto-outage', triggerId: 'trigger', runId: 'held' };
+    const keys = [RunKeys.automationConcurrencyTotal(slot.automationId),
+      RunKeys.automationConcurrencyTrigger(slot.automationId, slot.triggerId)];
+    for (const key of keys) await redis.zadd(key, Date.now(), slot.runId);
+    const exited = once(cache, 'exit');
+    cache.kill('SIGKILL');
+    await exited;
+    const reconnect = sleep(1500).then(() => { cache = startRedis(); });
+    try {
+      await new AutomationConcurrencyLimiter(redis).release(slot);
+    } finally {
+      await reconnect;
+    }
+    for (const key of keys) expect(await redis.zscore(key, slot.runId)).toBeNull();
+  });
+
+  it('repairs a lost SADD acknowledgement and atomically caches one message on replay', async () => {
+    const conversationId = 'conv_' + crypto.randomUUID();
+    const conversations = mongoose.connection.db!.collection('user_conversations');
+    await conversations.insertOne({ conversationId, messages: [] });
+    const memory = new MemoryManager(process.env.REDIS_URL!);
+    const client = Reflect.get(memory, 'redis') as Redis;
+    const key = 'conversations:' + conversationId + ':messages';
+    const message = { id: 'msg_lost', role: 'user' as const, content: 'hello', timestamp: Date.now() };
+    try {
+      await redis.sadd(key + ':ids', message.id);
+      const execute = client.eval.bind(client);
+      vi.spyOn(client, 'eval').mockImplementationOnce(async (...args: any[]) => {
+        await (execute as any)(...args);
+        throw Object.assign(new Error('lost reply'), { code: 'ECONNRESET' });
+      });
+      await Promise.all([memory.addMessage(conversationId, message), memory.addMessage(conversationId, message)]);
+      const stored = await conversations.findOne({ conversationId });
+      expect(stored!.messages.map((m: any) => m.id)).toEqual([message.id]);
+      expect(await redis.llen(key)).toBe(1);
+    } finally {
+      await memory.close();
+    }
+  });
+
+  it('emits the timeout in the run and conversation during the original MongoDB outage', async () => {
+    const runId = 'chat_' + crypto.randomUUID();
+    const conversationId = 'conv_' + crypto.randomUUID();
+    const messageId = 'msg_' + crypto.randomUUID();
+    const graphRegistry = { getGraph: async () => ({
+      config: { name: 'read', nodes: [] },
+      graph: { invoke: async () => {
+        mongo.kill('SIGSTOP');
+        await mongoRead(() => mongoose.connection.db!.collection('graphs').findOne({ userId }));
+        throw new Error('unexpected recovery');
+      } },
+    }) };
+    vi.stubEnv('RUN_DB_WAIT_MS', '500');
+    try {
+      const result = await run({ redis, graphRegistry } as any, {}, {
+        graphId: 'read', runId, userId, conversationId, messageId, stream: false,
+      });
+      expect(result).toMatchObject({ status: 'error', error: expect.stringContaining('MongoDB unavailable') });
+      await vi.waitFor(async () => {
+        const events = await redis.lrange(RunKeys.events(runId), 0, -1);
+        const errors = events.map(e => JSON.parse(e)).filter(event => event.type === 'run_error');
+        expect(errors).toHaveLength(1);
+        expect(errors[0].error).toContain('MongoDB unavailable');
+        const history = await redis.lrange(ConversationKeys.events(conversationId), 0, -1);
+        const replies = history.map(e => JSON.parse(e)).filter(event => event.type === 'run_error');
+        expect(replies).toMatchObject([{ messageId, error: expect.stringContaining('MongoDB unavailable') }]);
+      }, { timeout: 400 });
+    } finally {
+      mongo.kill('SIGCONT');
+      vi.stubEnv('RUN_DB_WAIT_MS', process.env.OUTAGE_LIMIT || '5000');
+    }
+  });
+
+  it('stores the assistant answer once even with a silent Redis at completion', async () => {
+    const conversationId = 'conv_' + crypto.randomUUID();
+    const runId = 'answer_' + crypto.randomUUID();
+    const conversations = mongoose.connection.db!.collection('user_conversations');
+    await conversations.insertOne({ conversationId, messages: [] });
+    const publisher = new RunPublisher({ redis, runId, userId });
+    await publisher.init('outer', 'outer', {}, conversationId, undefined, 'msg_final');
+    vi.stubEnv('RUN_DB_WAIT_MS', '800');
+    const previous = redis.options.commandTimeout;
+    redis.options.commandTimeout = undefined;
+    cache.kill('SIGSTOP');
+    try {
+      const started = Date.now();
+      const pending = publisher.complete({ content: 'stored answer' });
+      await vi.waitFor(async () => {
+        const doc = await conversations.findOne({ conversationId });
+        expect(doc!.messages).toMatchObject([{ id: 'msg_final', content: 'stored answer' }]);
+      }, { timeout: 500 });
+      await pending;
+      expect(Date.now() - started).toBeLessThan(1400);
+    } finally {
+      cache.kill('SIGCONT');
+      redis.options.commandTimeout = previous;
+      vi.stubEnv('RUN_DB_WAIT_MS', process.env.OUTAGE_LIMIT || '5000');
+    }
+    await vi.waitFor(() => redis.ping(), { timeout: 5000 });
+  });
+
+  it('publishes the final event and preserves the graph result if MongoDB stalls at completion', async () => {
+    const runId = 'finish_' + crypto.randomUUID();
+    const complete = RunPublisher.prototype.complete;
+    const events = RunKeys.events(runId);
+    const terminal = vi.spyOn(RunPublisher.prototype, 'complete').mockImplementationOnce(async function (
+      this: RunPublisher, ...args: Parameters<RunPublisher['complete']>
+    ) {
+      mongo.kill('SIGSTOP');
+      await complete.apply(this, args);
+    });
+    const graphRegistry = { getGraph: async () => ({
+      config: { name: 'finish', nodes: [] },
+      graph: { invoke: async () => ({ response: 'done', data: {} }) },
+    }) };
+    vi.stubEnv('RUN_DB_WAIT_MS', '800');
+    try {
+      const result = run({ redis, graphRegistry } as any, {}, {
+        graphId: 'finish', runId, userId, stream: false,
+      });
+      await vi.waitFor(() => expect(terminal).toHaveBeenCalledOnce());
+      const started = Date.now();
+      await vi.waitFor(async () => {
+        const replies = await redis.lrange(events, 0, -1);
+        expect(replies.map(json => JSON.parse(json).type).filter(t => t === 'run_complete')).toHaveLength(1);
+      }, { timeout: 500 });
+      expect(await result).toMatchObject({ status: 'completed', content: 'done' });
+      expect(Date.now() - started).toBeLessThan(1400);
+    } finally {
+      mongo.kill('SIGCONT');
+      terminal.mockRestore();
+      vi.stubEnv('RUN_DB_WAIT_MS', process.env.OUTAGE_LIMIT || '5000');
+    }
+  });
+
   it('deduplicates lost acknowledgements but preserves equal emissions', async () => {
     const execute = redis.eval.bind(redis);
     const lostReply = () => vi.spyOn(redis, 'eval').mockImplementationOnce(async (...args: any[]) => {

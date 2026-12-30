@@ -412,13 +412,28 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
 
   const existing = await new WorkspaceRepository(db).getWorkspaceForUser(workspaceId, resolveRunUserId({ state }));
   if (!existing) throw new WorkspaceNotFoundError(workspaceId);
-  const mine = existing.activeCheckouts?.find(c =>
-    c.runId === runId && c.environmentId && new Date(c.leaseExpiresAt).getTime() > Date.now());
+  const mode = state.parameters?.workspaceMode || state.data?.workspaceMode || 'exclusive';
+  const checkoutKey = state.parameters?.checkoutKey || state.data?.checkoutKey || 'trunk';
+  const held = existing.activeCheckouts?.filter(c =>
+    c.runId === runId && new Date(c.leaseExpiresAt).getTime() > Date.now()) ?? [];
+  const mine = held.find(c => c.environmentId && c.mode === mode && c.checkoutKey === checkoutKey);
   if (mine) {
     bindExistingCheckout(state, existing, mine);
     return null;
   }
   authorizeCheckout(state, workspaceId, existing);
+  // Only this run's deferred leases are ours to close. Free the slot
+  // before acquiring a different working copy, even on single-slot nodes.
+  const releases = runControlRegistry.get(runId)?.branchReleases;
+  if (releases) {
+    for (const checkout of held) {
+      const release = releases.get(checkout.checkoutId);
+      if (release) {
+        await release(false);
+        releases.delete(checkout.checkoutId);
+      }
+    }
+  }
 
   const profile = getCapabilityProfile(state);
   const delegatedFrom = delegatedFromUserId(state);
@@ -428,8 +443,8 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
     workspaceId,
     runId,
     workerId: process.env.HOSTNAME || process.env.WORKER_NODE_IP || 'engine',
-    checkoutKey: state.parameters?.checkoutKey || state.data?.checkoutKey,
-    mode: state.parameters?.workspaceMode || state.data?.workspaceMode,
+    checkoutKey,
+    mode,
     // Audit only, and only on a delegated run: the workspace itself already
     // belongs to the caller, so every credential this spawn uses is the
     // caller's. This just names the automation owner in the worker's log.
@@ -1961,7 +1976,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
         }
       };
       if (branch && run?.branchReleases && !run.controller.signal.aborted && !stepFailed) {
-        run.branchReleases.add(release);
+        run.branchReleases.set(session.acquired.checkout.checkoutId, release);
       } else {
         await release(stepFailed || !!run?.controller.signal.aborted);
       }
