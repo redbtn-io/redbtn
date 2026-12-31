@@ -90,6 +90,8 @@ getNativeRegistry().register('now', nowTool);
 // ── One turn ─────────────────────────────────────────────────────────────────
 
 interface TurnOptions {
+  /** The message that started the run, if it is not the last one stored. */
+  current?: Any;
   neuron?: Any;
   neuronId?: string;
   config?: Any;
@@ -103,9 +105,9 @@ let conversation = 0;
 const VISION = { provider: 'google', model: 'gemini-2.5-flash' };
 
 /** Run the agent on the stored conversation; the last stored message started the run. */
-async function turn(messages: Any[], { neuron = VISION, neuronId = 'n', config = {}, state: extra = {}, model, client }: TurnOptions = {}) {
+async function turn(messages: Any[], { current, neuron = VISION, neuronId = 'n', config = {}, state: extra = {}, model, client }: TurnOptions = {}) {
   stored = messages;
-  const last = messages[messages.length - 1];
+  const last = current ?? messages[messages.length - 1];
   const sent: Any[][] = [];
   const state: Any = {
     userId: 'user_a',
@@ -187,6 +189,27 @@ for (const [path, config] of PATHS) {
     it('photo without a caption, question sent right after it', async () => {
       const { messages } = await turn([user('', [image('att_cat')]), user('Which colour is it?')], { config });
       expect(messages.map(said)).toEqual([{ role: 'user', content: [pixels('att_cat'), text('Which colour is it?')] }]);
+    });
+
+    it('a question sent while the photo is being answered: the answer is behind the photo, the question comes once', async () => {
+      const [photo, question] = [user('', [image('att_cat')]), user('Saw this?')];
+      const answer = { ...agent('Nice cat.'), timestamp: photo.timestamp };
+      const { messages } = await turn([photo, question, answer], { current: question, config });
+      const expected = [
+        { role: 'user', content: [pixels('att_cat')] },
+        { role: 'assistant', content: 'Nice cat.' },
+        { role: 'user', content: 'Saw this?' },
+      ];
+      expect(messages.map(said)).toEqual(expected);
+      // The next turn begins with what this one was sent.
+      const next = await turn([photo, question, answer, agent('Yes, a cat.'), user('Which colour?')], { config });
+      expect(next.messages.slice(0, 3).map(said)).toEqual(expected);
+    });
+
+    it('two photos sent at once, a run for each: the photo of the run comes last, both are there once', async () => {
+      const [first, second] = [user('', [image('att_1')]), user('', [image('att_2')], 'user_b')];
+      const { messages } = await turn([user('hi'), agent('Hello.'), first, second], { current: first, config });
+      expect(picturesIn(messages)).toEqual([dataUrl('att_2'), dataUrl('att_1')]);
     });
 
     it('two photos and a question about the first: each with its own message', async () => {
