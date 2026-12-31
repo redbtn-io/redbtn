@@ -135,24 +135,15 @@ const listAutomationsTool: NativeToolDefinition = {
         list = list.filter((a) => Boolean(a?.isEnabled) === enabled);
       }
 
-      // Project a stable, agent-friendly subset of fields. Pass through the
-      // common identifiers + state; full doc is available via get_automation.
+      // What it takes to choose one; the rest is in get_automation.
       const projected = list.slice(0, limit).map((a) => ({
         automationId: a?.automationId,
         name: a?.name,
         description: a?.description,
-        graphId: a?.graphId,
-        streamId: a?.streamId,
-        mode: a?.mode,
-        tags: a?.tags ?? [],
-        triggers: a?.triggers ?? [],
-        isEnabled: a?.isEnabled === true,
         status: a?.status,
-        stats: a?.stats,
+        isEnabled: a?.isEnabled === true,
+        triggerTypes: [...new Set((a?.triggers?.length ? a.triggers : [a?.trigger]).map((t: AnyObject) => t?.type).filter(Boolean))],
         lastRunAt: a?.lastRunAt,
-        createdAt: a?.createdAt,
-        updatedAt: a?.updatedAt,
-        isOwned: a?.isOwned,
       }));
 
       return {
