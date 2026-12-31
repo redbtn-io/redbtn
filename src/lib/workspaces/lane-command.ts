@@ -48,22 +48,22 @@ export function observeCommand(lane: Lane) {
   };
 }
 
-/** ssh_run_async already writes these files. Polling a sleeping PID is not progress. */
-export function watchBackground(lane: Lane, session: Session, job: string, pid: number): void {
-  const observe = observeCommand(lane);
-  let running = false;
-  const timer = setInterval(async () => {
-    if (running) return;
-    running = true;
-    try {
-      const result = await session.exec(sampleCommand(pid, '/tmp/' + job), { timeout: 15_000 });
-      const { cpu, exit } = observe(result.stdout);
-      if (cpu < 0 || exit !== undefined) clearInterval(timer);
-    } catch { /* no evidence of progress */ }
-    finally { running = false; }
-  }, 30_000);
-  timer.unref();
-  lane.onExit(async () => clearInterval(timer));
+/**
+ * One command that only uses the processor, without writing any output, is
+ * ended after this long and the agent gets that as the command's result. The
+ * lane itself has no time limit and goes on. Background jobs never count as
+ * lane activity, so they need no limit here.
+ */
+export const LANE_COMMAND_SILENT_MS_DEFAULT = 4 * 60 * 60_000;
+export function laneCommandSilentMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number(env.LANE_COMMAND_SILENT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : LANE_COMMAND_SILENT_MS_DEFAULT;
+}
+
+function describeDuration(ms: number): string {
+  const minutes = Math.round(ms / 60_000);
+  if (minutes >= 120 && minutes % 60 === 0) return `${minutes / 60} hours`;
+  return minutes >= 1 ? `${minutes} minutes` : `${Math.round(ms / 1000)} seconds`;
 }
 
 /** The desktop transport serializes commands and imposes a finite RPC
@@ -81,6 +81,9 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
   const pid = Number(reply.stdout.trim());
   if (reply.exitCode !== 0 || !Number.isSafeInteger(pid) || pid <= 1) throw new Error('Failed to start lane command');
   const observe = observeCommand(lane);
+  const silentMs = laneCommandSilentMs();
+  let lastOutput = Date.now();
+  const seen = { stdout: 0, stderr: 0 };
   let finished = false;
   let seq = 0;
   const sent = { stdout: 0, stderr: 0 };
@@ -99,6 +102,29 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
       } catch {
         options.abortSignal?.throwIfAborted();
         continue;
+      }
+      if (sample.stdout > seen.stdout || sample.stderr > seen.stderr) {
+        lastOutput = Date.now();
+        seen.stdout = sample.stdout;
+        seen.stderr = sample.stderr;
+      }
+      if (sample.exit === undefined && Date.now() - lastOutput >= silentMs) {
+        // Busy without output for the whole window: end this command only.
+        finished = true;
+        await session.exec(`kill -KILL -- -${pid} 2>/dev/null || true`, { timeout: 15_000 }).catch(() => {});
+        const tails = await session.exec(
+          `tail -c ${EXEC_MAX_OUTPUT_BYTES} ${dir}/job_out; tail -c ${EXEC_MAX_OUTPUT_BYTES} ${dir}/job_err >&2`,
+          { timeout: 30_000 },
+        ).catch(() => null);
+        const note = `Command ended after ${describeDuration(silentMs)} without any output (LANE_COMMAND_SILENT_MS). The lane goes on.`;
+        options.onChunk?.({ stream: 'stderr', chunk: note + '\n', seq: seq++ });
+        return {
+          stdout: tails?.stdout ?? '',
+          stderr: [tails?.stderr, note].filter(Boolean).join('\n'),
+          exitCode: 124,
+          durationMs: Date.now() - start,
+          truncated: Math.max(sample.stdout, sample.stderr) > EXEC_MAX_OUTPUT_BYTES,
+        };
       }
       if (sample.exit === undefined) {
         if (sample.cpu < 0) throw new Error('Lane command disappeared');

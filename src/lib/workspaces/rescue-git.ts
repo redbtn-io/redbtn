@@ -1,24 +1,36 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm, copyFile, writeFile, lstat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { redactSensitive } from '../utils/redact-sensitive';
+import { patchHasSecret } from './rescue-secrets';
 
 const exec = promisify(execFile);
 
+/** Never throws: a run id that is not branch-safe gets a stable hashed name. redRun derives the same. */
 export function rescueBranch(runId: string): string {
-  if (!/^[a-zA-Z0-9_-]{1,110}$/.test(runId)) throw new Error('Invalid rescue run id');
-  return 'red/rescue-' + runId;
+  if (/^[a-zA-Z0-9_-]{1,110}$/.test(runId)) return 'red/rescue-' + runId;
+  return 'red/rescue-h' + createHash('sha256').update(String(runId)).digest('hex').slice(0, 32);
 }
 
-export type RescueStatus = 'saved' | 'clean' | 'pushed' | 'secret' | 'exists' | 'failed' | 'pending' | 'denied';
+export type RescueStatus = 'saved' | 'clean' | 'pushed' | 'secret' | 'exists' | 'failed' | 'pending' | 'denied'
+  | 'too-large' | 'missing' | 'unsupported';
 
-function secret(text: string): boolean {
-  return redactSensitive(text) !== text ||
-    /(?:password|passwd|api[_-]?key|secret|token)["']?\s*[:=]\s*["']?[a-zA-Z0-9_+./-]{8,}/i.test(text) ||
-    /\b(?:xox[baprs]-|AIza|sk_live_)[\w-]{12,}/.test(text);
+/** Same names and defaults as redRun's rescue job. */
+export function rescueLimits(env: NodeJS.ProcessEnv = process.env) {
+  const read = (name: string, fallback: number) => {
+    const value = Number(env[name]);
+    return Number.isFinite(value) && value > 0 ? value : fallback;
+  };
+  return {
+    maxFiles: read('WORKSPACE_RESCUE_MAX_FILES', 20_000),
+    maxBytes: read('WORKSPACE_RESCUE_MAX_BYTES', 200 * 1024 * 1024),
+    maxFileBytes: read('WORKSPACE_RESCUE_MAX_FILE_BYTES', 50 * 1024 * 1024),
+  };
 }
+
+class TooLarge extends Error {}
 
 /**
  * Worker side of the node-scoped rescue operation. The worker must fence
@@ -41,12 +53,16 @@ export async function rescueGit(
     // Run in the worker's isolated Git environment, with only the verified
     // volume mounted. Do not follow redirected Git directories or indexes.
     if (!(await lstat(join(cwd, '.git'))).isDirectory()) return 'failed';
-    const run = async (args: string[], local = false, input?: string) => {
+    const limits = rescueLimits();
+    const run = async (args: string[], local = false, input?: string, maxBuffer = 64 * 1024 * 1024) => {
       const result = exec('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], {
-        cwd: local ? cwd : temp, env, maxBuffer: 64 * 1024 * 1024, timeout: 90_000,
+        cwd: local ? cwd : temp, env, maxBuffer, timeout: 90_000,
       });
       result.child.stdin?.on('error', () => { /* exec reports an early exit */ }).end(input);
-      const { stdout } = await result;
+      const { stdout } = await result.catch((error: any) => {
+        if (error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new TooLarge();
+        throw error;
+      });
       return stdout;
     };
     const git = (...args: string[]) => run(args);
@@ -101,31 +117,36 @@ export async function rescueGit(
     await copy('index');
     await restoreIgnored();
     await commit('Staged work');
+    // Count what `add -A` would write before writing any object.
+    let files = 0, bytes = 0;
+    for (const path of (await git('ls-files', '-z', '-o', '-m', '--exclude-standard')).split('\0').filter(Boolean)) {
+      const size = await lstat(join(cwd, path)).then(stat => stat.isFile() ? stat.size : 0, () => 0);
+      files++;
+      bytes += size;
+      if (files > limits.maxFiles || bytes > limits.maxBytes || size > limits.maxFileBytes) return 'too-large';
+    }
     await git('add', '-A');
     await restoreIgnored();
     await commit('Workspace work');
     if (tip === head && !outgoing) return 'clean';
     if (prior) return prior[0] === tip ? 'pushed' : 'exists';
 
-    // Inspect the immutable objects to be pushed, including intermediate
-    // commits and binary blobs. Never return their contents or git stderr.
-    const objects = (await git('rev-list', '--objects', '--no-object-names', tip, ...excludes)).trim();
-    for (const oid of objects.split('\n').filter(Boolean)) {
-      const kind = (await git('cat-file', '-t', oid)).trim();
-      // Tree entries can themselves contain credentials in file names.
-      if (secret(await git('cat-file', kind, oid))) return 'secret';
-    }
+    // Scan only what this push adds: added lines, commit messages and file
+    // names of every outgoing commit, including binary content as text.
+    const patch = await run(['log', '-p', '-a', '-U0', '--no-ext-diff', '--no-textconv', '--no-color',
+      '--diff-merges=first-parent', '--format=%B', tip, ...excludes], false, undefined, limits.maxBytes * 2);
+    if (patchHasSecret(patch)) return 'secret';
     for (const oid of outgoing.split('\n').filter(Boolean)) {
       await git('read-tree', oid);
       const excluded = new Set(await ignored());
-      const files = await git('diff-tree', '-m', '--root', '--no-commit-id', '-r', '--name-only', '-z', oid);
-      if (files.split('\0').some(path => excluded.has(path))) return 'failed';
+      const changed = await git('diff-tree', '-m', '--root', '--no-commit-id', '-r', '--name-only', '-z', oid);
+      if (changed.split('\0').some(path => excluded.has(path))) return 'failed';
     }
     // An empty expected value means the remote must still have NO such ref.
     await git('push', '--no-follow-tags', '--force-with-lease=' + ref + ':', '--', remote, tip + ':' + ref);
     return 'saved';
-  } catch {
-    return 'failed';
+  } catch (error) {
+    return error instanceof TooLarge ? 'too-large' : 'failed';
   } finally {
     await rm(temp, { recursive: true, force: true }).catch(() => {});
   }
