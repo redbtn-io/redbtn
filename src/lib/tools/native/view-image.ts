@@ -1,9 +1,10 @@
 /**
  * View Image — Native FS Tool
  *
- * Lets a model SEE an image: a screenshot in the workspace, or an attachment
- * URL (a redBoard card image). Returns an MCP image block the model's vision
- * consumes, plus a small text block of facts:
+ * Lets a model SEE an image: a screenshot in the workspace, an attachment URL
+ * (a redBoard card image), or a file of the conversation by its attachment id
+ * (what the history names when a picture is not shown). Returns an MCP image
+ * block the model's vision consumes, plus a small text block of facts:
  *
  *   { content: [ { type:'image', data, mimeType }, { type:'text', text } ] }
  *
@@ -22,7 +23,8 @@
  * Authority: `exec:execute` on the environment, like read_file. A `url` is
  * downloaded INSIDE the environment with curl (the same thing the agent could
  * do with run_command), so the tool never fetches anything from the engine
- * host and needs no web grant.
+ * host and needs no web grant. An `attachmentId` is loaded from the hub as the
+ * run's user, by the same function that loads the pictures of a message.
  *
  * Images are downscaled to `maxDimension` (default 1568 px, long side) and a
  * ~2.5 MB budget so every provider accepts them (lib/media/image-prep).
@@ -40,8 +42,11 @@ import {
   DEFAULT_MAX_DIMENSION,
   MIN_MAX_DIMENSION,
   MAX_MAX_DIMENSION,
+  type ImageMime,
+  type PreparedImage,
 } from '../../media/image-prep';
 import { describeImageWithGemini, type DescribeImageFn } from '../../media/describe-image';
+import { resolveImageAttachments } from '../../nodes/universal/executors/attachmentImages';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -82,12 +87,41 @@ export function downloadNameFor(url: string): string {
 /** Overridable for tests. */
 export const viewImageDeps: { describe: DescribeImageFn } = { describe: describeImageWithGemini };
 
+type ShownImage = Pick<PreparedImage, 'data' | 'mimeType' | 'bytes'> & Partial<PreparedImage>;
+
+/** The picture, and a few facts about it. */
+async function answer(img: ShownImage, source: string, describe: boolean): Promise<NativeMcpResult> {
+  const facts: AnyObject = {
+    source,
+    mimeType: img.mimeType,
+    width: img.width,
+    height: img.height,
+    bytes: img.bytes,
+    ...(img.resized
+      ? { resizedFrom: { width: img.originalWidth, height: img.originalHeight, bytes: img.originalBytes, mimeType: img.originalMimeType } }
+      : {}),
+    note: 'The image is attached to this result. Look at it.',
+  };
+
+  const content: AnyObject[] = [{ type: 'image', data: img.data, mimeType: img.mimeType }];
+  if (describe) {
+    try {
+      facts.description = await viewImageDeps.describe({ data: img.data, mimeType: img.mimeType });
+    } catch (err) {
+      facts.descriptionError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  content.push({ type: 'text', text: JSON.stringify(facts) });
+  return { content } as NativeMcpResult;
+}
+
 const viewImageTool: NativeToolDefinition = {
   annotations: changes(),
   description:
     'LOOK at an image: returns the picture itself so you can see it (screenshots, UI mockups, photos, diagrams). ' +
     'Use it for every image you need to understand, including card attachments: pass `url` to fetch an attachment ' +
-    '(downloaded inside the environment) or `path` for an image file already in the environment. PNG, JPEG, GIF and WebP; ' +
+    '(downloaded inside the environment), `path` for an image file already in the environment, or `attachmentId` for a ' +
+    'picture of the conversation. PNG, JPEG, GIF and WebP; ' +
     'large images are downscaled to fit. read_file cannot show you an image (it returns the bytes as text). ' +
     'Set describe=true to also get a written transcription of all visible text and details.',
   server: 'fs',
@@ -106,6 +140,10 @@ const viewImageTool: NativeToolDefinition = {
         type: 'string',
         description: 'http(s) URL of an image (e.g. a card attachment link). Downloaded inside the environment, then shown.',
       },
+      attachmentId: {
+        type: 'string',
+        description: 'Id of a picture somebody sent in the conversation (att_...), as the message history names it.',
+      },
       maxDimension: {
         type: 'integer',
         description: `Longest side in pixels after downscaling. Default ${DEFAULT_MAX_DIMENSION}; raise it (max ${MAX_MAX_DIMENSION}) only to read very small text.`,
@@ -123,7 +161,10 @@ const viewImageTool: NativeToolDefinition = {
     const args = rawArgs || {};
     const hasPath = typeof args.path === 'string' && args.path.trim() !== '';
     const hasUrl = typeof args.url === 'string' && args.url.trim() !== '';
-    if (hasPath === hasUrl) return toolError('VALIDATION', 'pass exactly one of `path` or `url`');
+    const attachmentId = typeof args.attachmentId === 'string' ? args.attachmentId.trim() : '';
+    if (Number(hasPath) + Number(hasUrl) + Number(!!attachmentId) !== 1) {
+      return toolError('VALIDATION', 'pass exactly one of `path`, `url` or `attachmentId`');
+    }
     if (hasUrl && !/^https?:\/\//i.test(args.url.trim())) {
       return toolError('VALIDATION', '`url` must be an http(s) URL');
     }
@@ -132,6 +173,15 @@ const viewImageTool: NativeToolDefinition = {
       const m = Number(args.maxDimension);
       if (!Number.isFinite(m)) return toolError('VALIDATION', 'maxDimension must be a number');
       maxDimension = Math.min(MAX_MAX_DIMENSION, Math.max(MIN_MAX_DIMENSION, Math.floor(m)));
+    }
+
+    if (attachmentId) {
+      const userId = resolveRunUserIdOrEmpty(context);
+      if (!userId) return toolError('NO_USER', 'view_image requires a userId in graph state (called outside a run?)');
+      const [found] = await resolveImageAttachments([{ attachmentId, kind: 'image' }], { userId, maxDimension, retryFailed: true });
+      const [, mimeType, data] = found?.url?.match(/^data:([^;]+);base64,(.*)$/) ?? [];
+      if (!data) return toolError('NOT_FOUND', 'no such picture: deleted, not an image, or not one this user may read', { attachmentId });
+      return answer({ data, mimeType: mimeType as ImageMime, bytes: found.size as number }, attachmentId, args.describe === true);
     }
 
     const environmentId: string =
@@ -220,28 +270,7 @@ const viewImageTool: NativeToolDefinition = {
       return toolError('IMAGE_FAILED', `${source}: ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    const facts: AnyObject = {
-      source,
-      mimeType: img.mimeType,
-      width: img.width,
-      height: img.height,
-      bytes: img.bytes,
-      ...(img.resized
-        ? { resizedFrom: { width: img.originalWidth, height: img.originalHeight, bytes: img.originalBytes, mimeType: img.originalMimeType } }
-        : {}),
-      note: 'The image is attached to this result. Look at it.',
-    };
-
-    const content: AnyObject[] = [{ type: 'image', data: img.data, mimeType: img.mimeType }];
-    if (args.describe === true) {
-      try {
-        facts.description = await viewImageDeps.describe({ data: img.data, mimeType: img.mimeType });
-      } catch (err) {
-        facts.descriptionError = err instanceof Error ? err.message : String(err);
-      }
-    }
-    content.push({ type: 'text', text: JSON.stringify(facts) });
-    return { content } as NativeMcpResult;
+    return answer(img, source, args.describe === true);
   },
 };
 

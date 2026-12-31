@@ -100,6 +100,32 @@ describe('view_image', () => {
     expect(JSON.parse(res.content[1].text as string).description).toBe('grey rectangle, no text');
   });
 
+  test('attachmentId: a picture of the conversation, loaded from the hub as the run\'s user', async () => {
+    vi.stubEnv('WEBAPP_URL', 'http://hub.test');
+    vi.stubEnv('INTERNAL_SERVICE_KEY', 'k');
+    const hub = vi.fn(async (url: string, _init: { headers: Record<string, string> }) =>
+      url.endsWith('/att_1') ? new Response(new Uint8Array(png(400, 300))) : new Response('{}', { status: 404 }));
+    vi.stubGlobal('fetch', hub);
+    try {
+      const res = await viewImageTool.handler({ attachmentId: 'att_1', maxDimension: 256 }, ctx({ userId: 'owner', callerUserId: 'user_a' }));
+      expect(res.isError).toBeFalsy();
+      expect(res.content[0]).toMatchObject({ type: 'image', mimeType: 'image/jpeg' }); // scaled down
+      expect(JSON.parse(res.content[1].text as string)).toMatchObject({ source: 'att_1' });
+      expect(hub.mock.calls[0][0]).toBe('http://hub.test/api/v1/attachments/att_1');
+      expect(hub.mock.calls[0][1].headers['x-on-behalf-of-user']).toBe('user_a');
+      expect(session.sftpRead).not.toHaveBeenCalled();
+      expect((await viewImageTool.handler({ attachmentId: 'att_gone' }, ctx())).content[0].text).toContain('NOT_FOUND');
+      expect((await viewImageTool.handler({ attachmentId: '../secrets' }, ctx())).content[0].text).toContain('NOT_FOUND');
+      expect(hub).toHaveBeenCalledTimes(2);
+      // Asked for by name: tried again, whatever failed a moment ago.
+      hub.mockImplementation(async () => new Response(new Uint8Array(png(40, 30))));
+      expect((await viewImageTool.handler({ attachmentId: 'att_gone' }, ctx())).isError).toBeFalsy();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
+
   test('validation: exactly one of path/url; not an image is refused', async () => {
     expect((await viewImageTool.handler({ environmentId: 'env_test' }, ctx())).isError).toBe(true);
     expect((await viewImageTool.handler({ environmentId: 'env_test', path: 'a', url: 'https://b' }, ctx())).isError).toBe(true);

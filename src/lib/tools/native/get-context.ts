@@ -15,6 +15,7 @@ import { MemoryManager } from '../../memory/memory';
 import { resolveCallerUserId, checkConversationAccess } from './_conversation-access';
 import { isUsableConversationId } from '../../conversation/conversation-id';
 import { errorTurnNote, formatInterruptedTurnNote } from '../../conversation/response-kind';
+import { withAttachmentLines } from '../../conversation/attachments';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -369,7 +370,7 @@ const getContext: NativeToolDefinition = {
         text += `## Recent Messages (${recentMessages.length} messages, ~${totalTokens} tokens)\n\n`;
         for (const msg of recentMessages) {
           const who = labelFor(msg) || msg.role.toUpperCase();
-          text += `**${who}** (${new Date(msg.timestamp).toISOString()}):\n${msg.content}\n\n`;
+          text += `**${who}** (${new Date(msg.timestamp).toISOString()}):\n${withAttachmentLines(msg.content, msg.attachments)}\n\n`;
         }
         return { content: [{ type: 'text', text }] };
       } else {
@@ -394,6 +395,8 @@ const getContext: NativeToolDefinition = {
             role: msg.role,
             content,
             ...(who ? { name: who } : {}),
+            // References only: the neuron step loads the pictures when it calls the model.
+            ...(msg.attachments ? { attachments: msg.attachments } : {}),
           });
         }
 

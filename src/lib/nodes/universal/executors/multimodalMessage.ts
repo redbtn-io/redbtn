@@ -24,23 +24,9 @@
 
 import { HumanMessage } from '@langchain/core/messages';
 import type { NeuronStepConfig } from '../types';
+import { isImageAttachment, type AttachmentRef } from '../../../conversation/attachments';
 
-/**
- * Attachment reference shape — mirrors the engine's persisted AttachmentRef
- * (every field optional) and the Discord trigger payload.
- */
-export interface AttachmentRef {
-  attachmentId?: string;
-  kind?: 'image' | 'video' | 'audio' | 'document' | 'file';
-  mimeType?: string;
-  url?: string;
-  filename?: string;
-  size?: number;
-}
-
-export function isImageAttachment(a: AttachmentRef): boolean {
-  return a.kind === 'image' || (a.mimeType ?? '').startsWith('image/');
-}
+export { isImageAttachment, type AttachmentRef };
 
 /**
  * Choose which attachment list to use. Prefers the chat-path
@@ -121,7 +107,7 @@ export function buildMultimodalMessage(
       });
       hasMultimodal = true;
       console.log(
-        `[NeuronExecutor] Multimodal: added image content part (${attachment.mimeType ?? 'image/?'}, ${attachment.url.substring(0, 80)})`,
+        `[NeuronExecutor] Multimodal: added image content part (${attachment.mimeType ?? 'image/?'}, ${attachment.url.replace(/^(data:[^,]*),[\s\S]*$/, '$1').substring(0, 80)})`,
       );
     }
   }

@@ -21,6 +21,7 @@ import Redis from 'ioredis';
 import { countTokens, freeTiktoken } from '../utils/tokenizer';
 import { StoredToolExecution } from './database';
 import { storedMessageKind, type ResponseKind } from '../conversation/response-kind';
+import { storedAttachments, withAttachmentLines, type AttachmentRef } from '../conversation/attachments';
 import {
   assertUsableConversationId,
   isUsableConversationId,
@@ -49,6 +50,8 @@ export interface ConversationMessage {
    * learn to repeat error text. See `../conversation/response-kind.ts`.
    */
   kind?: ResponseKind;
+  /** Files sent with the message, as references (no urls, no data). */
+  attachments?: AttachmentRef[];
 }
 
 export interface ConversationMetadata {
@@ -355,6 +358,7 @@ export class MemoryManager {
         thinking: typeof m.thinking === 'string' ? m.thinking : undefined,
         toolExecutions: Array.isArray(m.toolExecutions) ? m.toolExecutions : [],
         ...(storedMessageKind(m) ? { kind: storedMessageKind(m) } : {}),
+        ...(storedAttachments(m) ? { attachments: storedAttachments(m) } : {}),
       }));
 
       // Refresh the Redis cache opportunistically so subsequent
@@ -598,7 +602,7 @@ export class MemoryManager {
     }
     
     contentToSummarize += messagesToSummarize
-      .map(m => `${m.role.toUpperCase()}: ${m.content}`)
+      .map(m => `${m.role.toUpperCase()}: ${withAttachmentLines(m.content, m.attachments)}`)
       .join('\n');
     
     // Return the content to summarize (caller will invoke LLM)
@@ -706,7 +710,7 @@ export class MemoryManager {
       
       // Build full conversation text
       const conversationText = messages
-        .map(m => `${m.role.toUpperCase()}: ${m.content}`)
+        .map(m => `${m.role.toUpperCase()}: ${withAttachmentLines(m.content, m.attachments)}`)
         .join('\n');
       
       const prompt = `Provide a comprehensive executive summary of the following conversation. Focus on:
@@ -779,9 +783,10 @@ ${contentToSummarize}`;
 /**
  * An assistant message with no text to show a model: a tool-only segment of a
  * turn-by-turn reply, or an empty placeholder. Context loaders skip these.
+ * One that carries a file is not empty.
  */
-export function isEmptyAssistantMessage(m: { role?: string; content?: unknown }): boolean {
-  if (m?.role !== 'assistant') return false;
+export function isEmptyAssistantMessage(m: { role?: string; content?: unknown; attachments?: AttachmentRef[] }): boolean {
+  if (m?.role !== 'assistant' || m.attachments?.length) return false;
   const c = m.content;
   if (typeof c === 'string') return c.trim().length === 0;
   if (Array.isArray(c)) {

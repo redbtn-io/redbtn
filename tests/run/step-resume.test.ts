@@ -90,6 +90,24 @@ describe('transcripts', () => {
     expect(noticeFor('next')).not.toContain('get_recent_runs');
   });
 
+  it('a continued run still sees the pictures of the conversation', () => {
+    const photo = (data: string) => ({ role: 'user', content: [{ type: 'image_url', image_url: { url: `data:image/png;base64,${data}` } }] });
+    const before = [photo('AAAA'), { role: 'assistant', content: 'A cat.' }, photo('BBBB'), { role: 'assistant', content: 'A dog.' }];
+    const stored = JSON.parse(JSON.stringify(toStoredTranscript([
+      { role: 'system', content: 'sys' }, ...before, { role: 'user', content: 'What was on the first?' },
+      new AIMessage({ content: '', tool_calls: [{ id: 't1', name: 'read', args: {} }] }),
+    ])));
+    expect(JSON.stringify(stored)).not.toContain('AAAA');
+    const next = { role: 'user', content: 'What was on the first?\n\nand the second?' };
+    const out = buildContinuedMessages([{ role: 'system', content: 'sys' }, ...before, next], stored);
+    expect(out.slice(1, 5)).toEqual(before);
+    expect(out[5].content).toBe('What was on the first?');
+    expect(out.at(-1)!.content).toContain('and the second?');
+    // The history window moved on: no other picture is put in the place of the first.
+    const moved = buildContinuedMessages([{ role: 'system', content: 'sys' }, ...before.slice(2), next], stored);
+    expect(JSON.stringify(moved[1].content)).toContain('[image omitted on resume]');
+  });
+
   it('step key = graph node id + step index', () => {
     expect(stepResumeKey({ _currentGraphNodeId: 'operator', _currentStepIndex: 3 }, { outputField: 'data.r' })).toBe('operator#3');
     expect(stepResumeKey({}, { outputField: 'data.r' })).toBe('out:data.r');

@@ -101,6 +101,7 @@ import * as net from 'net';
 
 import type { NeuronStepConfig } from '../types';
 import { renderTemplate, getNestedProperty } from '../templateRenderer';
+import { attachmentsAsText } from './messageAttachments';
 import { resolveTools, partitionToolRefs } from '../../../tools/tool-resolver';
 import {
   startRunToolBridge,
@@ -869,7 +870,7 @@ function buildUserPrompt(config: NeuronStepConfig, state: AnyObject): string {
   const raw = config.userPrompt || (config as AnyObject).prompt || '';
   const match = typeof raw === 'string' ? raw.match(/^\{\{state\.([\w.]+)\}\}$/) : null;
   if (match) {
-    const value = getNestedProperty(state, match[1]);
+    const value = attachmentsAsText(getNestedProperty(state, match[1]), config, state);
     if (Array.isArray(value)) {
       return value
         .map((msg: AnyObject) => {

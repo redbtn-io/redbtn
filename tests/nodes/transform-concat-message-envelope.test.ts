@@ -76,9 +76,18 @@ describe('concat: get_context_history {messages} envelope', () => {
       contextMessages: envelope(history),
       messages: [{ role: 'user', content: 'what did Alice say?' }],
     });
-    expect(result).toHaveLength(4);
-    expect(result[0].content).toContain('Previous conversation context');
-    expect(result[3]).toEqual({ role: 'user', content: 'what did Alice say?' });
+    // The stored copy stays: it is what the next turn will send, byte for byte.
+    expect(result).toEqual(history);
+  });
+
+  it('a group: a picture without text is the same message, not a second one', async () => {
+    const history = [
+      { role: 'user', content: 'Alice: hi', name: 'Alice' },
+      { role: 'user', content: 'George: ', name: 'George', attachments: [{ attachmentId: 'att_1', kind: 'image' }] },
+    ];
+    const result = await run(CONTEXT_NODE_CONCAT, { contextMessages: envelope(history), messages: [{ role: 'user', content: '' }] });
+    expect(result).toEqual(history);
+    expect(concatMessagesDeduped([{ role: 'user', content: '' }], [history[1]])).toHaveLength(1);
   });
 
   it('does not drop an earlier turn that merely repeats the current text', async () => {
