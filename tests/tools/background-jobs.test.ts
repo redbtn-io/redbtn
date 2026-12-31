@@ -25,7 +25,7 @@ import sshKill from '../../src/lib/tools/native/ssh-kill';
 import sshJobs from '../../src/lib/tools/native/ssh-jobs';
 import runCommand from '../../src/lib/tools/native/run-command';
 import { adoptRunJobs } from '../../src/lib/tools/native/_job-store';
-import { endCommand, parseEnd, startCommand } from '../../src/lib/tools/native/_job-script';
+import { endCommand, JOB_MARK, parseEnd, startCommand } from '../../src/lib/tools/native/_job-script';
 import { endJobsOnCancel } from '../../src/lib/run/background-jobs';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { EnvironmentSession } from '../../src/lib/environments/EnvironmentSession';
@@ -804,5 +804,27 @@ describe.runIf(HAS_PROC)('run_command on a connector that kills only the shell',
   test('a command that ends in time costs nothing extra', async () => {
     expect(await run({ command: 'echo hi' })).toMatchObject({ success: true, stdout: 'hi\n' });
     expect(session.commands).toEqual(['echo hi']);
+  });
+});
+
+describe.runIf(HAS_PROC)('a daemon whose session has no leader any more', () => {
+  const end = (descendants?: number[]) => {
+    const jobId = 'cmd_Daemon123456';
+    // Forks, leaves the session, forks again: nothing leads the session of what is left.
+    const pid = Number(execFileSync('setsid', ['bash', '-c', 'sleep 60 >/dev/null 2>&1 & echo $!'], { env: { ...process.env, [JOB_MARK]: jobId } }).toString());
+    try {
+      const stdout = spawnSync('sh', ['-c', endCommand([{ jobId, descendants }], 'TERM', 2)]).stdout.toString();
+      return { end: parseEnd(stdout)!.get(jobId)!, alive: existsSync(`/proc/${pid}`) && !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, 'utf8')), pid };
+    } finally {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* ended */ }
+    }
+  };
+
+  test('goes on when the machine was asked and found no descendants', () => {
+    expect(end([]).alive).toBe(true);
+  });
+
+  test('is taken for the command\'s when nobody could ask', () => {
+    expect(end().alive).toBe(false);
   });
 });

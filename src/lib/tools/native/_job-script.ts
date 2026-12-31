@@ -135,10 +135,11 @@ function bash(script: string, ...args: string[]): string {
   return ['bash', '-c', shQuote(script), ...args.map(shQuote)].join(' ');
 }
 
+/** An empty list of descendants is an answer too: then nothing else is taken for one by its session (`ours`). */
 function word({ jobId, pid, startTime, descendants }: JobAddress): string {
   if (!isJobId(jobId)) throw new Error(`Not a job id: ${JSON.stringify(jobId)}`);
   const known = Number.isSafeInteger(pid) && pid! > 1;
-  return `${jobId}:${known ? pid : ''}:${known && /^\w+$/.test(startTime ?? '') ? startTime : ''}${descendants?.length ? `:${descendants.join(',')}` : ''}`;
+  return `${jobId}:${known ? pid : ''}:${known && /^\w+$/.test(startTime ?? '') ? startTime : ''}${descendants ? `:${descendants.join(',')}` : ''}`;
 }
 
 /**
