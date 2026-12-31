@@ -753,7 +753,7 @@ describe('mapAgyUsage', () => {
   it('handles a missing usage block', () => {
     const usage = mapAgyUsage(undefined);
     expect(usage.total_tokens).toBe(0);
-    expect(usage.input_token_details).toEqual({ cache_creation: 0, cache_read: 0 });
+    expect(usage.input_token_details).toEqual({});
   });
 
   it('is readable by the shared cache-usage extractor (one reader, both paths)', () => {

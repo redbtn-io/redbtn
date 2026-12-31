@@ -186,6 +186,10 @@ export type {
   ReapOrphanedRunsResult,
 } from "./lib/run";
 
+// For the usage:events consumer (@redbtn/worker), in place of redToken's
+// MeteringPipeline, which drops the cache and reasoning counts.
+export { NeuronMetadataPipeline } from "./lib/run";
+
 // Automation concurrency limiter (atomic, zombie-aware cap enforcement).
 export {
   AutomationConcurrencyLimiter,
