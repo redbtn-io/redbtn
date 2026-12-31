@@ -23,9 +23,29 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
+
+function extractTriggerTypes(triggers: unknown): string[] {
+  if (!Array.isArray(triggers)) return [];
+  const types: string[] = [];
+  const seen = new Set<string>();
+  for (const t of triggers) {
+    const kind =
+      typeof t === 'string'
+        ? t.trim()
+        : t && typeof t === 'object' && typeof (t as AnyObject).type === 'string'
+          ? String((t as AnyObject).type).trim()
+          : '';
+    if (kind && !seen.has(kind)) {
+      seen.add(kind);
+      types.push(kind);
+    }
+  }
+  return types;
+}
 
 interface ListAutomationsArgs {
   enabled?: boolean;
@@ -58,7 +78,7 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
 const listAutomationsTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'List automations the caller can access (owned and participated). Optionally filter by enabled state or search by name/description/tags. Use to discover automations before triggering one.',
+    'List automations the caller can access (owned and participated). Optionally filter by enabled state or search by name/description/tags. Returns summary fields for choosing (automationId, name, description, status, triggerTypes, lastRunAt); fetch full details with get_automation.',
   server: 'automation',
   inputSchema: {
     type: 'object',
@@ -135,31 +155,34 @@ const listAutomationsTool: NativeToolDefinition = {
         list = list.filter((a) => Boolean(a?.isEnabled) === enabled);
       }
 
-      // Project a stable, agent-friendly subset of fields. Pass through the
-      // common identifiers + state; full doc is available via get_automation.
+      // Project only the summary fields needed to choose an automation.
+      // Full details (trigger configs, defaultInput, mappings, stats, etc.) are
+      // returned only by get_automation.
       const projected = list.slice(0, limit).map((a) => ({
         automationId: a?.automationId,
         name: a?.name,
-        description: a?.description,
-        graphId: a?.graphId,
-        streamId: a?.streamId,
-        mode: a?.mode,
-        tags: a?.tags ?? [],
-        triggers: a?.triggers ?? [],
-        isEnabled: a?.isEnabled === true,
-        status: a?.status,
-        stats: a?.stats,
-        lastRunAt: a?.lastRunAt,
-        createdAt: a?.createdAt,
-        updatedAt: a?.updatedAt,
-        isOwned: a?.isOwned,
+        description: a?.description ?? null,
+        status:
+          a?.status ??
+          (typeof a?.isEnabled === 'boolean'
+            ? a.isEnabled
+              ? 'active'
+              : 'paused'
+            : null),
+        triggerTypes: extractTriggerTypes(a?.triggers),
+        lastRunAt: a?.lastRunAt ?? a?.stats?.lastRunAt ?? null,
       }));
+
+      const safe = maskStoredSecrets(
+        { automations: projected },
+        { documentType: 'automation' },
+      );
 
       return {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({ automations: projected }),
+            text: JSON.stringify(safe),
           },
         ],
       };

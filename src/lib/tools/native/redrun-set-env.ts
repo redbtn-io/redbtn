@@ -15,6 +15,11 @@
 
 import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
+import {
+  containsSecretSetMark,
+  isExactSecretMark,
+  preserveStoredSecrets,
+} from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -92,23 +97,85 @@ const redrunSetEnvTool: NativeToolDefinition = {
       };
     }
 
-    // Use the env-diff shape so the server can express which keys are new vs updated.
-    // The server's deep-merge logic handles both the same way, but the diff shape
-    // is the canonical format and avoids the empty-env safety guard.
-    const body = {
-      appConfig: {
-        env: {
-          added: env,
-          updated: {},
-          removed: [],
-        },
-      },
-    };
+    const headers = buildRedrunHeaders();
+    const envToWrite: Record<string, string> = {};
+    const embeddedMarked: Record<string, string> = {};
+    const keysPreserved: string[] = [];
+
+    for (const [k, v] of Object.entries(env)) {
+      if (isExactSecretMark(v)) {
+        keysPreserved.push(k);
+      } else if (containsSecretSetMark(v)) {
+        embeddedMarked[k] = v;
+      } else {
+        envToWrite[k] = v;
+      }
+    }
 
     try {
+      if (Object.keys(embeddedMarked).length > 0) {
+        const existingRes = await fetch(`${baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}`, {
+          headers,
+        });
+        if (existingRes.status === 404) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ error: `Workspace ${workspaceId} not found`, code: 'NOT_FOUND' }) }],
+            isError: true,
+          };
+        }
+        if (!existingRes.ok) {
+          return {
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                error: `Failed to fetch existing workspace (${existingRes.status}) to preserve secret values`,
+                code: 'SECRET_PRESERVE_FAILED',
+              }),
+            }],
+            isError: true,
+          };
+        }
+        const existingWs = (await existingRes.json()) as AnyObject;
+        const existingEnv = (existingWs?.appConfig?.env ?? {}) as Record<string, unknown>;
+        const restored = preserveStoredSecrets(embeddedMarked, existingEnv, {
+          documentType: 'environment',
+          rootKey: 'env',
+        }) as Record<string, unknown>;
+        for (const [k, v] of Object.entries(restored)) {
+          if (typeof v === 'string') {
+            envToWrite[k] = v;
+          }
+        }
+        for (const k of Object.keys(embeddedMarked)) {
+          if (!(k in envToWrite)) keysPreserved.push(k);
+        }
+      }
+
+      if (Object.keys(envToWrite).length === 0) {
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({ ok: true, workspaceId, keysSet: [], keysPreserved }),
+          }],
+        };
+      }
+
+      // Use the env-diff shape so the server can express which keys are new vs updated.
+      // The server's deep-merge logic handles both the same way, but the diff shape
+      // is the canonical format and avoids the empty-env safety guard.
+      const body = {
+        appConfig: {
+          env: {
+            added: envToWrite,
+            updated: {},
+            removed: [],
+          },
+        },
+      };
+
       const response = await fetch(`${baseUrl}/api/workspaces/${encodeURIComponent(workspaceId)}`, {
         method: 'PATCH',
-        headers: buildRedrunHeaders(),
+        headers,
         body: JSON.stringify(body),
       });
 
@@ -127,7 +194,15 @@ const redrunSetEnvTool: NativeToolDefinition = {
       }
 
       return {
-        content: [{ type: 'text', text: JSON.stringify({ ok: true, workspaceId, keysSet: Object.keys(env) }) }],
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            ok: true,
+            workspaceId,
+            keysSet: Object.keys(envToWrite),
+            ...(keysPreserved.length > 0 ? { keysPreserved } : {}),
+          }),
+        }],
       };
     } catch (err: unknown) {
       return {

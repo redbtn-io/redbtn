@@ -52,7 +52,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
-import { redactSensitive } from '../../utils/redact-sensitive';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -296,7 +296,20 @@ const listGlobalStateTool: NativeToolDefinition = {
       } else {
         const data = (await response.json()) as AnyObject;
         const rawAll = data?.values && typeof data.values === 'object' ? data.values : {};
-        all = redactSensitive(rawAll);
+        const defaultSchema = data?.schema;
+        const schemasByKey =
+          data?.schemasByKey && typeof data.schemasByKey === 'object'
+            ? (data.schemasByKey as AnyObject)
+            : undefined;
+        const maskedAll: AnyObject = {};
+        for (const [entryKey, entryVal] of Object.entries(rawAll)) {
+          maskedAll[entryKey] = maskStoredSecrets(entryVal, {
+            documentType: 'state',
+            rootKey: entryKey,
+            schema: schemasByKey?.[entryKey] ?? defaultSchema,
+          });
+        }
+        all = maskedAll;
       }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);

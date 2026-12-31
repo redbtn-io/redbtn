@@ -38,7 +38,7 @@ import mongoose from 'mongoose';
 import type { Db } from 'mongodb';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { isSystemResource } from '../../system-resource';
-import { redactSensitive } from '../../utils/redact-sensitive';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -137,16 +137,17 @@ function runOwnerFilter(resource: AnyObject, userId: string): AnyObject {
 
 function addOutput(base: AnyObject, rawOutput: unknown, maxOutputBytes: number) {
   if (rawOutput !== null && rawOutput !== undefined) {
+    const safeOutput = maskStoredSecrets(rawOutput, { documentType: 'run' });
     try {
-      const strOutput = typeof rawOutput === 'string' ? rawOutput : JSON.stringify(rawOutput);
+      const strOutput = typeof safeOutput === 'string' ? safeOutput : JSON.stringify(safeOutput);
       if (strOutput && strOutput.length > maxOutputBytes) {
         base.output = `${strOutput.slice(0, maxOutputBytes)}… [clipped, ${strOutput.length} chars total, byte cap: ${maxOutputBytes}]`;
         base.outputTruncated = true;
       } else {
-        base.output = rawOutput;
+        base.output = safeOutput;
       }
     } catch {
-      base.output = rawOutput;
+      base.output = safeOutput;
     }
   } else {
     base.output = null;
@@ -164,10 +165,12 @@ function resultSummary(output: unknown, error: unknown): string | null {
       || state.result || state.message || ('content' in state ? null : state);
   }
   if (result == null) return null;
-  // Mask structured values first. Redact the serialized text too, since
-  // masking a token in a property name can increase the length.
-  const safe = redactSensitive(result);
-  const text = typeof safe === 'string' ? safe : redactSensitive(JSON.stringify(safe));
+  // Mask structured values first, then serialized text too, before clipping.
+  const safe = maskStoredSecrets(result, { documentType: 'run' });
+  const text =
+    typeof safe === 'string'
+      ? safe
+      : String(maskStoredSecrets(JSON.stringify(safe), { documentType: 'run' }));
   return text.slice(0, 300).replace(/[\uD800-\uDBFF]$/, '');
 }
 
@@ -229,7 +232,7 @@ async function recentActivity(
       durationMs: duration,
       summary: resultSummary(output, data?.error),
     };
-    if (includeOutput) addOutput(run, redactSensitive(output), maxOutputBytes);
+    if (includeOutput) addOutput(run, output, maxOutputBytes);
     runs.push(run);
   }
 
@@ -407,7 +410,7 @@ const getRecentRuns: NativeToolDefinition = {
           count: runs.length, limit, status: status ?? null, since: sinceDate?.toISOString() ?? null,
           includeOutput, automationsOnly, runs,
         };
-        return { content: [{ type: 'text', text: JSON.stringify(redactSensitive(body)) }] };
+        return { content: [{ type: 'text', text: JSON.stringify(maskStoredSecrets(body, { documentType: 'run' })) }] };
       }
 
       const mode = hasGraphId ? 'graph' : 'stream';
@@ -534,7 +537,7 @@ const getRecentRuns: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify(redactSensitive(responseBody)),
+            text: JSON.stringify(maskStoredSecrets(responseBody, { documentType: 'run' })),
           },
         ],
       };

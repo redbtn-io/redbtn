@@ -31,7 +31,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
-import { redactSensitive } from '../../utils/redact-sensitive';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -217,7 +217,9 @@ const getRunLogsTool: NativeToolDefinition = {
         : allLogs;
 
     const hasMore = filtered.length > limit;
-    const logs = redactSensitive(hasMore ? filtered.slice(0, limit) : filtered);
+    const logs = maskStoredSecrets(hasMore ? filtered.slice(0, limit) : filtered, {
+      documentType: 'log',
+    }) as AnyObject[];
 
     return {
       content: [

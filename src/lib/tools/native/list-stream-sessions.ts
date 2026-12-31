@@ -35,6 +35,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -251,7 +252,7 @@ const listStreamSessionsTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({ sessions }),
+            text: JSON.stringify(maskStoredSecrets({ sessions }, { documentType: 'stream_session' })),
           },
         ],
       };

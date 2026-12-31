@@ -23,6 +23,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -145,7 +146,10 @@ const listGraphsTool: NativeToolDefinition = {
 
       return {
         content: [
-          { type: 'text', text: JSON.stringify({ graphs: mapped }) },
+          {
+            type: 'text',
+            text: JSON.stringify(maskStoredSecrets({ graphs: mapped }, { documentType: 'graph' })),
+          },
         ],
       };
     } catch (err: unknown) {

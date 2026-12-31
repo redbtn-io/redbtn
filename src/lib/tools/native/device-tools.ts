@@ -16,6 +16,7 @@ import { visibleToAgent } from './_environment-target';
 import { resolveRunUserId } from './_run-identity';
 import { requestDesktopRaw } from './desktop-request';
 import { DEVICE_TOOL_TEXT as TEXT, DeviceError, describe, install, key, run, type, type DeviceReply, type SendCommand } from './device-core';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -134,9 +135,14 @@ export const DEVICE_TOOLS: Record<string, NativeToolDefinition> = {
     server: 'device',
     inputSchema: { type: 'object', properties: {}, required: [] },
     handler: (_args, context) =>
-      guarded(context, async (userId) => ({
-        devices: (await listDevices(userId)).filter((d) => visibleToAgent(_args, d.environmentId)).map(({ environmentId, name, online }) => ({ environmentId, name, online })),
-      })),
+      guarded(context, async (userId) =>
+        maskStoredSecrets(
+          {
+            devices: (await listDevices(userId)).filter((d) => visibleToAgent(_args, d.environmentId)).map(({ environmentId, name, online }) => ({ environmentId, name, online })),
+          },
+          { documentType: 'environment' },
+        ),
+      ),
   },
   // Asking the device can confirm a pending firmware update.
   device_describe: makeTool(destroys(), TEXT.describe, {}, [], (send) => describe(send)),

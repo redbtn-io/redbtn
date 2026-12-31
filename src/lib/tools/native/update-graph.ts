@@ -20,6 +20,11 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import {
+  containsSecretSetMark,
+  maskStoredSecrets,
+  preserveStoredSecrets,
+} from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -106,12 +111,39 @@ const updateGraphTool: NativeToolDefinition = {
 
     const baseUrl = getBaseUrl();
     const url = `${baseUrl}/api/v1/graphs/${encodeURIComponent(graphId)}`;
+    const headers = buildHeaders(context);
 
     try {
+      let bodyPatch: AnyObject = patch;
+      if (containsSecretSetMark(patch)) {
+        const existingResp = await fetch(url, { headers });
+        if (!existingResp.ok) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: `Cannot preserve marked secret fields: failed to load existing graph (${existingResp.status} ${existingResp.statusText})`,
+                  status: existingResp.status,
+                  graphId,
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        const existingData = (await existingResp.json().catch(() => ({}))) as AnyObject;
+        const existingGraph = (existingData?.graph ?? existingData) as AnyObject;
+        bodyPatch = preserveStoredSecrets(patch, existingGraph, {
+          documentType: 'graph',
+          schema: patch.inputSchema ?? existingGraph?.inputSchema,
+        });
+      }
+
       const response = await fetch(url, {
         method: 'PATCH',
-        headers: buildHeaders(context),
-        body: JSON.stringify(patch),
+        headers,
+        body: JSON.stringify(bodyPatch),
       });
 
       if (!response.ok) {
@@ -151,20 +183,25 @@ const updateGraphTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              ok: true,
-              graphId: data?.graphId ?? graphId,
-              cloned: data?.cloned === true,
-              parentGraphId: data?.parentGraphId ?? null,
-              updatedAt: data?.updatedAt ?? null,
-              createdAt: data?.createdAt ?? null,
-              name: data?.name ?? null,
-              // Whether the edit reached what RUNS. A published graph keeps
-              // running its published version; edits to its nodes/edges land
-              // in the draft until publish_graph. The hub says so here.
-              ...(data?.runtime && typeof data.runtime === 'object' ? { runtime: data.runtime } : {}),
-              ...(typeof data?.warning === 'string' ? { warning: data.warning } : {}),
-            }),
+            text: JSON.stringify(
+              maskStoredSecrets(
+                {
+                  ok: true,
+                  graphId: data?.graphId ?? graphId,
+                  cloned: data?.cloned === true,
+                  parentGraphId: data?.parentGraphId ?? null,
+                  updatedAt: data?.updatedAt ?? null,
+                  createdAt: data?.createdAt ?? null,
+                  name: data?.name ?? null,
+                  // Whether the edit reached what RUNS. A published graph keeps
+                  // running its published version; edits to its nodes/edges land
+                  // in the draft until publish_graph. The hub says so here.
+                  ...(data?.runtime && typeof data.runtime === 'object' ? { runtime: data.runtime } : {}),
+                  ...(typeof data?.warning === 'string' ? { warning: data.warning } : {}),
+                },
+                { documentType: 'graph' },
+              ),
+            ),
           },
         ],
       };

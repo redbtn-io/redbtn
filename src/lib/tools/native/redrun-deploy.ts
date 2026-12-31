@@ -20,6 +20,7 @@
 
 import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -197,19 +198,24 @@ const redrunDeployTool: NativeToolDefinition = {
     return {
       content: [{
         type: 'text',
-        text: JSON.stringify({
-          ok: success,
-          workspaceId,
-          name: ws.name,
-          buildState,
-          runtimeStatus,
-          domain: domain || null,
-          pollCount,
-          timedOut,
-          steps,
-          ...(timedOut ? { warning: 'Build did not complete within the timeout. It may still be running.' } : {}),
-          ...(!success && !timedOut ? { hint: buildState === 'failed' ? 'Build failed — check build logs in the RedRun UI.' : `Unexpected state: buildState=${buildState}, runtime=${runtimeStatus}` } : {}),
-        }),
+        text: JSON.stringify(
+          maskStoredSecrets(
+            {
+              ok: success,
+              workspaceId,
+              name: ws.name,
+              buildState,
+              runtimeStatus,
+              domain: domain || null,
+              pollCount,
+              timedOut,
+              steps,
+              ...(timedOut ? { warning: 'Build did not complete within the timeout. It may still be running.' } : {}),
+              ...(!success && !timedOut ? { hint: buildState === 'failed' ? 'Build failed — check build logs in the RedRun UI.' : `Unexpected state: buildState=${buildState}, runtime=${runtimeStatus}` } : {}),
+            },
+            { documentType: 'environment' },
+          ),
+        ),
       }],
       isError: !success && !timedOut,
     };

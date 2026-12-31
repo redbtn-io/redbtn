@@ -19,6 +19,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { containsSecretSetMark, preserveStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -148,12 +149,43 @@ const updateLibraryTool: NativeToolDefinition = {
 
     const baseUrl = getBaseUrl();
     const url = `${baseUrl}/api/v1/libraries/${encodeURIComponent(libraryId)}`;
+    const headers = buildHeaders(context);
 
     try {
+      let effectiveBody = body;
+      if (containsSecretSetMark(body)) {
+        const existingRes = await fetch(url, { headers });
+        if (!existingRes.ok) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: `Failed to fetch existing library (${existingRes.status}) to preserve secret fields`,
+                  status: existingRes.status,
+                  code: existingRes.status === 404 ? 'NOT_FOUND' : 'SECRET_PRESERVE_FAILED',
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        const existingData = (await existingRes.json().catch(() => ({}))) as AnyObject;
+        const existingLibrary = (existingData?.library ?? existingData) as AnyObject;
+        effectiveBody = preserveStoredSecrets(body, existingLibrary, {
+          documentType: 'document',
+        }) as AnyObject;
+        if (!effectiveBody || Object.keys(effectiveBody).length === 0) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ ok: true }) }],
+          };
+        }
+      }
+
       const response = await fetch(url, {
         method: 'PATCH',
-        headers: buildHeaders(context),
-        body: JSON.stringify(body),
+        headers,
+        body: JSON.stringify(effectiveBody),
       });
 
       if (!response.ok) {

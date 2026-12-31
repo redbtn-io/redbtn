@@ -30,7 +30,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
-import { redactSensitive } from '../../utils/redact-sensitive';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -133,7 +133,7 @@ const getRunTool: NativeToolDefinition = {
 
       return {
         content: [
-          { type: 'text', text: JSON.stringify({ run: redactSensitive(run) }) },
+          { type: 'text', text: JSON.stringify({ run: maskStoredSecrets(run, { documentType: 'run' }) }) },
         ],
       };
     } catch (err: unknown) {

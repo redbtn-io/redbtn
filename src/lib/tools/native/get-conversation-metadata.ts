@@ -20,6 +20,7 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { isUsableConversationId } from '../../conversation/conversation-id';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -124,16 +125,21 @@ const getConversationMetadataTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              id: conv.id ?? conversationId,
-              title: conv.title ?? null,
-              graphId: conv.graphId ?? conv.graphInputs?.graphId ?? null,
-              createdAt: conv.createdAt ?? null,
-              lastMessageAt: conv.lastMessageAt ?? null,
-              messageCount:
-                typeof conv.messageCount === 'number' ? conv.messageCount : null,
-              participants: Array.isArray(conv.participants) ? conv.participants : [],
-            }),
+            text: JSON.stringify(
+              maskStoredSecrets(
+                {
+                  id: conv.id ?? conversationId,
+                  title: conv.title ?? null,
+                  graphId: conv.graphId ?? conv.graphInputs?.graphId ?? null,
+                  createdAt: conv.createdAt ?? null,
+                  lastMessageAt: conv.lastMessageAt ?? null,
+                  messageCount:
+                    typeof conv.messageCount === 'number' ? conv.messageCount : null,
+                  participants: Array.isArray(conv.participants) ? conv.participants : [],
+                },
+                { documentType: 'conversation' },
+              ),
+            ),
           },
         ],
       };

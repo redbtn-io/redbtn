@@ -22,6 +22,11 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import {
+  containsSecretSetMark,
+  maskStoredSecrets,
+  preserveStoredSecrets,
+} from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -214,25 +219,53 @@ const updateAutomationTool: NativeToolDefinition = {
 
     const baseUrl = getBaseUrl();
     const url = `${baseUrl}/api/v1/automations/${encodeURIComponent(automationId)}`;
+    const headers = buildHeaders(context);
 
     try {
+      let bodyPatch: AnyObject = patch;
+      if (containsSecretSetMark(patch)) {
+        const existingResp = await fetch(url, { headers });
+        if (!existingResp.ok) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: `Cannot preserve marked secret fields: failed to load existing automation (${existingResp.status} ${existingResp.statusText})`,
+                  status: existingResp.status,
+                  automationId,
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        const existingData = (await existingResp.json().catch(() => ({}))) as AnyObject;
+        const existingAutomation = (existingData?.automation ?? existingData) as AnyObject;
+        bodyPatch = preserveStoredSecrets(patch, existingAutomation, {
+          documentType: 'automation',
+          schema: patch.inputSchema ?? existingAutomation?.inputSchema,
+        });
+      }
+
       const response = await fetch(url, {
         method: 'PATCH',
-        headers: buildHeaders(context),
-        body: JSON.stringify(patch),
+        headers,
+        body: JSON.stringify(bodyPatch),
       });
 
       const data = await response.json().catch(() => ({}));
 
       if (!response.ok) {
         return {
-          content: [{ type: 'text', text: JSON.stringify(data || { error: `Automation API ${response.status}`, status: response.status }) }],
+          content: [{ type: 'text', text: JSON.stringify(maskStoredSecrets(data || { error: `Automation API ${response.status}`, status: response.status }, { documentType: 'automation' })) }],
           isError: true,
         };
       }
 
+      const safeAutomation = maskStoredSecrets(data.automation || data, { documentType: 'automation' });
       return {
-        content: [{ type: 'text', text: JSON.stringify({ success: true, automation: data.automation || data }) }],
+        content: [{ type: 'text', text: JSON.stringify({ success: true, automation: safeAutomation }) }],
       };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);

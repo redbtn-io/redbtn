@@ -25,6 +25,7 @@ import {
   validationError,
   type TaskScope,
 } from './_task-helpers';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -81,7 +82,7 @@ const taskGetTool: NativeToolDefinition = {
       content: [
         {
           type: 'text',
-          text: JSON.stringify({ task }),
+          text: JSON.stringify(maskStoredSecrets({ task }, { documentType: 'task' })),
         },
       ],
     };

@@ -29,6 +29,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -164,7 +165,10 @@ const getGraphTool: NativeToolDefinition = {
       const data = (await response.json()) as AnyObject;
       // Route returns { graph: {...} } — surface the inner object directly so
       // agents don't need to peel off the wrapper.
-      const graph = shapeGraphForAgent((data?.graph ?? data) as AnyObject);
+      const graph = maskStoredSecrets(
+        shapeGraphForAgent((data?.graph ?? data) as AnyObject),
+        { documentType: 'graph' },
+      );
 
       return {
         content: [

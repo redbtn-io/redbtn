@@ -28,6 +28,7 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { isUsableConversationId } from '../../conversation/conversation-id';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -142,14 +143,19 @@ const getConversationSummaryTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              summary: data?.summary ?? null,
-              executiveSummary: data?.executiveSummary ?? null,
-              trailingSummary: data?.trailingSummary ?? null,
-              generatedAt: data?.generatedAt ?? null,
-              fromCache: data?.fromCache !== false,
-              regenerated: data?.regenerated === true,
-            }),
+            text: JSON.stringify(
+              maskStoredSecrets(
+                {
+                  summary: data?.summary ?? null,
+                  executiveSummary: data?.executiveSummary ?? null,
+                  trailingSummary: data?.trailingSummary ?? null,
+                  generatedAt: data?.generatedAt ?? null,
+                  fromCache: data?.fromCache !== false,
+                  regenerated: data?.regenerated === true,
+                },
+                { documentType: 'conversation' },
+              ),
+            ),
           },
         ],
       };

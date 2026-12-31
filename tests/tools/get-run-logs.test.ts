@@ -158,7 +158,7 @@ describe('get_run_logs — happy path', () => {
     const text = result.content[0].text;
     expect(text).not.toContain('should-not-return');
     expect(text).not.toContain('private-material');
-    expect(text).toContain('[REDACTED]');
+    expect(text).toContain('[set]');
   });
 
   test('limit caps the response and sets hasMore:true', async () => {

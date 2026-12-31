@@ -33,6 +33,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -151,10 +152,15 @@ const getGraphCompileLogTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              logs: Array.isArray(data?.logs) ? data.logs : [],
-              lastCompiledAt: data?.lastCompiledAt ?? null,
-            }),
+            text: JSON.stringify(
+              maskStoredSecrets(
+                {
+                  logs: Array.isArray(data?.logs) ? data.logs : [],
+                  lastCompiledAt: data?.lastCompiledAt ?? null,
+                },
+                { documentType: 'log' },
+              ),
+            ),
           },
         ],
       };

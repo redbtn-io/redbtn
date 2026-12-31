@@ -18,6 +18,11 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import {
+  containsSecretSetMark,
+  maskStoredSecrets,
+  preserveStoredSecrets,
+} from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -104,12 +109,59 @@ const updateStreamTool: NativeToolDefinition = {
 
     const baseUrl = getBaseUrl();
     const url = `${baseUrl}/api/v1/streams/${encodeURIComponent(streamId)}`;
+    const headers = buildHeaders(context);
 
     try {
+      let effectivePatch = patch;
+      if (containsSecretSetMark(patch)) {
+        const existingRes = await fetch(url, { headers });
+        if (!existingRes.ok) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: `Failed to fetch existing stream (${existingRes.status}) to preserve secret fields`,
+                  status: existingRes.status,
+                  code: existingRes.status === 404 ? 'NOT_FOUND' : 'SECRET_PRESERVE_FAILED',
+                  streamId,
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        const existingData = (await existingRes.json()) as AnyObject;
+        const existingStream = (existingData?.stream ?? existingData) as AnyObject;
+        effectivePatch = preserveStoredSecrets(patch, existingStream, {
+          documentType: 'stream',
+        }) as AnyObject;
+        if (!effectivePatch || Object.keys(effectivePatch).length === 0) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  maskStoredSecrets(
+                    {
+                      ok: true,
+                      streamId: existingStream?.streamId ?? streamId,
+                      name: existingStream?.name ?? null,
+                      updatedAt: existingStream?.updatedAt ?? null,
+                    },
+                    { documentType: 'stream' },
+                  ),
+                ),
+              },
+            ],
+          };
+        }
+      }
+
       const response = await fetch(url, {
         method: 'PATCH',
-        headers: buildHeaders(context),
-        body: JSON.stringify(patch),
+        headers,
+        body: JSON.stringify(effectivePatch),
       });
 
       if (!response.ok) {
@@ -126,7 +178,7 @@ const updateStreamTool: NativeToolDefinition = {
               text: JSON.stringify({
                 error:
                   `Streams API ${response.status} ${response.statusText}` +
-                  (errBody ? `: ${errBody.slice(0, 200)}` : ''),
+                  (errBody ? `: ${String(maskStoredSecrets(errBody.slice(0, 200)))}` : ''),
                 status: response.status,
                 code:
                   response.status === 401
@@ -150,12 +202,17 @@ const updateStreamTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              ok: true,
-              streamId: stream?.streamId ?? streamId,
-              name: stream?.name ?? null,
-              updatedAt: stream?.updatedAt ?? null,
-            }),
+            text: JSON.stringify(
+              maskStoredSecrets(
+                {
+                  ok: true,
+                  streamId: stream?.streamId ?? streamId,
+                  name: stream?.name ?? null,
+                  updatedAt: stream?.updatedAt ?? null,
+                },
+                { documentType: 'stream' },
+              ),
+            ),
           },
         ],
       };

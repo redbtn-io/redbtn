@@ -31,6 +31,7 @@ import {
   type TaskScope,
   type TaskStatus,
 } from './_task-helpers';
+import { containsSecretSetMark, preserveStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -149,8 +150,16 @@ const taskUpdateTool: NativeToolDefinition = {
     const existing = tasks[idx];
     const updated: AgentTask = { ...existing };
     if (status !== undefined) updated.status = status;
-    if (subject !== undefined) updated.subject = subject;
-    if (description !== undefined) updated.description = description;
+    if (subject !== undefined) {
+      updated.subject = containsSecretSetMark(subject)
+        ? ((preserveStoredSecrets(subject, existing.subject, { documentType: 'task' }) as string | undefined) ?? existing.subject)
+        : subject;
+    }
+    if (description !== undefined) {
+      updated.description = containsSecretSetMark(description)
+        ? ((preserveStoredSecrets(description, existing.description, { documentType: 'task' }) as string | undefined) ?? existing.description)
+        : description;
+    }
     updated.updatedAt = new Date().toISOString();
 
     const next = tasks.slice();

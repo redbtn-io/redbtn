@@ -41,6 +41,12 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { formatStateApiError } from '../state-error';
+import {
+  containsSecretSetMark,
+  isExactSecretMark,
+  maskStoredSecrets,
+  preserveStoredSecrets,
+} from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -186,14 +192,79 @@ const stateAtomicTool: NativeToolDefinition = {
       body.expected = rawArgs.expected === undefined ? null : rawArgs.expected;
     }
 
-    const url =
+    const valueUrl =
       `${getBaseUrl()}/api/v1/state/namespaces/${encodeURIComponent(namespace)}` +
-      `/values/${encodeURIComponent(key)}/atomic`;
+      `/values/${encodeURIComponent(key)}`;
+    const url = `${valueUrl}/atomic`;
+    const headers = buildHeaders(context);
 
     try {
+      let existingSchema: unknown;
+      if (
+        (op === 'compareAndSet' || op === 'setIfAbsent') &&
+        (containsSecretSetMark(body.value) || containsSecretSetMark(body.expected))
+      ) {
+        const existingRes = await fetch(valueUrl, { headers });
+        if (!existingRes.ok && existingRes.status !== 404) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: `Failed to fetch existing state key (${existingRes.status}) to preserve secret fields`,
+                  status: existingRes.status,
+                  code: 'SECRET_PRESERVE_FAILED',
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        const existingData = existingRes.ok
+          ? ((await existingRes.json().catch(() => ({}))) as AnyObject)
+          : null;
+        const existingValue = existingData?.value;
+        existingSchema = existingData?.schema;
+
+        if (containsSecretSetMark(body.value)) {
+          if (isExactSecretMark(body.value)) {
+            if (!existingRes.ok || existingValue === undefined) {
+              return {
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify({
+                      error: 'Cannot write secret placeholder mark when no existing value is stored',
+                      code: 'VALIDATION',
+                    }),
+                  },
+                ],
+                isError: true,
+              };
+            }
+            body.value = existingValue;
+          } else {
+            body.value = preserveStoredSecrets(body.value, existingValue, {
+              documentType: 'state',
+              rootKey: key,
+              schema: existingSchema,
+            });
+          }
+        }
+        if (containsSecretSetMark(body.expected)) {
+          body.expected = isExactSecretMark(body.expected)
+            ? existingValue
+            : preserveStoredSecrets(body.expected, existingValue, {
+                documentType: 'state',
+                rootKey: key,
+                schema: existingSchema,
+              });
+        }
+      }
+
       const response = await fetch(url, {
         method: 'POST',
-        headers: buildHeaders(context),
+        headers,
         body: JSON.stringify(body),
       });
       const text = await response.text();
@@ -211,14 +282,34 @@ const stateAtomicTool: NativeToolDefinition = {
           content: [
             {
               type: 'text',
-              text: JSON.stringify(formatStateApiError(data, response.status, response.statusText, 'State atomic API')),
+              text: JSON.stringify(
+                maskStoredSecrets(
+                  formatStateApiError(data, response.status, response.statusText, 'State atomic API'),
+                  { documentType: 'state' },
+                ),
+              ),
             },
           ],
           isError: true,
         };
       }
+      const maskedData =
+        data && typeof data === 'object' && !Array.isArray(data) && 'value' in (data as AnyObject)
+          ? {
+              ...(maskStoredSecrets(data, { documentType: 'state' }) as AnyObject),
+              value: maskStoredSecrets((data as AnyObject).value, {
+                documentType: 'state',
+                rootKey: key,
+                schema: (data as AnyObject).schema ?? existingSchema,
+              }),
+            }
+          : maskStoredSecrets(data ?? { ok: true }, {
+              documentType: 'state',
+              rootKey: key,
+              schema: existingSchema,
+            });
       return {
-        content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data ?? { ok: true }) }],
+        content: [{ type: 'text', text: typeof maskedData === 'string' ? maskedData : JSON.stringify(maskedData) }],
       };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);

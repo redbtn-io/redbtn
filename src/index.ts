@@ -232,6 +232,24 @@ export {
   StreamSessionConfig,
 } from './lib/streams';
 export { redactSensitive } from './lib/utils/redact-sensitive';
+export {
+  SECRET_SET_MARK,
+  maskStoredSecrets,
+  preserveStoredSecrets,
+  preservePatchOps,
+  containsSecretSetMark,
+  isExactSecretMark,
+  isSensitiveFieldName,
+  isSensitiveHeaderName,
+  isSchemaFieldSecret,
+  maskSecretsInString,
+} from './lib/utils/stored-secrets';
+export type {
+  StoredDocumentType,
+  MaskStoredSecretsOptions,
+  PreserveStoredSecretsOptions,
+  PatchOpLike,
+} from './lib/utils/stored-secrets';
 export type {
   StreamEvent,
   StreamEventType,

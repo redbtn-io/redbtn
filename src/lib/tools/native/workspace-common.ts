@@ -5,7 +5,8 @@
 import type { Db } from 'mongodb';
 import type { NativeToolContext, NativeMcpResult } from '../native-registry';
 import { bullLifecycleQueue, type LifecycleQueue } from '../../workspaces/WorkspaceLifecycle';
-import { REPOSITORY_RENAMED, stripRepoCredentials } from '../../workspaces/repositories';
+import { REPOSITORY_RENAMED } from '../../workspaces/repositories';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 import { WorkspaceRepository } from '../../workspaces/WorkspaceRepository';
 import {
   resolveGithubInstallation,
@@ -21,11 +22,17 @@ import {
 type AnyObject = Record<string, any>;
 
 export function toolOk(payload: AnyObject): NativeMcpResult {
-  return { content: [{ type: 'text', text: stripRepoCredentials(JSON.stringify(payload)) }] };
+  return {
+    content: [{ type: 'text', text: JSON.stringify(maskStoredSecrets(payload, { documentType: 'workspace' })) }],
+  };
 }
 
 export function toolError(message: string, code = 'VALIDATION'): NativeMcpResult {
-  return { content: [{ type: 'text', text: JSON.stringify({ error: stripRepoCredentials(message), code }) }], isError: true };
+  const masked = maskStoredSecrets(message, { documentType: 'workspace' });
+  return {
+    content: [{ type: 'text', text: JSON.stringify({ error: typeof masked === 'string' ? masked : message, code }) }],
+    isError: true,
+  };
 }
 
 /** True when a MongoDB write failed on a unique index collision (E11000). */

@@ -50,6 +50,7 @@ import { resolveRunUserId } from './_run-identity';
 import { requestDesktopRaw } from './desktop-request';
 import { getCapabilityProfile } from '../../run/contextLookup';
 import type { BrowserAction } from './browser-types';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -461,7 +462,7 @@ const browserListTool: NativeToolDefinition = {
         };
       });
 
-      return textResult({ ok: true, browsers });
+      return textResult(maskStoredSecrets({ ok: true, browsers }, { documentType: 'environment' }));
     } catch (err) {
       return textResult({
         ok: false,

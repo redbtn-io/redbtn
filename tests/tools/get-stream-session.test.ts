@@ -360,8 +360,8 @@ describe('get_stream_session — projection & redaction', () => {
     expect(body.session.status).toBe('active');
     expect(body.session.turnCount).toBeUndefined(); // Projected out
     expect(body.session.openaiKey).toBeUndefined(); // Projected out
-    expect(body.session.token).toBe('[REDACTED]'); // Redacted
-    expect(body.session.nested.secret).toBe('[REDACTED]'); // Redacted
+    expect(body.session.token).toBe('[set]');
+    expect(body.session.nested.secret).toBe('[set]');
   });
 });
 

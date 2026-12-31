@@ -90,16 +90,23 @@ describe('list_automations — happy path', () => {
     expect(result.isError).toBeFalsy();
     const body = JSON.parse(result.content[0].text);
     expect(body.automations).toHaveLength(2);
-    expect(body.automations[0]).toMatchObject({
+    expect(body.automations[0]).toEqual({
       automationId: 'auto_a',
       name: 'Daily Briefing',
-      isEnabled: true,
+      description: 'Sends morning summary',
       status: 'active',
-      isOwned: true,
+      triggerTypes: ['schedule'],
+      lastRunAt: null,
     });
-    expect(body.automations[0].triggers).toEqual([
-      { type: 'schedule', config: { cron: '0 8 * * *' } },
-    ]);
+    expect(body.automations[0].triggers).toBeUndefined();
+    expect(body.automations[1]).toEqual({
+      automationId: 'auto_b',
+      name: 'Disabled Bot',
+      description: null,
+      status: 'paused',
+      triggerTypes: ['webhook'],
+      lastRunAt: null,
+    });
   });
 
   test('search filter is forwarded as a query param', async () => {

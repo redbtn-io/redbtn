@@ -32,6 +32,7 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { drainRunComponentEvents } from '../../run/run-publisher';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -135,7 +136,9 @@ const readComponentEventsTool: NativeToolDefinition = {
           };
         }
         const json = await res.json().catch(() => null) as { events?: unknown[] } | null;
-        const events = Array.isArray(json?.events) ? json!.events : [];
+        const events = maskStoredSecrets(Array.isArray(json?.events) ? json!.events : [], {
+          documentType: 'generic',
+        }) as unknown[];
         return {
           content: [{ type: 'text', text: JSON.stringify({ runId, events, peek, count: events.length }) }],
         };
@@ -172,7 +175,9 @@ const readComponentEventsTool: NativeToolDefinition = {
     }
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const events = await drainRunComponentEvents(redis as any, runId, { peek });
+      const events = maskStoredSecrets(await drainRunComponentEvents(redis as any, runId, { peek }), {
+        documentType: 'generic',
+      }) as unknown[];
       return {
         content: [{ type: 'text', text: JSON.stringify({ runId, events, peek, count: events.length }) }],
       };

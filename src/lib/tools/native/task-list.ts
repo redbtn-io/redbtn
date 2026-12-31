@@ -32,6 +32,7 @@ import {
   type TaskScope,
   type TaskStatus,
 } from './_task-helpers';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -148,7 +149,7 @@ const taskListTool: NativeToolDefinition = {
       content: [
         {
           type: 'text',
-          text: JSON.stringify({ tasks }),
+          text: JSON.stringify(maskStoredSecrets({ tasks }, { documentType: 'task' })),
         },
       ],
     };

@@ -27,7 +27,7 @@ import {
   toolError,
   toolOk,
 } from '../state-records-http';
-import { redactSensitive } from '../../utils/redact-sensitive';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -113,7 +113,9 @@ const queryStateRecordsTool: NativeToolDefinition = {
     if (!result.ok) return result.result;
 
     const rawRecords = result.data?.records ?? [];
-    const records = Array.isArray(rawRecords) ? rawRecords.map((r: unknown) => redactSensitive(r)) : [];
+    const records = Array.isArray(rawRecords)
+      ? rawRecords.map((r: unknown) => maskStoredSecrets(r, { documentType: 'state' }))
+      : [];
 
     return toolOk({
       records,

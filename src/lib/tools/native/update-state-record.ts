@@ -24,6 +24,11 @@ import {
   toolError,
   toolOk,
 } from '../state-records-http';
+import {
+  containsSecretSetMark,
+  maskStoredSecrets,
+  preserveStoredSecrets,
+} from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -83,12 +88,26 @@ const updateStateRecordTool: NativeToolDefinition = {
       return toolError('data must be a JSON object');
     }
 
+    let effectiveData = data;
+    if (containsSecretSetMark(data)) {
+      const existing = await recordsFetch({
+        method: 'GET',
+        url: recordUrl(namespace, recordId),
+        context,
+      });
+      if (!existing.ok) return existing.result;
+      const existingBody = existing.data?.record?.data;
+      effectiveData = preserveStoredSecrets(data, existingBody, {
+        documentType: 'state',
+      });
+    }
+
     const result = await recordsFetch({
       method: 'PUT',
       url: recordUrl(namespace, recordId),
       context,
       body: {
-        data,
+        data: effectiveData,
         ...(Array.isArray(rawArgs.tags) ? { tags: rawArgs.tags } : {}),
         ...(rawArgs.ttlSeconds !== undefined ? { ttlSeconds: rawArgs.ttlSeconds } : {}),
       },
@@ -96,7 +115,9 @@ const updateStateRecordTool: NativeToolDefinition = {
 
     if (!result.ok) return result.result;
 
-    return toolOk({ ok: true, record: result.data?.record ?? null });
+    const rawRecord = result.data?.record ?? null;
+    const record = rawRecord ? maskStoredSecrets(rawRecord, { documentType: 'state' }) : null;
+    return toolOk({ ok: true, record });
   },
 };
 

@@ -14,6 +14,7 @@
 
 import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -91,7 +92,15 @@ const redrunGetEnvTool: NativeToolDefinition = {
       const ws = (await response.json()) as AnyObject;
       const env = ws?.appConfig?.env ?? {};
       return {
-        content: [{ type: 'text', text: JSON.stringify({ workspaceId, name: ws.name, env, keyCount: Object.keys(env).length }) }],
+        content: [{
+          type: 'text',
+          text: JSON.stringify(
+            maskStoredSecrets(
+              { workspaceId, name: ws.name, env, keyCount: Object.keys(env).length },
+              { documentType: 'environment' },
+            ),
+          ),
+        }],
       };
     } catch (err: unknown) {
       return {

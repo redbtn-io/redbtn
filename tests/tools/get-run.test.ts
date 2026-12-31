@@ -119,7 +119,7 @@ describe('get_run — happy path', () => {
     expect(text).not.toContain('do-not-return');
     expect(text).not.toContain('private-material');
     expect(text).not.toContain('abc.def.ghi');
-    expect(text).toContain('[REDACTED]');
+    expect(text).toContain('[set]');
   });
 
   test('forwards bearer + user-id headers from state', async () => {

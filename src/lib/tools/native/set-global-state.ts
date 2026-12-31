@@ -28,6 +28,11 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { formatStateApiError } from '../state-error';
+import {
+  containsSecretSetMark,
+  isExactSecretMark,
+  preserveStoredSecrets,
+} from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -162,12 +167,68 @@ const setGlobalStateTool: NativeToolDefinition = {
     const baseUrl = getBaseUrl();
     const url =
       `${baseUrl}/api/v1/state/namespaces/${encodeURIComponent(namespace)}/values`;
+    const headers = buildHeaders(context);
 
     try {
+      let effectiveValue = value;
+      if (containsSecretSetMark(value)) {
+        const keyUrl = `${url}/${encodeURIComponent(key)}`;
+        const existingRes = await fetch(keyUrl, { headers });
+        if (!existingRes.ok && existingRes.status !== 404) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: `Failed to fetch existing state key (${existingRes.status}) to preserve secret fields`,
+                  status: existingRes.status,
+                  code: 'SECRET_PRESERVE_FAILED',
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        const existingData = existingRes.ok
+          ? ((await existingRes.json().catch(() => ({}))) as AnyObject)
+          : null;
+        const existingValue = existingData?.value;
+        const existingSchema = existingData?.schema;
+
+        if (isExactSecretMark(value)) {
+          if (!existingRes.ok || existingValue === undefined) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    error: 'Cannot write secret placeholder mark when no existing value is stored',
+                    code: 'VALIDATION',
+                  }),
+                },
+              ],
+              isError: true,
+            };
+          }
+          if (description === undefined && ttlSeconds === undefined) {
+            return {
+              content: [{ type: 'text', text: JSON.stringify({ ok: true }) }],
+            };
+          }
+          effectiveValue = existingValue;
+        } else {
+          effectiveValue = preserveStoredSecrets(value, existingValue, {
+            documentType: 'state',
+            rootKey: key,
+            schema: existingSchema,
+          });
+        }
+      }
+
       const response = await fetch(url, {
         method: 'POST',
-        headers: buildHeaders(context),
-        body: JSON.stringify({ key, value, description, ttlSeconds }),
+        headers,
+        body: JSON.stringify({ key, value: effectiveValue, description, ttlSeconds }),
       });
 
       const data = await response.json().catch(() => ({}));

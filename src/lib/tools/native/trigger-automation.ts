@@ -70,6 +70,7 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { MODEL_DRIVEN_STATE_KEY, isModelDrivenState } from '../caller-trust';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -298,16 +299,21 @@ const triggerAutomationTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              automationId,
-              mode: 'stream',
-              sessionId: triggerData?.sessionId,
-              streamId: triggerData?.streamId,
-              wsUrl: triggerData?.wsUrl,
-              reused: triggerData?.reused === true,
-              session: triggerData?.session,
-              status: triggerData?.session?.status ?? 'queued',
-            }),
+            text: JSON.stringify(
+              maskStoredSecrets(
+                {
+                  automationId,
+                  mode: 'stream',
+                  sessionId: triggerData?.sessionId,
+                  streamId: triggerData?.streamId,
+                  wsUrl: triggerData?.wsUrl,
+                  reused: triggerData?.reused === true,
+                  session: triggerData?.session,
+                  status: triggerData?.session?.status ?? 'queued',
+                },
+                { documentType: 'stream_session' },
+              ),
+            ),
           },
         ],
       };
@@ -321,11 +327,16 @@ const triggerAutomationTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              error: 'Trigger response did not contain a runId',
-              automationId,
-              data: triggerData,
-            }),
+            text: JSON.stringify(
+              maskStoredSecrets(
+                {
+                  error: 'Trigger response did not contain a runId',
+                  automationId,
+                  data: triggerData,
+                },
+                { documentType: 'automation' },
+              ),
+            ),
           },
         ],
         isError: true,
@@ -338,13 +349,18 @@ const triggerAutomationTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              runId,
-              automationId,
-              status: initialStatus,
-              streamUrl: triggerData?.streamUrl,
-              startedAt: triggerData?.run?.startedAt,
-            }),
+            text: JSON.stringify(
+              maskStoredSecrets(
+                {
+                  runId,
+                  automationId,
+                  status: initialStatus,
+                  streamUrl: triggerData?.streamUrl,
+                  startedAt: triggerData?.run?.startedAt,
+                },
+                { documentType: 'run' },
+              ),
+            ),
           },
         ],
       };
@@ -442,17 +458,22 @@ const triggerAutomationTool: NativeToolDefinition = {
           content: [
             {
               type: 'text',
-              text: JSON.stringify({
-                runId,
-                automationId,
-                status: runStatus,
-                output: run?.output ?? null,
-                error: run?.error ?? null,
-                durationMs,
-                runDurationMs: run?.durationMs,
-                startedAt: run?.startedAt,
-                completedAt: run?.completedAt,
-              }),
+              text: JSON.stringify(
+                maskStoredSecrets(
+                  {
+                    runId,
+                    automationId,
+                    status: runStatus,
+                    output: run?.output ?? null,
+                    error: run?.error ?? null,
+                    durationMs,
+                    runDurationMs: run?.durationMs,
+                    startedAt: run?.startedAt,
+                    completedAt: run?.completedAt,
+                  },
+                  { documentType: 'run' },
+                ),
+              ),
             },
           ],
           ...(isError ? { isError: true } : {}),
@@ -468,14 +489,19 @@ const triggerAutomationTool: NativeToolDefinition = {
       content: [
         {
           type: 'text',
-          text: JSON.stringify({
-            runId,
-            automationId,
-            status: 'timeout',
-            lastSeenStatus,
-            durationMs: timeoutMs,
-            output: lastSeenRun?.output ?? null,
-          }),
+          text: JSON.stringify(
+            maskStoredSecrets(
+              {
+                runId,
+                automationId,
+                status: 'timeout',
+                lastSeenStatus,
+                durationMs: timeoutMs,
+                output: lastSeenRun?.output ?? null,
+              },
+              { documentType: 'run' },
+            ),
+          ),
         },
       ],
     };

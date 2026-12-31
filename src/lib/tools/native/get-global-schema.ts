@@ -31,6 +31,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -172,13 +173,18 @@ const getGlobalSchemaTool: NativeToolDefinition = {
           content: [
             {
               type: 'text',
-              text: JSON.stringify({
-                schemaId: effectiveSchemaId || null,
-                name: effectiveSchema?.name || null,
-                description: effectiveSchema?.description || null,
-                schema: effectiveSchema?.schema || null,
-                mode: data.schemaMode || null,
-              }),
+              text: JSON.stringify(
+                maskStoredSecrets(
+                  {
+                    schemaId: effectiveSchemaId || null,
+                    name: effectiveSchema?.name || null,
+                    description: effectiveSchema?.description || null,
+                    schema: effectiveSchema?.schema || null,
+                    mode: data.schemaMode || null,
+                  },
+                  { documentType: 'state' },
+                ),
+              ),
             },
           ],
         };
@@ -189,12 +195,17 @@ const getGlobalSchemaTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              defaultSchemaId: data.schemaId || null,
-              mode: data.schemaMode || null,
-              schemaByKey: data.schemaByKey || {},
-              schemaCatalog: data.schemaCatalog || {},
-            }),
+            text: JSON.stringify(
+              maskStoredSecrets(
+                {
+                  defaultSchemaId: data.schemaId || null,
+                  mode: data.schemaMode || null,
+                  schemaByKey: data.schemaByKey || {},
+                  schemaCatalog: data.schemaCatalog || {},
+                },
+                { documentType: 'state' },
+              ),
+            ),
           },
         ],
       };

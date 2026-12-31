@@ -14,6 +14,12 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import {
+  containsSecretSetMark,
+  isExactSecretMark,
+  maskStoredSecrets,
+  preserveStoredSecrets,
+} from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -100,12 +106,64 @@ const updateNeuronTool: NativeToolDefinition = {
 
     const baseUrl = getBaseUrl();
     const url = `${baseUrl}/api/v1/neurons/${encodeURIComponent(neuronId)}`;
+    const headers = buildHeaders(context);
 
     try {
+      let bodyPatch: AnyObject = patch;
+      if (containsSecretSetMark(patch)) {
+        // First drop top-level exact marks (shallow PATCH leaves omitted keys untouched).
+        const stripped: AnyObject = {};
+        let hasDeepMark = false;
+        for (const [k, v] of Object.entries(patch)) {
+          if (isExactSecretMark(v)) continue;
+          if (containsSecretSetMark(v)) hasDeepMark = true;
+          stripped[k] = v;
+        }
+        if (hasDeepMark) {
+          const existingResp = await fetch(url, { headers });
+          if (!existingResp.ok) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    error: `Cannot preserve marked secret fields: failed to load existing neuron (${existingResp.status} ${existingResp.statusText})`,
+                    status: existingResp.status,
+                    neuronId,
+                  }),
+                },
+              ],
+              isError: true,
+            };
+          }
+          const existingData = (await existingResp.json().catch(() => ({}))) as AnyObject;
+          const existingNeuron = (existingData?.neuron ?? existingData) as AnyObject;
+          bodyPatch = preserveStoredSecrets(stripped, existingNeuron, {
+            documentType: 'neuron',
+          });
+        } else {
+          bodyPatch = stripped;
+        }
+        if (Object.keys(bodyPatch).length === 0) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  ok: true,
+                  neuronId,
+                  preservedSecrets: true,
+                }),
+              },
+            ],
+          };
+        }
+      }
+
       const response = await fetch(url, {
         method: 'PATCH',
-        headers: buildHeaders(context),
-        body: JSON.stringify(patch),
+        headers,
+        body: JSON.stringify(bodyPatch),
       });
 
       if (!response.ok) {
@@ -145,12 +203,17 @@ const updateNeuronTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              ok: true,
-              neuronId: data?.neuronId ?? neuronId,
-              name: data?.name ?? null,
-              updatedAt: data?.updatedAt ?? null,
-            }),
+            text: JSON.stringify(
+              maskStoredSecrets(
+                {
+                  ok: true,
+                  neuronId: data?.neuronId ?? neuronId,
+                  name: data?.name ?? null,
+                  updatedAt: data?.updatedAt ?? null,
+                },
+                { documentType: 'neuron' },
+              ),
+            ),
           },
         ],
       };

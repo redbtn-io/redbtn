@@ -22,6 +22,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -145,7 +146,7 @@ const getDocumentTool: NativeToolDefinition = {
       // format. The spec says "full / chunks / metadata" without prescribing
       // a unified envelope, so the most truthful thing is to forward.
       return {
-        content: [{ type: 'text', text: JSON.stringify(data) }],
+        content: [{ type: 'text', text: JSON.stringify(maskStoredSecrets(data, { documentType: 'document' })) }],
       };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);

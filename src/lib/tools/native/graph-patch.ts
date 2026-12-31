@@ -32,6 +32,11 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import {
+  containsSecretSetMark,
+  maskStoredSecrets,
+  preservePatchOps,
+} from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -159,13 +164,58 @@ const graphPatchTool: NativeToolDefinition = {
     }
 
     const baseUrl = getBaseUrl();
-    const url = `${baseUrl}/api/v1/graphs/${encodeURIComponent(graphId)}/patch`;
+    const getUrl = `${baseUrl}/api/v1/graphs/${encodeURIComponent(graphId)}`;
+    const url = `${getUrl}/patch`;
+    const headers = buildHeaders(context);
 
     try {
+      let opsToSend = args.ops;
+      if (containsSecretSetMark(args.ops)) {
+        const existingResp = await fetch(getUrl, { headers });
+        if (!existingResp.ok) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: `Cannot preserve marked secret fields: failed to load existing graph (${existingResp.status} ${existingResp.statusText})`,
+                  status: existingResp.status,
+                  graphId,
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        const existingData = (await existingResp.json().catch(() => ({}))) as AnyObject;
+        const existingGraph = (existingData?.graph ?? existingData) as AnyObject;
+        const preserved = preservePatchOps(args.ops, existingGraph, {
+          documentType: 'graph',
+          schema: existingGraph?.inputSchema,
+        });
+        opsToSend = preserved.ops;
+        if (opsToSend.length === 0) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  success: true,
+                  graphId,
+                  appliedOps: 0,
+                  preservedSecrets: true,
+                  value: maskStoredSecrets(existingGraph, { documentType: 'graph' }),
+                }),
+              },
+            ],
+          };
+        }
+      }
+
       const response = await fetch(url, {
         method: 'PATCH',
-        headers: buildHeaders(context),
-        body: JSON.stringify({ ops: args.ops }),
+        headers,
+        body: JSON.stringify({ ops: opsToSend }),
       });
 
       const text = await response.text();
@@ -179,18 +229,22 @@ const graphPatchTool: NativeToolDefinition = {
       }
 
       if (!response.ok) {
+        const safeDetails =
+          typeof data === 'object' && data !== null
+            ? maskStoredSecrets(data, { documentType: 'graph' })
+            : undefined;
         return {
           content: [
             {
               type: 'text',
               text: JSON.stringify({
                 error:
-                  (typeof data === 'object' && data !== null
-                    ? extractErrorMessage(data as AnyObject)
+                  (typeof safeDetails === 'object' && safeDetails !== null
+                    ? extractErrorMessage(safeDetails as AnyObject)
                     : null) ||
                   `Graph patch API ${response.status} ${response.statusText}`,
                 status: response.status,
-                ...(typeof data === 'object' && data !== null ? { details: data } : {}),
+                ...(safeDetails !== undefined ? { details: safeDetails } : {}),
               }),
             },
           ],
@@ -198,14 +252,15 @@ const graphPatchTool: NativeToolDefinition = {
         };
       }
 
+      const safeData = maskStoredSecrets(data ?? { ok: true }, { documentType: 'graph' });
       return {
         content: [
           {
             type: 'text',
             text:
-              typeof data === 'string'
-                ? data
-                : JSON.stringify(data ?? { ok: true }),
+              typeof safeData === 'string'
+                ? safeData
+                : JSON.stringify(safeData),
           },
         ],
       };

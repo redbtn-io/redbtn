@@ -21,6 +21,7 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { isUsableConversationId } from '../../conversation/conversation-id';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -135,7 +136,7 @@ const getConversationTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({ conversation }),
+            text: JSON.stringify(maskStoredSecrets({ conversation }, { documentType: 'conversation' })),
           },
         ],
       };

@@ -20,6 +20,7 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { waitForDocumentProcessing, WAIT_SCHEMA_PROPERTIES } from './library-wait';
+import { containsSecretSetMark, preserveStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -144,12 +145,99 @@ const updateDocumentTool: NativeToolDefinition = {
 
     const baseUrl = getBaseUrl();
     const url = `${baseUrl}/api/v1/libraries/${encodeURIComponent(libraryId)}/documents/${encodeURIComponent(documentId)}`;
+    const headers = buildHeaders(context);
 
     try {
+      const effectiveBody: AnyObject = { ...body };
+      if (containsSecretSetMark(body)) {
+        if (content !== undefined && containsSecretSetMark(content)) {
+          const fullRes = await fetch(`${url}/full`, { headers });
+          if (!fullRes.ok) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    error: `Failed to fetch existing document content (${fullRes.status}) to preserve secret fields`,
+                    status: fullRes.status,
+                    code: fullRes.status === 404 ? 'NOT_FOUND' : 'SECRET_PRESERVE_FAILED',
+                  }),
+                },
+              ],
+              isError: true,
+            };
+          }
+          const fullData = (await fullRes.json().catch(() => ({}))) as AnyObject;
+          const existingText =
+            typeof fullData?.content === 'string'
+              ? fullData.content
+              : typeof fullData?.text === 'string'
+              ? fullData.text
+              : typeof fullData?.document?.content === 'string'
+              ? fullData.document.content
+              : undefined;
+          const restoredContent = preserveStoredSecrets(content, existingText, {
+            documentType: 'document',
+          });
+          if (restoredContent === undefined) {
+            delete effectiveBody.content;
+          } else {
+            effectiveBody.content = restoredContent;
+          }
+        }
+
+        if (
+          (metadata !== undefined && containsSecretSetMark(metadata)) ||
+          (title !== undefined && containsSecretSetMark(title))
+        ) {
+          const metaRes = await fetch(url, { headers });
+          if (!metaRes.ok) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    error: `Failed to fetch existing document metadata (${metaRes.status}) to preserve secret fields`,
+                    status: metaRes.status,
+                    code: metaRes.status === 404 ? 'NOT_FOUND' : 'SECRET_PRESERVE_FAILED',
+                  }),
+                },
+              ],
+              isError: true,
+            };
+          }
+          const metaData = (await metaRes.json().catch(() => ({}))) as AnyObject;
+          const existingDoc = (metaData?.document ?? metaData) as AnyObject;
+          if (metadata !== undefined && containsSecretSetMark(metadata)) {
+            effectiveBody.metadata = preserveStoredSecrets(
+              metadata,
+              existingDoc?.metadata ?? existingDoc,
+              { documentType: 'document' },
+            );
+          }
+          if (title !== undefined && containsSecretSetMark(title)) {
+            const restoredTitle = preserveStoredSecrets(title, existingDoc?.title, {
+              documentType: 'document',
+            });
+            if (restoredTitle === undefined) {
+              delete effectiveBody.title;
+            } else {
+              effectiveBody.title = restoredTitle;
+            }
+          }
+        }
+
+        if (Object.keys(effectiveBody).length === 0) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ ok: true, reprocessed: false }) }],
+          };
+        }
+      }
+
       const response = await fetch(url, {
         method: 'PATCH',
-        headers: buildHeaders(context),
-        body: JSON.stringify(body),
+        headers,
+        body: JSON.stringify(effectiveBody),
       });
 
       if (!response.ok) {

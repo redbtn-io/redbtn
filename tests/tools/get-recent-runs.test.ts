@@ -234,21 +234,21 @@ describe('get_recent_runs — recent activity', () => {
   });
 
   test('redacts before clipping structured results and includes output only on explicit opt-in', async () => {
-    const output = { response: { apiKey: 'hidden', 'sk-a': 'x'.repeat(400) } };
+    const output = { response: { apiKey: 'hidden', 'https://user:pass99@api.example.com/v1': 'x'.repeat(400) } };
     activity([
       { ...row, terminal: { data: { output } } },
       { status: 'error', terminal: { data: { error: 'Denied Bearer secret123' } } },
     ]);
     for (const includeOutput of [false, 'true', true]) {
       const res = await getRecentRunsTool.handler({ includeOutput, maxBytes: 100 }, ctx);
-      expect(res.content[0].text).not.toMatch(/hidden|secret123/);
+      expect(res.content[0].text).not.toMatch(/hidden|pass99|secret123/);
       const [first, second] = JSON.parse(res.content[0].text).runs;
       expect(first.summary).toHaveLength(300);
-      expect(first.summary).toContain('"apiKey":"[REDACTED]","[REDACTED]"');
-      expect(second.summary).toBe('Denied Bearer [REDACTED]');
+      expect(first.summary).toContain('"apiKey":"[set]","https://[set]@api.example.com/v1"');
+      expect(second.summary).toBe('Denied Bearer [set]');
       if (includeOutput === true) {
         expect(first.outputTruncated).toBe(true);
-        expect(first.output).toContain('[REDACTED]');
+        expect(first.output).toContain('[set]');
       } else {
         expect(first).not.toHaveProperty('output');
       }
@@ -271,7 +271,7 @@ describe('get_recent_runs — recent activity', () => {
     expect(mocks.runEventsCollection().find).toHaveBeenCalledWith({ streamId: 's' }, expect.anything());
     const body = JSON.parse(res.content[0].text);
     expect(body).toMatchObject({ streamId: 's', streamName: 'Meet', includeOutput: true });
-    expect(body.runs[0].output).toEqual({ content: 'Sent mail', password: '[REDACTED]' });
+    expect(body.runs[0].output).toEqual({ content: 'Sent mail', password: '[set]' });
     expect(body.runs[0]).not.toHaveProperty('summary');
     expect(body).not.toHaveProperty('automationsOnly');
   });

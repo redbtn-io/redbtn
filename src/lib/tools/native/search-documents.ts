@@ -12,6 +12,7 @@ import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import mongoose from 'mongoose';
 import { DEFAULT_SIMILARITY_THRESHOLD } from '../../memory/vectors';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -266,6 +267,12 @@ const searchDocuments: NativeToolDefinition = {
       if (mergeChunks && results.length > 0) {
         processedResults = groupAndMergeResults(results as AnyObject[]);
       }
+      processedResults = maskStoredSecrets(processedResults, {
+        documentType: 'document',
+      }) as AnyObject[];
+      const safePendingDocuments = maskStoredSecrets(pendingDocuments, {
+        documentType: 'document',
+      }) as AnyObject[];
 
       const duration = Date.now() - startTime;
       console.log(
@@ -301,12 +308,12 @@ const searchDocuments: NativeToolDefinition = {
               type: 'text',
               text: JSON.stringify({
                 results: [],
-                pendingDocuments,
+                pendingDocuments: safePendingDocuments,
               }),
             },
           ],
           results: [],
-          pendingDocuments,
+          pendingDocuments: safePendingDocuments,
         };
       }
 
@@ -327,8 +334,8 @@ const searchDocuments: NativeToolDefinition = {
         resultText += `---\n\n`;
       }
 
-      if (pendingDocuments.length > 0) {
-        resultText += `Note: ${pendingDocuments.length} document(s) currently pending indexing in library "${libraryId}".\n\n`;
+      if (safePendingDocuments.length > 0) {
+        resultText += `Note: ${safePendingDocuments.length} document(s) currently pending indexing in library "${libraryId}".\n\n`;
       }
 
       return {
@@ -338,12 +345,12 @@ const searchDocuments: NativeToolDefinition = {
             type: 'text',
             text: JSON.stringify({
               results: processedResults,
-              pendingDocuments,
+              pendingDocuments: safePendingDocuments,
             }),
           },
         ],
         results: processedResults,
-        pendingDocuments,
+        pendingDocuments: safePendingDocuments,
       };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);

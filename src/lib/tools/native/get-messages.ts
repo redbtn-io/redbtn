@@ -21,6 +21,7 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { isUsableConversationId } from '../../conversation/conversation-id';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -164,10 +165,15 @@ const getMessagesTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              messages: Array.isArray(data?.messages) ? data.messages : [],
-              hasMore: Boolean(data?.hasMore),
-            }),
+            text: JSON.stringify(
+              maskStoredSecrets(
+                {
+                  messages: Array.isArray(data?.messages) ? data.messages : [],
+                  hasMore: Boolean(data?.hasMore),
+                },
+                { documentType: 'conversation' },
+              ),
+            ),
           },
         ],
       };

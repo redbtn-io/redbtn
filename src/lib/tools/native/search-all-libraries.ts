@@ -21,6 +21,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -245,11 +246,16 @@ const searchAllLibrariesTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              results: trimmed,
-              failures,
-              partial: failures.length > 0,
-            }),
+            text: JSON.stringify(
+              maskStoredSecrets(
+                {
+                  results: trimmed,
+                  failures,
+                  partial: failures.length > 0,
+                },
+                { documentType: 'document' },
+              ),
+            ),
           },
         ],
       };

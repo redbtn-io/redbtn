@@ -70,9 +70,29 @@ for (const kind of Object.keys(KINDS)) {
   const list = `list_available_tools in ${kind}`;
   if (recorded[list]?.answer?.content?.[0]?.tools?.[2]?.name === 'get_recent_runs') {
     CHANGED[list] = {
-      why: 'get_recent_runs now describes caller-wide recent activity',
-      at: /^\/answer\/content\/0\/tools\/2\/description: /,
-      now: ({ answer }) => answer.content[0].tools[2].description.includes('recent activity'),
+      why: 'get_recent_runs describes caller-wide recent activity and list_automations describes summary fields',
+      at: /^\/answer\/content\/0\/tools\/(2|20)\/description: /,
+      now: ({ answer }) =>
+        answer.content[0].tools[2].description.includes('recent activity') &&
+        answer.content[0].tools[20]?.name === 'list_automations' &&
+        answer.content[0].tools[20]?.description.includes('triggerTypes'),
+    };
+  }
+  const autoList = `list_automations in ${kind}`;
+  if (Array.isArray(recorded[autoList]?.answer?.content?.[0]?.automations)) {
+    CHANGED[autoList] = {
+      why: 'list_automations returns summary fields for choosing (details only via get_automation)',
+      at: /^\/answer\/content\/0\/automations\/\d+\/(tags|triggers|isEnabled|description|status|triggerTypes|lastRunAt): /,
+      now: ({ answer }) => {
+        const rows = answer?.content?.[0]?.automations;
+        return Array.isArray(rows) && rows.every((a: any) =>
+          a.triggers === undefined &&
+          Array.isArray(a.triggerTypes) &&
+          'status' in a &&
+          'description' in a &&
+          'lastRunAt' in a
+        );
+      },
     };
   }
   if (recorded[`ssh_tail in ${kind}`]?.answer.content[0].success) {

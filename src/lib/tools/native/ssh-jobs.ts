@@ -57,6 +57,7 @@ import {
   getRedisClient,
   type AsyncJobMetadata,
 } from './ssh-run-async';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -204,12 +205,17 @@ const sshJobs: NativeToolDefinition = {
     return {
       content: [{
         type: 'text',
-        text: JSON.stringify({
-          success: true,
-          environmentId,
-          count: jobs.length,
-          jobs,
-        }),
+        text: JSON.stringify(
+          maskStoredSecrets(
+            {
+              success: true,
+              environmentId,
+              count: jobs.length,
+              jobs,
+            },
+            { documentType: 'environment' },
+          ),
+        ),
       }],
     };
   },

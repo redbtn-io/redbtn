@@ -40,6 +40,11 @@
  */
 
 import { destroys } from '../tool-annotations';
+import {
+  containsSecretSetMark,
+  maskStoredSecrets,
+  preservePatchOps,
+} from '../../utils/stored-secrets';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -184,12 +189,61 @@ const statePatchTool: NativeToolDefinition = {
     const url =
       `${baseUrl}/api/v1/state/namespaces/${encodeURIComponent(namespace)}` +
       `/values/${encodeURIComponent(key)}`;
+    const headers = buildHeaders(context);
 
     try {
+      let effectiveOps = args.ops;
+      let existingSchema: unknown;
+      if (containsSecretSetMark(args.ops)) {
+        const existingRes = await fetch(url, { headers });
+        if (!existingRes.ok) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: `Failed to fetch existing state key (${existingRes.status}) to preserve secret fields`,
+                  status: existingRes.status,
+                  code: existingRes.status === 404 ? 'NOT_FOUND' : 'SECRET_PRESERVE_FAILED',
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        const existingData = (await existingRes.json().catch(() => ({}))) as AnyObject;
+        const existingValue = existingData?.value;
+        existingSchema = existingData?.schema;
+        const preserved = preservePatchOps(args.ops, existingValue, {
+          documentType: 'state',
+          rootKey: key,
+          schema: existingSchema,
+        });
+        effectiveOps = preserved.ops;
+        if (effectiveOps.length === 0) {
+          const maskedExisting = maskStoredSecrets(existingValue ?? { ok: true }, {
+            documentType: 'state',
+            rootKey: key,
+            schema: existingSchema,
+          });
+          return {
+            content: [
+              {
+                type: 'text',
+                text:
+                  typeof maskedExisting === 'string'
+                    ? maskedExisting
+                    : JSON.stringify(maskedExisting),
+              },
+            ],
+          };
+        }
+      }
+
       const response = await fetch(url, {
         method: 'PATCH',
-        headers: buildHeaders(context),
-        body: JSON.stringify({ ops: args.ops }),
+        headers,
+        body: JSON.stringify({ ops: effectiveOps }),
       });
 
       const text = await response.text();
@@ -213,21 +267,26 @@ const statePatchTool: NativeToolDefinition = {
           content: [
             {
               type: 'text',
-              text: JSON.stringify(errorBody),
+              text: JSON.stringify(maskStoredSecrets(errorBody, { documentType: 'state' })),
             },
           ],
           isError: true,
         };
       }
 
+      const masked = maskStoredSecrets(data ?? { ok: true }, {
+        documentType: 'state',
+        rootKey: key,
+        schema: existingSchema,
+      });
       return {
         content: [
           {
             type: 'text',
             text:
-              typeof data === 'string'
-                ? data
-                : JSON.stringify(data ?? { ok: true }),
+              typeof masked === 'string'
+                ? masked
+                : JSON.stringify(masked),
           },
         ],
       };

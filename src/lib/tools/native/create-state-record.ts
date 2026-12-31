@@ -27,6 +27,7 @@ import {
   toolError,
   toolOk,
 } from '../state-records-http';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -96,7 +97,11 @@ const createStateRecordTool: NativeToolDefinition = {
     if (!result.ok) return result.result;
 
     const record = result.data?.record ?? {};
-    return toolOk({ ok: true, recordId: record.recordId, record });
+    return toolOk({
+      ok: true,
+      recordId: record.recordId,
+      record: maskStoredSecrets(record, { documentType: 'state' }),
+    });
   },
 };
 

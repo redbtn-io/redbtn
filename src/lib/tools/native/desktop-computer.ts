@@ -81,6 +81,12 @@ import { resolveRunUserId } from './_run-identity';
 import { requestDesktop, requestDesktopRaw, type ComputerAction, type ComputerResultMessage } from './desktop-request';
 import { RELAY_GRACE_MS } from '../../environments/DesktopAgentSession';
 import { getCapabilityProfile } from '../../run/contextLookup';
+import {
+  containsSecretSetMark,
+  isExactSecretMark,
+  maskStoredSecrets,
+  preserveStoredSecrets,
+} from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -1275,7 +1281,7 @@ const desktopListTool: NativeToolDefinition = {
         const desktops = (await context.listComputers())
           .filter(d => visibleToAgent(rawArgs, d.environmentId))
           .map(d => ({ ...d, machine: d.name }));
-        return textResult({ ok: true, desktops });
+        return textResult(maskStoredSecrets({ ok: true, desktops }, { documentType: 'environment' }));
       }
 
       const mongoose = require('mongoose');
@@ -1334,7 +1340,7 @@ const desktopListTool: NativeToolDefinition = {
         };
       });
 
-      return textResult({ ok: true, desktops });
+      return textResult(maskStoredSecrets({ ok: true, desktops }, { documentType: 'environment' }));
     } catch (err) {
       return textResult({
         ok: false,
@@ -2382,10 +2388,49 @@ const desktopSettingsTool: NativeToolDefinition = {
     }
 
     const payload: AnyObject = { op };
-    if (op === 'set' && rawArgs?.patch && typeof rawArgs.patch === 'object') payload.patch = rawArgs.patch;
+    const timeoutMs = resolveTimeoutMs(rawArgs);
+    if (op === 'set' && rawArgs?.patch && typeof rawArgs.patch === 'object') {
+      let effectivePatch: AnyObject = rawArgs.patch;
+      if (containsSecretSetMark(effectivePatch)) {
+        // Shallow merge on desktop: omit top-level keys that carry exact '[set]'
+        // so the desktop retains its real secret values.
+        const filtered: AnyObject = {};
+        for (const [k, v] of Object.entries(effectivePatch)) {
+          if (!isExactSecretMark(v)) filtered[k] = v;
+        }
+        effectivePatch = filtered;
+        if (containsSecretSetMark(effectivePatch)) {
+          const existingReply = await requestDesktopRaw({
+            userId,
+            kind: 'settings',
+            payload: { op: 'get' },
+            installId,
+            timeoutMs,
+          });
+          if (!existingReply?.ok) {
+            return textResult({
+              ok: false,
+              error: {
+                code: 'desktop_failed',
+                message: 'Failed to read existing desktop settings to preserve secret fields.',
+              },
+            }, true);
+          }
+          effectivePatch = preserveStoredSecrets(
+            effectivePatch,
+            existingReply.settings ?? existingReply,
+            { documentType: 'environment' },
+          ) as AnyObject;
+        }
+        if (!effectivePatch || Object.keys(effectivePatch).length === 0) {
+          return textResult({ ok: true, preservedSecrets: true });
+        }
+      }
+      payload.patch = effectivePatch;
+    }
     context?.publisher?.emit?.('log', `desktop_settings:${op} → desktop:cmd:${userId}:${installId}`);
-    const reply = await requestDesktopRaw({ userId, kind: 'settings', payload, installId, timeoutMs: resolveTimeoutMs(rawArgs) });
-    return rawResult(reply);
+    const reply = await requestDesktopRaw({ userId, kind: 'settings', payload, installId, timeoutMs });
+    return rawResult(maskStoredSecrets(reply, { documentType: 'environment' }));
   },
 };
 
@@ -2460,7 +2505,7 @@ const desktopPingTool: NativeToolDefinition = {
           ok: true,
           latencyMs,
           message: 'Pong! Desktop agent is online and responsive.',
-          settings: reply.settings,
+          settings: maskStoredSecrets(reply.settings, { documentType: 'environment' }),
         });
       } else {
         return textResult({

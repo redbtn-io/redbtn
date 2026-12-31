@@ -30,6 +30,11 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import {
+  containsSecretSetMark,
+  maskStoredSecrets,
+  preservePatchOps,
+} from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -152,13 +157,61 @@ const nodePatchTool: NativeToolDefinition = {
     }
 
     const baseUrl = getBaseUrl();
+    const getUrl = `${baseUrl}/api/nodes/${encodeURIComponent(nodeId)}`;
     const url = `${baseUrl}/api/v1/nodes/${encodeURIComponent(nodeId)}/patch`;
+    const headers = buildHeaders(context);
 
     try {
+      let opsToSend = args.ops;
+      if (containsSecretSetMark(args.ops)) {
+        const existingResp = await fetch(getUrl, { headers });
+        if (!existingResp.ok) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: `Cannot preserve marked secret fields: failed to load existing node (${existingResp.status} ${existingResp.statusText})`,
+                  status: existingResp.status,
+                  nodeId,
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        const existingData = (await existingResp.json().catch(() => ({}))) as AnyObject;
+        const rawExisting = (existingData?.node ?? existingData) as AnyObject;
+        const existingNode: AnyObject =
+          !Array.isArray(rawExisting?.steps) && Array.isArray(rawExisting?.fullConfig)
+            ? { ...rawExisting, steps: rawExisting.fullConfig }
+            : rawExisting;
+        const preserved = preservePatchOps(args.ops, existingNode, {
+          documentType: 'node',
+        });
+        opsToSend = preserved.ops;
+        if (opsToSend.length === 0) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  success: true,
+                  nodeId,
+                  appliedOps: 0,
+                  preservedSecrets: true,
+                  value: maskStoredSecrets(existingNode, { documentType: 'node' }),
+                }),
+              },
+            ],
+          };
+        }
+      }
+
       const response = await fetch(url, {
         method: 'PATCH',
-        headers: buildHeaders(context),
-        body: JSON.stringify({ ops: args.ops }),
+        headers,
+        body: JSON.stringify({ ops: opsToSend }),
       });
 
       const text = await response.text();
@@ -172,18 +225,22 @@ const nodePatchTool: NativeToolDefinition = {
       }
 
       if (!response.ok) {
+        const safeDetails =
+          typeof data === 'object' && data !== null
+            ? maskStoredSecrets(data, { documentType: 'node' })
+            : undefined;
         return {
           content: [
             {
               type: 'text',
               text: JSON.stringify({
                 error:
-                  (typeof data === 'object' && data !== null
-                    ? extractErrorMessage(data as AnyObject)
+                  (typeof safeDetails === 'object' && safeDetails !== null
+                    ? extractErrorMessage(safeDetails as AnyObject)
                     : null) ||
                   `Node patch API ${response.status} ${response.statusText}`,
                 status: response.status,
-                ...(typeof data === 'object' && data !== null ? { details: data } : {}),
+                ...(safeDetails !== undefined ? { details: safeDetails } : {}),
               }),
             },
           ],
@@ -191,14 +248,15 @@ const nodePatchTool: NativeToolDefinition = {
         };
       }
 
+      const safeData = maskStoredSecrets(data ?? { ok: true }, { documentType: 'node' });
       return {
         content: [
           {
             type: 'text',
             text:
-              typeof data === 'string'
-                ? data
-                : JSON.stringify(data ?? { ok: true }),
+              typeof safeData === 'string'
+                ? safeData
+                : JSON.stringify(safeData),
           },
         ],
       };

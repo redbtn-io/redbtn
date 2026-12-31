@@ -22,6 +22,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -120,7 +121,10 @@ const getAutomationTool: NativeToolDefinition = {
       const data = (await response.json()) as AnyObject;
       // Route returns { success, automation: {...} } — surface the inner object
       // directly so callers don't need to peel off the wrapper.
-      const automation = (data?.automation ?? data) as AnyObject;
+      const automation = maskStoredSecrets(
+        (data?.automation ?? data) as AnyObject,
+        { documentType: 'automation' },
+      );
 
       return {
         content: [

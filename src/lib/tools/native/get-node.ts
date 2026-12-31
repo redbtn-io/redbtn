@@ -16,6 +16,7 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -110,7 +111,9 @@ const getNodeTool: NativeToolDefinition = {
         };
       }
 
-      const node = (await response.json()) as AnyObject;
+      const node = maskStoredSecrets((await response.json()) as AnyObject, {
+        documentType: 'node',
+      });
 
       return {
         content: [

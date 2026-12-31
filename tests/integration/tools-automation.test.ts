@@ -277,7 +277,8 @@ describe('automation pack integration — registration + chained execution', () 
         (a: { automationId: string }) => a.automationId === 'auto_briefing',
       );
       expect(chosen).toBeDefined();
-      expect(chosen.isEnabled).toBe(false); // initially paused
+      expect(chosen.status).toBe('paused'); // initially paused
+      expect(chosen.triggers).toBeUndefined(); // details only via get_automation
 
       // ── 2. get_automation — inspect details before deciding ──────────────
       const getResult = await registry.callTool(
@@ -339,7 +340,6 @@ describe('automation pack integration — registration + chained execution', () 
       const finalChosen = finalBody.automations.find(
         (a: { automationId: string }) => a.automationId === 'auto_briefing',
       );
-      expect(finalChosen.isEnabled).toBe(false);
       expect(finalChosen.status).toBe('paused');
     });
 

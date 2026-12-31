@@ -15,6 +15,7 @@ import { MemoryManager } from '../../memory/memory';
 import { resolveCallerUserId, checkConversationAccess } from './_conversation-access';
 import { isUsableConversationId } from '../../conversation/conversation-id';
 import { errorTurnNote, formatInterruptedTurnNote } from '../../conversation/response-kind';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -335,6 +336,16 @@ const getContext: NativeToolDefinition = {
         } catch (_) { /* ignore */ }
       }
 
+      const safeTrailingSummary = trailingSummary
+        ? (maskStoredSecrets(trailingSummary, { documentType: 'conversation' }) as string)
+        : trailingSummary;
+      const safeExecutiveSummary = executiveSummary
+        ? (maskStoredSecrets(executiveSummary, { documentType: 'conversation' }) as string)
+        : executiveSummary;
+      const safeRecentMessages = maskStoredSecrets(recentMessages, {
+        documentType: 'conversation',
+      }) as typeof recentMessages;
+
       // Format output based on requested format
       if (format === 'raw') {
         return {
@@ -344,9 +355,9 @@ const getContext: NativeToolDefinition = {
               text: JSON.stringify(
                 {
                   conversationId,
-                  trailingSummary,
-                  executiveSummary,
-                  messages: recentMessages.map((m) => ({
+                  trailingSummary: safeTrailingSummary,
+                  executiveSummary: safeExecutiveSummary,
+                  messages: safeRecentMessages.map((m) => ({
                     ...m,
                     senderName: labelFor(m),
                   })),
@@ -360,14 +371,14 @@ const getContext: NativeToolDefinition = {
         };
       } else if (format === 'formatted') {
         let text = `# Conversation Context: ${conversationId}\n\n`;
-        if (trailingSummary) {
-          text += `## Previous Context Summary\n${trailingSummary}\n\n`;
+        if (safeTrailingSummary) {
+          text += `## Previous Context Summary\n${safeTrailingSummary}\n\n`;
         }
-        if (executiveSummary) {
-          text += `## Executive Summary\n${executiveSummary}\n\n`;
+        if (safeExecutiveSummary) {
+          text += `## Executive Summary\n${safeExecutiveSummary}\n\n`;
         }
-        text += `## Recent Messages (${recentMessages.length} messages, ~${totalTokens} tokens)\n\n`;
-        for (const msg of recentMessages) {
+        text += `## Recent Messages (${safeRecentMessages.length} messages, ~${totalTokens} tokens)\n\n`;
+        for (const msg of safeRecentMessages) {
           const who = labelFor(msg) || msg.role.toUpperCase();
           text += `**${who}** (${new Date(msg.timestamp).toISOString()}):\n${msg.content}\n\n`;
         }
@@ -379,13 +390,13 @@ const getContext: NativeToolDefinition = {
         if (includeSystemPrompt && systemPromptText) {
           llmMessages.push({ role: 'system', content: systemPromptText });
         }
-        if (trailingSummary) {
+        if (safeTrailingSummary) {
           llmMessages.push({
             role: 'user',
-            content: `[Previous conversation context: ${trailingSummary}]`,
+            content: `[Previous conversation context: ${safeTrailingSummary}]`,
           });
         }
-        for (const msg of recentMessages) {
+        for (const msg of safeRecentMessages) {
           const who = labelFor(msg);
           const content = multiParty && msg.role === 'user' && who
             ? `${who}: ${msg.content}`
@@ -406,10 +417,10 @@ const getContext: NativeToolDefinition = {
                   messages: llmMessages,
                   metadata: {
                     conversationId,
-                    messageCount: recentMessages.length,
+                    messageCount: safeRecentMessages.length,
                     totalTokens,
-                    hasTrailingSummary: !!trailingSummary,
-                    hasExecutiveSummary: !!executiveSummary,
+                    hasTrailingSummary: !!safeTrailingSummary,
+                    hasExecutiveSummary: !!safeExecutiveSummary,
                   },
                 },
                 null,

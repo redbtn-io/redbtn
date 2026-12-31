@@ -23,6 +23,11 @@ import type {
   NativeToolContext,
   NativeMcpResult,
 } from '../native-registry';
+import {
+  containsSecretSetMark,
+  maskStoredSecrets,
+  preserveStoredSecrets,
+} from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -109,12 +114,43 @@ const updateNodeTool: NativeToolDefinition = {
 
     const baseUrl = getBaseUrl();
     const url = `${baseUrl}/api/v1/nodes/${encodeURIComponent(nodeId)}`;
+    const getUrl = `${baseUrl}/api/nodes/${encodeURIComponent(nodeId)}`;
+    const headers = buildHeaders(context);
 
     try {
+      let bodyPatch: AnyObject = patch;
+      if (containsSecretSetMark(patch)) {
+        const existingResp = await fetch(getUrl, { headers });
+        if (!existingResp.ok) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: `Cannot preserve marked secret fields: failed to load existing node (${existingResp.status} ${existingResp.statusText})`,
+                  status: existingResp.status,
+                  nodeId,
+                }),
+              },
+            ],
+            isError: true,
+          };
+        }
+        const existingData = (await existingResp.json().catch(() => ({}))) as AnyObject;
+        const rawExisting = (existingData?.node ?? existingData) as AnyObject;
+        const existingNode: AnyObject =
+          !Array.isArray(rawExisting?.steps) && Array.isArray(rawExisting?.fullConfig)
+            ? { ...rawExisting, steps: rawExisting.fullConfig }
+            : rawExisting;
+        bodyPatch = preserveStoredSecrets(patch, existingNode, {
+          documentType: 'node',
+        });
+      }
+
       const response = await fetch(url, {
         method: 'PATCH',
-        headers: buildHeaders(context),
-        body: JSON.stringify(patch),
+        headers,
+        body: JSON.stringify(bodyPatch),
       });
 
       if (!response.ok) {
@@ -156,16 +192,21 @@ const updateNodeTool: NativeToolDefinition = {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({
-              ok: true,
-              nodeId: data?.nodeId ?? nodeId,
-              forked: data?.forked === true,
-              originalNodeId: data?.originalNodeId ?? null,
-              name: data?.name ?? null,
-              version: data?.version ?? null,
-              updatedAt: data?.updatedAt ?? null,
-              createdAt: data?.createdAt ?? null,
-            }),
+            text: JSON.stringify(
+              maskStoredSecrets(
+                {
+                  ok: true,
+                  nodeId: data?.nodeId ?? nodeId,
+                  forked: data?.forked === true,
+                  originalNodeId: data?.originalNodeId ?? null,
+                  name: data?.name ?? null,
+                  version: data?.version ?? null,
+                  updatedAt: data?.updatedAt ?? null,
+                  createdAt: data?.createdAt ?? null,
+                },
+                { documentType: 'node' },
+              ),
+            ),
           },
         ],
       };

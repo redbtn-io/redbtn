@@ -44,6 +44,7 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { channelKey } from '../../channel';
+import { maskStoredSecrets } from '../../utils/stored-secrets';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -242,7 +243,9 @@ const queryLogsTool: NativeToolDefinition = {
       };
     }
 
-    const safeLogs = Array.isArray(logs) ? logs : [];
+    const safeLogs = maskStoredSecrets(Array.isArray(logs) ? logs : [], {
+      documentType: 'log',
+    }) as AnyObject[];
 
     return {
       content: [
