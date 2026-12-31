@@ -29,10 +29,11 @@
  * was running goes on meanwhile. So an absence of up to `PRESENCE_GAP_MS` is not
  * a verdict: a new op waits for the machine, a running one keeps its answer
  * channel open. A connector that knows `resultAck` sends the result it could not
- * deliver after it registers again; if nothing came `STATUS_AFTER_GAP_MS` after
- * the machine is back, we ask it once what became of the op (`exec_status`).
- * An older connector ignores the question, and the relay timeout decides, as it
- * always did. The op itself is never sent a second time.
+ * deliver after it registers again. While a command is unanswered we ask what
+ * became of it every `STATUS_EVERY_MS` (`exec_status`): a runner that died and is
+ * back within seconds leaves no gap to see. An older connector ignores the
+ * question, and the relay timeout decides, as it always did. The op itself is
+ * never sent a second time, and a command we stop waiting for is cancelled.
  *
  * @module lib/environments/DesktopAgentSession
  */
@@ -106,11 +107,14 @@ export const ENV_OFFLINE = 'ENV_OFFLINE';
  */
 export const LIVENESS_POLL_MS = 10_000;
 
-/** How often to look while the machine is away, or is back but owes us an answer. */
+/** How often to look while the machine is away. */
 export const GAP_POLL_MS = 2_000;
 
-/** How long after a gap the answer may take before we ask the connector about it. */
-export const STATUS_AFTER_GAP_MS = 30_000;
+/** How long a command may be silent, since it was sent or the machine came back, before we ask about it (again). */
+export const STATUS_EVERY_MS = 30_000;
+
+/** The most an op gets beyond its relay timeout: a gap, the question after it, and the answer. */
+export const OVERTIME_MS = PRESENCE_GAP_MS + STATUS_EVERY_MS + RELAY_GRACE_MS;
 
 /**
  * Error code for "the connector does not know this op any more": it restarted,
@@ -120,7 +124,12 @@ export const COMMAND_LOST = 'COMMAND_LOST';
 
 /** Error thrown when a relay op fails (connector error, timeout, oversized, offline). */
 export class DesktopAgentError extends Error {
-  constructor(public readonly code: string, message: string) {
+  constructor(
+    public readonly code: string,
+    message: string,
+    /** The op was sent and its outcome is unknown: it must not be repeated unasked. */
+    public readonly mayHaveRun = false,
+  ) {
     super(message);
     this.name = 'DesktopAgentError';
   }
@@ -334,12 +343,14 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
       let timer: ReturnType<typeof setTimeout> | null = null;
       let away = false;
       let hadGap = false;
-      /** When to ask the connector what became of the op; null = nothing to ask. */
-      let askAt: number | null = null;
+      /** When we last asked what became of the op, or the machine came back. */
+      let askedAt = 0;
       /** The relay timeout does not count before this: the answer may still be on its way. */
       let holdUntil = 0;
+      /** The end of that patience, however often the hub restarts. */
+      let latestEnd: number | null = null;
 
-      /** Settle once, and let go of the relay: nothing may be sent for this op afterwards. */
+      /** Settle once, and let go of the relay: at most a cancel is sent for this op afterwards. */
       const settle = (how: () => void): void => {
         if (settled) return;
         settled = true;
@@ -355,33 +366,33 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
         const result = await this.probeLiveness().catch(() => null);
         if (settled) return;
         const now = Date.now();
+        const sentAt = link?.deliveredAt() ?? null;
         if (result?.verdict === 'offline') {
           away = hadGap = true;
-          askAt = null;
           awaitingStatus = false;
           if (this.absentForMs() >= PRESENCE_GAP_MS) {
-            const err = this.offlineError();
-            err.message += link?.isDelivered() === false
-              ? `. The ${kind} request was not sent`
-              : `. The ${kind} request had been sent before that and may have run`;
+            const err = this.offlineError(sentAt === null
+              ? `The ${kind} request was not sent`
+              : `The ${kind} request had been sent before that and may have run`, sentAt !== null);
             return settle(() => reject(err));
           }
-        } else {
-          this.absence = null;
-          if (away) {
-            away = false;
-            holdUntil = now + STATUS_AFTER_GAP_MS + RELAY_GRACE_MS;
-            if (kind === 'exec' && link?.isDelivered()) askAt = now + STATUS_AFTER_GAP_MS;
-            // A cancel sent during the gap reached nobody.
-            if (extra?.abortSignal?.aborted) link?.send('exec_cancel').catch(() => undefined);
-          }
-          if (askAt !== null && now >= askAt) {
-            askAt = null;
-            awaitingStatus = true;
-            // Ask once. A lost status response or an old connector leaves
-            // the original relay deadline as the backstop.
-            link?.send('exec_status').catch(() => undefined);
-          }
+          return;
+        }
+        this.absence = null;
+        if (away) {
+          away = false;
+          askedAt = now;
+          holdUntil = now + STATUS_EVERY_MS + RELAY_GRACE_MS;
+        }
+        if (kind !== 'exec' || sentAt === null) return;
+        // The relay repeats a cancel until a hub has it. The hub may still have
+        // lost it, or passed it on before the command itself.
+        if (extra?.abortSignal?.aborted) link?.send('exec_cancel').catch(() => undefined);
+        if (now >= Math.max(sentAt, askedAt) + STATUS_EVERY_MS) {
+          askedAt = now;
+          awaitingStatus = true;
+          // Without an answer (an old connector) the relay deadline decides.
+          link?.send('exec_status').catch(() => undefined);
         }
       };
 
@@ -398,7 +409,7 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
       };
 
       const schedule = (): void => {
-        timer = setTimeout(() => void check(), away || askAt !== null ? GAP_POLL_MS : LIVENESS_POLL_MS);
+        timer = setTimeout(() => void check(), away ? GAP_POLL_MS : LIVENESS_POLL_MS);
         // Never let the poller hold the process open on its own.
         timer.unref?.();
       };
@@ -408,12 +419,12 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
         awaitingStatus = false;
         if (status === 'unknown') {
           settle(() => reject(new DesktopAgentError(COMMAND_LOST,
-            `The connection to environment ${this.environmentId} was interrupted and the machine no longer knows ` +
-            `this ${kind} request. It may have run, in full or in part: check before you run it again`)));
+            `The connector of environment ${this.environmentId} does not know this ${kind} request (any more): it was ` +
+            'restarted, or never got it. It may have run, in full or in part: check before you run it again', true)));
           return;
         }
-        // `running`: it goes on. `done`: the result is on its way again.
-        holdUntil = Date.now() + RELAY_GRACE_MS;
+        // `done`: the result is on its way again. `running`: after a gap it may come a little late.
+        if (hadGap || status === 'done') holdUntil = Date.now() + RELAY_GRACE_MS;
       };
 
       schedule();
@@ -427,9 +438,11 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
         abortSignal: extra?.abortSignal,
         deliveryWaitMs: PRESENCE_GAP_MS,
         keepWaiting: async () => {
-          if (away || Date.now() < holdUntil) return true;
+          const end = (latestEnd ??= Date.now() + OVERTIME_MS);
+          const wait = (): boolean => Date.now() < end && (away || Date.now() < holdUntil);
+          if (wait()) return true;
           await check();
-          return away || Date.now() < holdUntil;
+          return wait();
         },
         onOpen: (opened) => {
           link = opened;
@@ -437,13 +450,7 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
         },
         onStatus,
       }).then(
-        (reply: Record<string, unknown>) => settle(() => {
-          const error = reply?.error as { code?: string; message?: string } | undefined;
-          if (hadGap && error?.code === 'desktop_failed') {
-            error.message += `. The connection was interrupted meanwhile; the ${kind} request may have run`;
-          }
-          resolve(reply);
-        }),
+        (reply: Record<string, unknown>) => settle(() => resolve(reply)),
         (err: unknown) => settle(() => reject(err)),
       );
     });
@@ -458,9 +465,7 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
         return;
       }
       if (this.absentForMs() >= PRESENCE_GAP_MS) {
-        const err = this.offlineError();
-        err.message += '. The request was not run';
-        throw err;
+        throw this.offlineError('The request was not run');
       }
       if (abortSignal?.aborted) throw new DesktopAgentError('command_cancelled', 'Command killed by interrupt');
       await new Promise((r) => setTimeout(r, GAP_POLL_MS));
@@ -486,16 +491,17 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
     });
   }
 
-  private offlineError(): DesktopAgentError {
+  private offlineError(outcome: string, mayHaveRun = false): DesktopAgentError {
     // The environment document is a snapshot. Even on the first operation
     // only a continuously observed absence establishes the duration.
-    return new DesktopAgentError(ENV_OFFLINE, offlineMessage(this.environmentId, Math.round(this.absentForMs() / 1000)));
+    const absent = offlineMessage(this.environmentId, Math.round(this.absentForMs() / 1000));
+    return new DesktopAgentError(ENV_OFFLINE, `${absent}. ${outcome}`, mayHaveRun);
   }
 
   private replyError(reply: Record<string, unknown> | null | undefined, kind: string): DesktopAgentError {
-    const err = (reply?.error ?? {}) as { code?: string; message?: string };
+    const err = (reply?.error ?? {}) as { code?: string; message?: string; mayHaveRun?: boolean };
     return new DesktopAgentError(err.code ?? 'desktop_failed',
-      err.message ?? `${kind} failed on desktop-agent environment ${this.environmentId}`);
+      err.message ?? `${kind} failed on desktop-agent environment ${this.environmentId}`, err.mayHaveRun === true);
   }
 
   private transition(to: EnvironmentLifecycleState, reason = ''): void {

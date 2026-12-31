@@ -435,11 +435,11 @@ export type ExecStatus = 'running' | 'done' | 'unknown';
 
 /** An open round trip, handed to `onOpen`. It can ask about or cancel the request, never send it again. */
 export interface RelayLink {
-  /** False while the request is still waiting for a hub to take it: it cannot have run. */
-  isDelivered(): boolean;
+  /** When the request was sent, or null while it still waits for a hub: it cannot have run. */
+  deliveredAt(): number | null;
   /** False when no hub was listening: nobody got the frame. */
   send(kind: 'exec_status' | 'exec_cancel'): Promise<boolean>;
-  /** Stop waiting. A request nobody received yet will not be sent any more. */
+  /** Stop waiting. A request nobody received yet is not sent any more, a command that was sent is cancelled. */
   close(): void;
 }
 
@@ -453,8 +453,8 @@ export interface RequestDesktopRawArgs {
   onChunk?: (chunk: { stream: 'stdout' | 'stderr'; chunk: string; seq: number }) => void;
   abortSignal?: AbortSignal;
   /**
-   * Wait for a single hub to subscribe before publishing. Other callers
-   * omit this and retain the original one-shot PUBLISH.
+   * Publish again until a hub listens, for this long. Other callers omit
+   * this and retain the original one-shot PUBLISH.
    */
   deliveryWaitMs?: number;
   onOpen?: (link: RelayLink) => void;
@@ -475,15 +475,6 @@ function readExecStatus(parsed: AnyObject): ExecStatus | null {
   return status === 'running' || status === 'done' || status === 'unknown' ? status : null;
 }
 
-// The hub subscribes per install. Check and publish atomically so a restart
-// between the presence probe and dispatch cannot lose or duplicate a request.
-// Zero means PUBLISH was never called. Never retry an ambiguous result.
-const PUBLISH_TO_ONE_HUB = `
-  if redis.call('PUBSUB', 'NUMSUB', ARGV[1])[2] ~= 1 then return 0 end
-  redis.call('PUBLISH', ARGV[1], ARGV[2])
-  return 1
-`;
-
 /**
  * Generic desktop round-trip for non-computer message kinds (exec, settings).
  * Publishes { kind, id, ...payload } to desktop:cmd:{userId}:{installId} and resolves with
@@ -492,6 +483,10 @@ const PUBLISH_TO_ONE_HUB = `
  * { ok:false, error:{ code:'desktop_failed', message } } on any failure.
  *
  * Only the initial dispatch can publish the request. Recovery uses its id.
+ *
+ * `error.mayHaveRun: true` marks a command or a workspace file operation that was
+ * sent and never answered: nobody can say whether it ran, so nothing may repeat
+ * it on its own.
  */
 export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<AnyObject> {
   const id = args.id || randomUUID();
@@ -514,6 +509,8 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let sub: any = null;
   let abortListener: (() => void) | null = null;
+  /** The last use of `pub`: it may outlive the wait for the answer. */
+  let cancelling: Promise<void> = Promise.resolve();
   try {
     const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
     // No automatic resend: after a dropped Redis connection ioredis would publish
@@ -523,13 +520,23 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
     const result = await new Promise<AnyObject>((resolve) => {
       let settled = false;
       let timer: NodeJS.Timeout | null = null;
+      let deliveredAt: number | null = null;
       // Per request, since n starts over on the next command. Replays can
       // arrive out of order, so a high-water mark would discard unseen parts.
-      const seenParts = new Set<number>();
-      const finish = (value: AnyObject): void => {
+      const seenParts = new Set<string>();
+      const finish = (value: AnyObject, answered = false): void => {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
+        if (deliveredAt !== null && !answered && (args.kind === 'exec' || args.deliveryWaitMs)) {
+          value.error.mayHaveRun = true;
+          value.error.message += `. The ${args.kind} request may have run: check before you run it again`;
+          if (args.kind === 'exec' && args.deliveryWaitMs) {
+            // Nobody waits for it any more. Its own time limit ends it, if nothing else does.
+            const over = deliveredAt + timeoutMs;
+            cancelling = cancel(() => Date.now() < over);
+          }
+        }
         if (abortListener && args.abortSignal) {
           args.abortSignal.removeEventListener('abort', abortListener);
         }
@@ -547,8 +554,9 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
         if (channel === streamChannel) {
           if (args.onChunk && parsed.kind === 'exec_chunk') {
             if (typeof parsed.n === 'number') {
-              if (seenParts.has(parsed.n)) return;
-              seenParts.add(parsed.n);
+              const part = `${parsed.stream}:${parsed.n}`;
+              if (seenParts.has(part)) return;
+              seenParts.add(part);
             }
             args.onChunk({
               stream: parsed.stream === 'stderr' ? 'stderr' : 'stdout',
@@ -572,11 +580,20 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
           parsed.error?.message === 'Command killed by interrupt' ||
           parsed.result?.exitCode === 130;
         const ok = !isCancelled && parsed.ok === true;
-        finish({ ...parsed, ok });
+        // An older hub says this when it is stopped. It is not the machine's answer.
+        finish({ ...parsed, ok }, parsed.error?.code !== 'connector_disconnected');
       });
 
-      const send = async (frame: AnyObject): Promise<boolean> =>
-        (await pub.publish(cmdChannel, JSON.stringify(frame))) !== 0;
+      /** False when no hub listened: nobody got the frame. */
+      const publish = async (message: string): Promise<boolean> => (await pub.publish(cmdChannel, message)) !== 0;
+      const send = (frame: AnyObject): Promise<boolean> => publish(JSON.stringify(frame));
+      /** Cancel the command as soon as somebody hears it: while the hub is away nobody does. */
+      const cancel = async (wanted: () => boolean): Promise<void> => {
+        while (!(await send({ kind: 'exec_cancel', id }).catch(() => false))) {
+          await new Promise((r) => setTimeout(r, WAIT_STEP_MS));
+          if (!wanted()) return;
+        }
+      };
       const cancelled = {
         ok: false,
         error: { code: 'command_cancelled', message: 'Command killed by interrupt' },
@@ -592,15 +609,13 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
         }
         finish({
           ok: false,
-          error: { code: 'desktop_failed', message: `No desktop responded within ${timeoutMs}ms (is redAgent running?)` },
+          error: { code: 'desktop_failed', message: `No desktop responded within ${timeoutMs}ms (is its connector running?)` },
         });
       };
 
-      let delivered = false;
       const transportError = (err: unknown): void => {
         const m = err instanceof Error ? err.message : String(err);
-        const warning = delivered && args.deliveryWaitMs ? `. The ${args.kind} request may have run` : '';
-        finish({ ok: false, error: { code: 'desktop_failed', message: `transport error: ${m}${warning}` } });
+        finish({ ok: false, error: { code: 'desktop_failed', message: `transport error: ${m}` } });
       };
 
       // Bound subscription setup too. One timer belongs either to the wait
@@ -612,21 +627,23 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
         if (args.abortSignal?.aborted) return finish(cancelled);
         if (args.abortSignal) {
           abortListener = () => {
-            if (!delivered) return finish(cancelled);
-            void send({ kind: 'exec_cancel', id }).catch(() => undefined);
+            if (deliveredAt === null) return finish(cancelled);
+            void cancel(() => !settled);
           };
           args.abortSignal.addEventListener('abort', abortListener, { once: true });
         }
         args.onOpen?.({
-          isDelivered: () => delivered,
+          deliveredAt: () => deliveredAt,
           send: (kind) => send({ kind, id }),
           close: () => finish({ ok: false, error: { code: 'desktop_failed', message: 'No longer waited for' } }),
         });
         if (settled) return;
         const request = { kind: args.kind, id, ...(args.payload || {}) };
         if (!args.deliveryWaitMs) {
-          delivered = true;
-          return send(request);
+          deliveredAt = Date.now();
+          return send(request).then((heard) => {
+            if (!heard) deliveredAt = null;
+          });
         }
 
         const message = JSON.stringify(request);
@@ -635,17 +652,19 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
           if (settled) return;
           if (timer) clearTimeout(timer);
           timer = setTimeout(giveUp, timeoutMs);
-          delivered = true; // uncertain until Redis answers
-          const sent = await pub.eval(PUBLISH_TO_ONE_HUB, 0, cmdChannel, message);
-          if (settled || sent !== 0) return;
-          delivered = false;
+          deliveredAt = Date.now(); // uncertain until Redis answers
+          // Nobody listened, so nobody has it: the only case in which it may be
+          // published again. Several may listen (two connectors on one machine, a
+          // hub that hangs): the claim of the hub decides which one runs it.
+          if ((await publish(message)) || settled) return;
+          deliveredAt = null;
           if (args.abortSignal?.aborted) return finish(cancelled);
           if (Date.now() >= deadline) {
             return finish({
               ok: false,
               error: {
                 code: 'ENV_OFFLINE',
-                message: `No single hub took the ${args.kind} request within ${args.deliveryWaitMs}ms, so it was not run`,
+                message: `No hub took the ${args.kind} request within ${args.deliveryWaitMs}ms, so it was not run`,
               },
             });
           }
@@ -666,7 +685,7 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
     // These are dedicated connections. Never queue an unsubscribe or quit
     // behind a stalled Redis operation after the relay has already settled.
     sub?.disconnect?.();
-    pub?.disconnect?.();
+    void cancelling.then(() => pub?.disconnect?.());
   }
 }
 

@@ -149,6 +149,7 @@ const writeFileTool: NativeToolDefinition = {
       const msg = err instanceof Error ? err.message : String(err);
       const code = /ENOENT|No such file/i.test(msg) ? 'NOT_FOUND' : 'SFTP_WRITE_FAILED';
       return toolError(code, `Failed to write ${args.path}: ${msg}`, {
+        mayHaveRun: (err as { mayHaveRun?: boolean })?.mayHaveRun,
         environmentId: args.environmentId,
         path: args.path,
       });

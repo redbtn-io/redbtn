@@ -91,7 +91,7 @@ describe('DesktopAgentSession — offline environments', () => {
     probe.mockResolvedValue(offline);
     vi.useFakeTimers();
     const rejected = expect(session().exec('ls')).rejects.toThrow(
-      'Environment env_runner is offline (no presence for 90 s); the runner may have lost its hub session',
+      `Environment env_runner is offline (no presence for ${PRESENCE_GAP_MS / 1000} s); the runner may have lost its hub session`,
     );
     await vi.advanceTimersByTimeAsync(PRESENCE_GAP_MS);
     await rejected;

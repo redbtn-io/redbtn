@@ -237,6 +237,7 @@ const sshKill: NativeToolDefinition = {
             success: false,
             error: `Kill command exec failed: ${msg}`,
             code: 'KILL_FAILED',
+            mayHaveRun: (err as { mayHaveRun?: boolean })?.mayHaveRun,
             environmentId,
             jobId,
           }),

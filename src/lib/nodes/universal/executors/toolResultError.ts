@@ -37,6 +37,25 @@ function stringifyErrorDetail(detail: unknown): string {
 }
 
 /**
+ * What an error result says beyond its message: the tool's own `code`, and
+ * `mayHaveRun` when the request was sent and its outcome is unknown. Tools put
+ * them beside `error` or inside it.
+ */
+export function getToolResultErrorMarks(result: unknown): { code?: string; mayHaveRun: boolean } {
+    let payload: unknown = result;
+    if (isRecord(result) && Array.isArray(result.content)) {
+        try {
+            payload = JSON.parse(result.content.find((block: unknown) => isRecord(block) && block.type === 'text')?.text);
+        } catch {
+            // Plain text: nothing beyond the message.
+        }
+    }
+    const places = [payload, isRecord(payload) ? payload.error : undefined].filter(isRecord);
+    const code = places.map((place) => place.code).find((value) => typeof value === 'string' && value);
+    return { ...(code ? { code: code as string } : {}), mayHaveRun: places.some((place) => place.mayHaveRun === true) };
+}
+
+/**
  * Return a bounded, model-readable message for an MCP-compatible error result,
  * or null when the result is not an error envelope.
  */

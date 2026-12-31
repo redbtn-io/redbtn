@@ -30,6 +30,7 @@ vi.mock('../../src/lib/environments/desktop-presence', async (original) => {
 });
 
 import { COMMAND_LOST, DesktopAgentSession, ENV_OFFLINE } from '../../src/lib/environments/DesktopAgentSession';
+import { PRESENCE_GAP_MS } from '../../src/lib/environments/desktop-presence';
 import { buildEnv } from './_helpers';
 
 const ADDRESS = { userId: 'user_1', installId: 'cli-abc' };
@@ -93,9 +94,11 @@ describe('a command that runs across a restart of the hub', () => {
 
       const parts: string[] = [];
       const disturbed = watch(session.exec('build', { onChunk: (c) => parts.push(c.chunk) }));
+      // An older pair survives only a hub that is killed; see the clean stop below.
+      const forgets = knows.hub && knows.connector;
       for (let i = 0; i < 3; i++) {
         await pass(MIN);
-        replaceHub(15_000);
+        replaceHub(15_000, { forgets });
       }
       await pass(5 * MIN);
 
@@ -123,6 +126,18 @@ describe('a command that runs across a restart of the hub', () => {
     expect(seen.value).toMatchObject({ stdout: 'ok', exitCode: 3 });
     expect(connector.runs).toEqual(['test']);
   });
+
+  for (const downMs of [65_000, 88_000]) {
+    it(`outlasts the last attempt of a runner whose hub was away for ${downMs / 1000} s`, async () => {
+      const session = start({ test: { ms: 100_000, parts: ['ok'] } });
+      const seen = watch(session.exec('test'));
+      await pass(39_900); // just before a look, the worst moment
+      replaceHub(downMs); // the runner is back after 91 s
+      await pass(100_000);
+      expect(seen.value?.stdout).toBe('ok');
+      expect(connector.runs).toEqual(['test']);
+    });
+  }
 
   it('is not given up at its own time limit while the hub is away', async () => {
     const session = start({ test: { ms: 60_000, parts: ['ok'] } });
@@ -174,24 +189,50 @@ describe('a command that runs across a restart of the hub', () => {
     expect(connector.cancelled).toHaveLength(1);
     expect(seen.error).toMatchObject({ code: 'command_cancelled' });
   });
+
+  it('gets a cancel that was sent into a gap too short for any look to see it', async () => {
+    const session = start({ build: FIVE_MINUTES });
+    const stop = new AbortController();
+    const seen = watch(session.exec('build', { abortSignal: stop.signal }));
+    await pass(2_000);
+    replaceHub(4_000, { forgets: false });
+    await pass(1_000);
+    stop.abort();
+    await pass(8_000);
+    expect(connector.cancelled).toHaveLength(1);
+    expect(seen.error).toMatchObject({ code: 'command_cancelled' });
+    expect(redis.clients.size).toBe(1);
+  });
+
+  it('gets the cancel again when the first one was received and came to nothing', async () => {
+    const session = start({ build: FIVE_MINUTES });
+    const stop = new AbortController();
+    const seen = watch(session.exec('build', { abortSignal: stop.signal }));
+    await pass(1_000);
+    vi.spyOn(connector, 'receive').mockImplementationOnce(() => undefined);
+    stop.abort();
+    await pass(15_000);
+    expect(seen.error).toMatchObject({ code: 'command_cancelled' });
+  });
 });
 
 describe('a result that does not come after the gap', () => {
-  it('is asked about once per gap, 30 seconds after the machine is back', async () => {
+  it('is asked about every 30 seconds, and not sooner than that after a gap', async () => {
     const session = start({ build: FIVE_MINUTES });
     const seen = watch(session.exec('build'));
-    await pass(MIN);
+    await pass(MIN + 1_000);
+    expect(redis.sent('exec_status')).toHaveLength(2);
     replaceHub(10_000);
-    await pass(40_000);
-    expect(redis.sent('exec_status')).toHaveLength(0);
+    await pass(40_000); // back after 15 s: what the runner kept comes first
+    expect(redis.sent('exec_status')).toHaveLength(2);
     await pass(15_000);
-    expect(redis.sent('exec_status')).toHaveLength(1);
+    expect(redis.sent('exec_status')).toHaveLength(3);
     await pass(5 * MIN);
-    expect(redis.sent('exec_status')).toHaveLength(1);
+    expect(redis.sent('exec_status').length).toBeLessThanOrEqual(10);
     expect(seen.value?.exitCode).toBe(0);
   });
 
-  it('does not repeat an unanswered status question or mistake other frames for the result', async () => {
+  it('goes on when a status question fails, and does not mistake other frames for the result', async () => {
     const session = start({ build: FIVE_MINUTES });
     const seen = watch(session.exec('build'));
     await pass(5_000);
@@ -206,7 +247,7 @@ describe('a result that does not come after the gap', () => {
       return publish(channel, message);
     });
     await pass(MIN);
-    expect(spy.mock.calls.filter(([, message]) => JSON.parse(message).kind === 'exec_status')).toHaveLength(1);
+    expect(spy.mock.calls.some(([, message]) => JSON.parse(message).kind === 'exec_status')).toBe(true);
     spy.mockRestore();
     reply({ kind: 'exec_status_result', id: 'wrong', status: 'unknown' });
     reply({ type: 'exec_status', id, status: 'running' });
@@ -266,16 +307,108 @@ describe('a result that does not come after the gap', () => {
       const session = start({ test: { ms: 60_000 } }, knows);
       const seen = watch(session.exec('test', { timeout: 2 * MIN }));
       await pass(55_000);
-      replaceHub(20_000); // the result falls into the gap
+      replaceHub(20_000, { forgets: false }); // the result falls into the gap
       await pass(80_000);
-      expect(redis.sent('exec_status')).toHaveLength(1);
+      expect(redis.sent('exec_status').length).toBeGreaterThan(0);
       expect(seen.at).toBeUndefined();
       await pass(2 * MIN);
-      expect(seen.error).toMatchObject({ code: 'desktop_failed' });
+      expect(seen.error).toMatchObject({ code: 'desktop_failed', mayHaveRun: true });
       expect(seen.error.message).toMatch(/may have run/);
       expect(connector.runs).toEqual(['test']);
     });
+
+    it(`${name}: a hub that is stopped cleanly ends it at once, and the error says it may have run`, async () => {
+      const session = start({ build: FIVE_MINUTES }, knows);
+      const seen = watch(session.exec('build'));
+      await pass(MIN);
+      replaceHub(5_000);
+      await pass(100);
+      expect(seen.error).toMatchObject({ code: 'connector_disconnected', mayHaveRun: true });
+      expect(seen.error.message).toMatch(/may have run/);
+      // Given up, so it must not go on unwatched.
+      await pass(10_000);
+      expect(connector.cancelled).toHaveLength(1);
+    });
   }
+
+  it('is not waited for without end while the hub keeps restarting', async () => {
+    const session = start({ build: FIVE_MINUTES });
+    const seen = watch(session.exec('build', { timeout: 40_000 }));
+    const began = Date.now();
+    for (let i = 0; i < 20; i++) {
+      await pass(14_000);
+      replaceHub(11_000, { forgets: false });
+      await pass(11_000);
+    }
+    // 40 s of its own, 30 s for the answer, and at most 3 minutes of patience.
+    expect(seen.at! - began).toBeLessThanOrEqual(252_000);
+    expect(seen.error).toMatchObject({ code: 'desktop_failed', mayHaveRun: true });
+  });
+});
+
+describe('a runner that dies while the hub stays up', () => {
+  it('is noticed within 45 seconds, though no look at the presence key saw it gone', async () => {
+    const session = start({ build: FIVE_MINUTES, ls: { ms: 100, parts: ['a'] } });
+    const seen = watch(session.exec('build'));
+    const next = watch(session.exec('ls'));
+    await pass(11_000);
+    connector.crash(); // back after a second
+    await pass(45_000);
+    expect(seen.error).toMatchObject({ code: COMMAND_LOST, mayHaveRun: true });
+    expect(next.value?.stdout).toBe('a');
+    expect(connector.runs).toEqual(['build', 'ls']);
+  });
+
+  it('is noticed as fast when the hub went away with the request in its hands', async () => {
+    const session = start({ build: FIVE_MINUTES });
+    vi.spyOn(connector, 'receive').mockImplementationOnce(() => undefined);
+    const seen = watch(session.exec('build'));
+    await pass(45_000);
+    expect(seen.error).toMatchObject({ code: COMMAND_LOST, mayHaveRun: true });
+    expect(connector.runs).toEqual([]);
+  });
+
+  it('gives a request that waited for a hub its 30 seconds before the first question', async () => {
+    const session = start({ build: FIVE_MINUTES });
+    replaceHub(25_000, { forgets: false });
+    watch(session.exec('build'));
+    await pass(25_000);
+    while (!connector.runs.length) await pass(500);
+    await pass(29_000);
+    expect(redis.sent('exec_status')).toHaveLength(0);
+    await pass(12_000);
+    expect(redis.sent('exec_status')).toHaveLength(1);
+  });
+});
+
+describe('two connectors on one address', () => {
+  /** A second connector of the same install, such as a desktop app next to a CLI. */
+  function another(commands: Record<string, ScriptedCommand>): ConnectorStandIn {
+    const other = new ConnectorStandIn(commands);
+    other.hubUp = new HubStandIn(redis, ADDRESS);
+    other.connect();
+    return other;
+  }
+
+  it('run a command once, and the one that runs it answers for it', async () => {
+    const commands = { build: FIVE_MINUTES };
+    const session = start(commands);
+    const other = another(commands);
+    const seen = watch(session.exec('build'));
+    await pass(100);
+    expect([...connector.runs, ...other.runs]).toEqual(['build']);
+    await pass(5 * MIN);
+    expect(seen.value?.stdout).toBe(FIVE_MINUTES.parts!.join(''));
+    expect([...connector.runs, ...other.runs]).toEqual(['build']);
+  });
+
+  it('take a file operation too', async () => {
+    const session = start({});
+    another({});
+    watch(session.sftpRead('/file'));
+    await pass(100);
+    expect(redis.sent('sftp_read')).toHaveLength(1);
+  });
 });
 
 describe('a new command while the hub is away', () => {
@@ -290,12 +423,12 @@ describe('a new command while the hub is away', () => {
     expect(connector.runs).toEqual(['ls']);
   });
 
-  it('allows a registration at the 90 second boundary', async () => {
+  it('allows a registration at the very end of the wait', async () => {
     const session = start({ ls: { ms: 100, parts: ['a'] } });
-    replaceHub(90_000);
-    setTimeout(() => connector.connect(), 90_000);
+    replaceHub(PRESENCE_GAP_MS);
+    setTimeout(() => connector.connect(), PRESENCE_GAP_MS);
     const seen = watch(session.exec('ls'));
-    await pass(89_999);
+    await pass(PRESENCE_GAP_MS - 1);
     expect(redis.published).toHaveLength(0);
     await pass(101);
     expect(seen.value?.stdout).toBe('a');
@@ -315,39 +448,19 @@ describe('a new command while the hub is away', () => {
     expect(connector.runs).toEqual(['ls']);
   });
 
-  it('waits out overlapping subscriptions instead of running on two hubs', async () => {
+  it('runs although a hub that hangs still holds its subscription', async () => {
     const session = start({ ls: { ms: 100, parts: ['a'] } });
-    const other = new RedisClient(redis);
-    await other.subscribe('desktop:cmd:user_1:cli-abc');
+    await new RedisClient(redis).subscribe('desktop:cmd:user_1:cli-abc');
     const seen = watch(session.exec('ls'));
-    await pass(5_000);
-    expect(redis.published).toHaveLength(0);
-    other.disconnect();
-    await pass(3_000);
+    await pass(200);
     expect(seen.value?.stdout).toBe('a');
     expect(connector.runs).toEqual(['ls']);
   });
 
-  it('cancels without publishing if two hubs are still subscribed', async () => {
-    const session = start({ ls: { ms: 100 } });
-    const other = new RedisClient(redis);
-    await other.subscribe('desktop:cmd:user_1:cli-abc');
-    const stop = new AbortController();
-    const seen = watch(session.exec('ls', { abortSignal: stop.signal }));
-    await pass(1_500);
-    stop.abort();
-    other.disconnect();
-    await pass(2 * MIN);
-    expect(seen.error).toMatchObject({ code: 'command_cancelled' });
-    expect(redis.published).toHaveLength(0);
-    expect(connector.runs).toEqual([]);
-    expect(redis.clients.size).toBe(1); // only the hub remains
-  });
-
   it('never retries an ambiguous dispatch, even when Redis lost the acknowledgement', async () => {
     const session = start({ ls: { ms: 100 } });
-    const original = RedisClient.prototype.eval;
-    const dispatch = vi.spyOn(RedisClient.prototype, 'eval').mockImplementationOnce(async function (
+    const original = RedisClient.prototype.publish;
+    const dispatch = vi.spyOn(RedisClient.prototype, 'publish').mockImplementationOnce(async function (
       this: RedisClient, ...args
     ) {
       await original.apply(this, args);
@@ -356,8 +469,10 @@ describe('a new command while the hub is away', () => {
     try {
       const seen = watch(session.exec('ls'));
       await pass(2 * MIN);
-      expect(dispatch).toHaveBeenCalledTimes(1);
-      expect(seen.error?.message).toMatch(/may have run/);
+      expect(redis.published.filter((p) => p.frame.kind === 'exec')).toHaveLength(1);
+      expect(seen.error).toMatchObject({ code: 'desktop_failed', mayHaveRun: true });
+      expect(seen.error.message).toMatch(/may have run/);
+      expect(connector.cancelled).toHaveLength(1);
       expect(connector.runs).toEqual(['ls']);
       expect(redis.clients.size).toBe(1);
     } finally {
@@ -387,28 +502,44 @@ describe('a new command while the hub is away', () => {
 });
 
 describe('a machine that stays away', () => {
-  it('fails a running command after 90 seconds, and says it may have run', async () => {
-    const session = start({ build: FIVE_MINUTES });
+  it('fails a running command after two minutes, says it may have run, and cancels it when the hub is back', async () => {
+    const session = start({ build: { ms: 8 * MIN } });
     const seen = watch(session.exec('build'));
     await pass(MIN);
-    replaceHub(10 * MIN);
-    await pass(80_000);
+    replaceHub(5 * MIN);
+    await pass(110_000);
     expect(seen.at).toBeUndefined();
     await pass(30_000);
-    expect(seen.error).toMatchObject({ code: ENV_OFFLINE });
+    expect(seen.error).toMatchObject({ code: ENV_OFFLINE, mayHaveRun: true });
     expect(seen.error.message).toMatch(/may have run/);
     // How long it was away, not how old the environment document is.
-    expect(seen.error.message).toMatch(/no presence for 9\d s/);
+    expect(seen.error.message).toMatch(/no presence for 12\d s/);
+    expect(connector.cancelled).toEqual([]);
+    await pass(4 * MIN);
+    expect(connector.cancelled).toHaveLength(1);
+    expect(redis.clients.size).toBe(1); // only the hub remains
   });
 
-  it('fails a new command after 90 seconds and the next one at once; neither runs later', async () => {
+  it('is not sent a cancel for ever: a command is over at its own time limit', async () => {
+    const session = start({ build: FIVE_MINUTES });
+    const seen = watch(session.exec('build', { timeout: 5 * MIN }));
+    await pass(MIN);
+    replaceHub(30 * MIN);
+    await pass(3 * MIN);
+    expect(seen.error).toMatchObject({ code: ENV_OFFLINE });
+    expect(redis.clients.size).toBe(1); // still trying
+    await pass(2 * MIN);
+    expect(redis.clients.size).toBe(0);
+  });
+
+  it('fails a new command after two minutes and the next one at once; neither runs later', async () => {
     const session = start({ ls: { ms: 100 } });
     replaceHub(5 * MIN);
     const first = watch(session.exec('ls'));
-    await pass(80_000);
+    await pass(110_000);
     expect(first.at).toBeUndefined();
     await pass(15_000);
-    expect(first.error).toMatchObject({ code: ENV_OFFLINE });
+    expect(first.error).toMatchObject({ code: ENV_OFFLINE, mayHaveRun: false });
     const second = watch(session.exec('ls'));
     await pass(100);
     expect(second.error).toMatchObject({ code: ENV_OFFLINE });
@@ -422,8 +553,8 @@ describe('a machine that stays away', () => {
     connector.hubUp = null;
     const keepKey = setInterval(() => redis.set('desktop:presence:user_1:cli-abc', 70_000), 10_000);
     const seen = watch(session.exec('ls'));
-    await pass(95_000);
-    expect(seen.error).toMatchObject({ code: ENV_OFFLINE });
+    await pass(PRESENCE_GAP_MS + 5_000);
+    expect(seen.error).toMatchObject({ code: ENV_OFFLINE, mayHaveRun: false });
     expect(seen.error.message).toMatch(/was not run/);
     clearInterval(keepKey);
     startHub();
@@ -445,6 +576,19 @@ describe('the wire', () => {
     await pass(1);
     expect(parts).toEqual(['b', 'a', 'x', 'x']);
     expect(seen.at).toBeUndefined();
+  });
+
+  it('counts the parts of stdout and stderr apart, should a connector number them so', async () => {
+    const session = start({ build: FIVE_MINUTES });
+    const parts: string[] = [];
+    watch(session.exec('build', { onChunk: (c) => parts.push(`${c.stream} ${c.chunk}`) }));
+    await pass(1);
+    const id = redis.sent('exec')[0].id;
+    for (const stream of ['stdout', 'stderr', 'stdout']) {
+      redis.publish(`desktop:stream:${id}`, JSON.stringify({ kind: 'exec_chunk', id, stream, chunk: 'a', seq: 0, n: 0 }));
+    }
+    await pass(1);
+    expect(parts).toEqual(['stdout a', 'stderr a']);
   });
 
   it('drops replays without discarding unseen lower numbers on long streams', async () => {

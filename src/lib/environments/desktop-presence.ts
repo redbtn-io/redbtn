@@ -61,8 +61,12 @@ export const PRESENCE_STALE_MS = 90_000;
  * How long a machine may be missing before that is a verdict, in ms. A restart
  * of the hub takes every runner off it; they are back within seconds, and what
  * they were running has gone on. See `DesktopAgentSession`.
+ *
+ * A runner tries again 1, 3, 7, 15, 31, 61 and 91 s after it lost the hub, so a
+ * hub that was away for a little over a minute has it back after 91 s. This has
+ * to be longer than that, with room to register.
  */
-export const PRESENCE_GAP_MS = 90_000;
+export const PRESENCE_GAP_MS = 120_000;
 
 /** Hard ceiling on a single probe, in ms. A wedged Redis must never extend the wait it is policing. */
 export const PROBE_TIMEOUT_MS = 3_000;
