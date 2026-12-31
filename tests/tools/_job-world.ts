@@ -37,6 +37,10 @@ export function makeRedis() {
   return redis;
 }
 
+/** What the connector passes on of each stream: the FIRST 64 KB. */
+const CONNECTOR_KEEPS = 64 * 1024;
+const kept = (text: string) => text.slice(0, CONNECTOR_KEEPS);
+
 /**
  * How `redbtn connect` runs a command. `shared` is 0.0.17 and older: everything
  * in the connector's own process group, a timeout kills only the shell, a cancel
@@ -44,6 +48,14 @@ export function makeRedis() {
  */
 export class LocalSession {
   readonly commands: string[] = [];
+  /** What runs the commands. The connector uses /bin/sh: dash in a workspace container. */
+  shell = '/bin/sh';
+  /**
+   * False: the connector is process 1 of its container and collects no orphans, so
+   * whatever it started stays as a zombie. True: an init process above it does.
+   */
+  init = true;
+  private readonly connectors: ChildProcess[] = [];
   /** Changes a command on its way, e.g. to hide /proc. */
   edit = (command: string) => command;
   /** Runs after a command has run and before its answer is seen. */
@@ -66,9 +78,13 @@ export class LocalSession {
     const own = this.groups === 'own';
     opts.onSent?.();
     const result = await new Promise<ExecResult>((resolve, reject) => {
-      const child = spawn('/bin/sh', ['-c', this.edit(command)], {
-        cwd: opts.cwd, detached: own, stdio: [own ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-        env: { PATH: process.env.PATH, HOME: process.env.HOME, ...opts.env, ...this.env },
+      const env = { PATH: process.env.PATH, HOME: process.env.HOME, ...opts.env, ...this.env };
+      if (!this.init) {
+        this.noInit(command, { ...opts, env }).then(resolve, reject);
+        return;
+      }
+      const child = spawn(this.shell, ['-c', this.edit(command)], {
+        cwd: opts.cwd, detached: own, stdio: [own ? 'ignore' : 'pipe', 'pipe', 'pipe'], env,
       });
       let stdout = '', stderr = '', why = '';
       const end = (reason: string) => {
@@ -77,11 +93,13 @@ export class LocalSession {
         else child.kill('SIGKILL');
       };
       const timer = setTimeout(end, Math.min(opts.timeout ?? 60_000, 2 ** 31 - 1), 'command_timeout');
-      if (own) opts.abortSignal?.addEventListener('abort', () => end('command_cancelled'));
-      child.stdout!.on('data', (d) => { stdout += d; });
-      child.stderr!.on('data', (d) => { stderr += d; });
+      const cancel = () => end('command_cancelled');
+      if (own) opts.abortSignal?.addEventListener('abort', cancel);
+      child.stdout!.setEncoding('utf8').on('data', (d) => { stdout = kept(stdout + d); });
+      child.stderr!.setEncoding('utf8').on('data', (d) => { stderr = kept(stderr + d); });
       child.on('close', (code) => {
         clearTimeout(timer);
+        opts.abortSignal?.removeEventListener('abort', cancel);
         if (own && why) reject(Object.assign(new Error(why), { code: why }));
         else resolve({ stdout, stderr, exitCode: code ?? 137, durationMs: Date.now() - started, truncated: false });
       });
@@ -89,7 +107,49 @@ export class LocalSession {
     await this.after(command);
     return result;
   }
+
+  /** Every command gets a process above it that takes its orphans (as process 1 does), and never collects them. */
+  private noInit(command: string, opts: ExecOptions): Promise<ExecResult> {
+    const started = Date.now();
+    return new Promise((resolve, reject) => {
+      const child = spawn('perl', ['-MPOSIX', '-e', NO_INIT, this.shell, '-c', this.edit(command)], {
+        cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe', 'pipe'], env: opts.env, detached: true,
+      });
+      this.connectors.push(child);
+      let stdout = '', stderr = '', said = '', open = 3;
+      child.stdout!.setEncoding('utf8').on('data', (d) => { stdout = kept(stdout + d); });
+      child.stderr!.setEncoding('utf8').on('data', (d) => { stderr = kept(stderr + d); });
+      child.stdio[3]!.on('data', (d) => { said += d; });
+      const timer = setTimeout(() => {
+        reject(Object.assign(new Error('command_timeout'), { code: 'command_timeout' }));
+      }, Math.min(opts.timeout ?? 60_000, 2 ** 31 - 1));
+      for (const stream of [child.stdout!, child.stderr!, child.stdio[3]!]) {
+        stream.on('close', () => {
+          if (--open) return;
+          clearTimeout(timer);
+          resolve({ stdout, stderr, exitCode: Number(said) >> 8 || Number(said), durationMs: Date.now() - started, truncated: false });
+        });
+      }
+    });
+  }
+
+  close(): void {
+    for (const connector of this.connectors) connector.kill('SIGKILL');
+  }
 }
+
+/** Arguments: the command. PR_SET_CHILD_SUBREAPER, then it waits for that one child only and stays. */
+const NO_INIT = `
+  syscall((POSIX::uname())[4] eq "aarch64" ? 167 : 157, 36, 1, 0, 0, 0) == 0 or die "no subreaper";
+  open(my $say, ">&=3");
+  my $child = fork();
+  if (!$child) { close($say); setpgid(0, 0); exec @ARGV; }
+  close(STDOUT); close(STDERR);
+  waitpid($child, 0);
+  print $say $?;
+  close($say);
+  sleep 100000;
+`;
 
 /** A real SSH server on localhost. Like sshd it gives every command a session of its own. */
 export async function sshServer() {
@@ -167,6 +227,15 @@ export async function until(what: () => boolean, ms = 5_000): Promise<void> {
   }
 }
 
+/**
+ * Starts a daemon as tmux and other servers are one: a session of its own, no parent
+ * any more, and it runs what others ask it for (a line in `<dir>/ask`), each in a
+ * session of its own. Its number is in `<dir>/daemon`.
+ */
+export const daemon = (dir: string) => `mkfifo ${dir}/ask; (setsid bash -c '
+  echo $$ > ${dir}/daemon; exec 3<> ${dir}/ask
+  while read -r what <&3; do setsid bash -c "$what" & done' > /dev/null 2>&1 &); until [ -s ${dir}/daemon ]; do sleep 0.02; done`;
+
 /** The numbers a test's processes wrote into a file, once there are `count`. */
 export async function pidsIn(file: string, count: number): Promise<number[]> {
   const read = () => (existsSync(file) ? readFileSync(file, 'utf8').trim().split(/\s+/).filter(Boolean).map(Number) : []);
@@ -205,7 +274,7 @@ export class Cleanup {
       if (pid > 1 && alive(pid)) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
     }
     for (const f of readdirSync('/tmp')) {
-      if (/^(?:job|cmd)_/.test(f) && !this.before.has(f)) rmSync(`/tmp/${f}`, { recursive: true, force: true });
+      if (/^(?:job|cmd|lane)_/.test(f) && !this.before.has(f)) rmSync(`/tmp/${f}`, { recursive: true, force: true });
     }
   }
 }
