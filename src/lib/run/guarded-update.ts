@@ -1,27 +1,30 @@
-import { MongoNetworkError, MongoServerSelectionError } from 'mongodb';
-import { runControlRegistry } from './RunControlRegistry';
 import type { AutomationRunsCollection } from './progress-heartbeat';
 
-// Only for a conditional update whose filter excludes its own previous success.
-// Standalone MongoDB doesn't support retryable writes. Let the existing pool
-// select a server again, using only the time left after its first attempt.
+/**
+ * `updateOne` that outlasts a MongoDB restart. Only for a filter that excludes
+ * the update's own earlier success: a standalone server has no retryable writes.
+ * The write on the way fails within milliseconds, long before the server is
+ * back, so one retry is not enough. A cancelled run is no reason to stop: its
+ * verdict stands by now, and `completed` without the answer would be a lie.
+ */
 export async function guardedUpdate(
   collection: AutomationRunsCollection,
   filter: Record<string, unknown>,
   update: Record<string, unknown>,
-  runId?: string,
+  retry: boolean,
 ): Promise<void> {
-  const signal = runId && runControlRegistry.get(runId)?.controller.signal;
   const deadline = Date.now() + 60_000;
-  try {
-    await collection.updateOne(filter, update);
-  } catch (error) {
-    const left = deadline - Date.now();
-    if (!runId || left <= 0 || (signal && signal.aborted) || runControlRegistry.wasCancelled(runId) ||
-        !(error instanceof MongoNetworkError || error instanceof MongoServerSelectionError)) throw error;
-    const timeout = AbortSignal.timeout(left);
-    await collection.updateOne(filter, update, {
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    });
+  for (;;) {
+    try {
+      await collection.updateOne(filter, update);
+      return;
+    } catch (error) {
+      // By name: mongoose may bring its own copy of the driver. 91 and 11600 are
+      // the server's own goodbye when it is restarted in good order.
+      const { name, code } = error as { name: string; code?: number };
+      const lost = /^Mongo(Network|ServerSelection|PoolCleared)/.test(name) || code === 91 || code === 11600;
+      if (!retry || !lost || Date.now() >= deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
   }
 }
