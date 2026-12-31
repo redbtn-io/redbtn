@@ -78,7 +78,7 @@ const tool: NativeToolDefinition = {
     'Push the committed work in /workspace to a branch on GitHub and open a pull request into the base branch. ' +
     'Commit first (git add / git commit); this pushes HEAD. Returns {prUrl, prNumber, branch, headSha, created}. ' +
     'Call once per changed repository. For related PRs pass the same ordered list of repositories in mergeOrder each time. ' +
-    'The platform merges the PR after its checks pass; you do not merge.',
+    'The PR stays open until somebody merges it; you do not merge it.',
   inputSchema: {
     type: 'object',
     properties: {

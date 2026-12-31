@@ -267,7 +267,7 @@ describe('process pack integration — registration + chained execution', () => 
 
       // ── Step 1: ssh_run_async ───────────────────────────────────────────
       // Wrapper exec returns the PID on stdout.
-      session.responses.push({ stdout: '54321\n', exitCode: 0 });
+      session.responses.push({ stdout: '54321 7001\n', exitCode: 0 });
 
       const startResp = await sshRunAsyncTool.handler(
         { environmentId: 'env_proc_int', command: 'sleep 30' },
@@ -280,14 +280,10 @@ describe('process pack integration — registration + chained execution', () => 
       expect(startBody.pid).toBe(54321);
       const jobId = startBody.jobId;
 
-      // Verify wrapper was nohup-backed and routed output to /tmp/<jobId>_*.
+      // What it does on a machine is tested in tests/tools/background-jobs.test.ts.
       const wrapperCmd = session.execCalls[0];
       expect(wrapperCmd).toContain('nohup');
-      expect(wrapperCmd).toContain(`/tmp/${jobId}_out`);
-      expect(wrapperCmd).toContain(`/tmp/${jobId}_err`);
-      expect(wrapperCmd).toContain(`/tmp/${jobId}_exit`);
-      // The wrapper actually backs it: `... & echo $!` is the trailing piece.
-      expect(wrapperCmd).toMatch(/&\s+echo\s+\$!/);
+      expect(wrapperCmd).toContain(`'${jobId}' 'sleep 30'`);
 
       // Redis hash should hold the running job.
       const stored1 = await fake.hget(jobsHashKey('env_proc_int'), jobId);
@@ -316,12 +312,12 @@ describe('process pack integration — registration + chained execution', () => 
       const tailCmd = session.execCalls[1];
       expect(tailCmd).toContain(`tail -n 100 /tmp/${jobId}_out`);
       expect(tailCmd).toContain(`tail -n 100 /tmp/${jobId}_err`);
-      expect(tailCmd).toContain(`kill -0 54321`);
+      expect(tailCmd).toContain(`'${jobId}:54321:7001'`);
       expect(tailCmd).toContain(`cat /tmp/${jobId}_exit`);
 
       // ── Step 3: ssh_kill ────────────────────────────────────────────────
-      // kill returned 0 → process was alive and got the signal.
-      session.responses.push({ stdout: 'EXIT:0\n', exitCode: 0 });
+      // It was running, and is gone. No exit code file yet.
+      session.responses.push({ stdout: `JOB ${jobId} 0 NONE 1 54321\nGONE ${jobId} 54321\nEND\n`, exitCode: 0 });
 
       const killResp = await sshKillTool.handler(
         { environmentId: 'env_proc_int', jobId },
@@ -336,14 +332,14 @@ describe('process pack integration — registration + chained execution', () => 
 
       // Kill script should target the right PID with the right signal.
       const killCmd = session.execCalls[2];
-      expect(killCmd).toContain('kill -TERM 54321');
+      expect(killCmd).toContain(`'TERM' '${jobId}:54321:7001'`);
 
       // Redis hash should now show status='killed'.
       const stored2 = await fake.hget(jobsHashKey('env_proc_int'), jobId);
       expect((JSON.parse(stored2!) as AsyncJobMetadata).status).toBe('killed');
 
       // ── Step 4: ssh_jobs ────────────────────────────────────────────────
-      // ssh_jobs is Redis-only — does NOT issue another exec call.
+      // Only jobs recorded as running are looked at on the machine.
       const jobsResp = await sshJobsTool.handler(
         { environmentId: 'env_proc_int' },
         ctx,
@@ -426,8 +422,7 @@ describe('process pack integration — registration + chained execution', () => 
       };
       await fake.hset(jobsHashKey('env_proc_int'), 'job_zombie', JSON.stringify(meta));
 
-      // kill returns exit 1 (process already gone).
-      session.responses.push({ stdout: 'kill: (99999) - No such process\nEXIT:1\n', exitCode: 0 });
+      session.responses.push({ stdout: 'JOB job_zombie 0 0 0 99999\nEND\n', exitCode: 0 });
 
       const killResp = await sshKillTool.handler(
         { environmentId: 'env_proc_int', jobId: 'job_zombie' },
@@ -438,9 +433,9 @@ describe('process pack integration — registration + chained execution', () => 
       expect(killBody.success).toBe(true);
       expect(killBody.processWasRunning).toBe(false);
 
-      // Status flips to 'killed' regardless.
+      // It ended by itself, and stays that way.
       const stored = await fake.hget(jobsHashKey('env_proc_int'), 'job_zombie');
-      expect((JSON.parse(stored!) as AsyncJobMetadata).status).toBe('killed');
+      expect((JSON.parse(stored!) as AsyncJobMetadata).status).toBe('exited');
     });
   });
 });

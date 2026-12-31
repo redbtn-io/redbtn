@@ -124,4 +124,28 @@ describe('cross-process run interrupt pub/sub', () => {
 
     await subscriber.quit();
   });
+
+  it('a steered run that is cut off leaves its background jobs, a cancelled one does not', async () => {
+    const { __test__ } = await import('../../src/functions/run');
+    const { RunKeys } = await import('../../src/lib/run');
+    const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
+    const { TOOL_CANCEL_GRACE_MS_DEFAULT } = await import('../../src/lib/run/tool-cancel');
+    const runId = 'run-steered';
+    const ctx = runControlRegistry.register(runId, 'worker');
+    const redis = new redisMocks.FakeRedis('redis://hub', {});
+    const subscriber = await __test__.subscribeForInterrupt(runId, new AbortController(), redis, redisMocks.FakeRedis as any);
+    vi.useFakeTimers();
+    try {
+      await redis.publish(RunKeys.interrupt(runId), JSON.stringify({ mode: 'steer', reason: 'new message' }));
+      expect(ctx.controller.signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(TOOL_CANCEL_GRACE_MS_DEFAULT);
+      expect(ctx.controller.signal.aborted).toBe(true);
+      expect(ctx.keepJobs).toBe(true);
+      await redis.publish(RunKeys.interrupt(runId), JSON.stringify({ reason: 'stop' }));
+      expect(ctx.keepJobs).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      await subscriber.quit();
+    }
+  });
 });

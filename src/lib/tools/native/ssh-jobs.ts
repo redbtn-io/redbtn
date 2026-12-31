@@ -7,26 +7,16 @@
  *
  * # What this returns vs reality
  *
- * The hash is the engine's "best knowledge" of jobs it has launched. It does
- * NOT tell you about processes started outside this tool (e.g. via plain
- * `ssh_shell`) — those are invisible to us by design. The hash is also
- * eventually consistent with reality:
- *   - A job that exits between polls will still show `status: 'running'`
- *     until the next `ssh_tail` reconciles it.
- *   - A job whose Redis entry expired (24h TTL) is gone from the index even
- *     if its remote PID is somehow still alive (extremely unlikely after a
- *     full day with no contact).
+ * The hash is the engine's knowledge of jobs it has launched. It does NOT tell
+ * you about processes started outside this tool (e.g. via plain `ssh_shell`) —
+ * those are invisible to us by design. A job whose Redis entry expired (24h TTL)
+ * is gone from the index.
  *
- * For up-to-the-second status of a specific job, callers should follow up
- * with `ssh_tail` — that's the cheap way to refresh.
- *
- * # No SSH calls
- *
- * Unlike the other three tools in the pack, `ssh_jobs` is purely Redis-side.
- * No environment session is acquired, no remote command is executed. This
- * makes it cheap and immune to SSH-side failures — useful when the remote is
- * temporarily unreachable but the agent still wants to know what jobs it has
- * outstanding.
+ * A job recorded as running may have ended since, and nobody writes that down
+ * but us. So those, and only those, are looked at on the machine: one command
+ * for all of them, next to whatever else runs there, and what it finds is
+ * recorded. When the machine does not answer within 10 s the record is all we
+ * have; the jobs then carry `verified: false`.
  *
  * We DO still validate the user's access to the environment via
  * `loadAndResolveEnvironment` because the per-environment job index could
@@ -37,7 +27,7 @@
  *
  *   Input:  { environmentId }
  *   Output: { jobs: [{ jobId, command, startedAt, status, exitCode?,
- *                       isRunning, pid, exitedAt? }] }
+ *                       isRunning, pid, exitedAt?, outliveRun?, verified? }] }
  *
  * Jobs are sorted by `startedAt` descending (newest first) — usually what an
  * agent wants when tail-listing.
@@ -52,14 +42,16 @@ import type {
   NativeToolContext,
 } from '../native-registry';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
-import {
-  jobsHashKey,
-  getRedisClient,
-  type AsyncJobMetadata,
-} from './ssh-run-async';
+import { environmentManager } from '../../environments/EnvironmentManager';
+import { waitAtMost } from '../../run/RunControlRegistry';
+import { isJobId, parseStates, statesCommand, type JobState } from './_job-script';
+import { fromRecord, jobsHashKey, getRedisClient, updateJob, type AsyncJobMetadata } from './_job-store';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
+
+/** How long the machine gets to say which jobs still run. */
+const LOOK_TIMEOUT_MS = 10_000;
 
 interface SshJobsArgs {
   environmentId?: string;
@@ -87,7 +79,7 @@ function resolveUserId(context: NativeToolContext): string {
 const sshJobs: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'List all jobs the engine knows about for a managed Environment. Reads the Redis-backed per-environment job index; does NOT issue any SSH commands. For up-to-the-second job status, follow up with ssh_tail. Jobs older than 24h with no activity are auto-pruned.',
+    'List all jobs the engine knows about for a managed Environment. Jobs recorded as running are checked on the machine; `verified: false` means it did not answer and the last known status is shown. Use ssh_tail for output. Jobs older than 24h with no activity are auto-pruned.',
   server: 'system',
 
   inputSchema: {
@@ -119,11 +111,14 @@ const sshJobs: NativeToolDefinition = {
     const { environmentId } = args;
 
     // ── Access check ────────────────────────────────────────────────────────
-    // We don't need the resolved sshKey here (no exec), but we DO need to
-    // confirm the caller is allowed to see this env's jobs. The owner-or-public
-    // policy in loadAndResolveEnvironment is the right gate.
+    // Also when nothing has to be looked at: the caller must be allowed to see
+    // this env's jobs. The owner-or-public policy in loadAndResolveEnvironment is
+    // the right gate.
+    let envDoc, sshKey;
     try {
-      await loadAndResolveEnvironment(environmentId, userId);
+      const resolved = await loadAndResolveEnvironment(environmentId, userId);
+      envDoc = resolved.env;
+      sshKey = resolved.sshKey;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       const code = (err as { code?: string })?.code || 'ENV_RESOLVE_FAILED';
@@ -159,6 +154,34 @@ const sshJobs: NativeToolDefinition = {
       };
     }
 
+    const metas: AsyncJobMetadata[] = [];
+    for (const [jobId, json] of Object.entries(raw)) {
+      try {
+        metas.push(fromRecord(json, jobId));
+      } catch (parseErr: unknown) {
+        // A malformed entry shouldn't block the rest of the listing. Log it
+        // and move on — Redis hash entries can occasionally get scrambled if
+        // someone manually edits them.
+        const msg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+        console.warn(`[ssh_jobs] Skipping malformed entry for env=${environmentId} jobId=${jobId}: ${msg}`);
+      }
+    }
+
+    // ── Which of them still run ─────────────────────────────────────────────
+    const running = metas.filter((meta) => meta.status === 'running' && isJobId(meta.jobId));
+    let states: Map<string, JobState> | null = null;
+    if (running.length > 0) {
+      const look = async (): Promise<Map<string, JobState> | null> => {
+        const session = await environmentManager.acquire(envDoc, sshKey, userId);
+        const result = await session.exec(statesCommand(running), { timeout: LOOK_TIMEOUT_MS, alongside: true });
+        return parseStates(result.stdout);
+      };
+      states = (await waitAtMost(look().catch((err: unknown) => {
+        console.warn(`[ssh_jobs] Could not look at the jobs of env=${environmentId}: ${err instanceof Error ? err.message : String(err)}`);
+        return null;
+      }), LOOK_TIMEOUT_MS)) ?? null;
+    }
+
     const jobs: Array<{
       jobId: string;
       command: string;
@@ -167,31 +190,32 @@ const sshJobs: NativeToolDefinition = {
       status: 'running' | 'exited' | 'killed';
       exitCode?: number | null;
       isRunning: boolean;
-      pid: number;
+      pid?: number;
       exitedAt?: string;
+      outliveRun?: boolean;
+      verified?: boolean;
     }> = [];
 
-    for (const [jobId, json] of Object.entries(raw)) {
-      try {
-        const meta = JSON.parse(json) as AsyncJobMetadata;
-        jobs.push({
-          jobId: meta.jobId ?? jobId,
-          command: meta.command,
-          cwd: meta.cwd,
-          startedAt: meta.startedAt,
-          status: meta.status,
-          ...(meta.exitCode !== undefined ? { exitCode: meta.exitCode } : {}),
-          isRunning: meta.status === 'running',
-          pid: meta.pid,
-          ...(meta.exitedAt ? { exitedAt: meta.exitedAt } : {}),
-        });
-      } catch (parseErr: unknown) {
-        // A malformed entry shouldn't block the rest of the listing. Log it
-        // and move on — Redis hash entries can occasionally get scrambled if
-        // someone manually edits them.
-        const msg = parseErr instanceof Error ? parseErr.message : String(parseErr);
-        console.warn(`[ssh_jobs] Skipping malformed entry for env=${environmentId} jobId=${jobId}: ${msg}`);
+    for (let meta of metas) {
+      const state = states?.get(meta.jobId);
+      if (state && !state.isRunning) {
+        meta = { ...meta, status: 'exited', exitCode: state.exitCode, exitedAt: new Date().toISOString() };
+        await updateJob(environmentId, meta);
       }
+      const isRunning = meta.status === 'running';
+      jobs.push({
+        jobId: meta.jobId,
+        command: meta.command,
+        cwd: meta.cwd,
+        startedAt: meta.startedAt,
+        status: meta.status,
+        ...(meta.exitCode !== undefined ? { exitCode: meta.exitCode } : {}),
+        isRunning,
+        pid: meta.pid,
+        ...(meta.exitedAt ? { exitedAt: meta.exitedAt } : {}),
+        ...(meta.outliveRun ? { outliveRun: true } : {}),
+        ...(isRunning && !state ? { verified: false } : {}),
+      });
     }
 
     // Sort newest-first by startedAt. Defensive against missing/invalid dates.

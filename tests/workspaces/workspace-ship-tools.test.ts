@@ -88,6 +88,11 @@ describe('workspace_for_repo', () => {
 });
 
 describe('workspace_ship', () => {
+  it('tells the agent that the pull request stays open and that it does not merge', () => {
+    expect(ship.description).toMatch(/stays open until somebody merges it; you do not merge it\./);
+    expect(ship.description).not.toMatch(/platform merges/);
+  });
+
   it('refuses when the run holds no workspace checkout', async () => {
     expect(parse(await ship.handler({ branch: 'red/x', title: 't' }, ctx({ data: {} }))).code).toBe('NO_WORKSPACE');
   });

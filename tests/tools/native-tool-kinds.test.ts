@@ -74,7 +74,7 @@ describe.skipIf(!existsSync(registryPath) && !process.env.CI)('registered native
       glob: 'execute -> read', // Fixed file pattern lookup.
       list_dir: 'execute -> read', // SFTP directory listing.
       read_file: 'execute -> read', // SFTP file read.
-      ssh_jobs: 'execute -> read', // Lists cached job metadata.
+      ssh_jobs: 'execute -> read', // Lists job metadata and probes liveness.
       ssh_tail: 'execute -> read', // Probes liveness and caches the observed exit status.
     });
   });

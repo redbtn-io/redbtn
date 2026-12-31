@@ -173,6 +173,9 @@ const FAKE_ENV = {
 };
 
 describe('ssh_run_async — schema', () => {
+  test('description says when a job is over, and that PowerShell is not covered', () => {
+    expect(sshRunAsyncTool.description).toMatch(/until the last process in its group has ended.*not covered is one whose shell is PowerShell/);
+  });
   test('description references the long-running pattern', () => {
     expect(sshRunAsyncTool.description.toLowerCase()).toContain('long-running');
     expect(sshRunAsyncTool.description.toLowerCase()).toContain('jobid');
@@ -273,8 +276,8 @@ describe('ssh_run_async — execution', () => {
     const fakeSession = {
       exec: vi.fn(async (cmd: string) => {
         captured = cmd;
-        // Wrapper echoes a PID. Mock returns "12345\n".
-        return { stdout: '12345\n', stderr: '', exitCode: 0, durationMs: 4, truncated: false };
+        // The start prints the number and start time of the job's process.
+        return { stdout: '12345 678901\n', stderr: '', exitCode: 0, durationMs: 4, truncated: false };
       }),
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -293,11 +296,9 @@ describe('ssh_run_async — execution', () => {
     expect(body.startedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     expect(body.environmentId).toBe('env_proc');
 
-    // Wrapper command should include nohup, /tmp/<jobId>_out, _err, _exit.
+    // What the scripts do is tested with real processes in background-jobs.test.ts.
     expect(captured).toContain('nohup');
-    expect(captured).toContain(`/tmp/${body.jobId}_out`);
-    expect(captured).toContain(`/tmp/${body.jobId}_err`);
-    expect(captured).toContain(`/tmp/${body.jobId}_exit`);
+    expect(captured).toContain(`'${body.jobId}'`);
     // Wrapper should bake in cwd and env vars.
     expect(captured).toContain('cd');
     expect(captured).toContain('/var/tmp');
@@ -311,6 +312,8 @@ describe('ssh_run_async — execution', () => {
     expect(parsed.command).toBe('sleep 30');
     expect(parsed.status).toBe('running');
     expect(parsed.pid).toBe(12345);
+    expect(parsed.startTime).toBe('678901');
+    expect(parsed.userId).toBe('user-1');
     expect(parsed.cwd).toBe('/var/tmp');
     expect(parsed.env).toEqual({ FOO: 'bar' });
     // TTL should be set.
@@ -365,63 +368,12 @@ describe('ssh_run_async — execution', () => {
     expect(body.error).toMatch(/connection lost/);
   });
 
-  test('the outer subshell closes the SSH channel fds (> /dev/null 2>&1 before the &)', async () => {
-    // Regression guard. Without the outer redirect the backgrounded subshell
-    // inherits the exec channel's stdout/stderr and holds them open for the
-    // life of the user command, so the channel never EOFs and this "instant"
-    // launch blocked for the full 30 s wrapper timeout (3011 ms measured, vs
-    // 4 ms with the redirect).
-    vi.mocked(loadAndResolveEnvironment).mockResolvedValue({ env: FAKE_ENV, sshKey: 'k' });
-    let captured = '';
-    vi.mocked(environmentManager.acquire).mockResolvedValue({
-      exec: vi.fn(async (cmd: string) => {
-        captured = cmd;
-        return { stdout: '4242\n', stderr: '', exitCode: 0, durationMs: 4, truncated: false };
-      }),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    } as any);
-
+  test('non-boolean outliveRun → VALIDATION', async () => {
     const r = await sshRunAsyncTool.handler(
-      { environmentId: 'env_proc', command: 'sleep 300' },
+      { environmentId: 'env_proc', command: 'ls', outliveRun: 'yes' },
       makeMockContext(),
     );
-    const body = JSON.parse(r.content[0].text);
-    expect(body.success).toBe(true);
-
-    // The redirect is on the OUTER subshell and comes BEFORE the `&`, so the
-    // subshell is what gets /dev/null; `echo $!` runs after it and still writes
-    // the PID to the channel.
-    expect(captured).toContain(') > /dev/null 2>&1 & echo $!');
-    // and never after the ampersand, which would redirect the echo instead.
-    expect(captured).not.toContain('& > /dev/null');
-  });
-
-  test('the exit-file contract ssh_tail/ssh_kill/ssh_jobs read is unchanged', async () => {
-    vi.mocked(loadAndResolveEnvironment).mockResolvedValue({ env: FAKE_ENV, sshKey: 'k' });
-    let captured = '';
-    vi.mocked(environmentManager.acquire).mockResolvedValue({
-      exec: vi.fn(async (cmd: string) => {
-        captured = cmd;
-        return { stdout: '77\n', stderr: '', exitCode: 0, durationMs: 4, truncated: false };
-      }),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    } as any);
-
-    const r = await sshRunAsyncTool.handler(
-      { environmentId: 'env_proc', command: 'make build' },
-      makeMockContext(),
-    );
-    const { jobId } = JSON.parse(r.content[0].text);
-
-    // Inner redirections are applied INSIDE the subshell, so they still win over
-    // the outer /dev/null: output and exit code land in the same three files.
-    expect(captured).toContain(`> /tmp/${jobId}_out 2> /tmp/${jobId}_err`);
-    expect(captured).toContain(`echo $? > /tmp/${jobId}_exit`);
-    // /dev/null must not have replaced any of them.
-    expect(captured).not.toContain(`/tmp/${jobId}_out > /dev/null`);
-    // The user command still runs under nohup inside its own bash -c.
-    expect(captured).toContain('nohup bash -c');
-    expect(captured).toContain('make build');
+    expect(JSON.parse(r.content[0].text).code).toBe('VALIDATION');
   });
 
   test('jobIds are unique across calls', async () => {

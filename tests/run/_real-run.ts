@@ -16,9 +16,10 @@ export function memoryRedis() {
   const hashes = new Map<string, Map<string, string>>();
   const lists = new Map<string, string[]>();
   const published: Array<{ channel: string; event: any }> = [];
+  const given = new Set<string>(); // hashes ever written to, also those deleted since
   const hash = (key: string) => hashes.get(key) ?? hashes.set(key, new Map()).get(key)!;
   const redis: any = {
-    kv, hashes, lists, published, status: 'ready',
+    kv, hashes, lists, published, given, status: 'ready',
     get: async (k: string) => kv.get(k) ?? null,
     set: async (k: string, v: unknown, ...opts: unknown[]) => {
       if (opts.includes('NX') && kv.has(k)) return null;
@@ -30,7 +31,7 @@ export function memoryRedis() {
     expire: async () => 1,
     ttl: async () => 60,
     exists: async (k: string) => (kv.has(k) || hashes.has(k) || lists.has(k) ? 1 : 0),
-    hset: async (k: string, f: string, v: unknown) => { hash(k).set(f, String(v)); return 1; },
+    hset: async (k: string, f: string, v: unknown) => { given.add(k); hash(k).set(f, String(v)); return 1; },
     hget: async (k: string, f: string) => hashes.get(k)?.get(f) ?? null,
     hgetall: async (k: string) => Object.fromEntries(hashes.get(k) ?? []),
     hdel: async (k: string, ...fields: string[]) => fields.filter((f) => hashes.get(k)?.delete(f)).length,

@@ -257,8 +257,9 @@ describe('ssh_jobs — execution', () => {
     expect(JSON.parse(r.content[0].text).code).toBe('REDIS_FAILED');
   });
 
-  test('does NOT call environmentManager.acquire (Redis-only)', async () => {
+  test('does NOT go to the machine when no job is recorded as running', async () => {
     vi.mocked(loadAndResolveEnvironment).mockResolvedValue({ env: FAKE_ENV, sshKey: 'k' });
+    await fake.hset(jobsHashKey('env_proc'), 'job_done', JSON.stringify({ jobId: 'job_done', status: 'exited', pid: 5, exitCode: 0 }));
     await sshJobsTool.handler({ environmentId: 'env_proc' }, makeMockContext());
     expect(environmentManager.acquire).not.toHaveBeenCalled();
   });

@@ -1951,13 +1951,14 @@ function registerBuiltinTools(registry: NativeToolRegistry): void {
   //   - per-environment Redis hash `env:<envId>:jobs` (24h TTL) — index
   //   - remote /tmp/<jobId>_out  (stdout tail)
   //   - remote /tmp/<jobId>_err  (stderr tail)
-  //   - remote /tmp/<jobId>_exit (exit code, written by wrapper after exit)
+  //   - remote /tmp/<jobId>_exit (exit code, written by the leader after exit)
+  //   - remote /tmp/<jobId>_pid  (number and start time of the leader)
   //
   // The four tools form a coherent fire-and-forget lifecycle:
   //   - ssh_run_async → start, return jobId immediately
   //   - ssh_tail      → poll: stdout/stderr tail + isRunning + exitCode?
-  //   - ssh_kill      → send signal (default TERM), update status='killed'
-  //   - ssh_jobs      → enumerate (Redis-side only, no SSH)
+  //   - ssh_kill      → end the job's process group, say what is gone
+  //   - ssh_jobs      → enumerate; what is recorded as running is looked at
   //
   // Cleanup of remote /tmp files is out of scope for v1 (24h hash TTL keeps
   // the index honest; orphaned /tmp files are tiny and tmp-cleanup will

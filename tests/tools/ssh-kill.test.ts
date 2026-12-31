@@ -5,8 +5,9 @@
  *   1. Schema (description / required / props / server label / signal enum)
  *   2. Validation (missing inputs, missing userId, bad signal)
  *   3. JOB_NOT_FOUND when no Redis entry
- *   4. Happy path: kill issued, Redis status='killed', terminatedAt returned
+ *   4. Happy path: Redis status='killed', terminatedAt returned
  *   5. Idempotent: process already exited still succeeds, processWasRunning=false
+ *      (real processes: background-jobs.test.ts)
  *   6. Custom signals (KILL, INT) accepted; SIG-prefix stripped
  */
 
@@ -151,6 +152,12 @@ describe('ssh_kill — validation', () => {
   });
 });
 
+/** What the machine answers about job_kk (`_job-script.ts`; the script itself is tested with real processes). */
+const answer = (head: string, ...more: string[]) => ({
+  stdout: [`JOB job_kk ${head}`, ...more, 'END', ''].join('\n'), stderr: '', exitCode: 0, durationMs: 1, truncated: false,
+});
+const ENDED = answer('0 143 1 12345', 'GONE job_kk 12345', 'GONE job_kk 12346');
+
 describe('ssh_kill — execution', () => {
   let fake: ReturnType<typeof makeFakeRedis>;
 
@@ -188,14 +195,14 @@ describe('ssh_kill — execution', () => {
     expect(JSON.parse(r.content[0].text).code).toBe('JOB_NOT_FOUND');
   });
 
-  test('happy path TERM: kill returns 0 → processWasRunning=true; Redis status=killed', async () => {
+  test('happy path TERM: what is gone, the exit code; Redis status=killed', async () => {
     vi.mocked(loadAndResolveEnvironment).mockResolvedValue({ env: FAKE_ENV, sshKey: 'k' });
     const jobId = await seedJob();
     let captured = '';
     const fakeSession = {
       exec: vi.fn(async (cmd: string) => {
         captured = cmd;
-        return { stdout: 'EXIT:0\n', stderr: '', exitCode: 0, durationMs: 1, truncated: false };
+        return ENDED;
       }),
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -214,8 +221,11 @@ describe('ssh_kill — execution', () => {
     expect(body.terminatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     expect(body.pid).toBe(12345);
 
-    // Kill script should target PID 12345 with TERM.
-    expect(captured).toContain('kill -TERM 12345');
+    expect(body).toMatchObject({ gone: true, ended: [12345, 12346], remaining: [], exitCode: 143 });
+
+    // TERM, KILL after 5 s, for this job. Without a start time it is one of an older version.
+    expect(captured).toMatch(/'redbtn-jobs' '5' 'TERM' 'job_kk:12345:'$/);
+    expect(body.note).toContain('older version');
 
     // Redis status flipped.
     const stored = await fake.hget(jobsHashKey('env_proc'), jobId);
@@ -224,17 +234,11 @@ describe('ssh_kill — execution', () => {
     expect(parsed.exitedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   });
 
-  test('idempotent: process already gone → kill exit 1 → processWasRunning=false but success', async () => {
+  test('idempotent: a job that had ended is a success and keeps its own exit code', async () => {
     vi.mocked(loadAndResolveEnvironment).mockResolvedValue({ env: FAKE_ENV, sshKey: 'k' });
     const jobId = await seedJob();
     const fakeSession = {
-      exec: vi.fn(async () => ({
-        stdout: 'kill: (12345) - No such process\nEXIT:1\n',
-        stderr: '',
-        exitCode: 0,
-        durationMs: 1,
-        truncated: false,
-      })),
+      exec: vi.fn(async () => answer('0 0 0 12345')),
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     vi.mocked(environmentManager.acquire).mockResolvedValue(fakeSession as any);
@@ -248,9 +252,9 @@ describe('ssh_kill — execution', () => {
     expect(body.success).toBe(true);
     expect(body.processWasRunning).toBe(false);
 
-    // Status still flipped.
+    // It ended by itself, and the record says so.
     const stored = await fake.hget(jobsHashKey('env_proc'), jobId);
-    expect(JSON.parse(stored!).status).toBe('killed');
+    expect(JSON.parse(stored!)).toMatchObject({ status: 'exited', exitCode: 0 });
   });
 
   test('KILL signal accepted; appears in script', async () => {
@@ -260,7 +264,7 @@ describe('ssh_kill — execution', () => {
     const fakeSession = {
       exec: vi.fn(async (cmd: string) => {
         captured = cmd;
-        return { stdout: 'EXIT:0\n', stderr: '', exitCode: 0, durationMs: 1, truncated: false };
+        return ENDED;
       }),
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -272,14 +276,28 @@ describe('ssh_kill — execution', () => {
     );
     expect(r.isError).toBeUndefined();
     expect(JSON.parse(r.content[0].text).signal).toBe('KILL');
-    expect(captured).toContain('kill -KILL');
+    expect(captured).toContain("'5' 'KILL'");
+  });
+
+  test('something is still there → STILL_RUNNING, with its name; Redis stays as it was', async () => {
+    vi.mocked(loadAndResolveEnvironment).mockResolvedValue({ env: FAKE_ENV, sshKey: 'k' });
+    const jobId = await seedJob({ startTime: '77' });
+    const before = await fake.hget(jobsHashKey('env_proc'), jobId);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    vi.mocked(environmentManager.acquire).mockResolvedValue({ exec: async () => answer('1 NONE 1 12345', 'GONE job_kk 12346', 'LEFT job_kk 12345 my server') } as any);
+    const r = await sshKillTool.handler({ environmentId: 'env_proc', jobId }, makeMockContext());
+    expect(r.isError).toBe(true);
+    expect(JSON.parse(r.content[0].text)).toMatchObject({
+      success: false, code: 'STILL_RUNNING', gone: false, ended: [12346], remaining: [{ pid: 12345, command: 'my server' }],
+    });
+    expect(await fake.hget(jobsHashKey('env_proc'), jobId)).toBe(before);
   });
 
   test('SIG prefix stripped; SIGTERM accepted as TERM', async () => {
     vi.mocked(loadAndResolveEnvironment).mockResolvedValue({ env: FAKE_ENV, sshKey: 'k' });
     const jobId = await seedJob();
     const fakeSession = {
-      exec: vi.fn(async () => ({ stdout: 'EXIT:0\n', stderr: '', exitCode: 0, durationMs: 1, truncated: false })),
+      exec: vi.fn(async () => ENDED),
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     vi.mocked(environmentManager.acquire).mockResolvedValue(fakeSession as any);
@@ -296,7 +314,7 @@ describe('ssh_kill — execution', () => {
     vi.mocked(loadAndResolveEnvironment).mockResolvedValue({ env: FAKE_ENV, sshKey: 'k' });
     const jobId = await seedJob();
     const fakeSession = {
-      exec: vi.fn(async () => ({ stdout: 'EXIT:0\n', stderr: '', exitCode: 0, durationMs: 1, truncated: false })),
+      exec: vi.fn(async () => ENDED),
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     vi.mocked(environmentManager.acquire).mockResolvedValue(fakeSession as any);

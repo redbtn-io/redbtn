@@ -635,7 +635,9 @@ export class Red {
             await ready;
             const entries = runControlRegistry.runIds().map((runId) => {
               const ctx = runControlRegistry.get(runId);
-              runControlRegistry.cancel(runId, reason); // the run releases its lock
+              // The run releases its lock. Once, and never over a person's cancel: that
+              // ends the background jobs, a restart leaves them to the run that goes on.
+              if (!ctx?.controller.signal.aborted) runControlRegistry.cancel(runId, reason, { keepJobs: true });
               return {
                 runId,
                 publisher: ctx?.runPublisher as { interrupt(reason?: string): Promise<void> } | undefined,

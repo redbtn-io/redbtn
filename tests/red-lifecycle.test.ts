@@ -201,3 +201,34 @@ it('shutdown marks the runs before Redis answers, then those that were still sta
   expect(marked).toEqual([['running'], ['starting']]);
   expect(red.redis.disconnect).toHaveBeenCalled();
 });
+
+it('shutdown cancels a run once, keeps its background jobs, and leaves a cancel by a person as it is', async () => {
+  const answered = Promise.withResolvers<undefined>();
+  stopHeartbeatMock.mockReturnValueOnce(answered.promise);
+  const red: any = new Red(buildConfig());
+  red.redis = { quit: async () => 'OK', disconnect: vi.fn() };
+  red.mcpRegistry = { disconnectAll: async () => {} };
+  const marked: string[][] = [];
+  // The runs take a while to end: they are still registered at the second round.
+  red.orphanReaper = { stop: vi.fn(), markShutdownInFlight: async (entries: Array<{ runId: string }>) => marked.push(entries.map((e) => e.runId)) };
+  const working = runControlRegistry.register('working', 'w');
+  const stopped = runControlRegistry.register('stopped', 'w');
+  const ends = { working: vi.fn(), stopped: vi.fn() };
+  runControlRegistry.registerOnCancel('working', ends.working);
+  runControlRegistry.registerOnCancel('stopped', ends.stopped);
+  runControlRegistry.cancel('stopped', 'by a person');
+  try {
+    const down = red.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    answered.resolve(undefined);
+    await down;
+    expect(marked).toEqual([['working', 'stopped'], ['working', 'stopped']]);
+    expect(working).toMatchObject({ keepJobs: true });
+    expect(stopped).toMatchObject({ keepJobs: false });
+    expect(ends.working).toHaveBeenCalledTimes(1);
+    expect(ends.stopped).toHaveBeenCalledTimes(1);
+  } finally {
+    runControlRegistry.unregister('working');
+    runControlRegistry.unregister('stopped');
+  }
+});

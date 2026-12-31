@@ -19,6 +19,8 @@ import { Lane, laneFor, LANE_IDLE_MS } from '../lib/run/lane';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
 import { endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/private-desktops';
 import { runControlRegistry, waitAtMost, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
+import { endJobsOnCancel } from '../lib/run/background-jobs';
+import { adoptRunJobs, forgetRunJobs } from '../lib/tools/native/_job-store';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
 import { getOrCreateMeteringClient, withOrgStamp } from '../lib/run/meteringClient';
 import { resolveCapabilityProfile } from '../lib/permissions/resolve';
@@ -773,6 +775,17 @@ function isRunSettled(publisher: RunPublisher): boolean {
 }
 
 /**
+ * The run ends by itself, so what it still has running it left on purpose: a
+ * later run does not take that over. One that was steered is continued. Sent on
+ * the connection that then says "completed", so nobody can be faster; not awaited.
+ */
+function leaveJobs(publisher: RunPublisher): void {
+  if (runControlRegistry.isGracefulStopRequested(publisher.id)) return;
+  forgetRunJobs(publisher.id, (publisher as any).redis).catch((err: unknown) =>
+    console.warn(`[run] Could not let go of the jobs of ${publisher.id}:`, err instanceof Error ? err.message : err));
+}
+
+/**
  * Settle an interrupted run from the watchdog when the graph step in flight
  * ignores the abort. Publishes the same terminal `run_interrupted` verdict
  * and returns the same `interrupted` RunResult shape that executeStreaming /
@@ -1214,6 +1227,7 @@ async function executeNonStreaming(
     // event's `output` carries every state-root field (not just the
     // content/thinking/data quadrant). Canonical aliases are still layered
     // on top by RunPublisher for backwards compatibility.
+    if (!isRunSettled(publisher)) leaveJobs(publisher);
     if (!isRunSettled(publisher)) await publisher.complete(
       { content: cleanedContent, thinking, data: result.data || {} },
       result as Record<string, unknown>,
@@ -1520,6 +1534,7 @@ async function executeStreaming(
     // event's `output` carries every state-root field — not just the legacy
     // content/thinking/data quadrant. Falls back to just the convenience
     // fields when on_chain_end never fired (defensive).
+    if (!isRunSettled(publisher)) leaveJobs(publisher);
     if (!isRunSettled(publisher)) await publisher.complete(
       { content: finalContent, thinking: finalThinking, data: finalData },
       graphFinalState ?? undefined,
@@ -1744,7 +1759,8 @@ async function subscribeForInterrupt(
             try {
               if (!runControlRegistry.isGracefulStopRequested(runId)) return;
               console.log(`[run] Steer grace expired for ${runId} — escalating to cancel`);
-              runControlRegistry.cancel(runId, escalateReason);
+              // The next run continues this one's work, so its background jobs stay.
+              runControlRegistry.cancel(runId, escalateReason, { keepJobs: true });
               try { controller.abort({ reason: escalateReason } as any); } catch {
                 try { controller.abort(); } catch { /* ignore */ }
               }
@@ -2116,6 +2132,14 @@ export async function run(
     // (lib/run/contextLookup `getOverrideCeiling`).
     capabilityProfileIsOverride: options.capabilityProfileOverride ? true : undefined,
   });
+  // Background jobs end with a cancelled run, also those another worker started
+  // before this one took the run up, and those of a run that was steered or cut
+  // off and that this one continues. One that ended by itself has handed on none.
+  endJobsOnCancel(runCtx, redis);
+  if (options.resumeFromRunId) {
+    adoptRunJobs(options.resumeFromRunId, runId, redis).catch((err: unknown) =>
+      console.warn(`[run] Could not take over the jobs of ${options.resumeFromRunId}:`, err instanceof Error ? err.message : err));
+  }
   // Local controller kept for legacy/fallback paths (anyone reading
   // `state._abortController` directly). Wired so the run-controller
   // aborting ALSO trips this one — no functional dependency, just defense.
