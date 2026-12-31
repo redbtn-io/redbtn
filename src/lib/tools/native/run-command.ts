@@ -374,6 +374,7 @@ const runCommandTool: NativeToolDefinition = {
             exitCode: isAbort ? 130 : 1,
             error: errorMessage,
             code,
+            mayHaveRun: (err as { mayHaveRun?: boolean })?.mayHaveRun,
             durationMs: duration,
           }),
         }],

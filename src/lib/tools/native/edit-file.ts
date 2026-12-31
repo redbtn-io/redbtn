@@ -240,6 +240,7 @@ const editFileTool: NativeToolDefinition = {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       return toolError('SFTP_WRITE_FAILED', `Failed to write ${args.path}: ${msg}`, {
+        mayHaveRun: (err as { mayHaveRun?: boolean })?.mayHaveRun,
         environmentId: args.environmentId,
         path: args.path,
       });

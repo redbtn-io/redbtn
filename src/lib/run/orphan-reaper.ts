@@ -835,7 +835,7 @@ export async function markInFlightRunsInterrupted(options: MarkInFlightOptions):
   const now = options.now ?? new Date();
   let marked = 0;
 
-  for (const entry of entries) {
+  await Promise.all(entries.map(async (entry) => {
     try {
       // 1. Notify live subscribers + set Redis state interrupted (publisher path).
       if (entry.publisher) {
@@ -863,7 +863,7 @@ export async function markInFlightRunsInterrupted(options: MarkInFlightOptions):
     } catch (err) {
       console.warn(`[orphan-reaper] Failed to mark in-flight run ${entry.runId} interrupted:`, err);
     }
-  }
+  }));
 
   return marked;
 }

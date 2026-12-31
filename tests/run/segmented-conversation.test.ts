@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import mongoose from 'mongoose';
+import { MongoNetworkError, MongoServerSelectionError } from 'mongodb';
 import { RunPublisher } from '../../src/lib/run/run-publisher';
 import { __test__ as runTest } from '../../src/functions/run';
 
@@ -86,6 +87,48 @@ describe('RunPublisher turn-by-turn segmentation', () => {
     if (orig === undefined) delete process.env.DISABLE_CONVERSATION_SEGMENTATION;
     else process.env.DISABLE_CONVERSATION_SEGMENTATION = orig;
     delete process.env.ARCHIVE_QUEUE_DISABLED;
+  });
+
+  it('uses the existing database while reconnecting and retries only the guarded answer insert', async () => {
+    const { redis, convEvents } = makeRedis();
+    const p = new RunPublisher({ redis, runId: 'reconnect', userId: 'u1' });
+    await p.init('g', 'G', {}, 'conv-1', undefined, 'msg_answer');
+    readyStateSpy!.mockReturnValueOnce(0);
+    mongoUpdateOne.mockRejectedValueOnce(new MongoNetworkError('lost reply'));
+    await p.complete({ content: 'the answer' });
+
+    const pushes = storedMessageWrites().calls.filter(c => c.update.$push);
+    expect(pushes).toHaveLength(2);
+    expect(pushes[0]).toEqual(pushes[1]);
+    expect(pushes[0].filter).toEqual({ conversationId: 'conv-1', 'messages.id': { $ne: 'msg_answer' } });
+    expect(pushes[0].update.$push.messages.content).toBe('the answer');
+    expect(convEvents.filter(e => e.type === 'run_complete')).toHaveLength(1);
+    expect(convEvents.filter(e => e.type === 'message_stored')).toHaveLength(1);
+  });
+
+  it('retries a terminal compare-and-set with the original verdict and timestamp', async () => {
+    const { redis, runEvents } = makeRedis();
+    const updateOne = vi.fn().mockRejectedValueOnce(new MongoServerSelectionError('down', {} as any))
+      .mockResolvedValue({ matchedCount: 0 });
+    const p = new RunPublisher({ redis, runId: 'verdict', userId: 'u1', runEventsCollection: { updateOne } });
+    await p.init('g', 'G', {});
+    await p.complete({ content: 'done' });
+    expect(updateOne).toHaveBeenCalledTimes(2);
+    expect(updateOne.mock.calls[1].slice(0, 2)).toEqual(updateOne.mock.calls[0].slice(0, 2));
+    expect(updateOne.mock.calls[1][0]).toEqual({ runId: 'verdict', status: { $in: ['pending', 'queued', 'running'] } });
+    expect(runEvents.filter(e => e.type === 'run_complete')).toHaveLength(1);
+  });
+
+  it('does not retry permanent errors or interrupted runs', async () => {
+    const { redis } = makeRedis();
+    const updateOne = vi.fn().mockRejectedValueOnce(new Error('unauthorized'))
+      .mockRejectedValueOnce(new MongoNetworkError('lost reply'));
+    for (const status of ['complete', 'interrupt'] as const) {
+      const p = new RunPublisher({ redis, runId: status, userId: 'u1', runEventsCollection: { updateOne } });
+      await p.init('g', 'G', {});
+      await p[status]();
+    }
+    expect(updateOne).toHaveBeenCalledTimes(2);
   });
 
   it('emits a message_start per turn (first turn = base id) + presence working on init', async () => {

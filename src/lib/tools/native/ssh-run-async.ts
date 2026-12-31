@@ -437,6 +437,7 @@ const sshRunAsync: NativeToolDefinition = {
             success: false,
             error: msg,
             code: 'EXEC_FAILED',
+            mayHaveRun: (err as { mayHaveRun?: boolean })?.mayHaveRun,
             environmentId,
           }),
         }],

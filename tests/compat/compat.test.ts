@@ -75,6 +75,9 @@ for (const kind of Object.keys(KINDS)) {
       now: ({ answer }) => answer.content[0].tools[2].description.includes('recent activity'),
     };
   }
+  if (recorded[`ssh_tail in ${kind}`]?.answer.content[0].success) {
+    CHANGED[`ssh_tail in ${kind}`] = { why: 'a failed read ends the script, the answer is the same', at: /^\/sent\/\d+\/2: .*exec bash -c/ };
+  }
   const name = `search_tools in ${kind}`;
   if (!recorded[name]?.answer?.content?.[0]?.results?.length) continue;
   CHANGED[name] = {

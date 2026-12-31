@@ -9,10 +9,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { toolLogInput, toolLogName } from '../../../tools/elements-access';
 import { renderParameters, renderTemplate } from '../templateRenderer';
-import { executeWithErrorHandlingDetailed, recordStepError, clearStepError, buildContinueValue } from './errorHandler';
+import { executeWithErrorHandlingDetailed, recordStepError, clearStepError, buildContinueValue, mayHaveRun } from './errorHandler';
 import { getParserRegistry } from './parserRegistry';
 import { ParserExecutor } from './parserExecutor';
-import { getToolResultErrorMessage } from './toolResultError';
+import { getToolResultErrorMarks, getToolResultErrorMessage } from './toolResultError';
 import { runControlRegistry } from '../../../run/RunControlRegistry';
 import { conversationOfCall } from '../../../run/pin-identity';
 import { awaitWithCancelGrace } from '../../../run/tool-cancel';
@@ -21,6 +21,7 @@ import { laneFor } from '../../../run/lane';
 import { ToolHangError, withToolIdleWatchdog, type ToolIdleWatchdogHandle } from '../../../tools/tool-idle-watchdog';
 import { getNativeRegistry } from '../../../tools/native-registry';
 import { resolveToolStepTrust } from '../../../tools/caller-trust';
+import { getDataToolRule } from '../../../permissions/tool-map';
 import { isUsableConversationId } from '../../../conversation/conversation-id';
 import type { ToolStepConfig } from '../types';
 
@@ -673,7 +674,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                     );
                     const nativeError = getToolResultErrorMessage(nativeResult, displayName, 'Native');
                     if (nativeError) {
-                        throw new Error(nativeError);
+                        throw toolResultError(nativeError, nativeResult, config);
                     }
                     // Extract result content using the same logic as the MCP path.
                     // NOTE (2026-10-13): unlike the neuron tool loop (tool-resolver
@@ -716,7 +717,13 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                     return { [config.outputField]: serializedNativeResult };
                 } catch (nativeErr: any) {
                     lastNativeError = nativeErr instanceof Error ? nativeErr : new Error(String(nativeErr));
-                    if (attempt >= maxNativeRetries) break;
+                    // Stopped for being silent, a command has run in part at least.
+                    if (nativeErr instanceof ToolHangError && !config.safeToRepeat
+                        && getDataToolRule(config.toolName)?.resource === 'exec'
+                        && !nativeRegistry.get(config.toolName)?.annotations?.idempotentHint) {
+                        Object.assign(nativeErr, { mayHaveRun: true });
+                    }
+                    if (attempt >= maxNativeRetries || mayHaveRun(lastNativeError)) break;
                 }
             }
             // All retries exhausted
@@ -803,7 +810,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                 );
                 const mcpError = getToolResultErrorMessage(result, config.toolName, 'MCP');
                 if (mcpError) {
-                    throw new Error(mcpError);
+                    throw toolResultError(mcpError, result, config);
                 }
                 if (DEBUG)
                     console.log(`[ToolExecutor] mcpClient.callTool returned for ${config.toolName}`);
@@ -892,6 +899,7 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
                 };
             } catch (error: any) {
                 lastError = error instanceof Error ? error : new Error(String(error));
+                if (mayHaveRun(lastError)) break;
                 if (attempt < maxRetries) {
                     // Calculate exponential backoff: 1s, 2s, 3s
                     const delayMs = (attempt + 1) * 1000;
@@ -932,8 +940,15 @@ async function executeToolInternal(config: ToolStepConfig, state: any, callId: s
         if (error instanceof ToolHangError) {
             throw error;
         }
-        throw new Error(`Tool step failed: ${errorMessage}`);
+        // The original stays on `cause`: its code, and whether it may have run.
+        throw Object.assign(new Error(`Tool step failed: ${errorMessage}`), { cause: error });
     }
+}
+
+/** The error of a failed tool result. A step that says it is safe to repeat is taken at its word. */
+function toolResultError(message: string, result: unknown, config: ToolStepConfig): Error {
+    const marks = getToolResultErrorMarks(result);
+    return Object.assign(new Error(message), marks, config.safeToRepeat ? { mayHaveRun: false } : {});
 }
 
 function resolveNativeToolIdleTimeoutMs(config: ToolStepConfig): number {
