@@ -159,6 +159,7 @@ export class LaneCommand implements AliveCommand {
       }
     } finally {
       this.waits--;
+      this.lane.activity(); // the agent gets an answer now, and its own silence begins anew
     }
   }
 

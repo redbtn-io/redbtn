@@ -417,42 +417,73 @@ describe('whose job it is', () => {
 });
 
 describe('the check-in', () => {
-  it('waits while a command is alive, and asks a silent agent once none is', async () => {
-    let answers!: () => void;
-    let asks = 0;
-    const turn = lane.agent(undefined, async (signal, checkIn) => {
-      if (checkIn) {
-        asks++;
-        return new Promise<void>((resolve) => { answers = resolve; }); // silent again
-      }
-      await asked(waits());
-      // The model gives no sign of life any more.
-      await new Promise<void>((_, reject) => signal.addEventListener('abort', () => reject(new Error(String(signal.reason))), { once: true }));
-    });
-    await until(() => lane.commands.size === 1);
-    const pid = await pidOf();
-    await until(() => ahead > 0);
-    await until(() => ![...lane.commands.values()][0].waited);
-    for (let hours = 0; hours < 10; hours++) {
-      ahead += 30 * MINUTE; // the engine looks far more often: every 30 s
+  /** The engine looks every 30 s; here every 5 minutes. */
+  const pass = async (minutes: number) => {
+    for (; minutes > 0; minutes -= 5) {
+      ahead += 5 * MINUTE;
       expect(lane.expired()).toBe(false);
       const [command] = lane.commands.values();
       await until(() => Date.now() - command.lastSeen < MINUTE);
     }
-    expect(asks).toBe(0);
+  };
+
+  it('asks a silent agent beside a command that never ends, each time anew, and leaves the command alone', async () => {
+    let turns = 0, jobId = '';
+    let next!: () => void;
+    const silent = (signal: AbortSignal) => new Promise<void>((_, reject) =>
+      signal.addEventListener('abort', () => reject(new Error(String(signal.reason))), { once: true }));
+    const handedBack = () => until(() => !!jobId && ![...lane.commands.values()][0].waited);
+    const turn = lane.agent(undefined, async (signal, checkIn) => {
+      expect(checkIn).toBe(turns++ > 0);
+      if (turns === 1) ({ jobId } = await asked(waits()));
+      if (turns === 2) {
+        // It answers, and waits on: now the call asks, not the check-in.
+        const answer = call(sshTail, { jobId, follow: true });
+        await until(() => lane.commands.get(jobId)!.waited);
+        await later(40 * MINUTE);
+        expect(lane.expired()).toBe(false);
+        await later(5 * MINUTE);
+        expect(await answer).toMatchObject({ isRunning: true });
+        next();
+      }
+      if (turns === 3) return new Promise<void>((done) => { next = done; }); // it does not even answer the question
+      await silent(signal);
+    });
+    const pid = await pidOf();
+    await until(() => ahead > 0);
+    await handedBack();
+    expect(lane.expired()).toBe(false); // it has only just got its answer
+    await pass(40);
+    expect(turns).toBe(1);
+    const waitedAgain = new Promise<void>((done) => { next = done; });
+    await pass(5); // asks
+    await until(() => turns === 2);
     expect(alive(pid)).toBe(true);
 
-    finish();
-    await until(() => !alive(pid));
+    await waitedAgain;
     expect(lane.expired()).toBe(false);
-    await until(() => lane.commands.size === 0);
-    expect(lane.expired()).toBe(false); // asks
-    await until(() => asks === 1);
+    await pass(40);
+    expect(turns).toBe(2);
+    await pass(5); // asks again
+    await until(() => turns === 3);
+    expect(alive(pid)).toBe(true);
     ahead += CHECK_IN_GRACE_MS;
-    expect(lane.expired()).toBe(true);
-    answers();
+    expect(lane.expired()).toBe(true); // no answer to that either: stuck, as ever
+    expect(alive(pid)).toBe(true);
+    next();
     await turn;
     expect(CHECK_IN).toMatch(/^Are you still working\?/);
+  }, 60_000);
+
+  it('a command that was handed back and has ended is forgotten', async () => {
+    await agent(async () => {
+      await asked(waits());
+      const pid = await pidOf();
+      finish();
+      await until(() => !alive(pid));
+      expect(lane.expired()).toBe(false);
+      await until(() => lane.commands.size === 0);
+    }).done;
   }, 60_000);
 
   it('is not held up by a machine that is gone while a graph step waits, with nobody to ask', async () => {

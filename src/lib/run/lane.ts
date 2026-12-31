@@ -80,14 +80,17 @@ export class Lane {
     return this.agents > 0;
   }
 
-  /** Alive: seen on its machine lately, or its call will ask the agent. A machine that is gone holds nothing up. */
-  private commandAlive(now: number): boolean {
-    let alive = false;
+  /**
+   * A tool call waits for a command. That call asks the agent. With nobody to ask, a machine that is gone holds nothing up.
+   * One that was handed back holds nothing up either: the agent has its answer, and its silence counts from there.
+   */
+  private waitsForCommand(now: number): boolean {
+    let waits = false;
     for (const command of this.commands.values()) {
-      if (!command.waited) void command.look().catch(() => {});
-      alive ||= (command.waited && this.hasAgent) || now - command.lastSeen < LANE_IDLE_MS;
+      if (command.waited) waits ||= this.hasAgent || now - command.lastSeen < LANE_IDLE_MS;
+      else void command.look().catch(() => {}); // it leaves the list when it is over
     }
-    return alive;
+    return waits;
   }
 
   /** The agent has finished. A command line agent can have given up a call that still waits. */
@@ -99,7 +102,7 @@ export class Lane {
   /** Infrastructure heartbeats, queue polls and our own check-in never count. */
   expired(now = Date.now()): boolean {
     // The agent is asked about a quiet command by the call that waits for it, never by ending its turn.
-    if (this.commandAlive(now)) {
+    if (this.waitsForCommand(now)) {
       this.askedAt = undefined;
       return false;
     }

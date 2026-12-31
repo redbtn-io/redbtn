@@ -309,11 +309,11 @@ const sshTail: NativeToolDefinition = {
       Object.assign(meta, parseStart(file?.stdout ?? ''));
     }
     if (lane && meta.pid && meta.status === 'running') {
+      const mine = await isJobOf(runId, jobId);
       const job = lane.commands.get(jobId) as LaneCommand | undefined
         ?? new LaneCommand(lane, session, jobId, meta.pid, meta.command, Date.parse(meta.startedAt), meta.startTime);
       job.group = true;
       job.session = session; // the one it began with can be closed by now
-      const mine = await isJobOf(runId, jobId);
       const signals = [context?.abortSignal, runControlRegistry.get(runId)?.controller.signal].filter((s) => !!s);
       try {
         if (!await job.wait({ signal: AbortSignal.any(signals) })) {
