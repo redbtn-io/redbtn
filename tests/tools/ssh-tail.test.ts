@@ -12,6 +12,8 @@
  *   7. Resolution failure passes through with original code
  */
 
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { NativeToolContext } from '../../src/lib/tools/native-registry';
 
@@ -451,5 +453,55 @@ describe('ssh_tail — execution', () => {
     );
     // The script invokes `tail -n 200 ...` for both stdout and stderr.
     expect(captured).toContain('tail -n 200');
+  });
+
+  const good = { stdout: 'out\n', stderr: 'err\n', alive: '0' as const, exit: '0' };
+  test.each([
+    ['a word before the state', buildCompositeOutput(good).replace('ALIVE\0\0', 'ALIVE\0\0probe error ')],
+    ['an exit code with letters', buildCompositeOutput({ ...good, exit: '2oops' })],
+    ['no exit code', buildCompositeOutput({ ...good, exit: '' })],
+    ['an exit code cut short', buildCompositeOutput({ ...good, exit: '13' }).slice(0, -1)],
+    ['nothing after stderr', 'out\n\0\0STDERR\0\0'],
+    ['the beginning lost, with the end of stdout', buildCompositeOutput(good).slice(15)],
+    ['only output', 'out\n'],
+    ['nothing', ''],
+  ])('%s → STATE_UNKNOWN, and the job stays as it was', async (_what, stdout) => {
+    vi.mocked(loadAndResolveEnvironment).mockResolvedValue({ env: FAKE_ENV, sshKey: 'k' });
+    const jobId = await seedRunningJob();
+    const before = await fake.hget(jobsHashKey('env_proc'), jobId);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    vi.mocked(environmentManager.acquire).mockResolvedValue({ exec: async () => ({ stdout, stderr: '', exitCode: 0, durationMs: 1, truncated: false }) } as any);
+    const r = await sshTailTool.handler({ environmentId: 'env_proc', jobId }, makeMockContext());
+    expect(r.isError).toBe(true);
+    expect(JSON.parse(r.content[0].text).code).toBe('STATE_UNKNOWN');
+    expect(await fake.hget(jobsHashKey('env_proc'), jobId)).toBe(before);
+  });
+
+  test('the script on a real shell: a missing file is empty, an unreadable one is an error', async () => {
+    vi.mocked(loadAndResolveEnvironment).mockResolvedValue({ env: FAKE_ENV, sshKey: 'k' });
+    const jobId = `job_t${process.pid}`;
+    const file = (part: string) => `/tmp/${jobId}_${part}`;
+    const seed = () => fake.hset(jobsHashKey('env_proc'), jobId, JSON.stringify({ jobId, command: 'x', startedAt: 'now', status: 'running', pid: 2 ** 22 + 1 }));
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    vi.mocked(environmentManager.acquire).mockResolvedValue({ exec: async (command: string) => { const { stdout, status } = spawnSync('bash', ['-c', command], { encoding: 'utf8' }); return { stdout, stderr: '', exitCode: status, durationMs: 1, truncated: false }; } } as any);
+    const ask = async () => JSON.parse((await sshTailTool.handler({ environmentId: 'env_proc', jobId }, makeMockContext())).content[0].text);
+    try {
+      await seed();
+      writeFileSync(file('out'), 'ERROR: first\n123');
+      expect(await ask()).toMatchObject({ success: true, stdout: 'ERROR: first\n123', stderr: '', isRunning: false, status: 'exited' });
+      await seed();
+      writeFileSync(file('exit'), '137\n');
+      expect(await ask()).toMatchObject({ exitCode: 137, status: 'exited' });
+      for (const part of ['err', 'exit']) {
+        await seed();
+        rmSync(file(part), { force: true });
+        mkdirSync(file(part)); // reading a folder fails, also for root
+        expect(await ask()).toMatchObject({ success: false, code: 'STATE_UNKNOWN' });
+        expect(JSON.parse((await fake.hget(jobsHashKey('env_proc'), jobId))!).status).toBe('running');
+        rmSync(file(part), { recursive: true });
+      }
+    } finally {
+      for (const part of ['out', 'err', 'exit']) rmSync(file(part), { recursive: true, force: true });
+    }
   });
 });
