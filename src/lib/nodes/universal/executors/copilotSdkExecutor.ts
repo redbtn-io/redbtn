@@ -43,6 +43,7 @@ import {
   logSlotAdmission,
 } from './cli-slot';
 import { DEFAULT_CLI_STEP_TIMEOUT_MS, resolveStepTimeoutMs } from '../../../neurons/run-limits';
+import { addReported, reported } from '../../../neurons/token-breakdown';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -109,15 +110,13 @@ export interface CopilotSdkUsage {
   total_tokens: number;
   uncached_input_tokens: number;
   reasoning_tokens?: number;
-  input_token_details: { cache_creation: number; cache_read: number };
+  input_token_details: { cache_creation?: number; cache_read?: number };
 }
 
 interface UsageBucket {
   input: number;
   output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  reasoning?: number;
+  reported: { cacheRead?: number; cacheWrite?: number; reasoning?: number };
   calls: number;
 }
 
@@ -636,13 +635,14 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
       // cache read/write counts are breakdowns within that total (as in the
       // other engine provider usage metadata), not additional prompt tokens.
       const input = bucket.input;
+      const { cacheRead, cacheWrite, reasoning } = bucket.reported;
       const usage: CopilotSdkUsage = {
         input_tokens: input,
         output_tokens: bucket.output,
         total_tokens: input + bucket.output,
-        uncached_input_tokens: Math.max(0, input - bucket.cacheRead - bucket.cacheWrite),
-        ...(bucket.reasoning !== undefined && { reasoning_tokens: bucket.reasoning }),
-        input_token_details: { cache_creation: bucket.cacheWrite, cache_read: bucket.cacheRead },
+        uncached_input_tokens: Math.max(0, input - (cacheRead ?? 0) - (cacheWrite ?? 0)),
+        ...reported({ reasoning_tokens: reasoning }),
+        input_token_details: reported({ cache_creation: cacheWrite, cache_read: cacheRead }),
       };
       try {
         emitUsage({ usage_metadata: usage }, `copilot-sdk/${entryModel}`, `${stepId}:sdk:${entryModel}`);
@@ -862,16 +862,14 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
           droppedUsageEvents += 1;
           return;
         }
-        bucket = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 };
+        bucket = { input: 0, output: 0, reported: {}, calls: 0 };
         usageByModel.set(entryModel, bucket);
       }
       bucket.input += safeNumber(usage.inputTokens);
       bucket.output += safeNumber(usage.outputTokens);
-      bucket.cacheRead += safeNumber(usage.cacheReadTokens);
-      bucket.cacheWrite += safeNumber(usage.cacheWriteTokens);
-      if (typeof usage.reasoningTokens === 'number' && Number.isSafeInteger(usage.reasoningTokens) && usage.reasoningTokens >= 0) {
-        bucket.reasoning = (bucket.reasoning ?? 0) + usage.reasoningTokens;
-      }
+      bucket.reported = addReported(bucket.reported, {
+        cacheRead: usage.cacheReadTokens, cacheWrite: usage.cacheWriteTokens, reasoning: usage.reasoningTokens,
+      });
       bucket.calls += 1;
     }));
 
@@ -934,8 +932,7 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
         calls: bucket.calls,
         inputTokens: bucket.input,
         outputTokens: bucket.output,
-        cacheReadTokens: bucket.cacheRead,
-        cacheWriteTokens: bucket.cacheWrite,
+        ...reported({ cacheReadTokens: bucket.reported.cacheRead, cacheWriteTokens: bucket.reported.cacheWrite }),
       })),
       usageEventsDropped: droppedUsageEvents,
       permissionDenials: deniedToolNames.length,

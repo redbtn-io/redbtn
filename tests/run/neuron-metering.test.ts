@@ -57,7 +57,7 @@ it.each([
   })), 16611, 110, { cachedInputTokens: 16302, cacheWriteInputTokens: 0, reasoningTokens: 24 }],
   ['agy-cli/gemini', unified(mapAgyUsage({
     input_tokens: 165673, output_tokens: 13529, thinking_tokens: 10137, cache_read_tokens: 839027,
-  })), 1004700, 13529, { cachedInputTokens: 839027, cacheWriteInputTokens: 0, reasoningTokens: 10137 }],
+  })), 1004700, 13529, { cachedInputTokens: 839027, reasoningTokens: 10137 }],
   [claude, unified(mapResultUsage(result.usage)), 3669, 119,
     { cachedInputTokens: 0, cacheWriteInputTokens: 3667, reasoningTokens: 0 }],
   ['claude-code/claude-haiku', unified(mapModelUsageEntry({

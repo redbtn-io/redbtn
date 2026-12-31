@@ -18,7 +18,7 @@
  * metering for the process — it must never affect a run.
  */
 import type { RecordNeuronCallInput, UsageEventInput } from '@redbtn/redtoken';
-import { extractTokenBreakdown } from '../neurons/prompt-cache';
+import { extractTokenBreakdown } from '../neurons/token-breakdown';
 import { channelKey } from '../channel';
 
 /**

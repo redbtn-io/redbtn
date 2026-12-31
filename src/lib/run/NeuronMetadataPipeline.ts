@@ -1,5 +1,5 @@
 import { MeteringPipeline, type UsageEventEnvelope } from '@redbtn/redtoken';
-import type { TokenBreakdown } from '../neurons/prompt-cache';
+import type { TokenBreakdown } from '../neurons/token-breakdown';
 
 /**
  * For the usage:events consumer. Construct this in place of MeteringPipeline
