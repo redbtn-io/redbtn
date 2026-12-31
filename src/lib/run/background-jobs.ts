@@ -24,7 +24,7 @@ import { environmentManager } from '../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../environments/loadAndResolveEnvironment';
 import type { IEnvironmentSession } from '../environments/IEnvironmentSession';
 import { endCommand, isJobId, parseEnd, type JobAddress, type JobEnd } from '../tools/native/_job-script';
-import { fromRecord, getRedisClient, jobsHashKey, loadRunJobs, updateJob, type AsyncJobMetadata } from '../tools/native/_job-store';
+import { fromRecord, getRedisClient, jobsHashKey, loadRunJobs, runJobsKey, updateJob, type AsyncJobMetadata } from '../tools/native/_job-store';
 import type { Lane } from './lane';
 import { again, runControlRegistry, waitAtMost, type RunControlContext } from './RunControlRegistry';
 
@@ -54,6 +54,19 @@ export async function findJob(environmentId: string, jobId: string, runId?: stri
   }
   const known = runControlRegistry.get(runId ?? undefined)?.backgroundJobs?.get(jobId);
   return known?.environmentId === environmentId ? known.meta : null;
+}
+
+/** The run started the job, or continues the run that did. Looking at a job or waiting for it changes nothing here. */
+export async function isJobOf(runId: string | null | undefined, jobId: string): Promise<boolean> {
+  if (!runId) return false;
+  if (runControlRegistry.get(runId)?.backgroundJobs?.has(jobId)) return true;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const redis: any = await getRedisClient();
+    return !!(await redis.hget(runJobsKey(runId), jobId));
+  } catch {
+    return false;
+  }
 }
 
 /** Null when the answer was cut short, so nothing is known. */

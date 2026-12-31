@@ -5,7 +5,7 @@ import { EXEC_MAX_OUTPUT_BYTES, type ExecOptions, type ExecResult } from '../env
 import { LANE_IDLE_MS, type AliveCommand, type Lane } from '../run/lane';
 import { endAtOnce } from '../run/background-jobs';
 import { again } from '../run/RunControlRegistry';
-import { JOB_MARK, parseStart, shQuote } from '../tools/native/_job-script';
+import { JOB_MARK, lastOf, parseStart, readLast, shQuote } from '../tools/native/_job-script';
 
 type Session = Pick<IEnvironmentSession, 'exec'>;
 
@@ -177,7 +177,7 @@ export class LaneCommand implements AliveCommand {
         ? 'This command is still running. It was not ended.'
         : `The machine has not answered for ${for_(this.lastSeen)}, so it is not known whether this command still runs. It was not ended.`,
       `It began ${for_(this.startedAt)} ago (${new Date(this.startedAt).toISOString()}).`,
-      !this.overdue && (now - this.lastSign >= LANE_IDLE_MS
+      !this.overdue && seen && (now - this.lastSign >= LANE_IDLE_MS
         ? `It has been quiet for ${for_(this.lastSign)}: no output and no use of the processor.`
         : `It uses the processor, but has written no output for ${for_(this.lastOutput)}.`),
       this.filesGone
@@ -203,6 +203,9 @@ function describeDuration(ms: number): string {
 const READ_AGAIN_MS = 60_000;
 /** The same before an end that is due. */
 const LAST_LOOK_MS = 5_000;
+
+/** So much of each stream comes with the question. */
+const LAST_BYTES = 60_000;
 
 /** What the last read of a command says with its exit code. */
 const NOT_STARTED = 71, FILES_GONE = 72, DISK_FULL = 73;
@@ -328,14 +331,17 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
   };
 
   const handBack = async (): Promise<LaneResult> => {
-    const last = await again(() => session.exec(`tail -n 50 ${prefix}_out 2>/dev/null; tail -n 50 ${prefix}_err >&2 2>/dev/null`,
+    const last = await again(() => session.exec(
+      `${lastOf(`${prefix}_out`, 50, LAST_BYTES)}; ${lastOf(`${prefix}_err`, 50, LAST_BYTES)} >&2
+        { tail -c 1 ${prefix}_out && tail -c 1 ${prefix}_err; } >/dev/null 2>&1`,
       { timeout: 30_000, alongside: true }), 10_000, options.abortSignal).catch(() => null);
     if (!running.overdue) options.abortSignal?.throwIfAborted(); // else who gets it has to end it
     filesStay = true;
     running.end = undefined;
     running.group = true;
-    return { stdout: last?.stdout ?? '', stderr: last?.stderr ?? '', exitCode: null, durationMs: Date.now() - start,
-      truncated: false, running, unread: last?.exitCode !== 0 };
+    const [stdout, stderr] = STREAMS.map((stream) => readLast(last?.[stream] ?? '', LAST_BYTES));
+    return { stdout: stdout.text, stderr: stderr.text, exitCode: null, durationMs: Date.now() - start,
+      truncated: stdout.cut || stderr.cut, running, unread: last?.exitCode !== 0 };
   };
 
   try {

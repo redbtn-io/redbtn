@@ -97,6 +97,20 @@ export function shQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * The last lines of a file, but no more than its last `bytes`: a push connector passes
+ * on the FIRST 64 KB of an answer, and here the end is what counts.
+ */
+export function lastOf(file: string, lines: number, bytes: number): string {
+  return `tail -n ${lines} ${file} 2>/dev/null | tail -c ${bytes}`;
+}
+
+/** What `lastOf` gave, without the rest of a character it was cut in. A byte that is no character has come as U+FFFD, which has three. */
+export function readLast(text: string, bytes: number): { text: string; cut: boolean } {
+  const cut = Buffer.byteLength(text.replace(/\uFFFD/g, '?')) >= bytes;
+  return { text: cut ? text.replace(/^\uFFFD{1,3}/, '') : text, cut };
+}
+
 function bash(script: string, ...args: string[]): string {
   return ['bash', '-c', shQuote(script), ...args.map(shQuote)].join(' ');
 }

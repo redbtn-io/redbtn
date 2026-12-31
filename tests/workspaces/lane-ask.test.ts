@@ -22,6 +22,7 @@ import sshRunAsync, { __setRedisClientForTests } from '../../src/lib/tools/nativ
 import sshTail from '../../src/lib/tools/native/ssh-tail';
 import sshKill from '../../src/lib/tools/native/ssh-kill';
 import sshJobs from '../../src/lib/tools/native/ssh-jobs';
+import { adoptRunJobs } from '../../src/lib/tools/native/_job-store';
 import { getNativeRegistry } from '../../src/lib/tools/native-registry';
 import { startRunToolBridge } from '../../src/lib/mcp/run-bridge';
 import { endJobsOnCancel, endLaneJobs } from '../../src/lib/run/background-jobs';
@@ -54,8 +55,8 @@ let jump: { ms: number; looks: number; done: () => void } | undefined;
 const later = (ms: number) => new Promise<void>((done) => { jump = { ms, looks: 2, done }; });
 const isLook = (command: string) => command.startsWith('awk');
 
-async function call(tool: typeof sshTail, args: Answer = {}): Promise<Answer> {
-  const reply = await tool.handler({ environmentId, ...args }, context(run.runId));
+async function call(tool: typeof sshTail, args: Answer = {}, runId = run.runId): Promise<Answer> {
+  const reply = await tool.handler({ environmentId, ...args }, context(runId));
   return { ...JSON.parse(reply.content[0].text), isError: reply.isError === true };
 }
 /** An agent's turn: `work` is what it does. `cut`: its turn was ended to ask it. */
@@ -228,6 +229,19 @@ describe('a quiet command of a lane', () => {
     }).done;
   }, 60_000);
 
+  it('does not say that a command is quiet when the machine has not answered', async () => {
+    const { edit } = session;
+    await agent(async () => {
+      const answer = call(runCommand, { command: `echo $$ > ${dir}/a.pid; while :; do echo word; sleep 0.2; done` });
+      await pidOf();
+      session.edit = (command) => (isLook(command) || command.startsWith('tail') ? `${edit(command) && ''}exit 1` : command);
+      await later(46 * MINUTE);
+      const { message } = await answer;
+      expect(message).toMatch(/^The machine has not answered for 46 minutes, so it is not known whether this command still runs\. It was not ended\. It began 46 minutes ago \([^)]*\)\. Its last output could not be read\. You decide/);
+      expect(message).not.toMatch(/quiet for|processor|has written no output/);
+    }).done;
+  }, 60_000);
+
   it('a graph step of its own has nobody to ask: the command is waited for', async () => {
     const answer = call(runCommand, { command: waits() });
     await pidOf();
@@ -294,6 +308,111 @@ describe('a quiet command of a lane', () => {
       __setRedisForTest(null);
       vi.unstubAllGlobals();
     }
+  }, 60_000);
+});
+
+describe('a quiet command with a lot of output', () => {
+  const LINES = `for i in $(seq 60); do head -c 2000 /dev/zero | tr '\\0' y; echo; done`;
+  const PROGRESS = `for i in $(seq 4000); do printf 'Downloading part %05d of 04000\\r' $i; done; echo 'ERROR: the disk is on fire'`;
+
+  it.each([
+    ['long lines', LINES, /^y*\n(y{2000}\n){14,}$/],
+    ['a progress bar in one line', PROGRESS, /part 04000 of 04000\rERROR: the disk is on fire\n$/],
+  ])('%s: the agent gets the end of it when it is asked, and its result afterwards', async (_, output, end) => {
+    await agent(async () => {
+      const first = await asked(`${output}; { ${output}; } >&2; ${waits()}`);
+      expect(first).toMatchObject({ isRunning: true, message: expect.stringContaining('Its last output is in stdout and stderr.') });
+      expect(first.stdout).toMatch(/begin a\n$/);
+      expect(first.stdout.replace(/begin a\n$/, '')).toMatch(end);
+      expect(first.stderr).toMatch(end);
+
+      const { jobId } = first;
+      for (const lines of [undefined, 10_000]) {
+        const look = await call(sshTail, { jobId, lines });
+        expect(look).toMatchObject({ isRunning: true, status: 'running', truncated: true });
+        expect(look.stdout).toMatch(/begin a\n$/);
+        expect(look.stderr).toMatch(end);
+      }
+      finish();
+      const last = await call(sshTail, { jobId, follow: true });
+      expect(last).toMatchObject({ success: true, isRunning: false, status: 'exited', exitCode: 3, truncated: true });
+      expect(last.stdout).toMatch(/begin a\nbuilt\nend a\n$/);
+      const short = await call(sshTail, { jobId, lines: 2 });
+      expect(short).toMatchObject({ exitCode: 3, stdout: 'built\nend a\n' });
+      expect(short.truncated).toBe(output === PROGRESS ? true : undefined); // its errors are one long line
+    }).done;
+  }, 60_000);
+});
+
+describe('whose job it is', () => {
+  const others: string[] = [];
+  /** Another run on the same machine, as `run()` registers it. */
+  const otherRun = () => {
+    const other = runControlRegistry.register(`run_owner_${++runs}`, 'worker', { identity: { userId: 'user-1' } });
+    endJobsOnCancel(other);
+    others.push(other.runId);
+    return other;
+  };
+  afterEach(() => others.splice(0).forEach((id) => runControlRegistry.unregister(id)));
+
+  it.each([
+    ['that is cancelled', async () => { runControlRegistry.cancel(run.runId, 'cancelled by a person'); }],
+    ['that finishes, and its workspace goes', () => endLaneJobs(lane, run, true)],
+  ])('looked at, followed and asked about by a run %s, it is still the job of the run that started it', async (_, end) => {
+    const owner = otherRun();
+    const { jobId } = await call(sshRunAsync, { command: waits() }, owner.runId);
+    const pid = await pidOf();
+    await agent(async () => {
+      expect((await call(sshJobs)).jobs).toMatchObject([{ jobId, isRunning: true }]);
+      expect(await call(sshTail, { jobId })).toMatchObject({ isRunning: true });
+      const answer = call(sshTail, { jobId, follow: true });
+      await later(LANE_IDLE_MS);
+      expect((await answer).message).toMatch(/^This command is still running/);
+    }).done;
+    await end();
+    await new Promise((done) => setTimeout(done, 1_000));
+    expect(alive(pid)).toBe(true);
+    // Its own run still ends it.
+    runControlRegistry.cancel(owner.runId, 'cancelled by a person');
+    await until(() => !alive(pid), 15_000);
+  }, 60_000);
+
+  it('a command that was handed back to another run is not said to end with this one', async () => {
+    const owner = otherRun();
+    const ownerLane = new Lane(owner.runId);
+    try {
+      const answer = ownerLane.agent(undefined, () => call(runCommand, { command: waits() }, owner.runId));
+      const pid = await pidOf();
+      await later(LANE_IDLE_MS);
+      const { jobId, message } = await answer;
+      expect(message).toMatch(/When you finish your work, it is ended\.$/);
+      await agent(async () => {
+        const followed = call(sshTail, { jobId, follow: true });
+        await later(LANE_IDLE_MS);
+        expect((await followed).message).toMatch(/Do not start it a second time while it runs\.$/);
+      }).done;
+      await endLaneJobs(lane, run, true);
+      expect(alive(pid)).toBe(true);
+      await endLaneJobs(ownerLane, owner, false);
+      expect(alive(pid)).toBe(false);
+    } finally {
+      ownerLane.close();
+    }
+  }, 60_000);
+
+  it('a run that continues another has its jobs, and keeps them when it is asked about one', async () => {
+    const { jobId } = await call(sshRunAsync, { command: waits() }, 'run_before'); // on another worker
+    const pid = await pidOf();
+    await adoptRunJobs('run_before', run.runId);
+    await agent(async () => {
+      const answer = call(sshTail, { jobId, follow: true });
+      await until(() => !!lane.commands.get(jobId)?.waited);
+      redis.data.clear(); // the records last for 24 h
+      await later(LANE_IDLE_MS);
+      expect(await answer).toMatchObject({ isRunning: true });
+    }).done;
+    runControlRegistry.cancel(run.runId, 'cancelled by a person');
+    await until(() => !alive(pid), 15_000);
   }, 60_000);
 });
 
