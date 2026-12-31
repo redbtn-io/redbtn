@@ -17,6 +17,7 @@
  */
 
 import { destroys } from '../tool-annotations';
+import { keepStoredSecrets, withoutStoredSecrets } from './_stored-secrets';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -107,7 +108,7 @@ function validateConcurrency(value: unknown, label: string): string | null {
 const updateAutomationTool: NativeToolDefinition = {
   annotations: destroys(),
   description:
-    "Surgically update an existing automation's configuration (name, description, tags, triggers, defaultInput, inputMapping, configOverrides, concurrency, scheduleMode, status). Owner-only. Pass `status: 'paused'` to pause or `status: 'active'` to resume — this is the single canonical knob for pause/resume.",
+    "Surgically update an existing automation's configuration (name, description, tags, triggers, defaultInput, inputMapping, configOverrides, concurrency, scheduleMode, status). Owner-only. Pass `status: 'paused'` to pause or `status: 'active'` to resume — this is the single canonical knob for pause/resume. `triggers` replaces the whole list: send every trigger with its `id`. get_automation shows a secret only as `config.hasSecret`: leave `config.secret` out to keep it, set a value to replace it, null to remove it. Secrets made in the web app are only changed there.",
   server: 'automation',
   inputSchema: {
     type: 'object',
@@ -216,6 +217,18 @@ const updateAutomationTool: NativeToolDefinition = {
     const url = `${baseUrl}/api/v1/automations/${encodeURIComponent(automationId)}`;
 
     try {
+      // The web app takes `trigger` as a list of one, and only without `triggers`.
+      const sent = Array.isArray(patch.triggers) && patch.triggers.length ? patch.triggers : patch.trigger && [patch.trigger];
+      if (sent) {
+        const current = await fetch(url, { headers: buildHeaders(context) });
+        const stored = current.ok ? ((await current.json()) as AnyObject)?.automation?.triggers : null;
+        if (!Array.isArray(stored)) {
+          throw new Error(`Nothing was changed: the stored triggers could not be read (Automation API ${current.status})`);
+        }
+        patch.triggers = keepStoredSecrets(sent, stored);
+        delete patch.trigger;
+      }
+
       const response = await fetch(url, {
         method: 'PATCH',
         headers: buildHeaders(context),
@@ -232,7 +245,7 @@ const updateAutomationTool: NativeToolDefinition = {
       }
 
       return {
-        content: [{ type: 'text', text: JSON.stringify({ success: true, automation: data.automation || data }) }],
+        content: [{ type: 'text', text: JSON.stringify({ success: true, automation: withoutStoredSecrets(data.automation || data) }) }],
       };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
