@@ -43,6 +43,7 @@ import {
   buildAgySpawnArgs,
   buildAgyStdinMessage,
   buildAgyHome,
+  withoutCallLimit,
   parseAgyEnvelope,
   mapAgyUsage,
   resolveAgyModel,
@@ -579,6 +580,12 @@ describe('buildAgyHome', () => {
     const loaded = JSON.parse(fs.readFileSync(path.join(home, AGY_HOME_PATHS.mcpConfig), 'utf8'));
     expect(loaded).toEqual(mcpConfig);
     expect(fs.existsSync(path.join(home, '.gemini/antigravity-cli/mcp_config.json'))).toBe(false);
+  });
+
+  it('for a lane, takes the time limit off a tool call and changes nothing else', () => {
+    const { redbtn } = mcpConfig.mcpServers;
+    expect(withoutCallLimit(mcpConfig)).toEqual({ mcpServers: { redbtn: { ...redbtn, timeoutSeconds: -1 } } });
+    expect(redbtn).not.toHaveProperty('timeoutSeconds');
   });
 
   it('grants exactly the bridge and its schema directory, and denies nothing explicitly', () => {

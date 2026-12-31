@@ -253,6 +253,17 @@ export class WorkspaceRepository {
     return workspace?.userId === userId ? workspace : null;
   }
 
+  /** The checkout a run holds right now, as `<workspaceId>/<checkoutId>`. */
+  async checkoutHeldBy(runId: string): Promise<string | null> {
+    const held = { runId, leaseExpiresAt: { $gt: new Date() } };
+    const workspace = await this.collection.findOne(
+      { activeCheckouts: { $elemMatch: held } } as Filter<IWorkspace>,
+      { projection: { workspaceId: 1, 'activeCheckouts.$': 1 } },
+    );
+    const checkout = workspace?.activeCheckouts?.[0];
+    return checkout ? `${workspace.workspaceId}/${checkout.checkoutId}` : null;
+  }
+
   async checkoutWorkspace(
     options: ICheckoutOptions
   ): Promise<{ workspace: IWorkspace; checkout: IWorkspaceCheckout }> {

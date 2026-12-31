@@ -133,9 +133,10 @@ export function openWorld(dist: string) {
     connect(c: any) { note('ssh', 'connect', c.host, c.username, String(c.privateKey ?? c.password ?? '')); setImmediate(() => this.emit('ready')); return this; }
     exec(command: string, ...rest: any[]) {
       note('ssh', 'exec', command);
-      const stream: any = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), stdin: { write() {}, end() {} }, write() {}, end() {}, signal() {}, close() {}, setWindow() {}, resume() {}, pause() {}, destroy() {} });
+      let typed = ''; // a long command comes through the shell's input
+      const stream: any = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), stdin: { write() {}, end() {} }, write(text: string) { typed += text; }, end() {}, signal() {}, close() {}, setWindow() {}, resume() {}, pause() {}, destroy() {} });
       rest.at(-1)(undefined, stream);
-      const ended = /redbtn-jobs\W+5\W+TERM\W+(job_[\w-]+):/.exec(command)?.[1];
+      const ended = /redbtn-jobs\W+5\W+TERM\W+(job_[\w-]+):/.exec(command + typed)?.[1];
       const out = ended ? `JOB ${ended} 0 143 1 4242\nGONE ${ended} 4242\nEND\n` : command.includes('echo $!') || command.includes('nohup') ? '4242\n' : command.includes('realpath') ? '/workspace\0/workspace/a.txt\0file' : command.includes('ALIVE') ? 'line one\n\0\0STDERR\0\0\0\0ALIVE\0\0' + '0\n\0\0EXIT\0\0NONE\n' : 'line one\n';
       setImmediate(() => { stream.emit('data', Buffer.from(out)); stream.emit('exit', 0); stream.emit('close', 0); });
       return true;

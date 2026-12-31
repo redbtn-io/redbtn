@@ -32,8 +32,33 @@
  *     of this job's leader (all there is for a job of an older version),
  *   - it is in the leader's group, while the leader is there (a zombie counts, it
  *     keeps the number taken) or a member carries the job's mark in its environment,
+ *   - it carries the mark itself, whatever group or session it is in (`timeout`,
+ *     `setsid`, `set -m`, a daemon),
  *   - it descends from such a process.
  * 0, 1 and an empty number are never signalled.
+ *
+ * # What an end ends
+ *
+ * A job that has its exit code has ended, and is never killed again: what is left of
+ * it was left on purpose, and is only listed (`leftAlone`). `_cancel` beside the exit
+ * code means that an end was cut off; the next one finishes it.
+ *
+ * Of a job that runs:
+ *   - `everything`, in the container of a lane, where nobody else is: whatever is the
+ *     job's.
+ *   - On any other machine its group, its living descendants, and what carries the
+ *     mark in one of their sessions (`timeout`, `set -m`). A marked process in a
+ *     session of its own that descends from the job no more has become independent:
+ *     a tmux server, another daemon. Others may use it by now. It is only listed,
+ *     and so is everything under it.
+ * A signal that is only delivered reaches the group and the descendants.
+ *
+ * Not found: a process that has left the group and lost its parent AND has no mark
+ * any more, because it was started with `env -i` or wrote its title over its
+ * environment (nginx and redis do, as daemons).
+ *
+ * A `run_command` of a lane (`lane-command.ts`) is ended by the same script. It has
+ * a leader of its own, with the same files, mark, arguments and `_cancel`.
  *
  * # Portability
  *
@@ -51,6 +76,8 @@ export interface JobAddress {
   pid?: number | null;
   /** Start time as the machine words it. Missing for jobs of an older version. */
   startTime?: string;
+  /** Processes that descended from it when they were last seen. Their parent can be gone by now. */
+  descendants?: number[];
 }
 
 export interface JobProcess {
@@ -71,9 +98,12 @@ export interface JobEnd extends JobState {
   ended: number[];
   /** Processes of the job that are still there. */
   remaining: JobProcess[];
-  /** Not touched: they left the job's group, or nothing proves that they are the job's. */
-  leftAlone: Array<JobProcess & { reason: 'left the group' | 'not provably of this job' }>;
+  /** Not touched: they have become independent, the job had ended already, or nothing proves that they are the job's. */
+  leftAlone: Array<JobProcess & { reason: 'left the group' | 'the job had ended' | 'not provably of this job' }>;
 }
+
+/** For the agent, with `leftAlone`. */
+export const LEFT_ALONE = 'The processes in leftAlone were not ended and are still running: others may use them by now. To end one on purpose, run kill with its pid.';
 
 const JOB_ID = /^(?:job|cmd)_[A-Za-z0-9_-]+$/;
 
@@ -87,22 +117,37 @@ export function shQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * The last lines of a file, but no more than its last `bytes`: a push connector passes
+ * on the FIRST 64 KB of an answer, and here the end is what counts.
+ */
+export function lastOf(file: string, lines: number, bytes: number): string {
+  return `tail -n ${lines} ${file} 2>/dev/null | tail -c ${bytes}`;
+}
+
+/** What `lastOf` gave, without the rest of a character it was cut in. A byte that is no character has come as U+FFFD, which has three. */
+export function readLast(text: string, bytes: number): { text: string; cut: boolean } {
+  const cut = Buffer.byteLength(text.replace(/\uFFFD/g, '?')) >= bytes;
+  return { text: cut ? text.replace(/^\uFFFD{1,3}/, '') : text, cut };
+}
+
 function bash(script: string, ...args: string[]): string {
   return ['bash', '-c', shQuote(script), ...args.map(shQuote)].join(' ');
 }
 
-function word({ jobId, pid, startTime }: JobAddress): string {
+/** An empty list of descendants is an answer too: then nothing else is taken for one by its session (`ours`). */
+function word({ jobId, pid, startTime, descendants }: JobAddress): string {
   if (!isJobId(jobId)) throw new Error(`Not a job id: ${JSON.stringify(jobId)}`);
   const known = Number.isSafeInteger(pid) && pid! > 1;
-  return `${jobId}:${known ? pid : ''}:${known && /^\w+$/.test(startTime ?? '') ? startTime : ''}`;
+  return `${jobId}:${known ? pid : ''}:${known && /^\w+$/.test(startTime ?? '') ? startTime : ''}${descendants ? `:${descendants.join(',')}` : ''}`;
 }
 
 /**
- * table [pid]     "pid ppid pgid state start" of one or of all processes
+ * table [pid]     "pid ppid pgid state start session" of one or of all processes; no session without /proc
  * leads pid job   its arguments are those of the job's leader (or older wrapper)
- * is pid start job    the leader is there, maybe as a zombie; sets st
+ * is pid start job    the leader is there, maybe as a zombie; sets st, and its session sd
  * live pid start job  the same, and it is no zombie
- * job word        sets id, p (number), s (start time) and j (file prefix)
+ * job word        sets id, p (number), s (start time), j (file prefix) and N (" number number ", its descendants)
  * marked pid      it carries the mark of the job set by `job`; never without /proc
  * writes pid      it writes to that job's output; never without /proc
  * runs            that job runs
@@ -119,7 +164,7 @@ table() {
       [ -n "$s" ] || continue
       s=\${s##*) }
       f=($s)
-      echo "$d \${f[1]} \${f[2]} \${f[0]} \${f[19]}"
+      echo "$d \${f[1]} \${f[2]} \${f[0]} \${f[19]} \${f[3]}"
     done
   else
     if [ $# -gt 0 ]; then set -- -p "$1"; else set -- -ax; fi
@@ -139,11 +184,11 @@ leads() {
   return 1
 } 2>/dev/null
 is() {
-  st=
+  st= sd=
   [ "$1" -gt 1 ] 2>/dev/null || return 1
   set -- "$1" "$2" "$3" $(table "$1")
   [ -n "$8" ] || return 1
-  st=$7
+  st=$7 sd=$9
   [ "$2" = "$8" ] || leads "$1" "$3"
 }
 live() {
@@ -151,9 +196,11 @@ live() {
   case $st in [ZXx]*) return 1;; esac
 }
 job() {
-  id=\${1%%:*} s=\${1#*:}
+  id=\${1%%:*} s=\${1#*:} N=
   p=\${s%%:*} s=\${s#*:} j=/tmp/$id
+  case $s in *:*) N=" \${s#*:} " N=\${N//,/ } s=\${s%%:*};; esac
   [ -n "$p" ] || read -r p s < "\${j}_pid"
+  case $p in 0*|1|*[!0-9]*) p= s=;; esac
 } 2>/dev/null
 nap() { sleep 0.1 || sleep 1; } 2>/dev/null
 marked() {
@@ -294,9 +341,14 @@ export function parseStates(stdout: string): Map<string, JobState> | null {
 /**
  * Arguments: seconds until KILL ('' = only deliver the signal), signal, jobs.
  *
+ * E is set for `everything`. Signal 0 is no signal: it only looks, and what it finds is
+ * what a `cmd_` has running (its `descendants`).
+ *
  * All jobs share the rounds, so fifty take no longer than one. Per job (index n):
- *   K  its living processes, " pid:start pid:start "    B  the same at the start
+ *   K  what is to end, " pid:start pid:start "    B  the same at the start
+ *   L  what is left alone, in the same form       J  the job's session
  *   O  the group is the job's    W  it was running    X  KILL was sent
+ *   Z  it had ended before
  *
  * `<id>_cancel` is written before the number is looked up, and the leader looks
  * for it after it wrote its number: a job that is just being started is either
@@ -306,56 +358,116 @@ export function parseStates(stdout: string): Map<string, JobState> | null {
  * itself once the command is gone. Where that wrapper has been killed already,
  * the command is found by the output file it writes to.
  *
- * `cmd_` is a `run_command`: no leader, it is found by its mark, and only in the
- * group this script runs in. A connector that gives every command a group of its
- * own ends that group itself.
+ * `cmd_` is a `run_command` outside a lane: no leader, it is found by its mark. The
+ * session of its shell is that of all commands of an older connector, so also of this
+ * script (H). A newer one gives every command a session. While the command runs, its
+ * shell is the first of the marked session leaders whose parent is the connector (C).
+ * Without a session for every command (H does not lead this script) there is no such shell
+ * and no C: a daemon would pass for one where the connector is a service, since the
+ * parent of both is then process 1.
+ * Later ones can be daemons, where the connector gets all orphans. Once the connector
+ * has killed the shell's group, N still has the shell. Where nobody looked in time, its
+ * session is one without its leader's group; a daemon lives in its own.
+ *
+ * T  every process: number, parent, group, start time, session.
+ * V  the sessions in which the group of their leader lives.
+ * M  the marks of every process, by its number. `grep` looks at all of them at
+ *    once; only the few it finds are read here. After T, whose start times are
+ *    checked again before a signal: so a number used again is never hit.
  */
 const END = `${LIB}
 G=$1 S=$2
 shift 2
-A=("$@") K=() B=() O=() W=() X=()
-me=($(table $$))
-me=\${me[2]}
+A=("$@") K=() B=() O=() W=() X=() Z=() L=() J=()
+f=($(table $$)) H=\${f[5]:-none}
+C=
+grep -aqs redbtn-jobs "/proc/$H/cmdline" && f=($(table "$H")) C=\${f[1]}
 snap() {
-  T=($(table | while read -r a b c d e; do
+  local f a i
+  T=($(table | while read -r a b c d e f; do
     case $d in ([ZXx]*) continue;; esac
-    [ "$a" -gt 1 ] && [ "$a" != $$ ] && echo "$a $b $c $e"
+    [ "$a" -gt 1 ] && [ "$a" != $$ ] && echo "$a $b $c $e \${f:-0}"
   done))
+  V=" "
+  for ((i = 0; i < \${#T[@]}; i += 5)); do [ "\${T[i+2]}" != "\${T[i+4]}" ] || V="$V\${T[i+4]} "; done
+  M=()
+  for f in $(set +f; grep -ls "${JOB_MARK}=" /proc/[0-9]*/environ); do
+    while IFS= read -r -d "" a; do
+      case $a in ${JOB_MARK}=*) a=\${a#*=} f=\${f//[!0-9]/}; M[f]="\${M[f]} $a ";; esac
+    done < "$f"
+  done 2>/dev/null
 }
 name() {
   c=
   read -r c < "/proc/$1/comm" || c=$(ps -o comm= -p "$1")
   echo "\${c:-?}"
 } 2>/dev/null
+# Its session $1 is one of the job's.
+ours() {
+  [ "$1" = "\${J[n]}" ] || [ "$1" = "$H" ] || [[ $N == *" $1 "* ]] ||
+    { [[ $id == cmd_* ]] && [ "$G" ] && [ -z "$N" ] && [[ $V != *" $1 "* ]]; }
+}
+# Adds to R what descends from it, and what of Y is in the session of one of them.
+grow() {
+  local i r=1
+  while [ $r = 1 ]; do
+    r=0
+    for ((i = 0; i < \${#T[@]}; i += 5)); do
+      [[ $R != *" \${T[i]}:"* ]] || continue
+      [[ $R == *" \${T[i+1]}:"* ]] || [[ $Y == *" \${T[i]}:"* && $R == *" \${T[i+4]}:"* ]] || continue
+      R="$R\${T[i]}:\${T[i+3]} " r=1
+    done
+  done
+}
 gather() {
-  local i q g r=1 new=" "
-  O[n]=
+  local i q g k R=" " Y=" " away
+  O[n]= J[n]=
   if is "$p" "$s" "$id"; then
-    O[n]=1
-  elif [ -n "$s" ] && [ -z "$st" ]; then
-    for ((i = 0; i < \${#T[@]}; i += 4)); do
+    O[n]=1 J[n]=$sd
+  elif [ -n "$s" ]; then
+    J[n]=$p
+    [ -n "$st" ] || for ((i = 0; i < \${#T[@]}; i += 5)); do
       [ "\${T[i+2]}" = "$p" ] && marked "\${T[i]}" && O[n]=1 && break
     done
   fi
-  for ((i = 0; i < \${#T[@]}; i += 4)); do
-    q=\${T[i]} g=\${T[i+2]}
-    if [[ "\${K[n]}" == *" $q:\${T[i+3]} "* ]]; then :
+  # Its number is not known, or a wrong one was written down.
+  [ "\${O[n]}" ] || for ((i = 0; i < \${#T[@]}; i += 5)); do
+    q=\${T[i]} k=\${T[i+3]}
+    [ "$q" = "\${T[i+4]}" ] && [[ "\${M[q]}" == *" $id "* ]] || continue
+    if [[ $id == job_* ]]; then leads "$q" "$id" && J[n]=$q
+    elif [ -z "$G" ] && [ "\${T[i+1]}" = "$C" ] && { [ -z "$g" ] || [ "$k" -lt "$g" ] || { [ "$k" = "$g" ] && [ "$q" -lt "\${J[n]}" ]; }; }; then J[n]=$q g=$k
+    fi
+  done
+  for ((i = 0; i < \${#T[@]}; i += 5)); do
+    q=\${T[i]} g=\${T[i+2]} k="$q:\${T[i+3]}"
+    if [[ "\${K[n]}" == *" $k "* ]]; then :
     elif [ "\${O[n]}" ] && [ "$q" = "$p" ]; then :
     elif [ "\${O[n]}" ] && [ -n "$s" ] && [ "$g" = "$p" ]; then :
     elif [ -n "$p" ] && [ -z "$s" ] && writes "$q"; then :
-    elif [[ $id == cmd_* ]] && [ "$g" = "$me" ] && marked "$q"; then :
-    else continue
+    elif [[ "\${M[q]}" != *" $id "* ]]; then continue
+    elif [ -z "$G" ] && [[ $id == job_* ]]; then Y="$Y$k "; continue
+    elif [ "$E" ] || [[ $N == *" $q "* ]] || ours "\${T[i+4]}"; then :
+    else Y="$Y$k "; continue
     fi
-    new="$new$q:\${T[i+3]} "
+    R="$R$k "
   done
-  while [ $r = 1 ]; do
-    r=0
-    for ((i = 0; i < \${#T[@]}; i += 4)); do
-      [[ $new == *" \${T[i+1]}:"* && $new != *" \${T[i]}:"* ]] || continue
-      new="$new\${T[i]}:\${T[i+3]} " r=1
-    done
+  away=$Y
+  [ "$G" ] || [[ $id == cmd_* ]] || Y=" "
+  grow
+  K[n]=$R R=$away Y=" " L[n]=" "
+  [ "$R" = " " ] || grow
+  if [ "\${Z[n]}" ]; then R="\${K[n]}$R" K[n]=" "; fi
+  for k in $R; do
+    [[ "\${K[n]}\${L[n]}" == *" $k "* || $k == "$p:"* ]] || L[n]="\${L[n]}$k "
   done
-  K[n]=$new
+}
+# Process $1 carries the mark, has only started since the last look, and is to end too.
+late() {
+  local f
+  [[ "\${K[n]}\${L[n]}" != *" $1:"* ]] || return 1
+  f=($(table "$1"))
+  case \${f[3]} in ""|[ZXx]*) return 1;; esac
+  [ "$E" ] || [ "\${f[5]}" = "\${J[n]}" ] || [ "\${f[5]}" = "$H" ] || [[ "\${K[n]}" == *" \${f[1]}:"* || "\${K[n]}" == *" \${f[5]}:"* ]]
 }
 each() {
   for ((n = 0; n < \${#A[@]}; n++)); do
@@ -364,8 +476,13 @@ each() {
   done
 }
 look() {
+  local q
   gather
   [ "\${K[n]}" = " " ] || any=1
+  # Started while this look was going on.
+  [ "$G" ] && [ -z "\${Z[n]}" ] && for q in "\${!M[@]}"; do
+    [[ "\${M[q]}" == *" $id "* ]] && late "$q" && any=1
+  done
 }
 all() {
   any=
@@ -373,11 +490,17 @@ all() {
   each look
 }
 begin() {
+  local cut=
+  [ ! -e "\${j}_cancel" ] || cut=1
   if [ "$G" ] && [[ $id == job_* ]] && [ ! -s "\${j}_exit" ]; then
     : > "\${j}_cancel"
     job "\${A[n]}"
   fi
-  W[n]=0
+  Z[n]= W[n]=0
+  if [ -s "\${j}_exit" ] && [ -z "$cut" ]; then
+    Z[n]=1
+    rm -f "\${j}_cancel"
+  fi
   runs && W[n]=1
 }
 hit() {
@@ -398,7 +521,7 @@ hit() {
   done
 } 2>/dev/null
 tell() {
-  local k q i e=NONE
+  local k q i f w e=NONE
   if [ "\${K[n]}" = " " ] && [ -n "$p" ]; then
     [ "\${X[n]}" ] && [ "\${W[n]}" = 1 ] && [ ! -s "\${j}_exit" ] && echo 137 > "\${j}_exit.new" && mv -f "\${j}_exit.new" "\${j}_exit"
     rm -f "\${j}_cancel"
@@ -411,18 +534,25 @@ tell() {
   done
   for k in \${K[n]}; do echo "LEFT $id \${k%%:*} $(name "\${k%%:*}")"; done
   if [ -z "\${O[n]}" ] && [ -n "$s" ] && ! is "$p" "$s" "$id" && [ -z "$st" ]; then
-    for ((i = 0; i < \${#T[@]}; i += 4)); do
+    for ((i = 0; i < \${#T[@]}; i += 5)); do
       [ "\${T[i+2]}" = "$p" ] && echo "UNSURE $id \${T[i]} $(name "\${T[i]}")"
     done
   fi
-  [[ $id == job_* ]] || return
+  w=AWAY
+  [ -z "\${Z[n]}" ] || w=OVER
+  for k in \${L[n]}; do
+    q=\${k%%:*} f=($(table "\${k%%:*}"))
+    case \${f[3]} in ""|[ZXx]*) continue;; esac
+    [ "\${f[4]}" != "\${k#*:}" ] || echo "$w $id $q $(name "$q")"
+  done
   for q in $(set +f; grep -ls "${JOB_MARK}=$id" /proc/[0-9]*/environ 2>/dev/null); do
     q=\${q#/proc/} q=\${q%/environ}
-    [[ "\${K[n]}" == *" $q:"* ]] || ! marked "$q" && continue
+    [[ "\${K[n]}\${L[n]}" == *" $q:"* ]] || ! marked "$q" && continue
     k=($(table "$q"))
-    # In the job's group it has only started since the last look.
-    if [ -n "$s" ] && [ "\${k[2]}" = "$p" ]; then echo "LEFT $id $q $(name "$q")"
-    elif [ -n "\${k[2]}" ]; then echo "AWAY $id $q $(name "$q")"
+    case \${k[3]} in ""|[ZXx]*) continue;; esac
+    # It has only started since the last look.
+    if [ -z "\${Z[n]}" ] && { { [ "$G" ] && late "$q"; } || { [ -n "$s" ] && [ "\${k[2]}" = "$p" ]; }; }; then echo "LEFT $id $q $(name "$q")"
+    else echo "$w $id $q $(name "$q")"
     fi
   done
 }
@@ -430,7 +560,7 @@ set -f
 each begin
 all
 B=("\${K[@]}")
-if [ "$any" ]; then
+if [ "$any" ] && [ "$S" != 0 ]; then
   each hit "$S"
   if [ "$G" ]; then
     e=$((SECONDS + G))
@@ -450,10 +580,10 @@ each tell
 echo END
 `;
 
-/** End the jobs, or with `killAfterSeconds: null` only deliver the signal. */
-export function endCommand(jobs: JobAddress[], signal: string, killAfterSeconds: number | null): string {
+/** End the jobs, or with `killAfterSeconds: null` only deliver the signal. `everything`: independent processes too. */
+export function endCommand(jobs: JobAddress[], signal: string, killAfterSeconds: number | null, everything = false): string {
   if (!/^[A-Z0-9]+$/.test(signal)) throw new Error(`Not a signal: ${signal}`);
-  return bash(END, 'redbtn-jobs', killAfterSeconds === null ? '' : String(killAfterSeconds), signal, ...jobs.map(word));
+  return bash(`E=${everything ? 1 : ''}${END}`, 'redbtn-jobs', killAfterSeconds === null ? '' : String(killAfterSeconds), signal, ...jobs.map(word));
 }
 
 /** Null when the answer is not complete: then it says nothing about any job. */
@@ -473,13 +603,13 @@ export function parseEnd(stdout: string): Map<string, JobEnd> | null {
       });
       continue;
     }
-    const m = /^(GONE|LEFT|AWAY|UNSURE) (\S+) (\d+) ?(.*)$/.exec(line);
+    const m = /^(GONE|LEFT|AWAY|OVER|UNSURE) (\S+) (\d+) ?(.*)$/.exec(line);
     const end = m && ends.get(m[2]);
     if (!m || !end) continue;
     const process = { pid: Number(m[3]), command: m[4] };
     if (m[1] === 'GONE') end.ended.push(process.pid);
     else if (m[1] === 'LEFT') end.remaining.push(process);
-    else end.leftAlone.push({ ...process, reason: m[1] === 'AWAY' ? 'left the group' : 'not provably of this job' });
+    else end.leftAlone.push({ ...process, reason: m[1] === 'AWAY' ? 'left the group' : m[1] === 'OVER' ? 'the job had ended' : 'not provably of this job' });
   }
   return ends;
 }

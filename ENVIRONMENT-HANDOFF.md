@@ -96,7 +96,7 @@ Long-running command management.
 |---|---|---|
 | `ssh_run_async` | `environmentId`, `command`, `cwd?`, `env?`, `outliveRun? (default false)` | `{ jobId, startedAt }` — kicks off in a process group of its own, returns immediately. Cancelling the run ends the job unless `outliveRun` |
 | `ssh_tail` | `environmentId`, `jobId`, `lines? (default 50)`, `follow? (default false)` | `{ stdout, stderr, exitCode?, isRunning }` |
-| `ssh_kill` | `environmentId`, `jobId`, `signal? (default 'TERM')` | `{ ok, gone, processWasRunning, exitCode?, ended, remaining, leftAlone? }` — ends the whole group, KILL after 5 s, then looks again. `STILL_RUNNING` when something is left. `HUP`/`USR1`/`USR2` are only delivered |
+| `ssh_kill` | `environmentId`, `jobId`, `signal? (default 'TERM')` | `{ ok, gone, processWasRunning, exitCode?, ended, remaining, leftAlone? }` — ends the whole group and all descendants, KILL after 5 s, then looks again. Not touched, only listed in `leftAlone`: a daemon that has become independent (except in the container of a lane), and what is left of a job that had already ended. `STILL_RUNNING` when something is left. `HUP`/`USR1`/`USR2` are only delivered |
 | `ssh_jobs` | `environmentId` | `{ jobs: [{ jobId, command, startedAt, status, isRunning, exitCode?, verified? }] }` — jobs recorded as running are checked on the machine |
 
 Backed by per-environment job table in Redis (`env:{envId}:jobs:{jobId}` with TTL). Output captured into rolling buffers in Redis (capped at, say, 1MB of recent output per job).

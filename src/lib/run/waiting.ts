@@ -12,6 +12,9 @@ export function childPollMs(env: NodeJS.ProcessEnv = process.env): number {
   return Number.isFinite(value) && value > 0 ? value : 2_000;
 }
 
+/** Longer than any pause between two polls. An engine that is gone waits no longer. */
+const waitNoteMs = () => Math.max(60_000, 3 * childPollMs());
+
 /** The run's own publisher, for steps and tools that were handed none. */
 function runPublisher(runId?: string | null) {
   return runControlRegistry.get(runId ?? undefined)?.runPublisher as ChildWaiter['publisher'] | undefined;
@@ -44,9 +47,21 @@ export function outputCounts(runId: string | null | undefined): () => void {
   };
 }
 
+/**
+ * The run that started `runId` and waits for it right now; null when none does.
+ * Written by the engine of the waiting run (`followChild`), never read from an input.
+ * `asking`: the run of this engine that wants to know.
+ */
+export async function waitedForBy(runId: string, asking = runId): Promise<string | null> {
+  const redis = runPublisher(asking)?.redis as Redis | undefined;
+  return (await redis?.get(RunKeys.waitedForBy(runId))) || null;
+}
+
 export interface ChildWaiter {
   runId?: string | null;
   publisher?: {
+    /** The run it belongs to. `runId` above can come from a graph's state. */
+    id?: string;
     redis?: unknown;
     refreshProgress?(at?: Date): Promise<void>;
     noteWait?(childRunId: string, ended?: string): Promise<void>;
@@ -62,7 +77,8 @@ export interface ChildWaiter {
  * depth. `ended` resolves as soon as the child's state says it ended (done,
  * failed, or given up). If the waiting run is cancelled or given up, the
  * child, started only for this wait, is interrupted too. `stop` records how
- * the wait ended; a run no longer waited for goes on on its own.
+ * the wait ended; a run no longer waited for goes on on its own. Who waits is
+ * written down for the child's engine too (`waitedForBy`).
  */
 export function followChild(waiter: ChildWaiter, childRunId: string) {
   // Tool loops pass no publisher; the run's own is in the registry.
@@ -71,7 +87,14 @@ export function followChild(waiter: ChildWaiter, childRunId: string) {
   let seen = 0;
   let settle!: (status: string) => void;
   const ended = new Promise<string>(resolve => { settle = resolve; });
+  const noteWaiter = async (waits: boolean) => {
+    const key = RunKeys.waitedForBy(childRunId);
+    if (waits && publisher?.id) await redis?.set(key, publisher.id, 'PX', waitNoteMs());
+    else await redis?.del(key);
+  };
+  void noteWaiter(true).catch(() => {});
   const poll = async () => {
+    void noteWaiter(true).catch(() => {});
     const state = JSON.parse((await redis?.get(RunKeys.state(childRunId))) || '{}');
     const at = Date.parse(state.lastProgressAt);
     if (at > seen) {
@@ -94,6 +117,7 @@ export function followChild(waiter: ChildWaiter, childRunId: string) {
     async stop(status: string) {
       clearInterval(timer);
       waiter.signal?.removeEventListener('abort', endChild);
+      await noteWaiter(false).catch(() => {});
       await noted;
       await publisher?.noteWait?.(childRunId, status).catch(() => {});
     },

@@ -57,6 +57,7 @@
  * @module lib/run/RunControlRegistry
  */
 
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { RunJob } from './background-jobs';
 
 /**
@@ -643,5 +644,22 @@ export async function waitAtMost<T>(work: Promise<T>, ms: number): Promise<T | u
     return await Promise.race([work, timeout]);
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/**
+ * Asks again when an answer is lost, for `ms`; then the last error counts. Only
+ * for what may happen twice. `signal` ends the pauses in between.
+ */
+export async function again<T>(ask: () => Promise<T>, ms: number, signal?: AbortSignal): Promise<T> {
+  const began = performance.now();
+  for (let pause = 250; ; pause = Math.min(4_000, pause * 2)) {
+    try {
+      return await ask();
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (performance.now() - began + pause > ms) throw error;
+    }
+    await sleep(pause, undefined, { signal });
   }
 }

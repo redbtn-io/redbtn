@@ -815,6 +815,17 @@ export function buildAgyHome(params: {
   );
 }
 
+/**
+ * For a lane, whose commands have no time limit. The CLI gives an MCP call up after
+ * 180 s; `timeoutSeconds` of the server replaces that, and below zero there is no
+ * limit. Read from the program (1.6.7; its notes name such a limit since 1.1.3),
+ * not tried with an account.
+ */
+export function withoutCallLimit(mcpConfig: Record<string, unknown>): Record<string, unknown> {
+  const servers = Object.entries((mcpConfig.mcpServers ?? {}) as Record<string, object>);
+  return { ...mcpConfig, mcpServers: Object.fromEntries(servers.map(([name, server]) => [name, { ...server, timeoutSeconds: -1 }])) };
+}
+
 // =============================================================================
 // The persistent token cache
 // =============================================================================
@@ -1508,7 +1519,7 @@ export async function runAgyCliStep(
       home,
       token: startingToken,
       installationId,
-      mcpConfig: bridge.mcpConfig,
+      mcpConfig: lane ? withoutCallLimit(bridge.mcpConfig) : bridge.mcpConfig,
       grants: agyGrants(home),
     });
 

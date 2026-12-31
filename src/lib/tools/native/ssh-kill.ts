@@ -7,8 +7,9 @@
  *
  * 1. Look up the job in the Redis hash.
  * 2. On its machine (`END` in `_job-script.ts`): signal the job's whole process
- *    group and everything that descends from it, wait up to 5 s, send KILL to
- *    what is left, and look again.
+ *    group and everything that descends from it, wait up to 5 s, send KILL to what is
+ *    left, and look again. In the container of a lane also what has become
+ *    independent of it. A job that has already ended is not touched.
  * 3. Update the job's hash entry with what was seen.
  *
  * `TERM` (default), `KILL`, `INT` and `QUIT` end the job this way. `HUP`, `USR1`
@@ -18,9 +19,10 @@
  *
  * What was seen after the last look, not what was asked for: `gone`, the numbers
  * that `ended`, the processes `remaining` (then the call is an error,
- * `STILL_RUNNING`), and those `leftAlone`: they moved to a group of their own, or
- * nothing proves that they belong to the job. A job that had already ended keeps
- * its status and exit code and is a success.
+ * `STILL_RUNNING`), and those `leftAlone`: they have become independent (a tmux
+ * server, another daemon, and all under it), so others may use them by now; or the job
+ * had already ended; or nothing proves that they belong to it. A job that had already
+ * ended keeps its status and exit code and is a success.
  *
  * A job of an older version shares its connector's group and has no recorded
  * start time. It is ended through its children, and `note` says so.
@@ -49,9 +51,9 @@ import type {
 } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
-import { endJobs, JOB_KILL_AFTER_SECONDS } from '../../run/background-jobs';
-import { isJobId } from './_job-script';
-import { fromRecord, jobsHashKey, getRedisClient, type AsyncJobMetadata } from './_job-store';
+import { endJobs, findJob, JOB_KILL_AFTER_SECONDS } from '../../run/background-jobs';
+import { inOwnContainer } from '../../run/lane';
+import { LEFT_ALONE } from './_job-script';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -90,7 +92,7 @@ function resolveUserId(context: NativeToolContext): string {
 const sshKill: NativeToolDefinition = {
   annotations: destroys(),
   description:
-    'End a job started by ssh_run_async, with all its child processes: signal TERM (default, graceful), INT, QUIT or KILL, then KILL for what is still there after 5 s, then a check. The answer says what is gone and what is not. HUP, USR1 and USR2 are only delivered. Idempotent — succeeds when the job has already ended.',
+    'End a job started by ssh_run_async, with all its child processes: signal TERM (default, graceful), INT, QUIT or KILL, then KILL for what is still there after 5 s, then a check. The answer says what is gone and what is not. Only listed, in leftAlone: a daemon that has become independent of the job, such as a tmux server, with all under it (except in the container of a lane), and whatever is left of a job that has already ended. HUP, USR1 and USR2 are only delivered. Idempotent — succeeds when the job has already ended.',
   server: 'system',
 
   inputSchema: {
@@ -151,19 +153,7 @@ const sshKill: NativeToolDefinition = {
     const { environmentId, jobId } = args;
 
     // ── Look up PID ─────────────────────────────────────────────────────────
-    let meta: AsyncJobMetadata | null = null;
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const redis: any = await getRedisClient();
-      const raw = await redis.hget(jobsHashKey(environmentId), jobId);
-      if (raw && isJobId(jobId)) {
-        meta = fromRecord(raw, jobId);
-      }
-    } catch (redisErr: unknown) {
-      const msg = redisErr instanceof Error ? redisErr.message : String(redisErr);
-      console.warn(`[ssh_kill] Redis lookup failed for env=${environmentId} job=${jobId}: ${msg}`);
-    }
-
+    const meta = await findJob(environmentId, jobId, context?.runId);
     if (!meta) {
       return {
         content: [{
@@ -221,7 +211,8 @@ const sshKill: NativeToolDefinition = {
     const ending = !ONLY_DELIVERED.includes(signal);
     let ends;
     try {
-      ends = await endJobs(session, environmentId, [meta], signal, ending ? JOB_KILL_AFTER_SECONDS : null);
+      const runId = context?.runId ?? (context?.state as AnyObject | undefined)?.runId;
+      ends = await endJobs(session, environmentId, [meta], inOwnContainer(runId, environmentId), signal, ending ? JOB_KILL_AFTER_SECONDS : null);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       return {
@@ -253,7 +244,7 @@ const sshKill: NativeToolDefinition = {
       !end.started && 'The job had not started on the machine.' + (ending ? ' It will not start any more.' : ''),
       end.started && !meta.startTime && meta.pid &&
         'Started by an older version, without a process group of its own: ended through its child processes, as far as they could be found.',
-      end.leftAlone.length > 0 && 'The processes in leftAlone were not signalled and are still running.',
+      end.leftAlone.length > 0 && LEFT_ALONE,
     ].filter(Boolean);
     console.log(`[ssh_kill] env=${environmentId} jobId=${jobId} pid=${meta.pid} signal=${signal} wasRunning=${end.wasRunning} gone=${gone} ended=${end.ended.length} remaining=${end.remaining.length}`);
 

@@ -156,7 +156,7 @@ describe('run_command — timeout default', () => {
     }
   });
 
-  test('on a push connector a lane ends its own command: no mark, and nothing looks for leftovers', async () => {
+  test('on a push connector a lane ends its own command: nothing looks for leftovers', async () => {
     const lane = new Lane('test-run');
     vi.mocked(loadAndResolveEnvironment).mockResolvedValue({ env: { ...FAKE_ENV, kind: 'desktop-agent' }, sshKey: '' } as any);
     const sent: Array<{ command: string; env?: Record<string, string> }> = [];
@@ -171,7 +171,7 @@ describe('run_command — timeout default', () => {
       const reply = await runCommandTool.handler({ command: 'npm test' }, makeMockContext());
       expect(reply.isError).toBeUndefined();
       expect(sent[0].env).toEqual({ REDBTN_NO_SESSION: '1' });
-      expect(sent.some(({ command }) => command.includes('RDBTN_JOB'))).toBe(false);
+      expect(sent.some(({ command }) => command.includes('redbtn-jobs'))).toBe(false);
     } finally {
       lane.close();
     }

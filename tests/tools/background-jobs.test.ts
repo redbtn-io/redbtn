@@ -4,7 +4,7 @@
  * are stand-ins (`_job-world.ts`).
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
@@ -25,17 +25,18 @@ import sshKill from '../../src/lib/tools/native/ssh-kill';
 import sshJobs from '../../src/lib/tools/native/ssh-jobs';
 import runCommand from '../../src/lib/tools/native/run-command';
 import { adoptRunJobs } from '../../src/lib/tools/native/_job-store';
-import { endCommand, parseEnd, startCommand } from '../../src/lib/tools/native/_job-script';
+import { endCommand, JOB_MARK, parseEnd, startCommand } from '../../src/lib/tools/native/_job-script';
 import { endJobsOnCancel } from '../../src/lib/run/background-jobs';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { EnvironmentSession } from '../../src/lib/environments/EnvironmentSession';
 import { loadAndResolveEnvironment } from '../../src/lib/environments/loadAndResolveEnvironment';
 import { environmentManager } from '../../src/lib/environments/EnvironmentManager';
 import {
-  alive, Cleanup, context, ENV, HAS_PROC, liveKill, LocalSession, makeRedis, olderStart, pidsIn, processState, sshServer, until, wait,
+  alive, Cleanup, context, daemon, ENV, HAS_PROC, liveKill, LocalSession, makeRedis, olderStart, pidsIn, processState, sshServer, until, wait,
 } from './_job-world';
 
 const environmentId = ENV.environmentId;
+const TMUX = spawnSync('tmux', ['-V']).status === 0;
 let redis: ReturnType<typeof makeRedis>;
 let session: LocalSession;
 let cleanup: Cleanup;
@@ -80,6 +81,7 @@ beforeEach(() => {
   use(new LocalSession());
   vi.mocked(loadAndResolveEnvironment).mockImplementation(async () => ({ env: ENV, sshKey: '' }));
   vi.spyOn(console, 'log').mockImplementation(() => {});
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
 });
 afterEach(async () => {
   runs.forEach((id) => runControlRegistry.unregister(id));
@@ -283,15 +285,126 @@ describe('ending a job', () => {
     expect(await call(sshTail, { jobId: other.jobId })).toMatchObject({ isRunning: false, exitCode: 5, stdout: 'started\n' });
   });
 
-  test.runIf(HAS_PROC)('a child in another group ends with its parent; one that broke away is named and left alone', async () => {
-    const { jobId } = await start(`setsid sleep 804 & echo $! >> ${dir}/pids; (setsid sleep 805 & echo $! >> ${dir}/pids); wait`);
+  test.runIf(HAS_PROC)('one in another session ends too while its parent lives; without a parent it is independent, and only listed', async () => {
+    const { jobId } = await start(`trap : USR1; setsid sleep 804 & echo $! >> ${dir}/pids; (setsid sleep 805 & echo $! >> ${dir}/pids); while :; do wait; done`);
     const [child, away] = await pidsIn(`${dir}/pids`, 2);
     cleanup.pids.add(child).add(away);
     await until(() => processState(child)?.group === child && processState(away)?.group === away);
-    expect(await call(sshKill, { jobId })).toMatchObject({
-      gone: true, ended: expect.arrayContaining([child]), leftAlone: [{ pid: away, command: 'sleep', reason: 'left the group' }],
+    expect(await call(sshKill, { jobId, signal: 'USR1' })).toMatchObject({
+      gone: false, leftAlone: [{ pid: away, command: 'sleep', reason: 'left the group' }],
     });
     expect([child, away].map(alive)).toEqual([false, true]);
+    expect(await call(sshKill, { jobId })).toMatchObject({
+      gone: true, processWasRunning: true, remaining: [], leftAlone: [{ pid: away, command: 'sleep', reason: 'left the group' }],
+      note: expect.stringMatching(/still running.*on purpose/),
+    });
+    expect(alive(away)).toBe(true);
+  });
+
+  /** A person and another run use the daemon by now. All that is not the job's any more. */
+  const othersUse = async () => {
+    const [server] = await pidsIn(`${dir}/daemon`, 1);
+    const pids = [server];
+    cleanup.pids.add(server);
+    writeFileSync(`${dir}/ask`, `set -m; sleep 901 & echo $! > ${dir}/left\n`); // and the shell around it ends
+    pids.push(...await pidsIn(`${dir}/left`, 1));
+    for (const who of ['person', 'other-run']) {
+      writeFileSync(`${dir}/ask`, `echo $$ > ${dir}/${who}; sleep 900 & echo $! >> ${dir}/${who}; wait\n`);
+      pids.push(...await pidsIn(`${dir}/${who}`, 2));
+    }
+    pids.forEach((pid) => cleanup.pids.add(pid));
+    return pids.sort();
+  };
+  const listed = (answer: Answer, reason: string) => {
+    expect(new Set(answer.leftAlone.map((p: Answer) => p.reason))).toEqual(new Set([reason]));
+    expect(new Set(answer.leftAlone.map((p: Answer) => p.command))).toEqual(new Set(['bash', 'sleep']));
+    return answer.leftAlone.map((p: Answer) => p.pid).sort();
+  };
+
+  test.runIf(HAS_PROC)('one that has already ended is never killed again: what it left is only listed', async () => {
+    newRun('run-daemon');
+    const { jobId } = await start(`${daemon(dir)}; exit 4`, {}, 'run-daemon');
+    await until(() => existsSync(`/tmp/${jobId}_exit`));
+    const pids = await othersUse();
+    for (const signal of ['TERM', 'KILL', 'HUP']) {
+      const answer = await call(sshKill, { jobId, signal });
+      expect(answer).toMatchObject({ ok: true, gone: true, processWasRunning: false, exitCode: 4, ended: [], remaining: [], isError: false });
+      expect(listed(answer, 'the job had ended')).toEqual(pids);
+    }
+    expect(await record(jobId)).toMatchObject({ status: 'exited', exitCode: 4 });
+    runControlRegistry.cancel('run-daemon', 'stop');
+    await until(() => vi.mocked(console.warn).mock.calls.some(([text]) => String(text).includes(`job=${jobId} left behind`)));
+    expect(pids.filter(alive)).toEqual(pids);
+  });
+
+  test.runIf(HAS_PROC).each(['ssh_kill', 'cancel'])('one that runs ends with its group and its living descendants, and the daemon it started goes on with all that others run in it (%s)', async (how) => {
+    newRun(`run-server-${how}`);
+    const note = `echo $! >> ${dir}/mine`;
+    const { jobId, pid } = await start(`${daemon(dir)}; sleep 831 & ${note}; setsid sleep 832 & ${note}; (sleep 833 & ${note}); (timeout 600 sleep 834 & ${note})
+      setsid bash -c '(timeout 600 sleep 835 & ${note}); setsid sleep 836 & ${note}; wait' & ${note}; bash -c 'set -m; sleep 837 & ${note}; wait' & ${note}; wait`, {}, `run-server-${how}`);
+    const mine = [pid, ...await pidsIn(`${dir}/mine`, 9)];
+    mine.forEach((p) => cleanup.pids.add(p));
+    const pids = await othersUse();
+    if (how === 'ssh_kill') {
+      const answer = await call(sshKill, { jobId });
+      expect(answer).toMatchObject({ ok: true, gone: true, processWasRunning: true, exitCode: 143, remaining: [], isError: false });
+      expect(listed(answer, 'left the group')).toEqual(pids);
+    } else {
+      runControlRegistry.cancel(`run-server-${how}`, 'stop');
+      await until(() => !mine.some(alive), 10_000);
+      await until(() => redis.data.get(jobsHashKey(environmentId))!.get(jobId)!.includes('"killed"'));
+    }
+    expect(mine.filter(alive)).toEqual([]);
+    expect(pids.filter(alive)).toEqual(pids);
+    // Over by now, so nothing happens to it a second time either.
+    expect(listed(await call(sshKill, { jobId, signal: 'KILL' }), 'the job had ended')).toEqual(pids);
+    expect(pids.filter(alive)).toEqual(pids);
+  });
+
+  test.runIf(HAS_PROC && TMUX)('a real tmux server that a job was the first to use', async () => {
+    const tmux = `tmux -S ${dir}/socket`;
+    const sh = (command: string) => execFileSync('/bin/bash', ['-c', command], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, TERM: 'xterm' } });
+    const panes = () => sh(`${tmux} list-panes -a -F '#{session_name} #{pane_pid}'`).trim().split('\n').sort();
+    try {
+      const over = await start(`${tmux} new-session -d -s build 'sleep 600'`);
+      await until(() => existsSync(`/tmp/${over.jobId}_exit`));
+      sh(`${tmux} new-session -d -s person bash`);
+      const runs = await start(`${tmux} new-session -d -s work 'sleep 601'; echo ready; sleep 602`);
+      await until(() => readFileSync(`/tmp/${runs.jobId}_out`, 'utf8') === 'ready\n');
+      const before = panes();
+      expect(before.map((pane) => pane.split(' ')[0])).toEqual(['build', 'person', 'work']);
+      expect(await call(sshKill, { jobId: over.jobId })).toMatchObject({ gone: true, ended: [], leftAlone: expect.arrayContaining([
+        { pid: expect.any(Number), command: 'tmux: server', reason: 'the job had ended' }, { pid: Number(before[1].split(' ')[1]), command: 'bash', reason: 'the job had ended' },
+      ]) });
+      expect(await call(sshKill, { jobId: runs.jobId })).toMatchObject({ gone: true, processWasRunning: true });
+      expect(panes()).toEqual(before);
+
+      // The other way round: the job that started the server still runs.
+      sh(`${tmux} kill-server`);
+      const first = await start(`${tmux} new-session -d -s build 'sleep 603'; echo ready; sleep 604`);
+      await until(() => readFileSync(`/tmp/${first.jobId}_out`, 'utf8') === 'ready\n');
+      sh(`${tmux} new-session -d -s person bash`);
+      const two = panes();
+      expect(await call(sshKill, { jobId: first.jobId })).toMatchObject({ gone: true, processWasRunning: true, leftAlone: expect.arrayContaining([
+        expect.objectContaining({ command: 'tmux: server', reason: 'left the group' }),
+      ]) });
+      expect(alive(first.pid)).toBe(false);
+      expect(panes()).toEqual(two);
+    } finally {
+      try { sh(`${tmux} kill-server`); } catch { /* gone */ }
+    }
+  });
+
+  test.runIf(HAS_PROC)('an end that was cut off is finished by the next one, although the job has its exit code by then', async () => {
+    const job = await start(`trap "" TERM; echo $$ > ${dir}/pids; (trap "" TERM; exec setsid -w sleep 838) & echo $! >> ${dir}/pids; exec sleep 839`);
+    const pids = [job.pid, ...await pidsIn(`${dir}/pids`, 2)];
+    pids.forEach((pid) => cleanup.pids.add(pid));
+    session.edit = (c) => c.replace('\neach tell\n', '\nexit\n').replace('each hit KILL', 'exit'); // its connection broke after TERM
+    expect(await call(sshKill, { jobId: job.jobId })).toMatchObject({ code: 'STATE_UNKNOWN' });
+    writeFileSync(`/tmp/${job.jobId}_exit`, '143\n'); // the leader has written it meanwhile
+    session.edit = (c) => c;
+    expect(await call(sshKill, { jobId: job.jobId })).toMatchObject({ gone: true, remaining: [], exitCode: 143 });
+    expect(pids.filter(alive)).toEqual([]);
   });
 
   test('HUP, USR1 and USR2 are delivered and end nothing', async () => {
@@ -639,6 +752,42 @@ describe.runIf(HAS_PROC)('run_command on a connector that kills only the shell',
     expect((await beside).stdout).toBe('fine\n');
   });
 
+  test.each([
+    ['shared', 'cancel'], ['shared', 'timeout'], ['own', 'cancel'], ['own', 'timeout'],
+  ] as const)('what has left the group of the command ends too, but not a daemon: that is listed (connector: %s, %s)', async (groups, how) => {
+    use(new LocalSession(groups));
+    const note = `echo $! >> ${dir}/mine`;
+    // The last one has no parent any more, but is still in the command's session.
+    const command = `${daemon(dir)}; setsid sleep 823 & ${note}; bash -c 'set -m; sleep 824 & ${note}; wait' & ${note}
+      (timeout 600 sleep 825 & ${note}); timeout 600 bash -c 'echo $$ >> ${dir}/mine; while :; do sleep 0.1; done'`;
+    newRun(`run-away-${groups}`);
+    const answer = run({ command, ...(how === 'timeout' ? { timeout: 6_000 } : {}) }, `run-away-${groups}`);
+    const mine = await pidsIn(`${dir}/mine`, 5);
+    const [server] = await pidsIn(`${dir}/daemon`, 1);
+    writeFileSync(`${dir}/ask`, `echo $$ > ${dir}/person; exec sleep 900\n`);
+    writeFileSync(`${dir}/ask`, `set -m; sleep 901 & echo $! > ${dir}/left\n`); // and the shell around it ends
+    const others = [server, ...await pidsIn(`${dir}/person`, 1), ...await pidsIn(`${dir}/left`, 1)].sort();
+    [...mine, ...others].forEach((pid) => cleanup.pids.add(pid));
+    if (how === 'cancel') runControlRegistry.cancel(`run-away-${groups}`, 'stop');
+    const reply = await answer;
+    expect(reply).toMatchObject(how === 'cancel' ? { code: 'KILLED_BY_INTERRUPT', exitCode: 130 } : { success: false });
+    expect(mine.filter(alive)).toEqual([]);
+    expect(others.filter(alive)).toEqual(others);
+    expect(reply.leftAlone.map((p: Answer) => p.pid).sort()).toEqual(others);
+    expect(reply.note).toMatch(/still running.*on purpose/);
+  });
+
+  test.each(['shared', 'own'] as const)('a command that ends well at the signal of a cancel is an interrupted one all the same (connector: %s)', async (groups) => {
+    use(new LocalSession(groups));
+    newRun(`run-well-${groups}`);
+    const answer = run({ command: `trap 'echo saved; exit 0' TERM; echo $$ > ${dir}/pids; while :; do sleep 0.1; done` }, `run-well-${groups}`);
+    const [pid] = await pidsIn(`${dir}/pids`, 1);
+    cleanup.pids.add(pid);
+    runControlRegistry.cancel(`run-well-${groups}`, 'stop');
+    expect(await answer).toMatchObject({ code: 'KILLED_BY_INTERRUPT', exitCode: 130 });
+    expect(alive(pid)).toBe(false);
+  });
+
   test('waiting for its turn does not count: a queued command gets its full time', async () => {
     const first = session.exec('sleep 3');
     const answer = run({ command: 'sleep 1.5; echo done', timeout: 2_000 });
@@ -656,4 +805,44 @@ describe.runIf(HAS_PROC)('run_command on a connector that kills only the shell',
     expect(await run({ command: 'echo hi' })).toMatchObject({ success: true, stdout: 'hi\n' });
     expect(session.commands).toEqual(['echo hi']);
   });
+});
+
+describe.runIf(HAS_PROC)('a daemon whose session has no leader any more', () => {
+  const end = (descendants?: number[]) => {
+    const jobId = 'cmd_Daemon123456';
+    // In a group of its own (`set -m`), so nothing of the leader's group is left in its session either.
+    const pid = Number(execFileSync('setsid', ['bash', '-c', 'set -m; sleep 60 >/dev/null 2>&1 & echo $!'], { env: { ...process.env, [JOB_MARK]: jobId } }).toString());
+    cleanup.pids.add(pid);
+    expect(alive(pid)).toBe(true);
+    expect(parseEnd(spawnSync('sh', ['-c', endCommand([{ jobId, descendants }], 'TERM', 2)]).stdout.toString())).not.toBeNull();
+    return alive(pid);
+  };
+
+  test('goes on when the machine was asked and found no descendants', () => {
+    expect(end([])).toBe(true);
+  });
+
+  test("is taken for the command's when nobody could ask", () => {
+    expect(end()).toBe(false);
+  });
+});
+
+test.runIf(HAS_PROC)('an older connector that is a service: a daemon with the same parent as the connector is not the command', async () => {
+  const jobId = 'cmd_Service12345';
+  // `setsid -f`: it leads its session, and its parent is the process that gets all orphans, as for a service.
+  writeFileSync(`${dir}/connector`, `
+    ${JOB_MARK}=${jobId} sh -c '(setsid sleep 60 > /dev/null 2>&1 & echo $! > ${dir}/daemon); echo $$ > ${dir}/shell; exec sleep 60' &
+    while [ ! -s ${dir}/shell ]; do sleep 0.1; done
+    sh -c "$(cat ${dir}/ask)" > ${dir}/look.new; mv ${dir}/look.new ${dir}/look
+    wait
+  `);
+  writeFileSync(`${dir}/ask`, endCommand([{ jobId }], '0', null)); // not in its arguments: a connector has none of it
+  spawnSync('setsid', ['-f', 'bash', `${dir}/connector`], { stdio: 'ignore' });
+  const [daemon] = await pidsIn(`${dir}/daemon`, 1);
+  const [shell] = await pidsIn(`${dir}/shell`, 1);
+  [daemon, shell].forEach((pid) => cleanup.pids.add(pid));
+  await vi.waitFor(() => expect(existsSync(`${dir}/look`)).toBe(true), 10_000);
+  const running = parseEnd(readFileSync(`${dir}/look`, 'utf8'))!.get(jobId)!.remaining.map(({ pid }) => pid);
+  expect(running).toContain(shell);
+  expect(running).not.toContain(daemon);
 });
