@@ -278,6 +278,16 @@ describe('the current message is there once, as the last one', () => {
     expect(messages.map((m) => m.attachments[0].attachmentId)).toEqual(['att_2', 'att_1']);
   });
 
+  it('uses the closest timestamp when two people send the same words or filename within half a second', async () => {
+    const group = [says('ok', 0), says('ok', 0.3, { senderId: 'user_b' })];
+    expect(texts(await history(group, 'ok', { runId: run(0) }))).toEqual(['Bob: ok', 'Alice: ok']);
+    const files = [{ kind: 'image', filename: 'photo.png' }];
+    const albums = [says('', 0, { attachments: [{ ...photo('att_a'), ...files[0] }] }),
+      says('', 0.3, { senderId: 'user_b', attachments: [{ ...photo('att_b'), ...files[0] }] })];
+    const result = await history(albums, '', { runId: run(0), files });
+    expect(result.map((m) => m.attachments[0].attachmentId)).toEqual(['att_b', 'att_a']);
+  });
+
   it('the answer before it failed or was cut off', async () => {
     const chat = (kind: string) => [says('one', 0), says('two', 5), answers('par', 5.2, { runId: run(0), kind })];
     expect(texts(await history(chat('error'), 'two'))).toEqual(['one', 'two']);

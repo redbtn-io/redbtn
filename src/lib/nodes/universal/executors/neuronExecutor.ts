@@ -18,7 +18,7 @@ import { describeToolResultImages } from '../../../media/describe-image';
 import { stripImageDataForRecord } from '../../../media/image-prep';
 import type { NeuronStepConfig, ToolRef } from '../types';
 import { renderTemplate, getNestedProperty } from '../templateRenderer';
-import { executeWithErrorHandlingDetailed, recordStepError, clearStepError, buildContinueValue } from './errorHandler';
+import { executeWithErrorHandlingDetailed, recordStepError, clearStepError, buildContinueValue, mayHaveRun } from './errorHandler';
 import { AudioStreamPipeline } from '../../../tts/audio-stream';
 import { ParserExecutor, type ParserToolExecutor } from './parserExecutor';
 import { getParserRegistry } from './parserRegistry';
@@ -811,6 +811,7 @@ async function executeNeuronWithFallback(
   try {
     return await executeNeuronInternal(config, state);
   } catch (primaryError) {
+    if (mayHaveRun(primaryError)) throw primaryError;
     const code = classifyFallbackTrigger(primaryError);
     if (!code) throw primaryError;
 
@@ -2120,7 +2121,7 @@ async function buildBaseMessagesForToolLoop(
     addAudioToLastUserMessage(messages, config, state);
     const person = messages.flatMap((m, i): PersonMessage[] => {
       const raw = messagesArray[i] ?? m;
-      return isUserMessage(m) ? [{ key: messageKey(raw), content: m.content, bare: !raw.name && !raw.attachments }] : [];
+      return isUserMessage(m) ? [{ key: messageKey(raw), content: m.content }] : [];
     });
 
     if (config.systemPrompt || state.systemPrefix) {
@@ -2542,6 +2543,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
   const completionCheck = resolveCompletionCheck(config.completion);
   let completionNudges = 0;
   let askedAgain = false;
+  let modelRetries = 0;
   let consecutiveRefusals = 0;
   let stopLoop = false;
   const neuronStepId = config.outputField;
@@ -2699,9 +2701,20 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       }
       // Not a word is an empty answer, too, where somebody waits for one.
       if (invokeErr?.message !== EMPTY_STREAM || !(await answerMissing(config, state, ''))) {
-        throw new Error(
+        // Restarting the step (including on a fallback model) would discard
+        // completed calls. Retry only the failed request, with its results.
+        const retry = config.errorHandling?.retry ?? 0;
+        if (lastToolName && !written && Number.isFinite(retry) && modelRetries < retry) {
+          modelRetries++;
+          await new Promise((resolve) => setTimeout(resolve, config.errorHandling?.retryDelay ?? 1000));
+          iteration--;
+          continue;
+        }
+        const failure = new Error(
           `LLM invocation failed during tool-use loop (iteration ${iteration + 1}): ${invokeErr instanceof Error ? invokeErr.message : String(invokeErr)}`
         );
+        if (lastToolName) Object.assign(failure, { mayHaveRun: true });
+        throw failure;
       }
       response = new AIMessage({ content: '' });
     }
@@ -2816,17 +2829,17 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       );
     };
 
+    const stopBeforeCall = (index: number): never => {
+      for (const call of toolCalls.slice(index)) {
+        messages.push({ role: 'tool', tool_call_id: call?.id, name: call?.name ?? 'unknown_tool', content: NOT_STARTED_TOOL_RESULT });
+      }
+      showImages();
+      throw stop('before a tool call');
+    };
+
     // Dispatch each tool call.
     for (const [index, toolCall] of toolCalls.entries()) {
-      // Cooperative abort check before dispatch. What the calls before this
-      // one returned stays; those from here on have not begun.
-      if (stopped()) {
-        for (const call of toolCalls.slice(index)) {
-          messages.push({ role: 'tool', tool_call_id: call?.id, name: call?.name ?? 'unknown_tool', content: NOT_STARTED_TOOL_RESULT });
-        }
-        showImages();
-        throw stop('before a tool call');
-      }
+      if (stopped()) stopBeforeCall(index);
 
       // Tool call shape: { id, name, args, type? } in LangChain core.
       const toolName: string = toolCall?.name ?? toolCall?.function?.name ?? 'unknown_tool';
@@ -2920,6 +2933,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       }
       consecutiveRefusals = 0;
 
+      if (stopped()) stopBeforeCall(index);
       // Register an onCancel callback so an external interrupt can abort the
       // in-flight tool dispatch. The dispatcher itself reads
       // `ctx.abortSignal` (sourced from RunControlRegistry above), so this
@@ -2951,6 +2965,12 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         });
       }
 
+      // Narration and tool_start both await I/O. Recheck immediately before dispatch.
+      if (stopped()) {
+        if (onCancelHandler) runCtx?.controller.signal.removeEventListener('abort', onCancelHandler);
+        await runPublisher?.toolError(toolId, NOT_STARTED_TOOL_RESULT, { triggeredBy: 'neuron', neuronStepId });
+        stopBeforeCall(index);
+      }
       let result: unknown;
       let toolFailed = false;
       try {
@@ -2972,7 +2992,6 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
           credentials: toolCredentials,
           requireToolAuthorization,
         });
-        lastToolResult = result;
         lastToolName = displayName;
         repeatGuard.record(toolName, dispatchArgs, result);
       } catch (dispatchErr: any) {
@@ -2988,7 +3007,10 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
           if (onCancelHandler && runCtx?.controller?.signal) {
             try { runCtx.controller.signal.removeEventListener('abort', onCancelHandler); } catch { /* ignore */ }
           }
-          throw new Error(`Tool '${toolName}' failed during neuron tool-use loop: ${errMsg}`);
+          // A step retry would also repeat any earlier calls in this batch.
+          throw Object.assign(new Error(`Tool '${toolName}' failed during neuron tool-use loop: ${errMsg}`), {
+            mayHaveRun: !!lastToolName || mayHaveRun(dispatchErr),
+          });
         }
         // 'fallback' or 'skip' — append the error as the tool result so the
         // LLM can react. Both behave the same here because we always need
@@ -2996,7 +3018,6 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         // An interrupt killed this call: say so plainly, so the run that
         // continues this transcript knows the result is unknown, not an error.
         result = abortSignal?.aborted ? INTERRUPTED_TOOL_RESULT : { error: errMsg, _toolError: true };
-        lastToolResult = result;
       } finally {
         if (!abortSignal?.aborted) lane?.activity();
         if (onCancelHandler && runCtx?.controller?.signal) {
@@ -3004,34 +3025,30 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         }
       }
 
+      // A cancellation can snapshot the list during either await below.
+      // Record the result first so a completed call never looks unfinished.
+      let formatted = formatToolResultForModel(result);
+      lastToolResult = formatted.images.length ? formatted.text : result;
+      const toolMessage = { role: 'tool', tool_call_id: toolCallId, name: toolName, content: formatted.text };
+      messages.push(toolMessage);
+
       if (!toolFailed && runPublisher) {
         // The record gets the result minus image base64 (the model still gets
         // the pixels below): run state and archived messages must not carry
         // megabytes per screenshot.
-        await runPublisher.toolComplete(toolId, stripImageDataForRecord(result), {
+        const record = formatted.images.length && !Array.isArray((result as any)?.content)
+          ? extractAndStripImages(result, []) : stripImageDataForRecord(result);
+        await runPublisher.toolComplete(toolId, record, {
           neuronStep: neuronStepId,
           iteration,
         }, { triggeredBy: 'neuron', neuronStepId });
       }
 
-      // Append a `tool` role message so the LLM sees the result on the next
-      // iteration. Image results (e.g. desktop_screenshot) are NOT stringified
-      // into the text transcript — that would push multi-MB base64 through the
-      // context window and fail the next call. Instead the `tool` message
-      // carries compact base64-free metadata and the image is queued as a
-      // vision part (see pendingImages, flushed after the loop).
-      // Step opt-in for a model that cannot take images: swap each image
-      // block for a vision-model description before it reaches the thread.
+      // A model that cannot take images gets a description in the same slot.
       if ((config as any).toolImages === 'describe') {
-        result = await describeToolResultImages(result, 'replace');
+        formatted = formatToolResultForModel(await describeToolResultImages(result, 'replace'));
+        toolMessage.content = formatted.text;
       }
-      const formatted = formatToolResultForModel(result);
-      messages.push({
-        role: 'tool',
-        tool_call_id: toolCallId,
-        name: toolName,
-        content: formatted.text,
-      });
       const parts = formatted.images.map((url) => ({ type: 'image_url', image_url: { url } }));
       // A stored file the agent opened by its id can be loaded again, like the pictures of a message.
       const attachmentId = toolName === 'view_image' && parts.length === 1 && dispatchArgs.attachmentId;
@@ -3045,6 +3062,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
     // Flush any images returned this iteration as a single vision `user` turn,
     // AFTER every tool message (so tool_call/tool_result pairing stays valid).
     showImages();
+    if (stopped()) throw stop('after a tool call');
     if (stopLoop) {
       console.warn(`[NeuronExecutor] runaway guard ended the tool loop for step ${neuronStepId}`);
       break;

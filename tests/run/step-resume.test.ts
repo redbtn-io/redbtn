@@ -129,6 +129,53 @@ describe('API tool loop: interrupt, then continue', () => {
     data: { ...extra },
   });
 
+  it.each(['toolStart', 'toolComplete'] as const)('a stop during %s distinguishes unstarted and finished calls', async (event) => {
+    const redis = fakeRedis();
+    const log: string[] = [];
+    const ac = new AbortController();
+    const state = runState(redis, 'runA');
+    let snapshot: Any;
+    state.runPublisher[event] = async () => {
+      ac.abort();
+      snapshot = await loadStepResume(redis, 'runA', 'operator#2');
+    };
+    await expect(runNativeToolUseLoop({
+      config: { userPrompt: 'task A', outputField: 'data.r' }, state,
+      model: { bindTools: () => ({}) }, baseMessages: [new HumanMessage('Do it')],
+      resolvedTools: tools(log), neuronId: 'n', userId: 'u', callRunId: 'runA', abortSignal: ac.signal,
+      neuronRegistry: { callNeuron: async () => ({ content: '', tool_calls: [{ id: 'a', name: 'step', args: { n: 1 } }] }) },
+    } as Any)).rejects.toThrow();
+    const saved = await loadStepResume(redis, 'runA', 'operator#2');
+    if (event === 'toolStart') {
+      expect(log).toEqual([]);
+      expect(saved?.messages?.at(-1)?.content).toMatch(/^Not run/);
+    } else {
+      expect(log).toEqual(['step1']);
+      expect(snapshot.messages.at(-1).content).toContain('"ok":1');
+    }
+  });
+
+  it('unwrapped screenshot bytes go to the model only', async () => {
+    const redis = fakeRedis();
+    const state = runState(redis, 'runA');
+    const bytes = 'AAAA'.repeat(100);
+    const picture = { mimeType: 'image/png', base64: bytes, dataUrl: 'data:image/png;base64,' + bytes };
+    let published: Any;
+    const requests: Any[] = [];
+    (state.runPublisher as Any).toolComplete = async (_id: string, result: Any) => { published = result; };
+    await runNativeToolUseLoop({
+      config: { userPrompt: 'look', outputField: 'data.r' }, state,
+      model: { bindTools: () => ({}) }, baseMessages: [new HumanMessage('look')],
+      resolvedTools: [{ ...tools([])[0], invoke: async () => picture }], neuronId: 'n', userId: 'u', callRunId: 'runA',
+      neuronRegistry: { callNeuron: async (_id: string, _user: string, messages: Any[]) => {
+        requests.push([...messages]);
+        return requests.length === 1 ? { content: '', tool_calls: [{ id: 'a', name: 'step', args: {} }] } : { content: 'ok' };
+      } },
+    } as Any);
+    expect(JSON.stringify(requests[1])).toContain(bytes);
+    expect(JSON.stringify(published)).not.toContain(bytes);
+  });
+
   it('run A is interrupted during its 3rd tool call; run B sees A\'s calls as its own history and does not redo them', async () => {
     const redis = fakeRedis();
     const log: string[] = [];
@@ -245,4 +292,22 @@ describe('kill snapshot vs the stub a dying CLI rewrites', () => {
     expect(claudeTranscriptHasTurns({ 's.jsonl': stub })).toBe(false);
     expect(claudeTranscriptHasTurns({ 's.jsonl': real })).toBe(true);
   });
+});
+
+it('keeps credentials and inline images out of the API resume record, including copies in tool fields', async () => {
+  const redis = fakeRedis();
+  const tracker = await StepResumeTracker.create({ runId: 'runA' }, {}, 'api', 'n', { redis });
+  const data = 'data:image/png;base64,AAAA';
+  const messages = tracker.seed([
+    { role: 'system', content: 'Bearer sk-private' },
+    { role: 'user', content: 'hello' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 't1', name: 'step', args: { apiKey: 'private', image: data } }],
+      additional_kwargs: { tool_calls: [{ function: { arguments: JSON.stringify({ image: data }) } }] } },
+    { role: 'tool', tool_call_id: 't1', content: 'Bearer sk-private' },
+  ]);
+  await tracker.onError(new Error('stopped'), true);
+  const saved = await loadStepResume(redis, 'runA', 'out:neuron');
+  expect(saved?.messages).toHaveLength(4);
+  expect(JSON.stringify(saved)).not.toMatch(/private|base64|AAAA/);
+  expect(messages[2].tool_calls[0].args.image).toBe(data);
 });

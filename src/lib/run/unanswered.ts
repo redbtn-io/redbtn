@@ -18,6 +18,7 @@
  */
 import { isUsableConversationId } from '../conversation/conversation-id';
 import { getRunPublisher } from './contextLookup';
+import { toTriggerType } from './trigger-types';
 import { runControlRegistry } from './RunControlRegistry';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -48,7 +49,7 @@ function conversationOf(state: AnyObject): string | undefined {
 function startedByPerson(state: AnyObject): boolean {
   const { input, options } = state?.data ?? {};
   return !!conversationOf(state) && !input?._automation && !options?.automationRunId
-    && !['cron', 'subgraph'].includes(input?._trigger?.type);
+    && !['cron', 'subgraph'].includes(toTriggerType(input?._trigger?.type));
 }
 
 function showedSomething(state: AnyObject): boolean {

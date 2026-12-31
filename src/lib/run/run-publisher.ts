@@ -67,6 +67,7 @@ import { isUsableConversationId } from '../conversation/conversation-id';
 import { assertChatComponentSpec } from '../chat-components/spec-schema';
 import { laneFor } from './lane';
 import { heartbeatAutomationSlot, releaseAutomationSlot } from './automation-concurrency';
+import { forStoredRun } from './stored-state';
 import { redactSensitive } from '../utils/redact-sensitive';
 import { clampForLog } from '../utils/clamp-for-log';
 import { bullmqPrefix } from '../channel';
@@ -500,7 +501,7 @@ export class RunPublisher {
       userId: this.userId,
       graphId,
       graphName,
-      input: resolvedInput,
+      input: forStoredRun(resolvedInput),
       conversationId,
     });
     await this.saveState();
@@ -639,7 +640,7 @@ export class RunPublisher {
     if (output) {
       if (output.content !== undefined) this.state!.output.content = output.content;
       if (output.thinking !== undefined) this.state!.output.thinking = output.thinking;
-      if (output.data !== undefined) this.state!.output.data = output.data;
+      if (output.data !== undefined) this.state!.output.data = forStoredRun(output.data);
     }
     // `state.output.content` holds the full run output across every segment
     // (returned to automations, subgraphs, webhooks, and the API). For the
@@ -807,7 +808,7 @@ export class RunPublisher {
       type: 'run_complete',
       metadata: this.state!.metadata,
       usage: this.state!.usage,
-      output: eventOutput,
+      output: forStoredRun(eventOutput),
       exitCode,
       timestamp: Date.now(),
     });
@@ -1147,7 +1148,7 @@ export class RunPublisher {
     }
     this.state!.graph.nodesExecuted++;
     if (output) {
-      this.state!.output.data = { ...this.state!.output.data, ...output };
+      this.state!.output.data = { ...this.state!.output.data, ...forStoredRun(output) };
     }
     await this.saveState();
     await this.publish({

@@ -154,6 +154,22 @@ export interface CallNeuronOptions {
   modelOverride?: BaseChatModel | { invoke: Function; stream: Function };
 }
 
+/** A provider can ignore the signal while opening a stream or waiting for
+ * its next chunk. Keep only one cancellation listener per pending operation. */
+async function untilCancelled<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  let onAbort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    onAbort = () => reject(Object.assign(new Error('The model call was cancelled'), { name: 'AbortError' }));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([operation, cancelled]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 /**
  * Wrap an async iterable so a `cleanup()` callback fires once the consumer
  * is done with the iterator (whether by exhaustion, throw, or `return`).
@@ -165,6 +181,7 @@ export interface CallNeuronOptions {
  */
 function wrapStreamWithCleanup(
   inner: AsyncIterable<unknown>,
+  signal: AbortSignal,
   cleanup: () => void,
 ): AsyncIterable<unknown> {
   return {
@@ -179,7 +196,7 @@ function wrapStreamWithCleanup(
       return {
         async next(...args: [] | [undefined]) {
           try {
-            const r = await innerIter.next(...(args as []));
+            const r = await untilCancelled(innerIter.next(...(args as [])), signal);
             if (r.done) finish();
             return r;
           } catch (err) {
@@ -396,28 +413,20 @@ export class NeuronRegistry {
       // caller is done iterating.
       let inner: AsyncIterable<unknown>;
       try {
-        inner = await model.stream(messages as any, invokeOpts);
+        inner = await untilCancelled<AsyncIterable<unknown>>(model.stream(messages as any, invokeOpts), call.controller.signal);
       } catch (err) {
         cleanup();
         throw err;
       }
-      return wrapStreamWithCleanup(inner, cleanup);
+      return wrapStreamWithCleanup(inner, call.controller.signal, cleanup);
     }
 
     // Non-streaming path: await + cleanup. Not every client listens to the
     // signal (Google's only does while streaming), and a run that is stopped
     // must not wait for an answer that nobody reads any more.
-    const { signal } = call.controller;
-    let onAbort: () => void = () => {};
-    const cancelled = new Promise<never>((_, reject) => {
-      onAbort = () => reject(Object.assign(new Error('The model call was cancelled'), { name: 'AbortError' }));
-      if (signal.aborted) onAbort();
-      else signal.addEventListener('abort', onAbort, { once: true });
-    });
     try {
-      return await Promise.race([model.invoke(messages as any, invokeOpts) as Promise<AIMessage>, cancelled]);
+      return await untilCancelled<AIMessage>(model.invoke(messages as any, invokeOpts), call.controller.signal);
     } finally {
-      signal.removeEventListener('abort', onAbort);
       cleanup();
     }
   }

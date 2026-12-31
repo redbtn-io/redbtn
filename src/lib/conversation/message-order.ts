@@ -249,7 +249,10 @@ export function withCurrentLast<T extends ReadMessage>(messages: T[], current: C
     );
     // Without words only the file or the time tells which message it is.
     const likely = [same.filter(hasFile), same.filter(isItsReason), words(content) ? same : []].find((list) => list.length);
-    const message = likely?.pop();
+    // Several people can send the same words or filename within the clock
+    // tolerance. Prefer the nearest timestamp, as questionOf does.
+    const distance = (m: T) => asked === undefined ? Infinity : Math.abs((m.timestamp ?? 0) - asked);
+    const message = likely?.reduce((best, m) => distance(best) < distance(m) ? best : m);
     if (message) last.unshift(message);
   }
   return [...messages.filter((m) => !last.includes(m)), ...last];

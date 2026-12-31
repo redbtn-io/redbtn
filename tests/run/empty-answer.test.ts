@@ -109,6 +109,7 @@ describe('left alone', () => {
     });
     it('a run of the clock, a run of another run', async () => {
       await quiet(config, undefined, input({ _trigger: { type: 'cron' } }));
+      await quiet(config, undefined, input({ _trigger: { type: 'scheduled' } }));
       await quiet(config, undefined, input({ _trigger: { type: 'subgraph' } }));
     });
     it('a run without a conversation', async () => {

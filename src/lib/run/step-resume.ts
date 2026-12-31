@@ -34,6 +34,8 @@
  */
 import * as zlib from 'zlib';
 import { createHash } from 'node:crypto';
+import { forStoredRun } from './stored-state';
+import { redactSensitive } from '../utils/redact-sensitive';
 import { RunKeys } from './types';
 import { getRunPublisher } from './contextLookup';
 import { activeRunContext } from './private-desktops';
@@ -68,8 +70,6 @@ export interface PersonMessage {
   /** The same for this message in every run (`messageKey`). */
   key: string;
   content: unknown;
-  /** Only its text is known: the run's own input, which the conversation may hold already. */
-  bare?: boolean;
 }
 
 export interface StepResumeRecord {
@@ -145,6 +145,8 @@ export async function saveStepResume(
   record: StepResumeRecord,
 ): Promise<void> {
   const key = RunKeys.stepResume(runId);
+  // Providers may repeat arguments in content blocks and additional_kwargs.
+  if (record.kind === 'api') record = redactSensitive(forStoredRun(record));
   let body = JSON.stringify(record);
   if (Buffer.byteLength(body) > MAX_RECORD_BYTES && record.messages) {
     body = JSON.stringify({ ...record, messages: shrinkMessages(record.messages, MAX_RECORD_BYTES) });
@@ -492,11 +494,10 @@ function personMessages(messages: AnyObject[]): PersonMessage[] {
 /**
  * What the person has said that the transcript does not have yet. `said`: what
  * it has, by key. The two lists overlap: the history of a chat loses its oldest
- * messages, and gets new ones at its end. `echo`: the last message is only a
- * second copy of one before it.
+ * messages, and gets new ones at its end. The context join has already removed
+ * the run input's copy. Two messages with identical words can both be real.
  */
-function newMessages(all: PersonMessage[], said: string[] = [], idle = false): { fresh: PersonMessage[]; echo: boolean } {
-  const last = all[all.length - 1];
+function newMessages(all: PersonMessage[], said: string[] = [], idle = false): PersonMessage[] {
   // The last one started this run. It is new, whatever it says, unless nobody has reacted to it yet.
   let from = Math.max(0, all.length - 1);
   let longest = 0;
@@ -505,10 +506,7 @@ function newMessages(all: PersonMessage[], said: string[] = [], idle = false): {
     while (n <= end && n < said.length && all[end - n].key === said[said.length - 1 - n]) n++;
     if (n > longest) [longest, from] = [n, end + 1];
   }
-  const fresh = all.slice(from);
-  const known = [...fresh.slice(0, -1).map((m) => m.key), ...(idle ? said.slice(-1) : [])];
-  const echo = fresh.length > 0 && last.bare === true && known.includes(last.key);
-  return { fresh: echo ? fresh.slice(0, -1) : fresh, echo };
+  return all.slice(from);
 }
 
 export interface ContinueOptions {
@@ -546,7 +544,7 @@ export function buildContinuedMessages(
   }));
   if (notice) return [...freshSystem, ...messages, new lc.HumanMessage({ content: notice })];
 
-  const { fresh } = newMessages(options.person ?? personMessages(baseMessages), options.said, options.idle);
+  const fresh = newMessages(options.person ?? personMessages(baseMessages), options.said, options.idle);
   let content = fresh.length ? fresh.map((m) => m.content).reduce((all, next) => mergeMessageContent(all, next)) : undefined;
   if (options.idle) {
     if (content === undefined) return [...freshSystem, ...messages];
@@ -645,7 +643,7 @@ export class StepResumeTracker {
   files(person: PersonMessage[] = []): AttachmentRef[][] {
     const files = (this.resumed?.messages ?? []).map((m) => Object.values(m.pictures ?? {}));
     if (!files.some((list) => list.length)) return [];
-    const { fresh } = newMessages(person, this.resumed?.said, this.resumed?.idle);
+    const fresh = newMessages(person, this.resumed?.said, this.resumed?.idle);
     return [...files, ...fresh.map((m) => (Array.isArray(m.content) ? m.content.flatMap((part) => shownFile(part)?.file ?? []) : []))];
   }
 
@@ -656,8 +654,7 @@ export class StepResumeTracker {
     const msgs = messages?.length
       ? buildContinuedMessages(baseMessages, messages, this.checkIn ? CHECK_IN : undefined, this.previousRunId, { ...options, person, said, idle })
       : this.checkIn ? appendToLastUser(baseMessages, CHECK_IN) : [...baseMessages];
-    const echo = !!messages?.length && newMessages(person, said, idle).echo;
-    this.said = (echo ? person.slice(0, -1) : person).map((m) => m.key);
+    this.said = person.map((m) => m.key);
     this.opening = msgs.length;
     this.messagesRef = msgs;
     return msgs;
@@ -744,6 +741,12 @@ export class StepResumeTracker {
         updatedAt: Date.now(),
         ...partial,
       } as StepResumeRecord);
+      // Once the stopped successor is durable it supersedes the earlier
+      // transcript. Otherwise a later lookup can walk past a completed step
+      // and revive stale work. Keep the source during retries and failed saves.
+      if (partial.status === 'interrupted' && this.source && this.source !== this.runId) {
+        await this.forget(this.source);
+      }
     } catch (err) {
       console.warn(`[StepResume] save failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
     }

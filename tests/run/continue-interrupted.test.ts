@@ -460,3 +460,190 @@ describe.skipIf(!existsSync(path.join(DIST, 'functions/run.js')))('whole runs, o
     expect(results).toEqual([expect.stringContaining('a black cat'), INTERRUPTED_TOOL_RESULT]);
   });
 });
+
+describe('the model opening across history ordering and continuation', () => {
+  const start = Date.now() - 10_000;
+  const id = (seconds: number, who: string) => `run_${start + seconds * 1000 + 40}_${who}`;
+  const say = (chat: Chat, seconds: number, text: string, files?: Any[]) => {
+    chat.say(text, files);
+    chat.doc.messages.at(-1).timestamp = new Date(start + seconds * 1000);
+  };
+  const check = (request: Any[], opening: Any[]) => {
+    expect(JSON.stringify(request.slice(0, opening.length))).toBe(JSON.stringify(opening));
+    expect(picturesIn(request)).toEqual([url('att_photo')]);
+    expect(picturesIn([request[1]])).toEqual([url('att_photo')]);
+    expect(count(allText(request), 'Saw this?')).toBe(1);
+    expect(textOf(request.at(-1))).toMatch(/Saw this\?$/);
+  };
+
+  const group = [{ id: 'a', name: 'Ada' }, { id: 'b', name: 'Bea' }];
+  const setup = (chat: Chat, agentId: string, previous?: string) => ({
+    config: TOOLS, previous, data: { options: { conversationId: chat.doc._id, agentId } },
+  });
+
+  // Synchronize the streams so all agents are writing when the next message arrives.
+  const stopTogether = (chat: Chat, agents: string[], seconds: number, question: string) => {
+    let writing = 0;
+    return () => {
+      if (++writing === agents.length) {
+        say(chat, seconds + 3, question);
+        for (const agent of agents) chat.steer(id(seconds, agent));
+      }
+    };
+  };
+
+  describe.each([1, 2])('photo only, %i agent(s)', (size) => {
+    it.each([false, true])('question three seconds into writing, steer = %s', async (steer) => {
+      const chat = openChat();
+      chat.doc.agents = group.slice(0, size);
+      const agents = group.slice(0, size).map((agent) => agent.id);
+      say(chat, 0, '', [image('att_photo')]);
+      const hang = steer ? stopTogether(chat, agents, 0, 'Saw this?') : undefined;
+      const first = await Promise.all(agents.map((who) => chat.run(
+        [{ text: who + WRITTEN, hang }], setup(chat, who), id(0, who),
+      )));
+      if (!steer) {
+        // A waiting message is stored before the answer, whose timestamp is its start.
+        say(chat, 3, 'Saw this?');
+        chat.doc.messages.splice(1, 0, chat.doc.messages.pop());
+        for (const run of first) run.stored[0].timestamp = new Date(start + 100);
+      }
+      const next = await Promise.all(agents.map((who) => chat.run(
+        ANSWER, setup(chat, who, steer ? id(0, who) : undefined), id(3, who),
+      )));
+      for (const [i, who] of agents.entries()) {
+        check(next[i].sent[0], first[i].sent[0]);
+        expect(count(allText(next[i].sent[0]), who + WRITTEN)).toBe(1);
+        expect(next[i].answer).toBe('Black.');
+      }
+    });
+  });
+
+  it('two agents, two steers, a finished tool and partial text each time', async () => {
+    const chat = openChat();
+    chat.doc.agents = group;
+    const agents = group.map((agent) => agent.id);
+    say(chat, 0, TASK, [image('att_photo')]);
+    const pair = async (seconds: number, question: string, previous?: number) => {
+      const hang = stopTogether(chat, agents, seconds, question);
+      return Promise.all(agents.map((who) => chat.run([
+        { calls: [lookUp(who + seconds)] }, { text: who + seconds + WRITTEN, hang },
+      ], setup(chat, who, previous === undefined ? undefined : id(previous, who)), id(seconds, who))));
+    };
+    const one = await pair(0, 'How old?');
+    const two = await pair(3, 'Saw this?', 0);
+    for (const [i, who] of agents.entries()) {
+      const final = await chat.run(ANSWER, setup(chat, who, id(3, who)), id(6, who));
+      expect(JSON.stringify(two[i].sent[0].slice(0, one[i].sent[1].length))).toBe(JSON.stringify(one[i].sent[1]));
+      check(final.sent[0], two[i].sent[1]);
+      const text = allText(final.sent[0]);
+      for (const phrase of [TASK, 'How old?', who + 0 + WRITTEN, who + 3 + WRITTEN, 'found ' + who + 0, 'found ' + who + 3]) {
+        expect(count(text, phrase)).toBe(1);
+      }
+    }
+    expect(looked.sort()).toEqual(['a0', 'a3', 'b0', 'b3']);
+  });
+
+  it('identical messages from a sender without a display name are separate turns', async () => {
+    const chat = openChat();
+    delete chat.doc.participants[0].displayName;
+    say(chat, 0, 'Hello?');
+    await chat.run([{ hang: interrupt(chat, 'run_1', ['Hello?']) }], { config: TOOLS });
+    const next = await chat.run(ANSWER, { config: TOOLS, previous: 'run_1' });
+    expect(count(allText(next.sent[0]), 'Hello?')).toBe(2);
+  });
+
+  it('a steer on the last iteration saves the finished result instead of publishing a wrap-up', async () => {
+    const chat = openChat();
+    chat.say(TASK, [image('att_photo')]);
+    whileLooking(interrupt(chat, 'run_1', ['Saw this?']));
+    const first = await chat.run([{ calls: [lookUp('cat')] }], { config: { ...TOOLS, maxToolIterations: 1 } });
+    const next = await chat.run(ANSWER, { config: TOOLS, previous: 'run_1' });
+    expect(first.output).toBe('');
+    check(next.sent[0], first.sent[0]);
+    expect(next.sent[0].filter(m => m.role === 'tool').map(textOf)).toEqual(['found cat']);
+  });
+});
+
+it('after two stops and a completed step, a later run cannot revive the first transcript', async () => {
+  const chat = openChat();
+  chat.say('First task');
+  await chat.run([{ calls: [lookUp('cat')] }, { hang: interrupt(chat, 'run_1', ['Second question']) }], { config: TOOLS });
+  await chat.run([{ text: WRITTEN, hang: interrupt(chat, 'run_2', ['Third question']) }], { config: TOOLS, previous: 'run_1' });
+  const third = await chat.run(ANSWER, { config: TOOLS, previous: 'run_2' });
+  expect(third.answer).toBe('Black.');
+  // The third run was stopped in a subsequent step.
+  chat.say('New task');
+  const next = await chat.run(ANSWER, { config: TOOLS, previous: 'run_3' });
+  expect(allText(next.sent[0])).toContain('Black.');
+  expect(allText(next.sent[0])).not.toContain(INTERRUPT_NOTICE_TAG);
+  expect(await loadStepResume(chat.redis, 'run_1', 'respond#0')).toBeNull();
+});
+
+it.each(['opening', 'writing'])('steering does not wait for an uncooperative model while %s', async (phase) => {
+  const chat = openChat();
+  chat.say(TASK, [image('att_cat')]);
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  let ready!: () => void;
+  const waiting = new Promise<void>((resolve) => { ready = resolve; });
+  const client = {
+    bindTools: () => client,
+    async stream() {
+      if (phase === 'opening') { ready(); await pending; }
+      return (async function* () {
+        yield { content: WRITTEN };
+        ready();
+        await pending;
+      })();
+    },
+  };
+  const first = chat.run([], { config: TOOLS, client });
+  await waiting;
+  interrupt(chat, 'run_1', ['Saw this?'])();
+  try {
+    const result = await Promise.race([first, new Promise<null>((resolve) => setTimeout(() => resolve(null), 500))]);
+    expect(result?.stopped).toBe(true);
+    const next = await chat.run(ANSWER, { config: TOOLS, previous: 'run_1' });
+    expect(picturesIn(next.sent[0])).toEqual([url('att_cat')]);
+    expect(count(allText(next.sent[0]), WRITTEN)).toBe(phase === 'writing' ? 1 : 0);
+  } finally {
+    release();
+    await first;
+  }
+});
+
+it('retries a failed model call after a steer with the finished tool result still in the request', async () => {
+  const chat = openChat();
+  chat.say(TASK, [image('att_cat')]);
+  await chat.run([{ text: WRITTEN, hang: interrupt(chat, 'run_1', ['Saw this?']) }], { config: TOOLS });
+  const config = { ...TOOLS, errorHandling: { retry: 1, retryDelay: 1 } };
+  const next = await chat.run([{ calls: [lookUp('cat')] }, { fail: new Error('overloaded') }, ...ANSWER], { config, previous: 'run_1' });
+  expect(next.answer).toBe('Black.');
+  expect(looked).toEqual(['cat']);
+  expect(next.sent[1].at(-1)).toMatchObject({ role: 'tool', content: 'found cat' });
+  expect(next.sent[2]).toEqual(next.sent[1]);
+});
+
+it('an exhausted model retry after a tool cannot restart the step or fallback without that result', async () => {
+  const chat = openChat();
+  chat.say('Do this once');
+  const config = { ...TOOLS, fallbackNeuronId: 'backup', errorHandling: { retry: 1, retryDelay: 1 } };
+  const fail = { fail: new Error('HTTP 503 Service Unavailable') };
+  const done = await chat.run([{ calls: [lookUp('once')] }, fail, fail, ...ANSWER], { config });
+  expect(done.sent).toHaveLength(3);
+  expect(done.sent[2]).toEqual(done.sent[1]);
+  expect(done.error).toBeDefined();
+});
+
+it('a failing second tool on the resumed turn cannot repeat the first through a step retry', async () => {
+  const chat = openChat();
+  chat.say('Begin');
+  await chat.run([{ hang: interrupt(chat, 'run_1', ['Do both']) }], { config: TOOLS });
+  const config = { ...TOOLS, errorHandling: { retry: 1, retryDelay: 1 } };
+  whileLooking((q) => { if (q === 'second') throw new Error('offline'); });
+  const calls = [lookUp('first'), lookUp('second')];
+  const done = await chat.run([{ calls }, { calls }], { config, previous: 'run_1' });
+  expect(looked).toEqual(['first']);
+  expect(done.error?.message).toContain('offline');
+});

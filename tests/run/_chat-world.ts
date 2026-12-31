@@ -188,7 +188,7 @@ export class Chat {
     const answers = this.doc.messages.indexOf(last) + 1;
     const sent: Any[][] = [];
     await this.begin(runId, previous);
-    const publisher = new RunPublisher({ redis: this.redis, runId, userId: 'user_a' });
+    const publisher = new RunPublisher({ redis: this.redis, runId, agentId: data.options?.agentId, userId: 'user_a' });
     await publisher.init('chat', 'Chat', {}, CONV, 'chat', `answer_${runId}`);
     const ctx = runControlRegistry.register(runId, 'test', {
       runPublisher: publisher,
