@@ -625,14 +625,12 @@ export class RunControlRegistry {
  */
 export const runControlRegistry = new RunControlRegistry();
 
-/** Give best-effort cleanup a chance to finish without holding cancellation
- * or process shutdown open for a database reconnect. */
-export async function finishOnStop<T>(work: Promise<T>): Promise<T | undefined> {
+/** Wait for cleanup, but not for a database that is down: it goes on in the background. */
+export async function waitAtMost<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), ms); });
   try {
-    return await Promise.race([work, new Promise<undefined>(resolve => {
-      timer = setTimeout(() => resolve(undefined), 50);
-    })]);
+    return await Promise.race([work, timeout]);
   } finally {
     clearTimeout(timer);
   }

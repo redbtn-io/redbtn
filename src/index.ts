@@ -11,7 +11,7 @@ import { ChatOllama } from "@langchain/ollama";
 import { ChatOpenAI } from "@langchain/openai";
 import { ChatGoogleGenerativeAI } from '@langchain/google-genai';
 
-import { MemoryManager, redisOptions } from "./lib/memory/memory";
+import { MemoryManager } from "./lib/memory/memory";
 import { createGeminiModel, createOpenAIModel } from "./lib/models";
 import * as background from "./functions/background";
 import { McpRegistry, type McpToolScope } from "./lib/mcp/registry";
@@ -20,7 +20,7 @@ import { NeuronRegistry } from "./lib/neurons/NeuronRegistry";
 import { createLogger } from "./lib/utils/logger";
 import { RedLog } from "@redbtn/redlog";
 import { OrphanReaper, type ReaperDb } from "./lib/run/orphan-reaper";
-import { finishOnStop, runControlRegistry } from "./lib/run/RunControlRegistry";
+import { runControlRegistry } from "./lib/run/RunControlRegistry";
 
 // MCP static rosters: workers pass cached tool definitions (name, description,
 // inputSchema) to `mcpRegistry.registerStaticServer`. Exported so a worker can
@@ -95,6 +95,9 @@ export type { ParserToolExecutor } from "./lib/nodes/universal/executors/parserE
 
 // Export graph execution
 export { run, isStreamingResult } from "./functions/run";
+
+/** For the `mongoose.connect()` of a process that executes runs: starting one then outlasts a 45 s restart. */
+export const runMongoOptions = { serverSelectionTimeoutMS: 60_000 };
 export type { RunOptions, RunResult, StreamingRunResult, ConnectionFetcher } from "./functions/run";
 
 export { setGatewaySigner, type GatewaySigner } from "./lib/tools/all/gateway";
@@ -442,7 +445,7 @@ export class Red {
     this.memory = new MemoryManager(config.redisUrl);
 
     // Initialize Redis connection
-    const redis = new (require('ioredis'))(config.redisUrl, redisOptions);
+    const redis = new (require('ioredis'))(config.redisUrl);
     this.redis = redis;
 
     // Initialize RedLog for structured logging via @redbtn/redlog (used by RunPublisher)
@@ -597,7 +600,7 @@ export class Red {
     this.stopThinking();
 
     // Stop heartbeat
-    await finishOnStop(background.stopHeartbeat(this.nodeId, this.redis, this.heartbeatInterval));
+    await background.stopHeartbeat(this.nodeId, this.redis, this.heartbeatInterval);
     this.heartbeatInterval = undefined;
 
     // SIGTERM graceful marking: stop the periodic sweep and best-effort mark
@@ -616,18 +619,19 @@ export class Red {
       try {
         this.orphanReaper.stop();
         if (markInFlightInterrupted) {
-          const reason = 'engine-restart orphan — engine shutdown (SIGTERM) before run completion';
           const entries = runControlRegistry.runIds().map((runId) => {
             const ctx = runControlRegistry.get(runId);
-            runControlRegistry.cancel(runId, reason);
             return {
               runId,
               publisher: ctx?.runPublisher as { interrupt(reason?: string): Promise<void> } | undefined,
             };
           });
           if (entries.length > 0) {
-            const marked = await finishOnStop(this.orphanReaper.markShutdownInFlight(entries, reason));
-            console.log(`[Red] Orphan reaper marked ${marked ?? "unknown"}/${entries.length} in-flight run(s) interrupted on shutdown`);
+            const marked = await this.orphanReaper.markShutdownInFlight(
+              entries,
+              'engine-restart orphan — engine shutdown (SIGTERM) before run completion',
+            );
+            console.log(`[Red] Orphan reaper marked ${marked}/${entries.length} in-flight run(s) interrupted on shutdown`);
           }
         } else {
           console.log('[Red] Shutdown drain elapsed — leaving in-flight run(s) running for requeue-on-boot recovery');
@@ -648,8 +652,7 @@ export class Red {
 
     // Close Redis connection
     if (this.redis) {
-      try { await finishOnStop(this.redis.quit()); }
-      finally { this.redis.disconnect(); }
+      await this.redis.quit();
     }
 
     this.isLoaded = false;

@@ -96,11 +96,7 @@ export class RunLock {
     // on millisecond 0; default stays fail-fast.
     const deadline = Date.now() + waitMs;
     for (;;) {
-      const result = await this.redis.set(key, token, 'EX', ttl, 'NX').catch(error => {
-        // A timed-out SET may still land. Only remove our own token.
-        void this.release(conversationId, token, agentId).catch(() => {});
-        throw error;
-      });
+      const result = await this.redis.set(key, token, 'EX', ttl, 'NX');
       if (result === 'OK') break;
       if (Date.now() >= deadline) return null;
       await sleep(Math.min(retryIntervalMs, Math.max(25, deadline - Date.now())));
