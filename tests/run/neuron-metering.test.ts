@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import { MeteringPipeline, parseUsageEventEntry, Rater } from '@redbtn/redtoken';
-import { NeuronMetadataPipeline } from '../../src/lib/run/NeuronMetadataPipeline';
+// From the package root: that's the only path the ledger consumer can import.
+import { NeuronMetadataPipeline } from '../../src/index';
 import { getOrCreateMeteringClient } from '../../src/lib/run/meteringClient';
 import { mapCodexUsage } from '../../src/lib/nodes/universal/executors/codexCliExecutor';
 import { mapAgyUsage } from '../../src/lib/nodes/universal/executors/agyCliExecutor';
@@ -9,6 +10,9 @@ import { mapResultUsage, mapModelUsageEntry } from '../../src/lib/nodes/universa
 import {
   createOpencodeStreamState, handleOpencodeLine, mapOpencodeUsage,
 } from '../../src/lib/nodes/universal/executors/opencodeExecutor';
+
+// The compiler loads its built siblings with require(), which can't resolve here.
+vi.mock('../../src/lib/graphs/compiler', () => ({}));
 
 // Exercise the real redToken sample builder, publisher and stream parser. Inspect
 // the serialized data, since mutating the returned sample is already too late.
