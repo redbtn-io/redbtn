@@ -702,18 +702,31 @@ export class WorkspaceRepository {
             } },
           );
           if (claimed.modifiedCount !== 1) continue;
-          const { rescueCheckout } = await import('./rescue');
-          const { bullLifecycleQueue, workspaceNodeQueue } = await import('./WorkspaceLifecycle');
-          const rescue = await rescueCheckout(options.queue ?? bullLifecycleQueue, workspaceNodeQueue(checkout.nodeId), ws, checkout);
+          // One checkout must never stop the sweep or keep its claim forever:
+          // the claim refreshes the lease, so a throw here would hold the slot.
+          let rescue: import('./rescue').RescueReport[];
+          try {
+            const { rescueCheckout } = await import('./rescue');
+            const { bullLifecycleQueue, workspaceNodeQueue } = await import('./WorkspaceLifecycle');
+            rescue = await rescueCheckout(options.queue ?? bullLifecycleQueue, workspaceNodeQueue(checkout.nodeId), ws, checkout);
+          } catch (err) {
+            console.warn('[WorkspaceRepository] rescue of expired lane failed', checkout.runId, (err as Error)?.message);
+            rescue = [{ repository: ws.workspaceId, branch: '', status: 'failed' }];
+          }
           // An orphan's publisher has gone. Preserve the branch or skip reason
           // on the archived result without changing its terminal verdict.
           await this.db.collection('runEvents').updateOne(
             { runId: checkout.runId, userId: ws.userId },
             { $set: { rescue } },
           ).catch(() => console.warn('[WorkspaceRepository] could not annotate rescued run', checkout.runId));
-          await this.releaseWorkspace({ workspaceId: ws.workspaceId, checkoutId: checkout.checkoutId,
-            runId: checkout.runId, outcome: 'error', rescue });
-          reapedCount++;
+          try {
+            await this.releaseWorkspace({ workspaceId: ws.workspaceId, checkoutId: checkout.checkoutId,
+              runId: checkout.runId, outcome: 'error', rescue });
+            reapedCount++;
+          } catch (err) {
+            // Its original owner released it meanwhile; nothing is held.
+            console.warn('[WorkspaceRepository] expired lane already released', checkout.runId, (err as Error)?.message);
+          }
         } else expiredIds.push(checkout.checkoutId);
       }
       if (!expiredIds.length) continue;
