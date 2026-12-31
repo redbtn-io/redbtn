@@ -17,6 +17,7 @@
  */
 
 import { reads } from '../tool-annotations';
+import { withoutStoredSecrets } from './_stored-secrets';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -124,7 +125,7 @@ const getAutomationTool: NativeToolDefinition = {
 
       return {
         content: [
-          { type: 'text', text: JSON.stringify({ automation }) },
+          { type: 'text', text: JSON.stringify({ automation: withoutStoredSecrets(automation) }) },
         ],
       };
     } catch (err: unknown) {

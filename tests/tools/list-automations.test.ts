@@ -89,16 +89,9 @@ describe('list_automations — happy path', () => {
     const result = await listAutomationsTool.handler({}, makeMockContext());
     expect(result.isError).toBeFalsy();
     const body = JSON.parse(result.content[0].text);
-    expect(body.automations).toHaveLength(2);
-    expect(body.automations[0]).toMatchObject({
-      automationId: 'auto_a',
-      name: 'Daily Briefing',
-      isEnabled: true,
-      status: 'active',
-      isOwned: true,
-    });
-    expect(body.automations[0].triggers).toEqual([
-      { type: 'schedule', config: { cron: '0 8 * * *' } },
+    expect(body.automations).toEqual([
+      { automationId: 'auto_a', name: 'Daily Briefing', description: 'Sends morning summary', status: 'active', isEnabled: true, triggerTypes: ['schedule'] },
+      { automationId: 'auto_b', name: 'Disabled Bot', status: 'paused', isEnabled: false, triggerTypes: ['webhook'] },
     ]);
   });
 
