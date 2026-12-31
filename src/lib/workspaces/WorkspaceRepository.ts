@@ -113,6 +113,7 @@ export class WorkspaceRepository {
     await this.collection.createIndex({ 'activeCheckouts.checkoutId': 1 });
     await this.collection.createIndex({ 'activeCheckouts.checkoutKey': 1 });
     await this.collection.createIndex({ 'activeCheckouts.environmentId': 1 });
+    await this.collection.createIndex({ 'checkoutHistory.rescue.status': 1 }, { sparse: true });
     await this.collection.createIndex({ 'activeCheckouts.leaseExpiresAt': 1 });
   }
 

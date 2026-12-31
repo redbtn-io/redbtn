@@ -52,9 +52,9 @@ async function connectRunner(environmentId: string, userId: string): Promise<Run
 const ok = (status: RescueStatus) => status === 'saved' || status === 'clean';
 
 /**
- * A lane that did not end normally. Its checkout is released with the volume
- * kept and the rescue recorded on the history entry; then the rescue is tried.
- * A lane without a write grant keeps the volume and pushes nothing.
+ * A lane that did not end normally. Its runner is stopped with the volume
+ * kept, its checkout released with the rescue recorded on the history entry,
+ * then the rescue is tried. A lane without a write grant pushes nothing.
  */
 export async function endLane(
   repo: WorkspaceRepository, deps: RescueDeps, workspace: IWorkspace, checkout: IWorkspaceCheckout,
@@ -66,11 +66,11 @@ export async function endLane(
   }));
   const { workspaceId } = workspace;
   const { checkoutId, runId } = checkout;
+  const stopped = await reachable(deps.queue, checkout.nodeId) &&
+    await stopRunner(deps.queue, workspaceId, checkout).then(() => true, () => false);
   await repo.releaseWorkspace({ workspaceId, checkoutId, runId, outcome: 'error', rescue: reports });
   await noteRun(repo.db, runId, workspace.userId, reports);
-  if (status === 'waiting') return retryRescue(repo, deps, workspaceId, checkoutId);
-  if (await reachable(deps.queue, checkout.nodeId)) await stopRunner(deps.queue, workspaceId, checkout).catch(() => {});
-  return reports;
+  return status === 'waiting' ? retryRescue(repo, deps, workspaceId, checkoutId, stopped) : reports;
 }
 
 /**
@@ -79,7 +79,7 @@ export async function endLane(
  * per volume, because the reopened checkout holds the volume's checkout key.
  */
 export async function retryRescue(
-  repo: WorkspaceRepository, deps: RescueDeps, workspaceId: string, checkoutId: string,
+  repo: WorkspaceRepository, deps: RescueDeps, workspaceId: string, checkoutId: string, stopped = false,
 ): Promise<RescueReport[]> {
   const workspace = await repo.getWorkspace(workspaceId);
   const entry = workspace?.checkoutHistory?.find(h => h.checkoutId === checkoutId);
@@ -103,7 +103,7 @@ export async function retryRescue(
   let session: WorkspaceSession;
   try {
     // One writer: the lane's runner is gone before the folder opens again.
-    await stopRunner(deps.queue, workspaceId, entry);
+    if (!stopped) await stopRunner(deps.queue, workspaceId, entry);
     session = await acquireWorkspace(repo.db, {
       workspaceId, userId: workspace.userId, runId: entry.runId, workerId: process.env.HOSTNAME || 'engine',
       checkoutKey: entry.checkoutKey, mode: entry.mode, nodeId: entry.nodeId, reopen: true,

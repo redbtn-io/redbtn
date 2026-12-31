@@ -174,7 +174,11 @@ describe.skipIf(!available)('lane rescue by reopening the kept volume', () => {
   it('rescues after the engine restarted, whether it stopped during the lane or between ending and rescue', async () => {
     // Stopped between ending and rescue: the record was written, the attempt never ran.
     const first = await lane('run_between');
-    const dying = { ...fleet.queue, hasWorkers: async () => { throw new Error('engine stopped'); } };
+    let asked = 0;
+    const dying = { ...fleet.queue, hasWorkers: async (q: string) => {
+      if (++asked > 1) throw new Error('engine stopped');
+      return fleet.queue.hasWorkers!(q);
+    } };
     (first.session as any).queue = dying;
     await expect(first.session.release({ rescue: true })).rejects.toThrow('engine stopped');
     expect((await history('run_between')).rescue![0].status).toBe('waiting');
