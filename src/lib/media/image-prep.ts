@@ -11,10 +11,12 @@
  * worker image), box-downscaled to `maxDimension` on the long side and
  * re-encoded as JPEG (alpha flattened onto white). An image already within
  * both limits is passed through byte-for-byte. GIF and WebP are passed through
- * when small enough and refused otherwise (the caller says how to convert).
+ * when whole and small enough, and refused otherwise (the caller says how to
+ * convert). The size comes from the header, before anything is decoded.
  */
 import { PNG } from 'pngjs';
 import * as jpeg from 'jpeg-js';
+import { checkPng, imageSize, isCutOff, type ImageSize } from './image-header';
 
 export type ImageMime = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
 
@@ -23,6 +25,13 @@ export const MIN_MAX_DIMENSION = 256;
 export const MAX_MAX_DIMENSION = 4096;
 /** Raw-byte budget for one image sent to a model (base64 is ~4/3 of this). */
 export const DEFAULT_MAX_IMAGE_BYTES = 2_500_000;
+/**
+ * Decoding takes several times 4 bytes a pixel and would take the worker down.
+ * A little over 50, so that the photo of a 50-megapixel phone (8192 x 6144) fits.
+ */
+const MAX_MEGAPIXELS = 51;
+/** Longest side of a GIF or WebP, which nothing here can scale down (Anthropic takes no more). */
+const MAX_UNSCALED_DIMENSION = 8000;
 
 export interface PreparedImage {
   /** base64, no data: prefix. */
@@ -60,13 +69,14 @@ interface Rgba {
   height: number;
 }
 
-function decode(buf: Buffer, mime: ImageMime): Rgba {
+function decode(buf: Buffer, mime: ImageMime, size: ImageSize | null): Rgba {
   try {
     if (mime === 'image/png') {
+      if (size) checkPng(buf, size);
       const png = PNG.sync.read(buf);
       return { data: png.data, width: png.width, height: png.height };
     }
-    const img = jpeg.decode(buf, { useTArray: true, formatAsRGBA: true, maxResolutionInMP: 120, maxMemoryUsageInMB: 1024 });
+    const img = jpeg.decode(buf, { useTArray: true, formatAsRGBA: true, maxResolutionInMP: MAX_MEGAPIXELS, maxMemoryUsageInMB: 1024 });
     return { data: img.data, width: img.width, height: img.height };
   } catch (err) {
     throw new ImagePrepError(`could not decode ${mime}: ${err instanceof Error ? err.message : String(err)}`, 'DECODE_FAILED');
@@ -125,13 +135,24 @@ export function prepareImageForModel(
     throw new ImagePrepError('not a PNG, JPEG, GIF or WebP image (checked the file bytes, not the name)', 'UNSUPPORTED_FORMAT');
   }
 
+  const size = imageSize(buf, mime);
+  const { width, height } = size ?? { width: 0, height: 0 };
+  if (width * height > MAX_MEGAPIXELS * 1e6) {
+    throw new ImagePrepError(`${mime} of ${width}x${height} is over the ${MAX_MEGAPIXELS}-megapixel limit`, 'TOO_LARGE');
+  }
+
   if (mime === 'image/gif' || mime === 'image/webp') {
-    if (buf.length > maxBytes) {
+    const over =
+      buf.length > maxBytes ? `${buf.length} bytes is over the ${maxBytes}-byte limit`
+      : Math.max(width, height) > MAX_UNSCALED_DIMENSION ? `${width}x${height} is over the limit of ${MAX_UNSCALED_DIMENSION} pixels a side`
+      : null;
+    if (over) {
       throw new ImagePrepError(
-        `${mime} of ${buf.length} bytes is over the ${maxBytes}-byte limit and cannot be resized here; convert it to PNG first (e.g. ImageMagick: convert in.webp -resize ${maxDimension}x${maxDimension} out.png)`,
+        `${mime} of ${over} and cannot be resized here; convert it to PNG first (e.g. ImageMagick: convert in.webp -resize ${maxDimension}x${maxDimension} out.png)`,
         'TOO_LARGE',
       );
     }
+    if (!width || !height || isCutOff(buf, mime)) throw new ImagePrepError(`${mime} is damaged or cut off`, 'DECODE_FAILED');
     return {
       data: buf.toString('base64'),
       mimeType: mime,
@@ -142,7 +163,7 @@ export function prepareImageForModel(
     };
   }
 
-  const img = decode(buf, mime);
+  const img = decode(buf, mime, size);
   const target = fitWithin(img.width, img.height, maxDimension);
   if (target.w === img.width && target.h === img.height && buf.length <= maxBytes) {
     return {

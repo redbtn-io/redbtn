@@ -195,6 +195,8 @@ export interface NeuronStepConfig {
      * cache). A picture outside is one line of text. `0` switches it off. The
      * pictures of the message that started the run always go along. Only for a
      * model that sees: vision-matrix, or `capabilities.vision` on the neuron.
+     * When the provider refuses the request, it is made once more without them
+     * (executors/earlierPictures.ts).
      *
      * @default 10
      */

@@ -32,6 +32,7 @@ import { getNativeRegistry } from '../../src/lib/tools/native-registry';
 import { executeTransform } from '../../src/lib/nodes/universal/executors/transformExecutor';
 import { executeNeuron } from '../../src/lib/nodes/universal/executors/neuronExecutor';
 import { NeuronRegistry } from '../../src/lib/neurons/NeuronRegistry';
+import { forgetFailedPictures } from '../../src/lib/nodes/universal/executors/attachmentImages';
 
 /** The database: one conversation of two people. */
 const db = {
@@ -57,7 +58,7 @@ function picture(id: string, side = 2): Buffer {
 }
 const dataUrl = (id: string, side?: number) => `data:image/png;base64,${picture(id, side).toString('base64')}`;
 
-const hub = { gone: new Set<string>(), side: 2, asked: [] as Array<{ id: string; user: string }>, open: 0, mostOpen: 0 };
+const hub = { gone: new Set<string>(), files: new Map<string, Buffer>(), side: 2, asked: [] as Array<{ id: string; user: string }>, open: 0, mostOpen: 0 };
 const hubFetch = async (url: Any, init: Any) => {
   const id = String(url).match(/^http:\/\/hub\.test\/api\/v1\/attachments\/(.+)$/)?.[1];
   if (!id) throw new Error(`unexpected request: ${url}`);
@@ -67,7 +68,7 @@ const hubFetch = async (url: Any, init: Any) => {
   hub.open--;
   return hub.gone.has(id)
     ? new Response('{}', { status: 404 })
-    : new Response(new Uint8Array(picture(id, hub.side)), { status: 200 });
+    : new Response(new Uint8Array(hub.files.get(id) ?? picture(id, hub.side)), { status: 200 });
 };
 
 // ── The conversation ─────────────────────────────────────────────────────────
@@ -90,13 +91,19 @@ getNativeRegistry().register('now', nowTool);
 
 interface TurnOptions {
   neuron?: Any;
+  neuronId?: string;
   config?: Any;
   state?: Any;
+  /** The model: gets the messages and the number of the call, returns an answer or throws. */
+  model?: (messages: Any[], call: number) => Any;
+  /** Instead of `model`: the client the engine really uses. */
+  client?: Any;
 }
+let conversation = 0;
 const VISION = { provider: 'google', model: 'gemini-2.5-flash' };
 
 /** Run the agent on the stored conversation; the last stored message started the run. */
-async function turn(messages: Any[], { neuron = VISION, config = {}, state: extra = {} }: TurnOptions = {}) {
+async function turn(messages: Any[], { neuron = VISION, neuronId = 'n', config = {}, state: extra = {}, model, client }: TurnOptions = {}) {
   stored = messages;
   const last = messages[messages.length - 1];
   const sent: Any[][] = [];
@@ -106,18 +113,21 @@ async function turn(messages: Any[], { neuron = VISION, config = {}, state: extr
     ...extra,
     neuronRegistry: {
       getConfig: async () => neuron,
-      getModel: async () => ({ bindTools: () => ({}) }),
-      callNeuron: async (_id: Any, _user: Any, list: Any[], options: Any) => {
+      getModel: async () => client ?? { bindTools: () => ({}), withStructuredOutput: () => ({}) },
+      callNeuron: async (id: Any, by: Any, list: Any[], options: Any) => {
         sent.push(JSON.parse(JSON.stringify(list)));
-        return options.stream ? (async function* () { yield { content: 'ok' }; })() : { content: 'ok' };
+        if (client) return NeuronRegistry.prototype.callNeuron.call({} as Any, id, by, list as Any, options);
+        const answer = model?.(sent[sent.length - 1], sent.length) ?? { content: 'ok' };
+        return options.stream ? (async function* () { yield answer; })() : answer;
       },
     },
     data: {
       runId: 'run_history_pictures',
       userId: 'user_a',
+      conversationId: `conv_${conversation}`,
       input: { message: last.content, attachments: extra.trigger ? [] : last.attachments ?? [] },
       _trigger: extra.trigger,
-      messages: last.content ? [{ role: 'user', content: last.content }] : [],
+      messages: [{ role: 'user', content: last.content }],
     },
   };
   const loaded = await getContextTool.handler({ conversationId: CONV, format: 'llm' }, { state, publisher: null } as Any);
@@ -129,21 +139,26 @@ async function turn(messages: Any[], { neuron = VISION, config = {}, state: extr
   );
   state.data.messages = joined['data.messages'];
   await executeNeuron({
-    neuronId: 'n', systemPrompt: 'You are an assistant.', userPrompt: '{{state.data.messages}}', outputField: 'data.out', ...config,
+    neuronId, systemPrompt: 'You are an assistant.', userPrompt: '{{state.data.messages}}', outputField: 'data.out', ...config,
   } as Any, state);
-  expect(sent).toHaveLength(1);
-  return { messages: sent[0].slice(1), state };
+  if (!model) expect(sent).toHaveLength(1);
+  for (const list of sent) expect(blankParts(list)).toEqual([]);
+  return { messages: sent[sent.length - 1].slice(1), sent, state };
 }
 
 const pixels = (id: string, side?: number) => ({ type: 'image_url', image_url: { url: dataUrl(id, side) } });
 const text = (value: string) => ({ type: 'text', text: value });
+const blankParts = (messages: Any[]) =>
+  messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((p: Any) => p.type === 'text' && !p.text.trim());
 const said = (m: Any) => ({ role: m.role ?? (m.type === 'human' ? 'user' : m.type), content: m.content });
 const picturesIn = (messages: Any[]) =>
   messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((p: Any) => p.type === 'image_url').map((p: Any) => p.image_url.url);
 
 beforeEach(() => {
   clock = 0;
-  Object.assign(hub, { gone: new Set(), side: 2, asked: [], open: 0, mostOpen: 0 });
+  conversation++;
+  forgetFailedPictures();
+  Object.assign(hub, { gone: new Set(), files: new Map(), side: 2, asked: [], open: 0, mostOpen: 0 });
   vi.spyOn(mongoose.connection, 'readyState', 'get').mockReturnValue(1 as never);
   (mongoose.connection as Any).db = db;
   vi.stubEnv('WEBAPP_URL', 'http://hub.test');
@@ -197,6 +212,16 @@ for (const [path, config] of PATHS) {
       ]);
     });
 
+    it('photo with a caption, question sent right after it: no part without text', async () => {
+      const { messages } = await turn([user('my cat', [image('att_cat')]), user('Which colour is it?')], { config });
+      expect(messages.map(said)).toEqual([{ role: 'user', content: [pixels('att_cat'), text('my cat'), text('\n\nWhich colour is it?')] }]);
+    });
+
+    it('a group: a photo without text is there once', async () => {
+      const { messages } = await turn([user('hi', undefined, 'user_b'), agent('Hello.'), user('', [image('att_1')])], { config });
+      expect(messages.map(said)[2]).toEqual({ role: 'user', content: [pixels('att_1'), text('Alice: ')] });
+    });
+
     it('a photo alone starts the run', async () => {
       const { messages } = await turn([user('hi'), agent('Hello.'), user('', [image('att_1')])], { config });
       expect(said(messages[2])).toEqual({ role: 'user', content: [pixels('att_1')] });
@@ -244,6 +269,127 @@ for (const [path, config] of PATHS) {
     });
   });
 }
+
+// ── A model that refuses the pictures ────────────────────────────────────────
+
+const refusal = (status: number | undefined, message: string) => Object.assign(new Error(message), status ? { status } : {});
+const hasPicture = (messages: Any[], id: string) => picturesIn(messages).includes(dataUrl(id));
+/** Refuses every request with one of these pictures in it. */
+const refuses = (ids: string[], error = refusal(400, 'Could not process image')) => (messages: Any[]) => {
+  if (ids.some((id) => hasPicture(messages, id))) throw error;
+};
+
+const MORE_PATHS: Array<[string, Any]> = [
+  ['tools, streamed', { tools: ['now'], stream: true, streamToolTurns: true }],
+  ['structured output', { structuredOutput: { schema: { type: 'object' } } }],
+];
+for (const [path, config] of [...PATHS, ...MORE_PATHS]) {
+  describe(`a provider refuses a picture of an earlier message (${path})`, () => {
+    const chat = () => [user('my cat', [image('att_bad')]), agent('Nice.'), user('', [image('att_ok')]), agent('ok')];
+
+    it('once more without them, and not again in this conversation', async () => {
+      const messages = [...chat(), user('Which colour is it?')];
+      const first = await turn(messages, { config, model: refuses(['att_bad']) });
+      expect(first.sent).toHaveLength(2);
+      expect(first.state.data).not.toHaveProperty('error');
+      expect(picturesIn(first.messages)).toEqual([]);
+      expect(first.messages).toHaveLength(5);
+      // Plain text again: a model that cannot see may take nothing else.
+      expect(first.messages[0].content).toContain('my cat');
+      expect(first.messages[0].content).toContain('[Attached image "att_bad.png", attachmentId att_bad, not shown here]');
+
+      hub.asked = [];
+      const next = await turn([...messages, agent('Black.'), user('Sure?')], { config, model: refuses(['att_bad']) });
+      expect(next.sent).toHaveLength(1);
+      expect(picturesIn(next.messages)).toEqual([]);
+      expect(next.messages[0].content).toBe('my cat\n[Attached image "att_bad.png", attachmentId att_bad, not shown here]');
+      expect(hub.asked).toEqual([]);
+    });
+
+    it('a new picture still goes, now and in the turn after it', async () => {
+      const messages = [...chat(), user('?')];
+      await turn(messages, { config, model: refuses(['att_bad']) });
+      messages.push(agent('ok'), user('and this', [image('att_new')]));
+      const now = await turn(messages, { config, model: refuses(['att_bad']) });
+      expect([now.sent.length, picturesIn(now.messages)]).toEqual([1, [dataUrl('att_new')]]);
+      messages.push(agent('ok'), user('and?'));
+      const next = await turn(messages, { config, model: refuses(['att_bad']) });
+      expect([next.sent.length, picturesIn(next.messages)]).toEqual([1, [dataUrl('att_new')]]);
+    });
+
+    it('the picture of this message stays in, and fails as before when it is the bad one', async () => {
+      const kept = await turn([...chat(), user('this', [image('att_now')])], { config, model: refuses(['att_bad']) });
+      expect(kept.sent).toHaveLength(2);
+      expect(picturesIn(kept.messages)).toEqual([dataUrl('att_now')]);
+
+      let calls = 0;
+      const bad = (messages: Any[]) => { calls++; refuses(['att_now'])(messages); };
+      await expect(turn([user('this', [image('att_now')])], { config, model: bad })).rejects.toThrow('Could not process image');
+      expect(calls).toBe(1);
+    });
+
+    it('when it was not the pictures, the error stays and they are sent again', async () => {
+      conversation++;
+      let calls = 0;
+      const never = () => { calls++; throw refusal(400, 'max_tokens is too large'); };
+      await expect(turn([...chat(), user('?')], { config, model: never })).rejects.toThrow('max_tokens is too large');
+      expect(calls).toBe(2);
+      expect(picturesIn((await turn([...chat(), user('?')], { config })).messages)).toHaveLength(2);
+    });
+  });
+}
+
+describe('what counts as refused', () => {
+  const chat = () => [user('', [image('att_1')]), agent('ok'), user('?')];
+  const calls = async (error: Error) => {
+    let n = 0;
+    await turn(chat(), { model: (messages) => { n++; refuses(['att_1'], error)(messages); } }).catch(() => undefined);
+    return n;
+  };
+
+  it.each([
+    [413, 'Request too large'], [415, 'Unsupported media type'], [422, 'Input should be a valid string'],
+    [404, 'No endpoints found that support image input'], [500, 'image input is not supported - hint: you may need to provide the mmproj'],
+    [undefined, 'some-model is not a multimodal model'], [500, 'this model does not support vision'],
+  ])('%s %s: once more', async (status, message) => { expect(await calls(refusal(status, message))).toBe(2); });
+
+  it.each([
+    [401, 'invalid key'], [403, 'no access to vision models'], [429, 'image rate limit'], [404, 'model not found'], [500, 'internal error'],
+    [503, 'llama3.2-vision is overloaded'], [undefined, 'fetch failed'],
+  ])('%s %s: as before', async (status, message) => { expect(await calls(refusal(status, message))).toBe(1); });
+
+  it('another model in the same conversation gets them again', async () => {
+    await turn(chat(), { model: refuses(['att_1']) });
+    expect(picturesIn((await turn(chat())).messages)).toEqual([]);
+    expect(picturesIn((await turn(chat(), { neuronId: 'other' })).messages)).toHaveLength(1);
+    conversation++;
+    expect(picturesIn((await turn(chat())).messages)).toHaveLength(1);
+  });
+
+  it('pictures older than a refused one do not come back in its place', async () => {
+    hub.side = 40;
+    const old = Array.from({ length: 6 }, (_, i) => [user('', [image(`att_${i}`)]), agent('ok')]).flat();
+    const historyImageBytes = Math.round(picture('att_0', 40).length * 5.5); // two of the six go
+    const heavy = (messages: Any[]) => { if (picturesIn(messages).length) throw refusal(400, 'no'); };
+    const first = await turn([...old, user('?')], { config: { historyImageBytes }, model: heavy });
+    expect(picturesIn(first.sent[0]).length).toBeLessThan(6);
+    expect((await turn([...old, user('?')], { config: { historyImageBytes }, model: heavy })).sent).toHaveLength(1);
+  });
+
+  it('later in a tool loop: what the tools did stays, and is not done again', async () => {
+    const { sent } = await turn(chat(), {
+      config: { tools: ['now'] },
+      model: (messages, call) => {
+        if (call === 1) return { content: '', tool_calls: [{ id: 'c1', name: 'now', args: {} }] };
+        refuses(['att_1'], refusal(413, 'Request too large'))(messages);
+      },
+    });
+    expect(sent).toHaveLength(3);
+    expect(sent[2]).toHaveLength(sent[1].length);
+    expect(sent[2].slice(-2)).toEqual(sent[1].slice(-2));
+    expect(picturesIn(sent[2])).toEqual([]);
+  });
+});
 
 describe('limits', () => {
   const chat = (n: number) => [...Array.from({ length: n }, (_, i) => [user('', [image(`att_${i + 1}`)]), agent('ok')]).flat(), user('?')];
@@ -328,6 +474,42 @@ describe('files that are not pictures', () => {
   });
 });
 
+describe('the line names the tool only when the tool can open the picture', () => {
+  const HEIC = Buffer.from('00000024667479706865696300000000', 'hex');
+  const line = async (file: Any, config: Any = { historyImages: 0 }) => {
+    const { messages } = await turn([user('', [{ ...image('att_1'), ...file }]), agent('ok'), user('?')], { config: { tools: ['view_image'], ...config } });
+    return messages[0].content as string;
+  };
+
+  it.each([
+    ['a PNG', {}], ['a JPEG', { mimeType: 'image/jpeg', filename: 'a.jpg', size: 9_000_000 }], ['a small GIF', { mimeType: 'image/gif', filename: 'a.gif' }],
+    ['a PNG known by its name', { mimeType: undefined, filename: 'Shot.PNG' }],
+  ])('%s: yes', async (_name, file) => { expect(await line(file)).toContain('view_image opens it'); });
+
+  it.each([
+    ['a photo of an iPhone', { mimeType: 'image/heic', filename: 'IMG_1.HEIC' }], ['the same without a type', { mimeType: 'application/octet-stream', filename: 'IMG_1.HEIC' }],
+    ['a large GIF', { mimeType: 'image/gif', filename: 'a.gif', size: 3_000_000 }], ['a large WebP', { mimeType: 'image/webp', filename: 'a.webp', size: 3_000_000 }],
+    ['a huge file', { size: 30_000_000 }], ['nothing known', { mimeType: undefined, filename: undefined }],
+  ])('%s: no', async (_name, file) => { expect(await line(file)).toMatch(/att_1, not shown here\]$/); });
+
+  it('nor one that was tried and could not be loaded or decoded', async () => {
+    hub.gone.add('att_1');
+    expect(await line({}, {})).toMatch(/not shown here\]$/);
+    hub.gone.clear();
+    forgetFailedPictures();
+    hub.files.set('att_1', HEIC); // whatever the file says it is
+    expect(await line({}, {})).toMatch(/not shown here\]$/);
+  });
+});
+
+it('a picture that fails is asked for once, not at every step of the run', async () => {
+  hub.gone.add('att_1');
+  hub.files.set('att_2', Buffer.from('not a picture'));
+  const chat = [user('', [image('att_1')]), agent('ok'), user('', [image('att_2')]), agent('ok'), user('?')];
+  for (let step = 0; step < 5; step++) await turn(chat);
+  expect(hub.asked.map((a) => a.id)).toEqual(['att_1', 'att_2']);
+});
+
 describe('who may read what', () => {
   it('a group: loaded as the run\'s user, a picture the hub refuses is a line', async () => {
     hub.gone.add('att_private');
@@ -391,5 +573,23 @@ describe('on the wire', () => {
       expect(next.length).toBeGreaterThan(now.length);
       expect(JSON.stringify(next.slice(0, now.length))).toBe(JSON.stringify(now));
     });
+
+    // llava takes no tools.
+    for (const [path, config] of PATHS.filter(([, c]) => !c.tools || neuron.provider !== 'ollama')) {
+      it(`${neuron.provider}: a refused picture is recognised behind the real client (${path})`, async () => {
+        const bodies: string[] = [];
+        vi.stubGlobal('fetch', vi.fn(async (url: Any, init: Any) => {
+          if (String(url).startsWith('http://hub.test')) return hubFetch(url, init);
+          bodies.push(String(init.body));
+          const message = `refusal ${bodies.length}`;
+          return new Response(JSON.stringify({ error: neuron.provider === 'ollama' ? message : { message } }), { status: 400, statusText: 'Bad Request', headers: { 'content-type': 'application/json' } });
+        }));
+        const client = NeuronRegistry.prototype.createModel.call({}, { id: 'n', endpoint: '', apiKey: 'k', maxTokens: 16, ...neuron } as Any);
+        const chat = [user('my cat', [image('att_1')]), agent('ok'), user('?')];
+        await expect(turn(chat, { neuron, config, client })).rejects.toThrow('refusal 2');
+        expect(bodies.map((b) => b.includes(picture('att_1').toString('base64')))).toEqual([true, false]);
+        expect(bodies[1]).toContain('attachmentId att_1, not shown here');
+      });
+    }
   }
 });

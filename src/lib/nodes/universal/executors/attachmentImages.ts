@@ -22,7 +22,7 @@ import { DEFAULT_MAX_DIMENSION, prepareImageForModel, type PreparedImage } from 
 
 const HUB_ATTACHMENT_PATH = /^\/api\/v1\/attachments\/([A-Za-z0-9_-]+)(?:[/?#].*)?$/;
 /** Refuse bigger downloads before decoding (a 4K PNG screenshot is ~10 MB). */
-const MAX_DOWNLOAD_BYTES = 25_000_000;
+export const MAX_DOWNLOAD_BYTES = 25_000_000;
 const FETCH_TIMEOUT_MS = 20_000;
 
 /**
@@ -40,11 +40,24 @@ function prepare(buf: Buffer, maxDimension = DEFAULT_MAX_DIMENSION): PreparedIma
   return img;
 }
 
+/**
+ * Pictures that could not be loaded or decoded a few minutes ago, by user and
+ * id. Every step of a run would download them again, only to drop them again.
+ */
+const failed = new LRUCache<string, true>({ max: 10_000, ttl: 5 * 60_000 });
+
+/** For tests. */
+export function forgetFailedPictures(): void {
+  failed.clear();
+}
+
 export interface ResolveImageAttachmentsOptions {
   /** The run's user; the hub only serves attachments this user may read. */
   userId?: string;
   /** Longest side in pixels after scaling down. */
   maxDimension?: number;
+  /** Also try what failed a moment ago: somebody asked for exactly this picture. */
+  retryFailed?: boolean;
   fetchFn?: typeof fetch;
   baseUrl?: string;
   serviceKey?: string;
@@ -89,7 +102,12 @@ export async function resolveImageAttachments(
   // All downloads at the same time, and only then the CPU work, so that
   // scaling one picture cannot run another one's download into its timeout.
   const ids = attachments.map((a) => (isImage(a) ? hubAttachmentId(a) : null));
-  const loaded = await Promise.all(ids.map((id) => (id ? download(id).catch((err: Error) => err) : null)));
+  const memory = (id: string) => `${opts.userId ?? ''}:${id}`;
+  const loaded = await Promise.all(ids.map((id) => {
+    if (!id) return null;
+    if (!opts.retryFailed && failed.has(memory(id))) return new Error('failed a few minutes ago, not tried again yet');
+    return download(id).catch((err: Error) => err);
+  }));
 
   const out: AttachmentRef[] = [];
   for (const [i, a] of attachments.entries()) {
@@ -102,12 +120,14 @@ export async function resolveImageAttachments(
     try {
       if (!Buffer.isBuffer(got)) throw got;
       const img = prepare(got, opts.maxDimension);
+      failed.delete(memory(id));
       out.push({ ...a, attachmentId: a.attachmentId ?? id, mimeType: img.mimeType, size: img.bytes, url: `data:${img.mimeType};base64,${img.data}` });
       console.log(
         `[NeuronExecutor] image attachment ${id} loaded from the hub (${got.length} bytes -> ${img.bytes}${img.resized ? ', resized' : ''})`,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (!failed.has(memory(id))) failed.set(memory(id), true);
       console.warn(`[NeuronExecutor] image attachment ${id} dropped: ${msg}`);
     }
     // Let the worker's other runs breathe between two pictures.
