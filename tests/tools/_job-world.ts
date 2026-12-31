@@ -37,6 +37,10 @@ export function makeRedis() {
   return redis;
 }
 
+/** What the connector passes on of each stream: the FIRST 64 KB. */
+const CONNECTOR_KEEPS = 64 * 1024;
+const kept = (text: string) => text.slice(0, CONNECTOR_KEEPS);
+
 /**
  * How `redbtn connect` runs a command. `shared` is 0.0.17 and older: everything
  * in the connector's own process group, a timeout kills only the shell, a cancel
@@ -91,8 +95,8 @@ export class LocalSession {
       const timer = setTimeout(end, Math.min(opts.timeout ?? 60_000, 2 ** 31 - 1), 'command_timeout');
       const cancel = () => end('command_cancelled');
       if (own) opts.abortSignal?.addEventListener('abort', cancel);
-      child.stdout!.on('data', (d) => { stdout += d; });
-      child.stderr!.on('data', (d) => { stderr += d; });
+      child.stdout!.setEncoding('utf8').on('data', (d) => { stdout = kept(stdout + d); });
+      child.stderr!.setEncoding('utf8').on('data', (d) => { stderr = kept(stderr + d); });
       child.on('close', (code) => {
         clearTimeout(timer);
         opts.abortSignal?.removeEventListener('abort', cancel);
@@ -113,8 +117,8 @@ export class LocalSession {
       });
       this.connectors.push(child);
       let stdout = '', stderr = '', said = '', open = 3;
-      child.stdout!.on('data', (d) => { stdout += d; });
-      child.stderr!.on('data', (d) => { stderr += d; });
+      child.stdout!.setEncoding('utf8').on('data', (d) => { stdout = kept(stdout + d); });
+      child.stderr!.setEncoding('utf8').on('data', (d) => { stderr = kept(stderr + d); });
       child.stdio[3]!.on('data', (d) => { said += d; });
       const timer = setTimeout(() => {
         reject(Object.assign(new Error('command_timeout'), { code: 'command_timeout' }));
@@ -222,6 +226,15 @@ export async function until(what: () => boolean, ms = 5_000): Promise<void> {
     await wait(20);
   }
 }
+
+/**
+ * Starts a daemon as tmux and other servers are one: a session of its own, no parent
+ * any more, and it runs what others ask it for (a line in `<dir>/ask`), each in a
+ * session of its own. Its number is in `<dir>/daemon`.
+ */
+export const daemon = (dir: string) => `mkfifo ${dir}/ask; (setsid bash -c '
+  echo $$ > ${dir}/daemon; exec 3<> ${dir}/ask
+  while read -r what <&3; do setsid bash -c "$what" & done' > /dev/null 2>&1 &); until [ -s ${dir}/daemon ]; do sleep 0.02; done`;
 
 /** The numbers a test's processes wrote into a file, once there are `count`. */
 export async function pidsIn(file: string, count: number): Promise<number[]> {

@@ -24,8 +24,8 @@ import { environmentManager } from '../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../environments/loadAndResolveEnvironment';
 import type { IEnvironmentSession } from '../environments/IEnvironmentSession';
 import { endCommand, isJobId, parseEnd, type JobAddress, type JobEnd } from '../tools/native/_job-script';
-import { fromRecord, getRedisClient, jobsHashKey, loadRunJobs, updateJob, type AsyncJobMetadata } from '../tools/native/_job-store';
-import type { Lane } from './lane';
+import { fromRecord, getRedisClient, jobsHashKey, loadRunJobs, runJobsKey, updateJob, type AsyncJobMetadata } from '../tools/native/_job-store';
+import { laneFor, type Lane } from './lane';
 import { again, runControlRegistry, waitAtMost, type RunControlContext } from './RunControlRegistry';
 
 /** Time a job gets between TERM and KILL. */
@@ -56,35 +56,54 @@ export async function findJob(environmentId: string, jobId: string, runId?: stri
   return known?.environmentId === environmentId ? known.meta : null;
 }
 
+/** The run started the job, or continues the run that did. Looking at a job or waiting for it changes nothing here. */
+export async function isJobOf(runId: string | null | undefined, jobId: string): Promise<boolean> {
+  if (!runId) return false;
+  if (runControlRegistry.get(runId)?.backgroundJobs?.has(jobId)) return true;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const redis: any = await getRedisClient();
+    return !!(await redis.hget(runJobsKey(runId), jobId));
+  } catch {
+    return false;
+  }
+}
+
 /** Null when the answer was cut short, so nothing is known. */
-async function askToEnd(session: Pick<IEnvironmentSession, 'exec'>, jobs: JobAddress[], signal: string, killAfterSeconds: number | null) {
-  const result = await session.exec(endCommand(jobs, signal, killAfterSeconds), { timeout: END_TIMEOUT_MS, alongside: true });
+async function askToEnd(session: Pick<IEnvironmentSession, 'exec'>, jobs: JobAddress[], signal: string, killAfterSeconds: number | null, everything: boolean) {
+  const result = await session.exec(endCommand(jobs, signal, killAfterSeconds, everything), { timeout: END_TIMEOUT_MS, alongside: true });
   const ends = parseEnd(result.stdout);
   return ends && jobs.every((job) => ends.has(job.jobId)) ? ends : null;
 }
 
-/** End a command and all it started, at once. Throws when the machine has not said that they are gone. */
-export function endAtOnce(session: Pick<IEnvironmentSession, 'exec'>, job: JobAddress): Promise<JobEnd> {
+/**
+ * End a command that runs, at once. `everything`: it is in the lane's own container
+ * (`inOwnContainer`), so independent processes of it end too. Throws when the machine
+ * has not said that what is to end is gone.
+ */
+export function endAtOnce(session: Pick<IEnvironmentSession, 'exec'>, job: JobAddress, everything: boolean): Promise<JobEnd> {
   return again(async () => {
-    const end = (await askToEnd(session, [job], 'KILL', 0))?.get(job.jobId);
+    const end = (await askToEnd(session, [job], 'KILL', 0, everything))?.get(job.jobId);
     if (!end || end.isRunning || end.remaining.length) throw new Error(`The machine has not confirmed the end of ${job.jobId}`);
     return end;
   }, END_AGAIN_MS);
 }
 
 /**
- * Signal jobs of one environment, look again, and write down what was seen.
- * Does not wait for a command that is running in the same session. Null when the
- * answer was cut short, so nothing is known.
+ * Signal jobs of one environment, look again, and write down what was seen. What that
+ * ends, also with `everything`, is said in `_job-script.ts`. Does not wait for a
+ * command that is running in the same session. Null when the answer was cut short, so
+ * nothing is known.
  */
 export async function endJobs(
   session: IEnvironmentSession,
   environmentId: string,
   jobs: AsyncJobMetadata[],
+  everything: boolean,
   signal = 'TERM',
   killAfterSeconds: number | null = JOB_KILL_AFTER_SECONDS,
 ): Promise<Map<string, JobEnd> | null> {
-  const ends = await askToEnd(session, jobs, signal, killAfterSeconds);
+  const ends = await askToEnd(session, jobs, signal, killAfterSeconds, everything);
   if (!ends) return null;
   await Promise.all(jobs.map((job) => {
     const end = ends.get(job.jobId)!;
@@ -103,12 +122,13 @@ export async function endJobs(
 
 /** End every job of a cancelled run, except those started to outlive it. */
 export async function endRunJobs(run: RunControlContext, redis?: unknown): Promise<void> {
-  if (!run.keepJobs) await endJobsOf(run, redis);
+  if (!run.keepJobs) await endJobsOf(run, laneFor(run.runId)?.containers, redis);
 }
 
 /**
  * The agent of a lane has finished, however: its commands end, those somebody still
- * waits for and those that became background jobs (`fromCommand`).
+ * waits for and those that became background jobs (`fromCommand`). One that is over by
+ * then keeps the servers it left, like any other command.
  * `released`: its workspace goes now, and what `ssh_run_async` started there ends
  * too, unless another run goes on with it. On a machine that stays, that was left
  * on purpose.
@@ -117,11 +137,15 @@ export async function endLaneJobs(lane: Lane, run: RunControlContext | undefined
   await lane.endCommands();
   if (!run) return;
   const ends = (meta: AsyncJobMetadata) => !!meta.fromCommand || (released && !run.keepJobs);
-  await waitAtMost(endJobsOf(run, run.runPublisher?.redis, ends), 45_000);
+  await waitAtMost(endJobsOf(run, lane.containers, run.runPublisher?.redis, ends), 45_000);
 }
 
-async function endJobsOf(run: RunControlContext, redis?: unknown, which: (meta: AsyncJobMetadata) => boolean = () => true): Promise<void> {
+/** `own`: the containers of its lane, which may be closed already. */
+async function endJobsOf(
+  run: RunControlContext, own?: ReadonlySet<string>, redis?: unknown, which: (meta: AsyncJobMetadata) => boolean = () => true,
+): Promise<void> {
   const jobs = new Map<string, RunJob>(run.backgroundJobs);
+  const containers = new Set(own); // now: a release takes them away
   const userId = run.identity?.callerUserId ?? run.identity?.userId;
   const stored = await waitAtMost(loadRunJobs(run.runId, redis).catch((err: unknown) => {
     console.warn(`[jobs] Could not look up the jobs of run ${run.runId}:`, err instanceof Error ? err.message : err);
@@ -135,7 +159,7 @@ async function endJobsOf(run: RunControlContext, redis?: unknown, which: (meta: 
   }
   const byEnvironment = new Map<string, AsyncJobMetadata[]>();
   for (const { environmentId, meta } of jobs.values()) {
-    // Whatever its record says: something of a job that is over may still run.
+    // Whatever its record says: only the machine knows whether a job is over.
     if (meta.outliveRun || !which(meta)) continue;
     byEnvironment.set(environmentId, [...(byEnvironment.get(environmentId) ?? []), meta]);
   }
@@ -145,7 +169,7 @@ async function endJobsOf(run: RunControlContext, redis?: unknown, which: (meta: 
       const { env, sshKey } = await loadAndResolveEnvironment(environmentId, metas[0].userId!);
       const session = await environmentManager.acquire(env, sshKey, metas[0].userId!);
       const ends = await again(async () => {
-        const answer = await endJobs(session, environmentId, metas);
+        const answer = await endJobs(session, environmentId, metas, containers.has(environmentId));
         if (!answer) throw new Error('the answer was cut short');
         return answer;
       }, END_AGAIN_MS);

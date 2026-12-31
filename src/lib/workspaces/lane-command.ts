@@ -5,7 +5,7 @@ import { EXEC_MAX_OUTPUT_BYTES, type ExecOptions, type ExecResult } from '../env
 import { LANE_IDLE_MS, type AliveCommand, type Lane } from '../run/lane';
 import { endAtOnce } from '../run/background-jobs';
 import { again } from '../run/RunControlRegistry';
-import { JOB_MARK, parseStart, shQuote } from '../tools/native/_job-script';
+import { JOB_MARK, lastOf, LEFT_ALONE, parseStart, readLast, shQuote, type JobEnd } from '../tools/native/_job-script';
 
 type Session = Pick<IEnvironmentSession, 'exec'>;
 
@@ -159,6 +159,7 @@ export class LaneCommand implements AliveCommand {
       }
     } finally {
       this.waits--;
+      this.lane.activity(); // the agent gets an answer now, and its own silence begins anew
     }
   }
 
@@ -177,7 +178,7 @@ export class LaneCommand implements AliveCommand {
         ? 'This command is still running. It was not ended.'
         : `The machine has not answered for ${for_(this.lastSeen)}, so it is not known whether this command still runs. It was not ended.`,
       `It began ${for_(this.startedAt)} ago (${new Date(this.startedAt).toISOString()}).`,
-      !this.overdue && (now - this.lastSign >= LANE_IDLE_MS
+      !this.overdue && seen && (now - this.lastSign >= LANE_IDLE_MS
         ? `It has been quiet for ${for_(this.lastSign)}: no output and no use of the processor.`
         : `It uses the processor, but has written no output for ${for_(this.lastOutput)}.`),
       this.filesGone
@@ -204,6 +205,9 @@ const READ_AGAIN_MS = 60_000;
 /** The same before an end that is due. */
 const LAST_LOOK_MS = 5_000;
 
+/** So much of each stream comes with the question. */
+const LAST_BYTES = 60_000;
+
 /** What the last read of a command says with its exit code. */
 const NOT_STARTED = 71, FILES_GONE = 72, DISK_FULL = 73;
 
@@ -217,7 +221,13 @@ export interface StillRunning {
 export type LaneResult = ExecResult & Partial<StillRunning> & {
   /** What the exit code and the output do not say. */
   note?: string;
+  leftAlone?: JobEnd['leftAlone'];
 };
+
+/** What an end has left alone goes with the error: the agent hears of it. */
+function withLeftAlone(error: unknown, end?: JobEnd): unknown {
+  return end?.leftAlone.length && error instanceof Error ? Object.assign(error, { leftAlone: end.leftAlone }) : error;
+}
 
 const STREAMS = ['stdout', 'stderr'] as const;
 
@@ -231,9 +241,9 @@ const STREAMS = ['stdout', 'stderr'] as const;
  * On the machine it is a background job from the start (`_job-script.ts`: files
  * `/tmp/<jobId>_*`, a group of its own, the mark), but one that is over when its
  * shell is, whatever that left behind. So nothing has to be changed there when a
- * quiet one is handed back alive, and it is ended in the same way: with everything
- * that carries its mark. */
-export async function laneCommand(lane: Lane, session: Session, command: string, options: ExecOptions): Promise<LaneResult> {
+ * quiet one is handed back alive, and it is ended in the same way. `everything`: the
+ * machine is the lane's own container, so nothing of the command outlives an end. */
+export async function laneCommand(lane: Lane, session: Session, command: string, options: ExecOptions, everything = false): Promise<LaneResult> {
   const start = Date.now();
   const key = randomBytes(16).toString('hex');
   const dir = '/tmp/lane_' + key;
@@ -254,7 +264,7 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
     printf %03d $c 1<> ${dir}/exit && mv ${dir}/exit ${dir}/job_exit`;
   const launch = `[ ! -e ${prefix}_cancel ] && mkdir -m 700 ${dir} && : > ${dir}/job_out && : > ${dir}/job_err || exit 1
     for f in pid out err exit; do ln -s ${dir}/job_$f ${prefix}_$f || exit 1; done
-    ${JOB_MARK}=${jobId} nohup setsid bash -c ${shQuote(body)} </dev/null >${dir}/job_out 2>${dir}/job_err &
+    ${JOB_MARK}=${jobId} nohup setsid bash -c ${shQuote(body)} redbtn-job ${jobId} </dev/null >${dir}/job_out 2>${dir}/job_err &
     echo $! $(sed 's/.*) //' /proc/$!/stat 2>/dev/null | cut -d' ' -f20)`;
   options.abortSignal?.throwIfAborted();
   let started: ReturnType<typeof parseStart>;
@@ -268,13 +278,17 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
   } catch (error) {
     // It may run all the same, and nobody else knows of it. If it has not begun, what
     // the end left behind keeps a launch that is still on its way from starting it.
-    const end = await endAtOnce(session, { jobId }).catch(() => undefined);
+    const end = await endAtOnce(session, { jobId }, everything).catch(() => undefined);
     if (end?.started || end?.ended.length) await remove();
-    throw error;
+    throw withLeftAlone(error, end);
   }
   const { pid, startTime } = started;
   const running = new LaneCommand(lane, session, jobId, pid, command, start, startTime);
-  const end = () => endAtOnce(session, { jobId, pid, startTime });
+  const end = async () => {
+    const ended = await endAtOnce(session, { jobId, pid, startTime }, everything);
+    if (ended.leftAlone.length) console.warn(`[lane] ${jobId} left behind:`, JSON.stringify(ended.leftAlone));
+    return ended;
+  };
   running.end = end;
   const isCancelled = () => !!options.abortSignal?.aborted;
   let filesStay = false;
@@ -328,14 +342,17 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
   };
 
   const handBack = async (): Promise<LaneResult> => {
-    const last = await again(() => session.exec(`tail -n 50 ${prefix}_out 2>/dev/null; tail -n 50 ${prefix}_err >&2 2>/dev/null`,
+    const last = await again(() => session.exec(
+      `${lastOf(`${prefix}_out`, 50, LAST_BYTES)}; ${lastOf(`${prefix}_err`, 50, LAST_BYTES)} >&2
+        { tail -c 1 ${prefix}_out && tail -c 1 ${prefix}_err; } >/dev/null 2>&1`,
       { timeout: 30_000, alongside: true }), 10_000, options.abortSignal).catch(() => null);
     if (!running.overdue) options.abortSignal?.throwIfAborted(); // else who gets it has to end it
     filesStay = true;
     running.end = undefined;
     running.group = true;
-    return { stdout: last?.stdout ?? '', stderr: last?.stderr ?? '', exitCode: null, durationMs: Date.now() - start,
-      truncated: false, running, unread: last?.exitCode !== 0 };
+    const [stdout, stderr] = STREAMS.map((stream) => readLast(last?.[stream] ?? '', LAST_BYTES));
+    return { stdout: stdout.text, stderr: stderr.text, exitCode: null, durationMs: Date.now() - start,
+      truncated: stdout.cut || stderr.cut, running, unread: last?.exitCode !== 0 };
   };
 
   try {
@@ -350,7 +367,8 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
       // would have shown it was lost.
       if (!isCancelled()) sample = await again(() => running.look(), LAST_LOOK_MS, options.abortSignal).catch(() => undefined);
       if (!sample || !isOver(sample)) {
-        if (await end().catch(() => undefined)) throw error;
+        const ended = await end().catch(() => undefined);
+        if (ended) throw withLeftAlone(error, ended);
         if (!isCancelled()) {
           running.overdue = true;
           return await handBack();
@@ -396,10 +414,12 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
         : code === undefined && 'The command ended without an exit code: its shell was killed, by the command itself, from outside, or with the machine.',
       rest === null && 'It is not known whether something it started still runs.',
       !!rest?.ended.length && `${rest.ended.length} process(es) of it still ran and were ended.`,
+      !!rest?.leftAlone.length && LEFT_ALONE,
       result.exitCode === DISK_FULL && 'The disk with /tmp is full, so output may be missing.',
     ].filter(Boolean).join(' ');
     return { ...result, exitCode: code ?? null, durationMs: Date.now() - start,
-      truncated: result.truncated || long.length > 0, ...(note ? { note } : {}) };
+      truncated: result.truncated || long.length > 0, ...(note ? { note } : {}),
+      ...(rest?.leftAlone.length ? { leftAlone: rest.leftAlone } : {}) };
   } finally {
     if (!running.group) running.forget();
     if (!filesStay) await remove();

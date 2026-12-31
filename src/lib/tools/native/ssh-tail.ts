@@ -29,10 +29,13 @@
  * We bundle the four sub-queries into ONE SSH exec call so we only pay the
  * channel-open cost once per `ssh_tail`:
  *
- *   tail -n N /tmp/jobId_out; printf '\0\0STDERR\0\0'
- *   tail -n N /tmp/jobId_err; printf '\0\0ALIVE\0\0'
+ *   tail -n N /tmp/jobId_out | tail -c 30000; printf '\0\0STDERR\0\0'
+ *   tail -n N /tmp/jobId_err | tail -c 30000; printf '\0\0ALIVE\0\0'
  *   1 when its process lives, or 0; printf '\0\0EXIT\0\0'
  *   cat /tmp/jobId_exit, or echo NONE when there is none or it is empty
+ *
+ * A push connector passes on the FIRST 64 KB of an answer, and the state is at its
+ * end. So each stream is cut to its last 30,000 bytes; then `truncated` is there.
  *
  * The `\0\0<TAG>\0\0` separators are pairs of NUL bytes around an ASCII tag
  * — extremely unlikely to appear in legitimate command output. We split on
@@ -49,15 +52,16 @@
  * # Inputs / outputs
  *
  *   Input:   { environmentId, jobId, lines? (default 50), follow? }
- *   Output:  { stdout, stderr, exitCode?, isRunning, status, message? }
+ *   Output:  { stdout, stderr, truncated?, exitCode?, isRunning, status, message? }
  *
  * # follow: true waits, in a lane
  *
  * The answer comes when the job has ended. A lane has no time limit, so when the
  * job has been quiet for 45 minutes the answer comes with the job still running,
  * and `message` asks the agent what to do. Waiting on is the same call again. See
- * `workspaces/lane-command.ts`. In other runs, whose tools have a time limit, and
- * outside a run the flag does nothing: one snapshot, at once.
+ * `workspaces/lane-command.ts`. Whose job it is does not change: one that another run
+ * started does not end with the run that waits for it. In other runs, whose tools have
+ * a time limit, and outside a run the flag does nothing: one snapshot, at once.
  *
  * @module lib/tools/native/ssh-tail
  */
@@ -70,11 +74,11 @@ import type {
 } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
-import { findJob } from '../../run/background-jobs';
+import { findJob, isJobOf } from '../../run/background-jobs';
 import { runControlRegistry } from '../../run/RunControlRegistry';
 import { laneFor } from '../../run/lane';
 import { LaneCommand } from '../../workspaces/lane-command';
-import { jobCommand, JOB_LIVES, parseStart } from './_job-script';
+import { jobCommand, JOB_LIVES, lastOf, parseStart, readLast } from './_job-script';
 import { saveNewJob, updateJob, type AsyncJobMetadata } from './_job-store';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -82,6 +86,8 @@ type AnyObject = Record<string, any>;
 
 const DEFAULT_LINES = 50;
 const MAX_LINES = 10_000;
+/** Of each stream. Both, with the state, have to fit into the 64 KB a connector passes on. */
+const MAX_BYTES = 30_000;
 
 interface SshTailArgs {
   environmentId?: string;
@@ -136,7 +142,8 @@ function buildReadScript(job: AsyncJobMetadata, lines: number): string {
   // printf with \0 produces literal NUL bytes; the surrounding quoting keeps
   // bash from interpreting any of the tag characters.
   const sep = (label: string) => `printf '\\0\\0${label}\\0\\0'`;
-  const read = (file: string) => `{ [ ! -e ${file} ] || tail -n ${lines} ${file} 2>/dev/null; }`;
+  const read = (file: string) =>
+    `{ [ ! -e ${file} ] || { ${lastOf(file, lines, MAX_BYTES)}; [ "\${PIPESTATUS[0]}" = 0 ]; }; }`;
   // The exit code last: a job that ends in between has written it by then.
   return jobCommand(job, [
     read(outFile),
@@ -150,14 +157,15 @@ function buildReadScript(job: AsyncJobMetadata, lines: number): string {
 }
 
 /** The sections of a complete answer. Anything else says nothing about the job. */
-function parseReadOutput(raw: string): { stdout: string; stderr: string; isRunning: boolean; exitCodeRaw: string } | null {
+function parseReadOutput(raw: string): { stdout: string; stderr: string; truncated: boolean; isRunning: boolean; exitCodeRaw: string } | null {
   // From the end: the state comes last, and the output may contain anything.
   const [beforeExit, exit] = splitLast(raw, TAG_EXIT);
   const [beforeAlive, alive] = splitLast(beforeExit, TAG_ALIVE);
   const [stdout, stderr] = splitLast(beforeAlive, TAG_STDERR);
   if (stderr === null || !/^[01]\r?\n$/.test(alive ?? '') || !/^(?:NONE|\d+)\r?\n$/.test(exit ?? '')) return null;
   const exitCodeRaw = exit!.trim();
-  return { stdout, stderr, isRunning: alive!.startsWith('1') && exitCodeRaw === 'NONE', exitCodeRaw };
+  const [out, err] = [stdout, stderr].map((text) => readLast(text, MAX_BYTES));
+  return { stdout: out.text, stderr: err.text, truncated: out.cut || err.cut, isRunning: alive!.startsWith('1') && exitCodeRaw === 'NONE', exitCodeRaw };
 }
 
 function splitLast(text: string, tag: string): [string, string | null] {
@@ -168,7 +176,7 @@ function splitLast(text: string, tag: string): [string, string | null] {
 const sshTail: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'Read the most recent stdout/stderr lines and run/exit status of a job started by ssh_run_async. Running means: a process of the job is alive. A job that leaves something running in the background counts as running until that has ended, and shows its exit code then. Default lines=50. Returns { stdout, stderr, exitCode?, isRunning, status }. Updates the per-environment job index in Redis when a freshly-detected exit is observed.',
+    'Read the most recent stdout/stderr lines and run/exit status of a job started by ssh_run_async. Running means: a process of the job is alive. A job that leaves something running in the background counts as running until that has ended, and shows its exit code then. Default lines=50, and at most the last 30,000 bytes of each stream (then truncated: true). Returns { stdout, stderr, exitCode?, isRunning, status }. Updates the per-environment job index in Redis when a freshly-detected exit is observed.',
   server: 'system',
 
   inputSchema: {
@@ -294,13 +302,14 @@ const sshTail: NativeToolDefinition = {
 
     // ── In a lane: wait first ───────────────────────────────────────────────
     const lane = args.follow ? laneFor(runId) : undefined;
-    let asked: LaneCommand | undefined;
+    let question: string | undefined;
     if (lane && !meta.pid && meta.status === 'running') {
       // The answer to its start was lost. Its own file has the number.
       const file = await session.exec(`cat /tmp/${jobId}_pid`, { timeout: 15_000, alongside: true }).catch(() => null);
       Object.assign(meta, parseStart(file?.stdout ?? ''));
     }
     if (lane && meta.pid && meta.status === 'running') {
+      const mine = await isJobOf(runId, jobId);
       const job = lane.commands.get(jobId) as LaneCommand | undefined
         ?? new LaneCommand(lane, session, jobId, meta.pid, meta.command, Date.parse(meta.startedAt), meta.startTime);
       job.group = true;
@@ -308,9 +317,9 @@ const sshTail: NativeToolDefinition = {
       const signals = [context?.abortSignal, runControlRegistry.get(runId)?.controller.signal].filter((s) => !!s);
       try {
         if (!await job.wait({ signal: AbortSignal.any(signals) })) {
-          asked = job;
+          question = job.question(mine && !!meta.fromCommand);
           // The record lasts for 24 h, and the agent may wait for days.
-          await saveNewJob(environmentId, meta, meta.outliveRun ? null : runId).catch(() => {});
+          await saveNewJob(environmentId, meta, mine && !meta.outliveRun ? runId : null).catch(() => {});
         }
       } catch (err: unknown) {
         console.warn(`[ssh_tail] The wait for env=${environmentId} job=${jobId} ended early:`, err instanceof Error ? err.message : err);
@@ -345,7 +354,7 @@ const sshTail: NativeToolDefinition = {
     if (!parsed) {
       console.warn(`[ssh_tail] Incomplete read (exit ${composite.exitCode}) for env=${environmentId} job=${jobId}`);
       return validationError(
-        `The state of job ${jobId} is not known: its files could not be read, the answer ended early, or it was too long. Ask again with fewer lines.`,
+        `The state of job ${jobId} is not known: its files could not be read, or the answer ended early. Ask again.`,
         'STATE_UNKNOWN',
       );
     }
@@ -389,11 +398,12 @@ const sshTail: NativeToolDefinition = {
         type: 'text',
         text: JSON.stringify({
           success: true,
-          ...(asked && parsed.isRunning ? { message: asked.question(!!meta.fromCommand) } : {}),
+          ...(question && parsed.isRunning ? { message: question } : {}),
           jobId,
           environmentId,
           stdout: parsed.stdout,
           stderr: parsed.stderr,
+          ...(parsed.truncated ? { truncated: true } : {}),
           isRunning: parsed.isRunning,
           // Only include exitCode key when we actually have one — avoids
           // misleading callers into thinking exitCode=null === "still running".

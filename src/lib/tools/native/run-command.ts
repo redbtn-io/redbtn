@@ -72,6 +72,12 @@
  * there carries a mark in its environment, and when it is overdue or was ended, its
  * processes are found by that and ended (`_job-script.ts`).
  *
+ * Its living descendants end, and a daemon that has become independent of it does not:
+ * others may use it by now. It is listed in `leftAlone`. The two can only be told apart
+ * while the command lives. So at a cancel its processes are ended before the connector
+ * hears of it, and shortly before a timeout they are looked at. In a lane nothing of
+ * this is needed, and in a lane's own container a daemon ends too.
+ *
  * Not covered with such an old connector: a machine without `/proc` (macOS), where
  * the mark cannot be read, and PowerShell, where the script cannot run.
  */
@@ -85,7 +91,7 @@ import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { randomBytes } from 'crypto';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
-import { endCommand, JOB_MARK, parseEnd, type JobEnd } from './_job-script';
+import { endCommand, JOB_MARK, LEFT_ALONE, parseEnd, type JobEnd } from './_job-script';
 import { saveNewJob, type AsyncJobMetadata } from './_job-store';
 import { endAtOnce } from '../../run/background-jobs';
 import { runControlRegistry, waitAtMost } from '../../run/RunControlRegistry';
@@ -131,6 +137,8 @@ const DEFAULT_TIMEOUT_MS: number = ((): number => {
 
 /** What a connector gets to end a command by itself, after the timeout or a cancel. */
 const OVERDUE_MS = 2_000;
+/** So long before a timeout its processes are looked at, or a tenth of a short one. */
+const LOOK_BEFORE_MS = 1_500;
 /** Between TERM and KILL. Its time is up already. */
 const LEFTOVER_KILL_AFTER_SECONDS = 2;
 const LEFTOVER_TIMEOUT_MS = 15_000;
@@ -165,7 +173,7 @@ const runCommandTool: NativeToolDefinition = {
     'Returns stdout, stderr, exit code, and duration. Use `cwd` to set working directory. ' +
     'For long-running processes (builds, tests, watchers) use ssh_run_async instead. ' +
     'In a lane a command has no time limit: one that has been quiet for 45 minutes goes on as a background job, and the answer (isRunning: true, with a jobId) asks you what to do. ' +
-    'A timeout or a cancel ends the command with its child processes. Not covered: a computer without /proc (macOS) or with PowerShell, where child processes may go on running after that.',
+    'A timeout or a cancel ends the command with its child processes. A daemon that has become independent of it, such as a tmux server, goes on and is listed in leftAlone, except in the container of a lane. Not covered: a computer without /proc (macOS) or with PowerShell, where child processes may go on running after that.',
   server: 'system',
 
   inputSchema: {
@@ -242,6 +250,7 @@ const runCommandTool: NativeToolDefinition = {
     const workingDir = args.cwd;
     // Lanes use command CPU and output under the run watchdog unless a caller sets a deadline.
     const lane = laneFor(context.runId ?? state?.runId);
+    const everything = !!lane?.containers.has(environmentId); // now: a release takes it away
     const timeout = args.timeout ?? (lane ? 0 : DEFAULT_TIMEOUT_MS);
     const envVars = args.env;
     const startTime = Date.now();
@@ -308,27 +317,45 @@ const runCommandTool: NativeToolDefinition = {
     // lane's command runs in a group of its own that `laneCommand` ends.
     const mark = lane || resolvedEnv.kind === 'self-hosted' ? null : `cmd_${randomBytes(9).toString('base64url')}`;
     let sentAt = Infinity;
-    let overdue: ReturnType<typeof setTimeout> | undefined;
-    let leftovers: Promise<JobEnd | undefined> | undefined;
-    const endLeftovers = () => (leftovers ??= (async () => {
-      const ended = await session.exec(endCommand([{ jobId: mark! }], 'TERM', LEFTOVER_KILL_AFTER_SECONDS), {
-        timeout: LEFTOVER_TIMEOUT_MS,
-        alongside: true,
-      });
-      const end = parseEnd(ended.stdout)?.get(mark!);
-      if (end?.ended.length || end?.remaining.length) {
-        console.log(`[run_command] env=${environmentId} ended ${end.ended.length} process(es) the connector left, ${end.remaining.length} remain`);
-      }
-      return end;
-    })().catch(() => undefined)); // no bash there, or no connection: nothing more can be done
-    const endLeftoversIn = (ms: number) => {
-      if (!mark) return;
-      clearTimeout(overdue);
-      overdue = setTimeout(() => void endLeftovers(), Math.min(ms, 2 ** 31 - 1)); // more would fire at once
+    let answered = false;
+    const timers: { overdue?: ReturnType<typeof setTimeout>; look?: ReturnType<typeof setTimeout> } = {};
+    const later = (timer: keyof typeof timers, ms: number, work: () => void) => {
+      clearTimeout(timers[timer]);
+      if (mark && !answered) timers[timer] = setTimeout(work, Math.min(ms, 2 ** 31 - 1)); // more would fire at once
     };
-    localAbortController.signal.addEventListener('abort', () => {
-      if (sentAt !== Infinity) endLeftoversIn(OVERDUE_MS); // else it will not be sent any more
-    }, { once: true });
+    const askMachine = async (signal: string, killAfterSeconds: number | null, descendants?: number[]) => {
+      const command = endCommand([{ jobId: mark!, descendants }], signal, killAfterSeconds);
+      const { stdout } = await session.exec(command, { timeout: LEFTOVER_TIMEOUT_MS, alongside: true });
+      return parseEnd(stdout)?.get(mark!);
+    };
+    /** What it had running shortly before its timeout or at a cancel. */
+    let descendants: Promise<number[] | undefined> | undefined;
+    const look = () => {
+      descendants = askMachine('0', null).then((now) => now?.remaining.map(({ pid }) => pid), () => undefined);
+    };
+    let leftovers: Promise<JobEnd | undefined> | undefined;
+    const endLeftovers = (anew = false) => {
+      if (anew) leftovers = undefined;
+      return (leftovers ??= (async () => {
+        const end = await askMachine('TERM', LEFTOVER_KILL_AFTER_SECONDS, descendants && await waitAtMost(descendants, OVERDUE_MS));
+        if (end?.ended.length || end?.remaining.length) {
+          console.log(`[run_command] env=${environmentId} ended ${end.ended.length} process(es) the connector left, ${end.remaining.length} remain`);
+        }
+        return end;
+      })().catch(() => undefined)); // no bash there, or no connection: nothing more can be done
+    };
+    /** What the session hears of a cancel. With a mark it waits until the processes of the command have ended, for a moment. */
+    const stop = mark ? new AbortController() : localAbortController;
+    const cancel = async () => {
+      if (sentAt !== Infinity) { // else it will not be sent any more
+        look();
+        await waitAtMost(endLeftovers(true), OVERDUE_MS);
+      }
+      stop.abort(localAbortController.signal.reason);
+      later('overdue', OVERDUE_MS, () => void endLeftovers(true));
+    };
+    if (mark && localAbortController.signal.aborted) void cancel();
+    else if (mark) localAbortController.signal.addEventListener('abort', () => void cancel(), { once: true });
 
     const unregisterCancel = runId
       ? runControlRegistry.registerOnCancel(runId, () => {
@@ -345,17 +372,20 @@ const runCommandTool: NativeToolDefinition = {
       // the connector allowlists it through its env scrub.
       const childEnv = { ...(envVars ?? {}), REDBTN_NO_SESSION: '1', ...(mark ? { [JOB_MARK]: mark } : {}) };
       const exec = (cmd: string, opts: ExecOptions): Promise<LaneResult> => lane
-        ? laneCommand(lane, session, cmd, opts)
+        ? laneCommand(lane, session, cmd, opts, everything)
         : session.exec(cmd, opts);
       const result = await exec(command, {
         cwd: workingDir,
         env: childEnv,
         timeout: timeout > 0 ? timeout : undefined,
-        abortSignal: localAbortController.signal,
+        abortSignal: stop.signal,
         // Its time starts here, not when it was queued behind another command.
         onSent: () => {
           sentAt = Date.now();
-          if (timeout > 0 && !localAbortController.signal.aborted) endLeftoversIn(timeout + OVERDUE_MS);
+          if (timeout > 0 && !localAbortController.signal.aborted) {
+            later('look', timeout - Math.min(LOOK_BEFORE_MS, timeout / 10), look);
+            later('overdue', timeout + OVERDUE_MS, () => void endLeftovers(true));
+          }
         },
         onChunk: (chunk) => {
           streamedBytes += chunk.chunk.length;
@@ -396,7 +426,7 @@ const runCommandTool: NativeToolDefinition = {
         const run = runControlRegistry.get(runId ?? undefined);
         if (run) (run.backgroundJobs ??= new Map()).set(meta.jobId, { environmentId, meta });
         if (localAbortController.signal.aborted) {
-          await endAtOnce(session, meta).catch((err: unknown) => console.warn(`[run_command] env=${environmentId}:`, err instanceof Error ? err.message : err));
+          await endAtOnce(session, meta, everything).catch((err: unknown) => console.warn(`[run_command] env=${environmentId}:`, err instanceof Error ? err.message : err));
           throw Object.assign(new Error('Command killed by interrupt'), { code: 'command_cancelled' });
         }
         await saveNewJob(environmentId, meta, runId).catch((err: unknown) =>
@@ -415,18 +445,24 @@ const runCommandTool: NativeToolDefinition = {
               startedAt: meta.startedAt,
               stdout: result.stdout,
               stderr: result.stderr,
+              ...(result.truncated ? { truncated: true } : {}),
               durationMs: duration,
             }),
           }],
         };
       }
-      if (localAbortController.signal.aborted && result.exitCode !== 0) {
+      const interrupted = localAbortController.signal.aborted
+        // It may have taken the signal well, and ended with 0.
+        && (result.exitCode !== 0 || !!(mark && (await waitAtMost(endLeftovers(), LEFTOVER_TIMEOUT_MS))?.ended.length));
+      if (interrupted) {
         throw Object.assign(new Error('Command killed by interrupt'), { code: 'command_cancelled' });
       }
       const success = result.exitCode === 0;
       // The shell was killed at the timeout, and its children no longer hold its output.
       const timedOut = !!mark && result.exitCode === 137 && Date.now() - sentAt >= timeout;
       const left = timedOut ? await waitAtMost(endLeftovers(), LEFTOVER_TIMEOUT_MS) : undefined;
+      const leftAlone = result.leftAlone ?? left?.leftAlone ?? [];
+      const note = result.note ?? (leftAlone.length ? LEFT_ALONE : undefined);
 
       if (publisher && streamedBytes === 0 && (result.stdout || result.stderr)) {
         try {
@@ -455,9 +491,10 @@ const runCommandTool: NativeToolDefinition = {
             totalBytes: result.stdout.length + result.stderr.length,
             truncated: result.truncated,
             durationMs: duration,
-            ...(result.note ? { note: result.note } : {}),
+            ...(note ? { note } : {}),
             ...(timedOut ? { timedOut } : {}),
             ...(left?.remaining.length ? { stillRunning: left.remaining } : {}),
+            ...(leftAlone.length ? { leftAlone } : {}),
           }),
         }],
       };
@@ -478,7 +515,9 @@ const runCommandTool: NativeToolDefinition = {
         ? 'KILLED_BY_INTERRUPT'
         : (typeof sessionCode === 'string' && sessionCode ? sessionCode : 'EXEC_FAILED');
       // Its group is gone by now. What has left the group is not.
-      if (mark && sentAt !== Infinity && (isAbort || sessionCode === 'command_timeout')) await waitAtMost(endLeftovers(), LEFTOVER_TIMEOUT_MS);
+      const left = mark && sentAt !== Infinity && (isAbort || sessionCode === 'command_timeout')
+        ? await waitAtMost(endLeftovers(isAbort), LEFTOVER_TIMEOUT_MS) : undefined;
+      const leftAlone = left?.leftAlone ?? (err as Partial<JobEnd>)?.leftAlone ?? [];
       const errorMessage = isAbort ? 'Command killed by interrupt' : msg;
       console.error(`[run_command] env=${environmentId} exec failed after ${duration}ms (${code}): ${msg}`);
       return {
@@ -491,12 +530,14 @@ const runCommandTool: NativeToolDefinition = {
             code,
             mayHaveRun: (err as { mayHaveRun?: boolean })?.mayHaveRun,
             durationMs: duration,
+            ...(leftAlone.length ? { leftAlone, note: LEFT_ALONE } : {}),
           }),
         }],
         isError: true,
       };
     } finally {
-      clearTimeout(overdue);
+      answered = true;
+      Object.values(timers).forEach(clearTimeout);
       removeAbortListener?.();
       unregisterCancel();
     }

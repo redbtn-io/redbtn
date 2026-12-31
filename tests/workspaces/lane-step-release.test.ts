@@ -38,7 +38,7 @@ vi.mock('../../src/lib/nodes/universal/executors/claudeCodeExecutor.js', async (
 vi.mock('../../src/lib/run/background-jobs', async (orig) => ({ ...(await orig() as object), endLaneJobs: h.endJobs }));
 
 import { executeNeuron } from '../../src/lib/nodes/universal/executors/neuronExecutor.js';
-import { Lane, LANE_IDLE_MS } from '../../src/lib/run/lane';
+import { inOwnContainer, Lane, LANE_IDLE_MS } from '../../src/lib/run/lane';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 
 function state(runId: string) {
@@ -119,6 +119,35 @@ describe('lane step release', () => {
     expect(h.release).toHaveBeenCalledTimes(1);
     expect(h.release.mock.calls[0][0]).toMatchObject({ rescue });
     runControlRegistry.unregister(runId);
+    lane.close();
+  });
+
+  it('its own container is the one it has checked out, until that is released', async () => {
+    const lane = new Lane('run-own');
+    expect(inOwnContainer('run-own', 'env_lane')).toBe(false);
+    h.acquire.mockResolvedValue(session());
+    const seen: boolean[] = [];
+    const look = () => seen.push(inOwnContainer('run-own', 'env_lane'), inOwnContainer('run-own', 'env_other'), inOwnContainer('run-other', 'env_lane'));
+    h.step.mockImplementation(async () => { look(); return { 'data.result': 'done' }; });
+    h.endJobs.mockImplementationOnce(async () => { look(); });
+    await executeNeuron(config(), state('run-own'));
+    expect(seen).toEqual([true, false, false, true, false, false]);
+    expect(inOwnContainer('run-own', 'env_lane')).toBe(false);
+
+    // Checked out by an earlier step of the same run, or before its engine was restarted.
+    const held = state('run-own');
+    const checkout = { checkoutId: 'chk', runId: 'run-own', environmentId: 'env_held', leaseExpiresAt: new Date(Date.now() + 60_000) };
+    const workspace = { workspaceId: 'ws_lane', userId: 'user-lane', config: {} };
+    held.workspaceDb = { collection: () => ({ findOne: async () => ({ ...workspace, activeCheckouts: [checkout] }) }) };
+    h.step.mockImplementation(async () => { seen.push(inOwnContainer('run-own', 'env_held')); return { 'data.result': 'done' }; });
+    await executeNeuron(config(), held);
+    expect(seen.at(-1)).toBe(true);
+    // An environment that was only named is somebody else's.
+    const named = state('run-own');
+    named.data = { environmentId: 'env_named' };
+    h.step.mockImplementation(async () => { seen.push(inOwnContainer('run-own', 'env_named')); return { 'data.result': 'done' }; });
+    await executeNeuron(config(), named);
+    expect(seen.at(-1)).toBe(false);
     lane.close();
   });
 

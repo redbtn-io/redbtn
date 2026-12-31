@@ -77,6 +77,7 @@ import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { runControlRegistry } from '../../run/RunControlRegistry';
 import { endJobs, endsWithRun } from '../../run/background-jobs';
+import { inOwnContainer } from '../../run/lane';
 import { parseStart, shQuote, startCommand } from './_job-script';
 import { saveNewJob, type AsyncJobMetadata } from './_job-store';
 
@@ -157,7 +158,7 @@ function jobBody(command: string, cwd: string | undefined, env: Record<string, s
 const sshRunAsync: NativeToolDefinition = {
   annotations: destroys(),
   description:
-    'Start a long-running shell command on a managed Environment without waiting for it to finish. Returns { jobId, startedAt } immediately. Use ssh_tail to inspect output, ssh_kill to terminate, ssh_jobs to enumerate. The command runs under nohup in a process group of its own, with stdout/stderr captured to /tmp/<jobId>_out and /tmp/<jobId>_err on the remote — survives SSH drops. Cancelling the run ends the job, and so does the end of a lane that gives its workspace back, unless outliveRun is set. The job counts as running until the last process in its group has ended. Needs bash on the machine: not covered is one whose shell is PowerShell.',
+    'Start a long-running shell command on a managed Environment without waiting for it to finish. Returns { jobId, startedAt } immediately. Use ssh_tail to inspect output, ssh_kill to terminate, ssh_jobs to enumerate. The command runs under nohup in a process group of its own, with stdout/stderr captured to /tmp/<jobId>_out and /tmp/<jobId>_err on the remote — survives SSH drops. Cancelling the run ends the job while it runs, and so does the end of a lane that gives its workspace back, unless outliveRun is set. The job counts as running until the last process in its group has ended. Needs bash on the machine: not covered is one whose shell is PowerShell.',
   server: 'system',
 
   inputSchema: {
@@ -230,6 +231,7 @@ const sshRunAsync: NativeToolDefinition = {
     const runId = context?.runId || null;
     const run = runControlRegistry.get(runId ?? undefined);
     const cancelled = () => !outliveRun && endsWithRun(runId, run);
+    const everything = inOwnContainer(runId, environmentId); // now: a cancel closes the lane
 
     console.log(`[ssh_run_async] env=${environmentId} cmd: ${command.substring(0, 200)}${command.length > 200 ? '...' : ''}`);
     if (runId) console.log(`[ssh_run_async] Run: ${runId}, Node: ${nodeId}, User: ${userId}`);
@@ -308,7 +310,7 @@ const sshRunAsync: NativeToolDefinition = {
 
     /** The run was cancelled while the job was being started: nobody waits for it. */
     const endAgain = async (): Promise<NativeMcpResult> => {
-      const end = await endJobs(session, environmentId, [meta]).then((ends) => ends?.get(jobId), () => undefined);
+      const end = await endJobs(session, environmentId, [meta], everything).then((ends) => ends?.get(jobId), () => undefined);
       const gone = !!end && !end.isRunning && end.remaining.length === 0;
       return {
         content: [{
