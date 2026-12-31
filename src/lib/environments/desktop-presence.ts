@@ -57,6 +57,17 @@ export const PRESENCE_TTL_SECONDS = 70;
  */
 export const PRESENCE_STALE_MS = 90_000;
 
+/**
+ * How long a machine may be missing before that is a verdict, in ms. A restart
+ * of the hub takes every runner off it; they are back within seconds, and what
+ * they were running has gone on. See `DesktopAgentSession`.
+ *
+ * A runner tries again 1, 3, 7, 15, 31, 61 and 91 s after it lost the hub, so a
+ * hub that was away for a little over a minute has it back after 91 s. This has
+ * to be longer than that, with room to register.
+ */
+export const PRESENCE_GAP_MS = 120_000;
+
 /** Hard ceiling on a single probe, in ms. A wedged Redis must never extend the wait it is policing. */
 export const PROBE_TIMEOUT_MS = 3_000;
 
@@ -78,11 +89,14 @@ export interface ProbeDesktopPresenceArgs {
   installId: string;
   /** The environment document's `lastSeenAt`, used when Redis cannot answer. */
   lastSeenAt?: Date | string | number | null;
+  /** A killed hub can leave a live key but no command subscriber for up to 70 s. */
+  checkCommandChannel?: boolean;
 }
 
 /** The sliver of ioredis this module uses. Small enough to fake in a test. */
 export interface PresenceRedis {
   exists(key: string): Promise<number>;
+  pubsub?(command: 'NUMSUB', channel: string): Promise<[string, number]>;
   disconnect?(): void;
   quit?(): Promise<unknown>;
 }
@@ -150,8 +164,14 @@ export async function probeDesktopPresence(
   try {
     redis = redisFactory();
     const key = presenceKey(userId, installId);
-    const exists = await withDeadline(redis.exists(key), PROBE_TIMEOUT_MS);
-    if (exists > 0) return { verdict: 'online', source: 'redis' };
+    const [exists, listeners] = await withDeadline(Promise.all([
+      redis.exists(key),
+      args.checkCommandChannel ? redis.pubsub?.('NUMSUB', `desktop:cmd:${userId}:${installId}`) : undefined,
+    ]), PROBE_TIMEOUT_MS);
+    if (exists > 0) {
+      if (listeners?.[1] === 0) return { verdict: 'offline', source: 'redis' };
+      return { verdict: 'online', source: 'redis' };
+    }
     // The key is genuinely absent: the gateway either never registered this
     // install or let its TTL lapse ~70 s after the last heartbeat. Describe the
     // gap from `lastSeenAt` when we have one, else from that TTL.
