@@ -24,7 +24,8 @@ function runPublisher(runId?: string | null) {
 export async function whileWaiting<T>(runId: string | null | undefined, work: Promise<T>): Promise<T> {
   const lane = laneFor(runId);
   if (lane) return lane.waiting(work);
-  const timer = setInterval(() => void runPublisher(runId)?.refreshProgress?.().catch(() => {}), 30_000);
+  const every = Number(process.env.RUN_WAIT_REFRESH_MS) > 0 ? Number(process.env.RUN_WAIT_REFRESH_MS) : 30_000;
+  const timer = setInterval(() => void runPublisher(runId)?.refreshProgress?.().catch(() => {}), every);
   timer.unref?.();
   try {
     return await work;

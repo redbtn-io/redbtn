@@ -364,12 +364,16 @@ const triggerAutomationTool: NativeToolDefinition = {
     const stopped = new Promise<'stopped'>((resolve) =>
       context?.abortSignal?.addEventListener('abort', () => resolve('stopped'), { once: true }));
     let ended = 'unknown';
+    // Wakes the sleep once, when the run's state says it ended.
+    let endedState: Promise<string> | null = follow.ended;
 
     try {
     while (Date.now() - startedAt < timeoutMs) {
       // Sleep before the first poll so the worker has a beat to start. Wake at
       // once when the run's state says it ended, or when this run stops.
-      if (await Promise.race([new Promise((r) => setTimeout(r, pollInterval)), follow.ended, stopped]) === 'stopped') {
+      const woke = await Promise.race([new Promise((r) => setTimeout(r, pollInterval)), endedState ?? stopped, stopped]);
+      if (woke && woke !== 'stopped') endedState = null;
+      if (woke === 'stopped') {
         ended = 'interrupted';
         return {
           content: [{ type: 'text', text: JSON.stringify({
