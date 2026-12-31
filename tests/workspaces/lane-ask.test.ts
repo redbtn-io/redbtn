@@ -252,6 +252,7 @@ describe('a quiet command of a lane', () => {
     for (const [name, tool] of Object.entries(tools)) getNativeRegistry().register(name, tool);
     const bridge = await startRunToolBridge({
       state: { runId: run.runId, userId: 'user-1', authToken: 'test', data: { environmentId } }, runId: run.runId, neuronStepId: 'step', environmentId, dir,
+      workingDir: dir, // the default, /workspace, exists only in a lane
       publisher: null, abortSignal: null, resolvedTools: Object.entries(tools).map(([name, { description, inputSchema }]) => ({ name, description, inputSchema })),
     });
     const socket = net.connect(bridge.socketPath);
