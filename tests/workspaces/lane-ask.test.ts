@@ -22,7 +22,7 @@ import sshRunAsync, { __setRedisClientForTests } from '../../src/lib/tools/nativ
 import sshTail from '../../src/lib/tools/native/ssh-tail';
 import sshKill from '../../src/lib/tools/native/ssh-kill';
 import sshJobs from '../../src/lib/tools/native/ssh-jobs';
-import { adoptRunJobs } from '../../src/lib/tools/native/_job-store';
+import { adoptRunJobs, jobsHashKey } from '../../src/lib/tools/native/_job-store';
 import { getNativeRegistry } from '../../src/lib/tools/native-registry';
 import { startRunToolBridge } from '../../src/lib/mcp/run-bridge';
 import { endJobsOnCancel, endLaneJobs } from '../../src/lib/run/background-jobs';
@@ -321,7 +321,7 @@ describe('a quiet command with a lot of output', () => {
   ])('%s: the agent gets the end of it when it is asked, and its result afterwards', async (_, output, end) => {
     await agent(async () => {
       const first = await asked(`${output}; { ${output}; } >&2; ${waits()}`);
-      expect(first).toMatchObject({ isRunning: true, message: expect.stringContaining('Its last output is in stdout and stderr.') });
+      expect(first).toMatchObject({ isRunning: true, truncated: true, message: expect.stringContaining('Its last output is in stdout and stderr.') });
       expect(first.stdout).toMatch(/begin a\n$/);
       expect(first.stdout.replace(/begin a\n$/, '')).toMatch(end);
       expect(first.stderr).toMatch(end);
@@ -353,6 +353,9 @@ describe('whose job it is', () => {
     others.push(other.runId);
     return other;
   };
+  /** Also in its record, which comes last. */
+  const ended = (jobId: string, pid: number) =>
+    until(() => !alive(pid) && !!redis.data.get(jobsHashKey(environmentId))?.get(jobId)?.includes('"killed"'), 15_000);
   afterEach(() => others.splice(0).forEach((id) => runControlRegistry.unregister(id)));
 
   it.each([
@@ -374,7 +377,7 @@ describe('whose job it is', () => {
     expect(alive(pid)).toBe(true);
     // Its own run still ends it.
     runControlRegistry.cancel(owner.runId, 'cancelled by a person');
-    await until(() => !alive(pid), 15_000);
+    await ended(jobId, pid);
   }, 60_000);
 
   it('a command that was handed back to another run is not said to end with this one', async () => {
@@ -412,7 +415,7 @@ describe('whose job it is', () => {
       expect(await answer).toMatchObject({ isRunning: true });
     }).done;
     runControlRegistry.cancel(run.runId, 'cancelled by a person');
-    await until(() => !alive(pid), 15_000);
+    await ended(jobId, pid);
   }, 60_000);
 });
 

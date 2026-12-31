@@ -60,8 +60,8 @@
  * job has been quiet for 45 minutes the answer comes with the job still running,
  * and `message` asks the agent what to do. Waiting on is the same call again. See
  * `workspaces/lane-command.ts`. Whose job it is does not change: one that another run
- * started does not end with the run that waits for it. In other runs, whose tools have a time limit, and
- * outside a run the flag does nothing: one snapshot, at once.
+ * started does not end with the run that waits for it. In other runs, whose tools have
+ * a time limit, and outside a run the flag does nothing: one snapshot, at once.
  *
  * @module lib/tools/native/ssh-tail
  */

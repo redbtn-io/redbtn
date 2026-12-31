@@ -24,6 +24,11 @@ export function laneFor(runId?: string | null): Lane | undefined {
   return runId ? lanes.get(runId) : undefined;
 }
 
+/** The run is a lane, and the environment is the container of the workspace it has checked out: nobody else is there. */
+export function inOwnContainer(runId: string | null | undefined, environmentId: string): boolean {
+  return !!laneFor(runId)?.containers.has(environmentId);
+}
+
 /** Wait in a queue; for a lane the wait is not idleness. */
 export function waitInLane<T>(lane: Lane | undefined, work: Promise<T>): Promise<T> {
   return lane ? lane.waiting(work) : work;
@@ -40,6 +45,8 @@ export class Lane {
   readonly reports: string[] = [];
   /** Structured rescue results, recorded on the run once the lane settles. */
   readonly rescue: unknown[] = [];
+  /** Environments of its own: the containers of its checkouts, until they are released. */
+  readonly containers = new Set<string>();
   /** By job id: commands a tool call waits for, and those it has handed back to the agent alive. */
   readonly commands = new Map<string, AliveCommand>();
 

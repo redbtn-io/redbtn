@@ -261,6 +261,7 @@ function bindExistingCheckout(state: any, workspace: IWorkspace, checkout: IWork
   const { environmentId, checkoutId } = checkout;
   authorizeCheckout(state, workspaceId, workspace, checkout);
   const repos = checkoutRepos(checkout.repos ?? workspaceRepos(workspace.config), checkout);
+  if (environmentId) laneFor(checkout.runId)?.containers.add(environmentId);
   state.data ??= {};
   state.data.environmentId = environmentId;
   state.data.workspaceId = workspaceId;
@@ -453,6 +454,7 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
   });
   // A lane queued for a busy workspace is waiting, not stuck.
   const session = lane ? await lane.waiting(acquiring) : await acquiring;
+  lane?.containers.add(session.environmentId);
 
   if (!state.data) state.data = {};
   state.data.environmentId = session.environmentId;
@@ -993,6 +995,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
         lane.rescue.push(...workspaceSession.rescue);
         lane.reports.push(...workspaceSession.rescue.map(describeRescue).filter(Boolean));
       }
+      lane?.containers.delete(workspaceSession.environmentId);
       revokeCheckoutGrants(state?.runId || state?.data?.runId, workspaceSession.environmentId);
       restoreWorkspaceBinding(state, workspaceBindingBefore);
     }

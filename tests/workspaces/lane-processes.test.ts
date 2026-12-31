@@ -4,7 +4,7 @@
  * under dash and bash, with an init process above the connector and without.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statfsSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../src/lib/environments/loadAndResolveEnvironment', async (original) => ({
@@ -75,6 +75,7 @@ beforeEach(() => {
   vi.mocked(environmentManager.acquire).mockImplementation(async () => session as never);
   run = runControlRegistry.register(`run_processes_${++runs}`, 'worker', { identity: { userId: 'user-1' } });
   lane = new Lane(run.runId);
+  lane.containers.add(ENV.environmentId); // as the step that checks its workspace out does
   endJobsOnCancel(run);
 });
 afterEach(() => {
@@ -91,11 +92,14 @@ afterEach(() => {
   __setRedisClientForTests(null);
 });
 
-/** Children in groups and sessions of their own, with and without their parent. Eight numbers in `pids`. */
-const everywhere = () => `
+/**
+ * Children in groups and sessions of their own, with and without their parent. Eight
+ * numbers in `pids`. One of them has become independent: its number can go into a file of its own.
+ */
+const everywhere = (independent = 'pids') => `
   note() { echo $1 >> ${dir}/pids; }
   setsid sleep 3001 & note $!
-  (setsid sleep 3002 & note $!)
+  (setsid sleep 3002 & echo $! >> ${dir}/${independent})
   bash -c 'set -m; sleep 3003 & echo $! >> ${dir}/pids; wait' & note $!
   (bash -c 'trap "" TERM INT HUP; echo $$ >> ${dir}/pids; while :; do sleep 0.1; done' &)
   nohup sleep 3004 > /dev/null 2>&1 & note $!
@@ -198,6 +202,87 @@ describe.each([
       gone(pids);
     }, 30_000);
   });
+
+  describe('on a machine that is not the lane\'s own', () => {
+    beforeEach(() => lane.containers.clear());
+    /** All of the command that was not independent is gone, what was goes on, and the answer names it. */
+    const spared = async (answer?: Answer) => {
+      gone(await pidsIn(`${dir}/pids`, 7));
+      const [pid] = await pidsIn(`${dir}/daemon.pids`, 1);
+      expect(alive(pid)).toBe(true);
+      if (answer) expect(answer).toMatchObject({ leftAlone: [{ pid, command: 'sleep', reason: 'left the group' }], note: expect.stringMatching(/still running.*on purpose/) });
+    };
+    const started = () => Promise.all([pidsIn(`${dir}/pids`, 7), pidsIn(`${dir}/daemon.pids`, 1)]);
+
+    it('a cancel ends all but what has become independent', async () => {
+      const answer = command(everywhere('daemon.pids'));
+      await started();
+      runControlRegistry.cancel(run.runId, 'cancelled by a person');
+      expect(await answer).toMatchObject({ code: 'KILLED_BY_INTERRUPT' });
+      await spared(await answer);
+    }, 30_000);
+
+    it('its own timeout does the same', async () => {
+      const answer = await command(everywhere('daemon.pids'), { timeout: 1_500 });
+      expect(answer).toMatchObject({ success: false, error: 'Command exceeded requested timeout' });
+      await spared(answer);
+    }, 30_000);
+
+    it('and so do ssh_kill and the end of the lane, after it was handed back', async () => {
+      vi.stubEnv('LANE_COMMAND_SILENT_MS', '700');
+      const { jobId } = await command(everywhere('daemon.pids'));
+      await started();
+      const killed = await call(sshKill, { jobId });
+      expect(killed).toMatchObject({ success: true, gone: true, processWasRunning: true });
+      await spared(killed);
+
+      for (const file of ['pids', 'daemon.pids']) {
+        for (const pid of await pidsIn(`${dir}/${file}`, 1)) cleanup.pids.add(pid);
+        rmSync(`${dir}/${file}`);
+      }
+      expect(await command(everywhere('daemon.pids'))).toMatchObject({ isRunning: true });
+      await started();
+      await endLaneJobs(lane, run, false);
+      await spared();
+    }, 40_000);
+
+    it('a launch whose answer is lost is ended in the same way', async () => {
+      lose(isLaunch, 1, true);
+      const exec = vi.mocked(session.exec).getMockImplementation()!;
+      vi.mocked(session.exec).mockImplementation(async (text, options) => {
+        if (!isLaunch(text)) await started();
+        return exec(text, options);
+      });
+      const answer = await command(everywhere('daemon.pids'));
+      expect(answer).toMatchObject({ success: false, isError: true });
+      await spared(answer);
+    }, 30_000);
+
+    it('one whose shell was killed: the rest of it ends, and the answer says what goes on', async () => {
+      const answer = await command(`${everywhere('daemon.pids').replace(/wait$/, '')}\n until [ $(wc -l < ${dir}/pids) = 7 ]; do sleep 0.05; done; kill -9 $PPID; sleep 20`);
+      expect(answer).toMatchObject({ success: false, exitCode: null, note: expect.stringMatching(/without an exit code.* still ran and were ended/) });
+      await spared(answer);
+    }, 30_000);
+  });
+
+  it.each([['in its own container', true], ['elsewhere', false]])('that was handed back and then succeeded keeps the servers it left (%s)', async (_where, own) => {
+    if (!own) lane.containers.clear();
+    vi.stubEnv('LANE_COMMAND_SILENT_MS', '700');
+    const { jobId, isRunning } = await command(`sleep 3008 > /dev/null 2>&1 & echo $! >> ${dir}/pids
+      (setsid sleep 3009 > /dev/null 2>&1 & echo $! >> ${dir}/pids); until [ -e ${dir}/go ]; do sleep 0.1; done; echo served`);
+    expect(isRunning).toBe(true);
+    const pids = await pidsIn(`${dir}/pids`, 2);
+    writeFileSync(`${dir}/go`, '');
+    expect(await lane.agent(undefined, () => call(sshTail, { jobId, follow: true }))).toMatchObject({ isRunning: false, exitCode: 0, stdout: 'served\n' });
+    await endLaneJobs(lane, run, false);
+    expect(pids.filter(alive)).toEqual(pids);
+    // As a quicker one does.
+    const quick = await command(`sleep 3010 > /dev/null 2>&1 & echo $! >> ${dir}/pids; echo served`);
+    expect(quick).toMatchObject({ exitCode: 0, stdout: 'served\n' });
+    runControlRegistry.cancel(run.runId, 'cancelled by a person');
+    await wait(1_000);
+    expect((await pidsIn(`${dir}/pids`, 3)).filter(alive)).toHaveLength(3);
+  }, 30_000);
 
   describe('is noticed within seconds when it has ended', () => {
     const quick = async (text: string, ms = 8_000) => {
@@ -497,6 +582,32 @@ describe('when the agent has finished', () => {
     await endLaneJobs(lane, run, true);
     gone(pids);
     expect(await answer).toMatchObject({ success: false });
+  }, 30_000);
+
+  // `run()` answers a cancel at once and closes the lane. Its step releases the workspace after that.
+  it('and its run was stopped before: its container is still its own', async () => {
+    vi.stubEnv('LANE_COMMAND_SILENT_MS', '700');
+    await call(sshRunAsync, { command: everywhere() });
+    expect(await command(everywhere())).toMatchObject({ isRunning: true });
+    const pids = await pidsIn(`${dir}/pids`, 16);
+    lane.close();
+    await endLaneJobs(lane, run, true);
+    gone(pids);
+  }, 30_000);
+
+  it('and a job was only being started when the run was cancelled: all of it ends', async () => {
+    const exec = session.exec.bind(session);
+    vi.spyOn(session, 'exec').mockImplementation(async (text, options) => {
+      const reply = await exec(text, options);
+      if (text.includes('redbtn-start')) {
+        await pidsIn(`${dir}/pids`, 8);
+        runControlRegistry.cancel(run.runId, 'cancelled by a person');
+        lane.close();
+      }
+      return reply;
+    });
+    expect(await call(sshRunAsync, { command: everywhere() })).toMatchObject({ code: 'RUN_CANCELLED', gone: true });
+    gone(await pidsIn(`${dir}/pids`, 8));
   }, 30_000);
 });
 

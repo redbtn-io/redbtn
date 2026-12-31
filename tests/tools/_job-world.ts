@@ -227,6 +227,15 @@ export async function until(what: () => boolean, ms = 5_000): Promise<void> {
   }
 }
 
+/**
+ * Starts a daemon as tmux and other servers are one: a session of its own, no parent
+ * any more, and it runs what others ask it for (a line in `<dir>/ask`), each in a
+ * session of its own. Its number is in `<dir>/daemon`.
+ */
+export const daemon = (dir: string) => `mkfifo ${dir}/ask; (setsid bash -c '
+  echo $$ > ${dir}/daemon; exec 3<> ${dir}/ask
+  while read -r what <&3; do setsid bash -c "$what" & done' > /dev/null 2>&1 &); until [ -s ${dir}/daemon ]; do sleep 0.02; done`;
+
 /** The numbers a test's processes wrote into a file, once there are `count`. */
 export async function pidsIn(file: string, count: number): Promise<number[]> {
   const read = () => (existsSync(file) ? readFileSync(file, 'utf8').trim().split(/\s+/).filter(Boolean).map(Number) : []);
