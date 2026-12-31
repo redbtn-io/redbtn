@@ -53,14 +53,25 @@
  * mid-write is a worse failure than waiting. Callers that need longer still
  * pass `timeout` explicitly; anything genuinely long-running belongs in
  * `ssh_run_async`.
+ *
+ * # What is left of an ended command
+ *
+ * Over SSH the session ends the command's whole process group. A push connector
+ * up to 0.0.17 does not: at a timeout it kills only the shell it started, a cancel
+ * it does not know, and the command goes on in the connector's own group. So a
+ * command there carries a mark in its environment, and when it is overdue its
+ * processes are found by that and ended (`_job-script.ts`). A newer connector
+ * ends the group itself and leaves nothing to find.
  */
 
 import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
+import { randomBytes } from 'crypto';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
-import { runControlRegistry } from '../../run/RunControlRegistry';
+import { endCommand, JOB_MARK, parseEnd, type JobEnd } from './_job-script';
+import { runControlRegistry, waitAtMost } from '../../run/RunControlRegistry';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -99,6 +110,12 @@ const DEFAULT_TIMEOUT_MS: number = ((): number => {
   const raw = Number(process.env.RUN_COMMAND_DEFAULT_TIMEOUT_MS);
   return Number.isFinite(raw) && raw > 0 ? raw : FALLBACK_TIMEOUT_MS;
 })();
+
+/** What a connector gets to end a command by itself, after the timeout or a cancel. */
+const OVERDUE_MS = 2_000;
+/** Between TERM and KILL. Its time is up already. */
+const LEFTOVER_KILL_AFTER_SECONDS = 2;
+const LEFTOVER_TIMEOUT_MS = 15_000;
 
 interface RunCommandArgs {
   command: string;
@@ -265,6 +282,32 @@ const runCommandTool: NativeToolDefinition = {
         removeAbortListener = () => context.abortSignal?.removeEventListener('abort', onAbort);
       }
     }
+
+    // See "What is left of an ended command". SSH environments need none of it.
+    const mark = resolvedEnv.kind === 'self-hosted' ? null : `cmd_${randomBytes(9).toString('base64url')}`;
+    let sentAt = Infinity;
+    let overdue: ReturnType<typeof setTimeout> | undefined;
+    let leftovers: Promise<JobEnd | undefined> | undefined;
+    const endLeftovers = () => (leftovers ??= (async () => {
+      const ended = await session.exec(endCommand([{ jobId: mark! }], 'TERM', LEFTOVER_KILL_AFTER_SECONDS), {
+        timeout: LEFTOVER_TIMEOUT_MS,
+        alongside: true,
+      });
+      const end = parseEnd(ended.stdout)?.get(mark!);
+      if (end?.ended.length || end?.remaining.length) {
+        console.log(`[run_command] env=${environmentId} ended ${end.ended.length} process(es) the connector left, ${end.remaining.length} remain`);
+      }
+      return end;
+    })().catch(() => undefined)); // no bash there, or no connection: nothing more can be done
+    const endLeftoversIn = (ms: number) => {
+      if (!mark) return;
+      clearTimeout(overdue);
+      overdue = setTimeout(() => void endLeftovers(), Math.min(ms, 2 ** 31 - 1)); // more would fire at once
+    };
+    localAbortController.signal.addEventListener('abort', () => {
+      if (sentAt !== Infinity) endLeftoversIn(OVERDUE_MS); // else it will not be sent any more
+    }, { once: true });
+
     const unregisterCancel = runId
       ? runControlRegistry.registerOnCancel(runId, () => {
           localAbortController.abort('run cancelled');
@@ -277,12 +320,17 @@ const runCommandTool: NativeToolDefinition = {
       // must not resolve the parent session pointer (phantom turns).
       // The CLI honors REDBTN_NO_SESSION=1 (SessionManager.existing);
       // the connector allowlists it through its env scrub.
-      const childEnv = { ...(envVars ?? {}), REDBTN_NO_SESSION: '1' };
+      const childEnv = { ...(envVars ?? {}), REDBTN_NO_SESSION: '1', ...(mark ? { [JOB_MARK]: mark } : {}) };
       const result = await session.exec(command, {
         cwd: workingDir,
         env: childEnv,
         timeout: timeout > 0 ? timeout : undefined,
         abortSignal: localAbortController.signal,
+        // Its time starts here, not when it was queued behind another command.
+        onSent: () => {
+          sentAt = Date.now();
+          if (!localAbortController.signal.aborted) endLeftoversIn(timeout + OVERDUE_MS);
+        },
         onChunk: (chunk) => {
           streamedBytes += chunk.chunk.length;
           if (context?.onChunk) {
@@ -310,7 +358,13 @@ const runCommandTool: NativeToolDefinition = {
         },
       });
       const duration = Date.now() - startTime;
+      if (localAbortController.signal.aborted && result.exitCode !== 0) {
+        throw Object.assign(new Error('Command killed by interrupt'), { code: 'command_cancelled' });
+      }
       const success = result.exitCode === 0;
+      // The shell was killed at the timeout, and its children no longer hold its output.
+      const timedOut = !!mark && result.exitCode === 137 && Date.now() - sentAt >= timeout;
+      const left = timedOut ? await waitAtMost(endLeftovers(), LEFTOVER_TIMEOUT_MS) : undefined;
 
       if (publisher && streamedBytes === 0 && (result.stdout || result.stderr)) {
         try {
@@ -339,6 +393,8 @@ const runCommandTool: NativeToolDefinition = {
             totalBytes: result.stdout.length + result.stderr.length,
             truncated: result.truncated,
             durationMs: duration,
+            ...(timedOut ? { timedOut } : {}),
+            ...(left?.remaining.length ? { stillRunning: left.remaining } : {}),
           }),
         }],
       };
@@ -375,6 +431,7 @@ const runCommandTool: NativeToolDefinition = {
         isError: true,
       };
     } finally {
+      clearTimeout(overdue);
       removeAbortListener?.();
       unregisterCancel();
     }

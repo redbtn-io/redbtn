@@ -342,6 +342,8 @@ describe('run progress watchdog', () => {
     const { redis, values } = makeRedis();
     const runId = 'run-interrupt-cleanup';
     const conversationId = 'conv-interrupt-cleanup';
+    const hgetall = vi.fn(async () => ({}));
+    Object.assign(redis, { hgetall });
     const compiledGraph = {
       config: {
         name: 'Cleanup Graph',
@@ -401,6 +403,8 @@ describe('run progress watchdog', () => {
 
     expect(completed.status).toBe('interrupted');
     expect(completed.interruptedReason).toBe('tests:timeout');
+    // The cancel looked for background jobs of the run (tests/tools/background-jobs.test.ts).
+    expect(hgetall).toHaveBeenCalledWith(`run:${runId}:jobs`);
     expect(values.has(RunKeys.lock(conversationId))).toBe(false);
     expect(runControlRegistry.runIds()).not.toContain(runId);
     expect(runControlRegistry.get(runId)).toBeUndefined();

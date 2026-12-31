@@ -18,6 +18,8 @@ import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
 import { endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/private-desktops';
 import { runControlRegistry, waitAtMost, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
+import { endJobsOnCancel } from '../lib/run/background-jobs';
+import { adoptRunJobs } from '../lib/tools/native/_job-store';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
 import { getOrCreateMeteringClient, withOrgStamp } from '../lib/run/meteringClient';
 import { resolveCapabilityProfile } from '../lib/permissions/resolve';
@@ -1702,7 +1704,8 @@ async function subscribeForInterrupt(
             try {
               if (!runControlRegistry.isGracefulStopRequested(runId)) return;
               console.log(`[run] Steer grace expired for ${runId} — escalating to cancel`);
-              runControlRegistry.cancel(runId, escalateReason);
+              // The next run continues this one's work, so its background jobs stay.
+              runControlRegistry.cancel(runId, escalateReason, { keepJobs: true });
               try { controller.abort({ reason: escalateReason } as any); } catch {
                 try { controller.abort(); } catch { /* ignore */ }
               }
@@ -2074,6 +2077,13 @@ export async function run(
     // (lib/run/contextLookup `getOverrideCeiling`).
     capabilityProfileIsOverride: options.capabilityProfileOverride ? true : undefined,
   });
+  // Background jobs end with a cancelled run, also those another worker started
+  // before this one took the run up, and those a steered run left for this one.
+  endJobsOnCancel(runCtx, redis);
+  if (options.resumeFromRunId) {
+    adoptRunJobs(options.resumeFromRunId, runId, redis).catch((err: unknown) =>
+      console.warn(`[run] Could not take over the jobs of ${options.resumeFromRunId}:`, err instanceof Error ? err.message : err));
+  }
   // Local controller kept for legacy/fallback paths (anyone reading
   // `state._abortController` directly). Wired so the run-controller
   // aborting ALSO trips this one — no functional dependency, just defense.

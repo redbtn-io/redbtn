@@ -16,54 +16,35 @@
  *
  * # How it works on the remote
  *
- * Per ENVIRONMENT-HANDOFF.md §2 Phase D and §4.2, we go file-backed instead
- * of in-memory streaming. The wrapper looks like:
+ * File-backed instead of in-memory streaming (ENVIRONMENT-HANDOFF.md §2 Phase D
+ * and §4.2). A small bash, the leader, gets a session and process group of its
+ * own, runs the command under `nohup` with its output in `/tmp/<jobId>_out` and
+ * `_err`, and writes the exit code to `/tmp/<jobId>_exit`. The scripts and the
+ * reasons behind them are in `_job-script.ts`.
  *
- *   bash -c '(nohup <command> > /tmp/job_<id>_out 2> /tmp/job_<id>_err;
- *             echo $? > /tmp/job_<id>_exit) > /dev/null 2>&1 & echo $!'
+ * The call returns once the leader has said its process number and start time,
+ * so `success` means the job is there, and `ssh_kill` can end the whole group
+ * without ever hitting a process that got the same number later.
  *
- * The OUTER subshell:
- *   1. Wraps the user command in a backgrounded subshell `( ... ) &`
- *   2. Redirects that subshell's OWN stdout/stderr to /dev/null so it does not
- *      hold the SSH exec channel's file descriptors open for the lifetime of
- *      the user command — without this the channel never EOFs and the "instant"
- *      launch blocks for the full 30 s wrapper timeout (3011 ms → 4 ms measured)
- *   3. Echoes the PID of that subshell (`$!`) to stdout — that's what we
- *      capture and stash in Redis. `echo $!` is outside the redirection.
- *
- * The INNER subshell:
- *   1. Runs the user command with stdout/stderr redirected to log files
- *   2. AFTER the command exits, writes the exit code to a third file
- *   3. Because it's all inside `( ... ) &`, the entire pipeline runs
- *      asynchronously — our SSH exec call returns instantly with just the PID.
- *
- * `nohup` is included so the remote process survives a TTY hangup (which can
- * happen if the SSH connection blips). Combined with our pooled
- * `EnvironmentSession`, this gives the remote process the best chance of
- * outliving any transient network issues.
- *
- * # Why this is better than worker-side polling
- *
- * Tracking long-running processes from the worker would require:
- *   - A poller per job (memory leak across worker restarts)
- *   - State synchronization between workers (they share the same Redis but
- *     not in-memory state)
- *   - Liveness detection (worker crashed? job re-run? state stale?)
- *
- * File-backed remote state side-steps all of this: the source of truth IS
- * the remote filesystem. Any worker can call `ssh_tail` and read the same
- * files. Worker restarts don't lose any state.
+ * The source of truth IS the remote filesystem: any worker can call `ssh_tail`
+ * and read the same files, and worker restarts don't lose any state.
  *
  * # Job metadata in Redis
  *
- * We DO keep a per-environment job index in Redis (`env:{envId}:jobs`)
- * mapping `jobId → { command, cwd, env, startedAt, status, pid }`. This is
- * just bookkeeping for `ssh_jobs` — it lets us enumerate jobs without
- * shelling out to the remote. The hash has a 24h TTL.
+ * A per-environment job index (`env:{envId}:jobs`, 24h TTL) says which jobs
+ * there are and where to look; a per-run one says what ends with the run
+ * (`_job-store.ts`).
+ *
+ * # Cancelling the run
+ *
+ * A cancelled run takes its jobs with it (`lib/run/background-jobs.ts`), except
+ * those started with `outliveRun: true`. A run that ends by itself leaves them.
+ * Cancelled while the job is being started: the command is not sent any more, or
+ * the job is ended as soon as the start has answered.
  *
  * # Inputs / outputs
  *
- *   Input:   { environmentId, command, cwd?, env? }
+ *   Input:   { environmentId, command, cwd?, env?, outliveRun? }
  *   Output:  { jobId, startedAt }   (on success)
  *            { isError: true, ... } (on failure)
  *
@@ -74,7 +55,9 @@
  *   - Environment lookup / access / secret resolution failures pass through
  *     with their original code (ENV_NOT_FOUND, ENV_ACCESS_DENIED, ...)
  *   - Manager.acquire failure → ACQUIRE_FAILED
- *   - Remote exec failure (couldn't even start the wrapper) → EXEC_FAILED
+ *   - Remote exec failure (couldn't even start the wrapper) → EXEC_FAILED. When
+ *     the answer was lost the job may be there: then `jobId` comes with it
+ *   - The run was cancelled meanwhile → RUN_CANCELLED
  *   - Bad PID returned (non-numeric, empty) → BAD_PID
  *
  * @module lib/tools/native/ssh-run-async
@@ -89,18 +72,20 @@ import type {
 } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
-import { channelKey } from '../../channel';
+import { runControlRegistry } from '../../run/RunControlRegistry';
+import { endJobs, endsWithRun } from '../../run/background-jobs';
+import { parseStart, shQuote, startCommand } from './_job-script';
+import { saveNewJob, type AsyncJobMetadata } from './_job-store';
+
+export {
+  jobsHashKey,
+  getRedisClient,
+  __setRedisClientForTests,
+  type AsyncJobMetadata,
+} from './_job-store';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
-
-/** Per-environment Redis hash key holding `jobId → JSON metadata`. */
-export function jobsHashKey(environmentId: string): string {
-  return channelKey(`env:${environmentId}:jobs`);
-}
-
-/** TTL on the per-environment jobs hash. After 24h with no activity it expires. */
-const JOBS_HASH_TTL_SECONDS = 24 * 60 * 60;
 
 /** Standard nanoid URL-safe alphabet (matches generate-id.ts). */
 const NANOID_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
@@ -114,16 +99,6 @@ const NANOID_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
  * Implementation matches `generate-id.ts` so output looks consistent across
  * the toolbox.
  */
-/**
- * Wrap a string for safe interpolation into a remote bash command.
- * See the same helper in ssh-shell.ts — single-quote everything; inside
- * bash single quotes no character is interpreted, so backticks, $, and
- * other metacharacters in user prompts stay literal.
- */
-function shQuote(s: string): string {
-  return `'${s.replace(/'/g, `'\\''`)}'`;
-}
-
 function makeJobId(): string {
   const bytes = randomBytes(8);
   let id = '';
@@ -138,21 +113,7 @@ interface SshRunAsyncArgs {
   command?: string;
   cwd?: string;
   env?: Record<string, string>;
-}
-
-/** JSON metadata stored in the per-environment Redis hash. */
-export interface AsyncJobMetadata {
-  jobId: string;
-  command: string;
-  cwd?: string;
-  env?: Record<string, string>;
-  startedAt: string;     // ISO 8601
-  status: 'running' | 'exited' | 'killed';
-  pid: number;
-  /** Cached exit code once we've polled and seen it (set by ssh_tail). */
-  exitCode?: number | null;
-  /** When the job was observed exiting (set by ssh_tail). */
-  exitedAt?: string;
+  outliveRun?: boolean;
 }
 
 function validationError(message: string, code = 'VALIDATION'): NativeMcpResult {
@@ -178,78 +139,22 @@ function resolveUserId(context: NativeToolContext): string {
   return String(state.callerUserId || state?.data?.callerUserId || state.userId || state?.data?.userId || '');
 }
 
-/**
- * Build the wrapper command we run on the remote. Quoting + redirection
- * details matter — see the module-level JSDoc for the full breakdown.
- *
- * Why all the JSON.stringify: it's a fast, stable way to produce a single
- * shell-safe single-quoted-or-double-quoted token. Bash treats double-quoted
- * strings with backslash-escaped chars sensibly, and Node's JSON.stringify
- * always escapes the inner double-quotes that would terminate the string.
- *
- * Why we run it through `bash -c`: gives us subshell + backgrounding semantics
- * regardless of the user's login shell on the remote (some might be `sh`,
- * some `zsh`, some `dash`). Bash is the lingua franca for our user base and
- * is available everywhere we run.
- */
-function buildWrapperCommand(
-  jobId: string,
-  command: string,
-  cwd: string | undefined,
-  env: Record<string, string> | undefined,
-): string {
-  const outFile = `/tmp/${jobId}_out`;
-  const errFile = `/tmp/${jobId}_err`;
-  const exitFile = `/tmp/${jobId}_exit`;
-
-  // Pre-build the command body. We deliberately do NOT cd inside the
-  // background subshell unless a cwd was specified — letting the user's
-  // remote-side `~`-expansion semantics apply.
+/** What the job's shell runs. No `cd` unless a cwd was given, so `~` keeps its meaning. */
+function jobBody(command: string, cwd: string | undefined, env: Record<string, string> | undefined): string {
   let body = command;
-
   if (env && Object.keys(env).length > 0) {
     const envExports = Object.entries(env)
       .map(([k, v]) => `export ${k}=${shQuote(String(v))}`)
       .join(' && ');
     body = `${envExports} && ${body}`;
   }
-
-  if (cwd) {
-    body = `cd ${shQuote(cwd)} && ${body}`;
-  }
-
-  // The async wrapper. Note the `& echo $!` is OUTSIDE the subshell — that's
-  // why we get the PID of the BACKGROUNDED subshell, not the inner command.
-  // To kill the actual user process we'd need to kill the subshell's group,
-  // but `kill -TERM <pid>` against the subshell PID will propagate the signal
-  // to its child via job-control bookkeeping. Good enough for v1.
-  //
-  // The trailing newline + `disown` would orphan the process from bash's job
-  // table, but we're already inside a fire-and-forget `bash -c` so the parent
-  // shell exits as soon as the backgrounded subshell is launched. No disown
-  // needed.
-  // shQuote (NOT JSON.stringify) — bash -c receives a single-quoted string
-  // so backticks, $, and friends in any user prompt stay literal.
-  //
-  // The `> /dev/null 2>&1` on the OUTER subshell is load-bearing, not tidiness.
-  // Without it the backgrounded subshell inherits the SSH exec channel's stdout
-  // and stderr file descriptors and holds them open for as long as the user's
-  // command runs, so the channel never reaches EOF and `session.exec` blocks
-  // until its own 30 s timeout instead of returning the PID. Closing that fd set
-  // takes the call from ~3011 ms to ~4 ms (measured). The inner redirections to
-  // ${outFile}/${errFile}/${exitFile} are applied inside the subshell and so
-  // still win: the jobId/exit-file contract `ssh_tail`, `ssh_kill` and `ssh_jobs`
-  // read is unchanged. `echo $!` sits AFTER the `&`, outside the redirection, so
-  // the PID still comes back on the channel.
-  const inner = `(nohup bash -c ${shQuote(body)} > ${outFile} 2> ${errFile}; echo $? > ${exitFile}) > /dev/null 2>&1 & echo $!`;
-
-  return `bash -c ${shQuote(inner)}`;
+  return cwd ? `cd ${shQuote(cwd)} && ${body}` : body;
 }
 
 const sshRunAsync: NativeToolDefinition = {
   annotations: destroys(),
   description:
-    'Start a long-running shell command on a managed Environment without waiting for it to finish. Returns { jobId, startedAt } immediately. Use ssh_tail to inspect output, ssh_kill to terminate, ssh_jobs to enumerate. The command runs under nohup with stdout/stderr captured to /tmp/<jobId>_out and /tmp/<jobId>_err on the remote — survives SSH drops.',
+    'Start a long-running shell command on a managed Environment without waiting for it to finish. Returns { jobId, startedAt } immediately. Use ssh_tail to inspect output, ssh_kill to terminate, ssh_jobs to enumerate. The command runs under nohup in a process group of its own, with stdout/stderr captured to /tmp/<jobId>_out and /tmp/<jobId>_err on the remote — survives SSH drops. Cancelling the run ends the job, unless outliveRun is set.',
   server: 'system',
 
   inputSchema: {
@@ -273,6 +178,11 @@ const sshRunAsync: NativeToolDefinition = {
         type: 'object',
         description: 'Environment variables to export before running the command.',
         default: {},
+      },
+      outliveRun: {
+        type: 'boolean',
+        description: 'Keep the job running when this run is cancelled. Default false: cancelling the run ends it.',
+        default: false,
       },
     },
     required: ['environmentId', 'command'],
@@ -298,6 +208,9 @@ const sshRunAsync: NativeToolDefinition = {
     ) {
       return validationError('env must be an object when provided');
     }
+    if (args.outliveRun !== undefined && typeof args.outliveRun !== 'boolean') {
+      return validationError('outliveRun must be a boolean when provided');
+    }
 
     const userId = resolveUserId(context);
     if (!userId) {
@@ -308,9 +221,12 @@ const sshRunAsync: NativeToolDefinition = {
     }
 
     const { environmentId, command, cwd, env } = args;
+    const outliveRun = args.outliveRun === true;
     const publisher = context?.publisher || null;
     const nodeId = context?.nodeId || 'ssh_run_async';
     const runId = context?.runId || null;
+    const run = runControlRegistry.get(runId ?? undefined);
+    const cancelled = () => !outliveRun && endsWithRun(runId, run);
 
     console.log(`[ssh_run_async] env=${environmentId} cmd: ${command.substring(0, 200)}${command.length > 200 ? '...' : ''}`);
     if (runId) console.log(`[ssh_run_async] Run: ${runId}, Node: ${nodeId}, User: ${userId}`);
@@ -355,10 +271,60 @@ const sshRunAsync: NativeToolDefinition = {
       };
     }
 
+    if (cancelled()) {
+      return validationError('The run was cancelled, so the job was not started.', 'RUN_CANCELLED');
+    }
+
     // ── Mint the jobId, build the wrapper, exec it ──────────────────────────
     const jobId = makeJobId();
     const startedAt = new Date().toISOString();
-    const wrapper = buildWrapperCommand(jobId, command, cwd, env);
+    const wrapper = startCommand(jobId, jobBody(command, cwd, env));
+    const meta: AsyncJobMetadata = {
+      jobId,
+      command,
+      cwd,
+      env,
+      startedAt,
+      status: 'running',
+      pid: 0,
+      userId,
+      ...(outliveRun ? { outliveRun } : {}),
+    };
+
+    /** From here on others can find the job, also a cancel of the run. */
+    const remember = async (): Promise<void> => {
+      if (run && !outliveRun) (run.backgroundJobs ??= new Map()).set(jobId, { environmentId, meta });
+      // Best-effort. If Redis is unavailable, the job still ran and ends with
+      // its run. ssh_tail, ssh_kill and ssh_jobs would just miss it.
+      try {
+        await saveNewJob(environmentId, meta, outliveRun ? null : runId);
+      } catch (redisErr: unknown) {
+        const msg = redisErr instanceof Error ? redisErr.message : String(redisErr);
+        console.warn(`[ssh_run_async] Redis stash failed (job ${jobId} still launched): ${msg}`);
+      }
+    };
+
+    /** The run was cancelled while the job was being started: nobody waits for it. */
+    const endAgain = async (): Promise<NativeMcpResult> => {
+      const end = await endJobs(session, environmentId, [meta]).then((ends) => ends?.get(jobId), () => undefined);
+      const gone = !!end && !end.isRunning && end.remaining.length === 0;
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            success: false,
+            error: gone
+              ? 'The run was cancelled while the job was being started. The job was ended.'
+              : 'The run was cancelled while the job was being started. The job may still be running.',
+            code: 'RUN_CANCELLED',
+            environmentId,
+            jobId,
+            gone,
+          }),
+        }],
+        isError: true,
+      };
+    };
 
     if (publisher) {
       try {
@@ -381,7 +347,6 @@ const sshRunAsync: NativeToolDefinition = {
       }
     }
 
-    let pid: number;
     try {
       const result = await session.exec(wrapper, {
         // No cwd here — cwd is baked into the wrapper body. We do NOT want
@@ -407,16 +372,14 @@ const sshRunAsync: NativeToolDefinition = {
         };
       }
 
-      // The wrapper's stdout is just the PID followed by a newline.
-      const pidStr = result.stdout.trim();
-      const parsed = Number.parseInt(pidStr, 10);
-      if (!Number.isFinite(parsed) || parsed <= 0 || String(parsed) !== pidStr) {
+      const started = parseStart(result.stdout);
+      if (!started) {
         return {
           content: [{
             type: 'text',
             text: JSON.stringify({
               success: false,
-              error: `Wrapper returned non-numeric PID: ${JSON.stringify(pidStr)}`,
+              error: `Wrapper returned non-numeric PID: ${JSON.stringify(result.stdout.trim().substring(0, 200))}`,
               code: 'BAD_PID',
               environmentId,
               stdout: result.stdout.substring(0, 200),
@@ -426,10 +389,18 @@ const sshRunAsync: NativeToolDefinition = {
           isError: true,
         };
       }
-      pid = parsed;
+      Object.assign(meta, started);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`[ssh_run_async] Wrapper exec failed for env=${environmentId}: ${msg}`);
+      const mayHaveRun = (err as { mayHaveRun?: boolean })?.mayHaveRun;
+      // Unless it certainly never got there, the job may be running with nobody
+      // knowing its number. Its own file on the machine has it.
+      if (mayHaveRun !== false) {
+        const saved = remember();
+        if (cancelled()) return endAgain();
+        await saved;
+      }
       return {
         content: [{
           type: 'text',
@@ -437,7 +408,8 @@ const sshRunAsync: NativeToolDefinition = {
             success: false,
             error: msg,
             code: 'EXEC_FAILED',
-            mayHaveRun: (err as { mayHaveRun?: boolean })?.mayHaveRun,
+            mayHaveRun,
+            ...(mayHaveRun !== false ? { jobId, note: 'The job may have started. Ask ssh_tail for this jobId before you start it again.' } : {}),
             environmentId,
           }),
         }],
@@ -445,33 +417,11 @@ const sshRunAsync: NativeToolDefinition = {
       };
     }
 
-    // ── Stash job metadata in Redis ─────────────────────────────────────────
-    // Best-effort. If Redis is unavailable, the job still ran and the user
-    // can interact with it via tail/kill (they need the jobId — we return
-    // it in the response). ssh_jobs would just miss this entry.
-    const meta: AsyncJobMetadata = {
-      jobId,
-      command,
-      cwd,
-      env,
-      startedAt,
-      status: 'running',
-      pid,
-    };
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const redis: any = await getRedisClient();
-      const key = jobsHashKey(environmentId);
-      const pipeline = redis.pipeline();
-      pipeline.hset(key, jobId, JSON.stringify(meta));
-      pipeline.expire(key, JOBS_HASH_TTL_SECONDS);
-      await pipeline.exec();
-    } catch (redisErr: unknown) {
-      const msg = redisErr instanceof Error ? redisErr.message : String(redisErr);
-      console.warn(`[ssh_run_async] Redis stash failed (job ${jobId} still launched): ${msg}`);
-    }
+    const saved = remember();
+    if (cancelled()) return endAgain();
+    await saved;
 
-    console.log(`[ssh_run_async] env=${environmentId} jobId=${jobId} pid=${pid} launched`);
+    console.log(`[ssh_run_async] env=${environmentId} jobId=${jobId} pid=${meta.pid} launched`);
 
     return {
       content: [{
@@ -480,56 +430,13 @@ const sshRunAsync: NativeToolDefinition = {
           success: true,
           jobId,
           startedAt,
-          pid,
+          pid: meta.pid,
           environmentId,
         }),
       }],
     };
   },
 };
-
-// ---------------------------------------------------------------------------
-// Redis client — module-level singleton shared by all four process-pack tools.
-// Created on first use; reused across calls. We do NOT use the run publisher's
-// Redis (it's a private field) because the process pack is independent of
-// any single run — jobs outlive the run that started them.
-// ---------------------------------------------------------------------------
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-let _redisClient: any = null;
-
-/**
- * Get-or-create the shared Redis client. We import ioredis lazily so this
- * file can be loaded in environments where ioredis isn't installed (the tool
- * call would fail at this line, which is correct).
- */
-export async function getRedisClient(): Promise<unknown> {
-  if (_redisClient) return _redisClient;
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const Redis = require('ioredis');
-  // ioredis exports either as `module.exports = Redis` or as `{ default: Redis }`
-  // depending on the version. Support both.
-  const RedisCtor = Redis.default || Redis;
-  const url = process.env.REDIS_URL || 'redis://localhost:6379';
-  _redisClient = new RedisCtor(url, {
-    maxRetriesPerRequest: 3,
-    enableReadyCheck: true,
-    lazyConnect: false,
-  });
-  // Surface errors but don't crash the worker — the next call will retry.
-  _redisClient.on('error', (err: Error) => {
-    console.warn(`[ssh_run_async] Redis client error: ${err.message}`);
-  });
-  return _redisClient;
-}
-
-/**
- * Test hook — replace the cached Redis client. Tests inject an ioredis-mock
- * instance so the suite doesn't need a real Redis.
- */
-export function __setRedisClientForTests(client: unknown): void {
-  _redisClient = client;
-}
 
 export default sshRunAsync;
 // NB: we deliberately do NOT do `module.exports = sshRunAsync` here — that's

@@ -15,16 +15,12 @@
  *   - `/tmp/<jobId>_exit` — written by the wrapper subshell AFTER the user
  *                            command exits. Contains a single integer.
  *
- * To check liveness we issue `kill -0 <pid>`:
+ * The job runs when there is no exit code file AND its process exists AND that
+ * process is no zombie AND it is the job's: same start time, so not a later
+ * process with the same number (`_job-script.ts`). `kill -0` says none of this.
  *
- *   - exit 0 → process exists (`isRunning: true`)
- *   - exit 1 → process gone (`isRunning: false`)
- *
- * If `isRunning: false`, we read `/tmp/<jobId>_exit` to capture the actual
- * exit code. If the file doesn't exist yet (the process exited but the
- * wrapper subshell hasn't yet written the file — happens for ~1 tick on slow
- * filesystems), we report `exitCode: null` and trust a follow-up poll to
- * pick it up.
+ * The leader writes the exit code before it ends, so a job that is gone without
+ * one was killed from outside, or its machine was restarted.
  *
  * # Why a single composite SSH exec
  *
@@ -33,7 +29,7 @@
  *
  *   tail -n N /tmp/jobId_out; printf '\0\0STDERR\0\0'
  *   tail -n N /tmp/jobId_err; printf '\0\0ALIVE\0\0'
- *   kill -0 PID && echo 1 || echo 0; printf '\0\0EXIT\0\0'
+ *   1 when its process lives, or 0; printf '\0\0EXIT\0\0'
  *   cat /tmp/jobId_exit, or echo NONE when there is none
  *
  * The `\0\0<TAG>\0\0` separators are pairs of NUL bytes around an ASCII tag
@@ -44,9 +40,9 @@
  *
  * # Status reconciliation back to Redis
  *
- * If we observe a job has exited (kill -0 returned 1), we update the job's
+ * If we observe a job has exited, we update the job's
  * Redis hash entry: `status: 'exited'`, `exitCode`, `exitedAt`. Subsequent
- * `ssh_jobs` calls show the freshly-detected exit without re-issuing kill -0.
+ * `ssh_jobs` calls show the freshly-detected exit without asking the machine.
  *
  * # Inputs / outputs
  *
@@ -71,11 +67,8 @@ import type {
 } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
-import {
-  jobsHashKey,
-  getRedisClient,
-  type AsyncJobMetadata,
-} from './ssh-run-async';
+import { isJobId, jobCommand, JOB_LIVES } from './_job-script';
+import { jobsHashKey, getRedisClient, updateJob, type AsyncJobMetadata } from './_job-store';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -128,7 +121,8 @@ const TAG_EXIT = '\0\0EXIT\0\0';
  * wrapper and call ssh_tail before the redirect targets are even created. Any
  * other failed read ends the script there, so the later sections are missing.
  */
-function buildReadScript(jobId: string, pid: number, lines: number): string {
+function buildReadScript(job: AsyncJobMetadata, lines: number): string {
+  const { jobId } = job;
   const outFile = `/tmp/${jobId}_out`;
   const errFile = `/tmp/${jobId}_err`;
   const exitFile = `/tmp/${jobId}_exit`;
@@ -136,15 +130,16 @@ function buildReadScript(jobId: string, pid: number, lines: number): string {
   // bash from interpreting any of the tag characters.
   const sep = (label: string) => `printf '\\0\\0${label}\\0\\0'`;
   const read = (file: string) => `{ [ ! -e ${file} ] || tail -n ${lines} ${file} 2>/dev/null; }`;
-  return [
+  // The exit code last: a job that ends in between has written it by then.
+  return jobCommand(job, [
     read(outFile),
     sep('STDERR'),
     read(errFile),
     sep('ALIVE'),
-    `{ kill -0 ${pid} 2>/dev/null && echo 1 || echo 0; }`,
+    JOB_LIVES,
     sep('EXIT'),
     `{ [ ! -e ${exitFile} ] && echo NONE || cat ${exitFile} 2>/dev/null; }`,
-  ].join(' && ');
+  ].join(' && '));
 }
 
 /** The sections of a complete answer. Anything else says nothing about the job. */
@@ -154,7 +149,8 @@ function parseReadOutput(raw: string): { stdout: string; stderr: string; isRunni
   const [beforeAlive, alive] = splitLast(beforeExit, TAG_ALIVE);
   const [stdout, stderr] = splitLast(beforeAlive, TAG_STDERR);
   if (stderr === null || !/^[01]\r?\n$/.test(alive ?? '') || !/^(?:NONE|\d+)\r?\n$/.test(exit ?? '')) return null;
-  return { stdout, stderr, isRunning: alive!.startsWith('1'), exitCodeRaw: exit!.trim() };
+  const exitCodeRaw = exit!.trim();
+  return { stdout, stderr, isRunning: alive!.startsWith('1') && exitCodeRaw === 'NONE', exitCodeRaw };
 }
 
 function splitLast(text: string, tag: string): [string, string | null] {
@@ -165,7 +161,7 @@ function splitLast(text: string, tag: string): [string, string | null] {
 const sshTail: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'Read the most recent stdout/stderr lines and run/exit status of a job started by ssh_run_async. Polls the remote for liveness via kill -0 and the exit code from /tmp/<jobId>_exit. Default lines=50. Returns { stdout, stderr, exitCode?, isRunning, status }. Updates the per-environment job index in Redis when a freshly-detected exit is observed.',
+    'Read the most recent stdout/stderr lines and run/exit status of a job started by ssh_run_async. Running means: no exit code yet and the process is alive. Default lines=50. Returns { stdout, stderr, exitCode?, isRunning, status }. Updates the per-environment job index in Redis when a freshly-detected exit is observed.',
   server: 'system',
 
   inputSchema: {
@@ -231,16 +227,16 @@ const sshTail: NativeToolDefinition = {
     const { environmentId, jobId } = args;
 
     // ── Look up the job in Redis to get its PID ─────────────────────────────
-    // We need the PID for the kill -0 check. Without it we can't determine
-    // liveness. The job hash entry also gives us the original metadata so we
-    // can fold updated status back without a fresh exec.
+    // We need the PID and start time to know its process. The job hash entry
+    // also gives us the original metadata so we can fold updated status back
+    // without a fresh exec.
     let meta: AsyncJobMetadata | null = null;
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const redis: any = await getRedisClient();
       const raw = await redis.hget(jobsHashKey(environmentId), jobId);
-      if (raw) {
-        meta = JSON.parse(raw) as AsyncJobMetadata;
+      if (raw && isJobId(jobId)) {
+        meta = { ...(JSON.parse(raw) as AsyncJobMetadata), jobId };
       }
     } catch (redisErr: unknown) {
       const msg = redisErr instanceof Error ? redisErr.message : String(redisErr);
@@ -306,7 +302,7 @@ const sshTail: NativeToolDefinition = {
     // ── Composite read ──────────────────────────────────────────────────────
     let composite;
     try {
-      composite = await session.exec(buildReadScript(jobId, meta.pid, lines), {
+      composite = await session.exec(buildReadScript(meta, lines), {
         timeout: 30_000,
       });
     } catch (err: unknown) {
@@ -349,26 +345,18 @@ const sshTail: NativeToolDefinition = {
     let statusUpdate: 'exited' | undefined;
     if (!parsed.isRunning && meta.status === 'running') {
       // First poll that observes the exit. Update the hash so ssh_jobs
-      // reflects it without redoing the kill -0.
+      // reflects it without asking the machine.
       statusUpdate = 'exited';
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const redis: any = await getRedisClient();
-        const updated: AsyncJobMetadata = {
-          ...meta,
-          status: 'exited',
-          exitCode: exitCode ?? null,
-          exitedAt: new Date().toISOString(),
-        };
-        await redis.hset(jobsHashKey(environmentId), jobId, JSON.stringify(updated));
-      } catch (redisErr: unknown) {
-        const msg = redisErr instanceof Error ? redisErr.message : String(redisErr);
-        console.warn(`[ssh_tail] Redis status reconciliation failed for env=${environmentId} job=${jobId}: ${msg}`);
-      }
+      await updateJob(environmentId, {
+        ...meta,
+        status: 'exited',
+        exitCode: exitCode ?? null,
+        exitedAt: new Date().toISOString(),
+      });
     } else if (!parsed.isRunning && meta.status !== 'running') {
       // Job was already known to be exited — preserve the recorded exitCode.
       // Only fall back to the freshly-read one if the recorded one is missing.
-      if (exitCode === undefined && meta.exitCode !== undefined) {
+      if (exitCode === undefined && typeof meta.exitCode === 'number') {
         exitCode = meta.exitCode;
       }
     }
@@ -392,6 +380,9 @@ const sshTail: NativeToolDefinition = {
           ...(exitCode !== undefined ? { exitCode } : {}),
           status,
           pid: meta.pid,
+          ...(!parsed.isRunning && exitCode === undefined
+            ? { note: 'The job is gone and left no exit code: it was killed from outside, or its machine was restarted.' }
+            : {}),
         }),
       }],
     };

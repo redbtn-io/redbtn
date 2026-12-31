@@ -76,7 +76,23 @@ for (const kind of Object.keys(KINDS)) {
     };
   }
   if (recorded[`ssh_tail in ${kind}`]?.answer.content[0].success) {
-    CHANGED[`ssh_tail in ${kind}`] = { why: 'a failed read ends the script, the answer is the same', at: /^\/sent\/\d+\/2: .*exec bash -c/ };
+    CHANGED[`ssh_tail in ${kind}`] = {
+      why: 'a failed read ends the script; running is more than a process number; a job without an exit code is explained',
+      at: /^(\/sent\/\d+\/2: .*exec bash -c|\/answer\/content\/0\/note: undefined -> "The job is gone and left no exit code)/,
+    };
+  }
+  if (recorded[`ssh_run_async in ${kind}`]?.answer.content[0].success) {
+    CHANGED[`ssh_run_async in ${kind}`] = {
+      why: 'a job has a process group of its own, and is noted for its user and its run; the answer is the same',
+      at: /^\/sent\/\d+(\/2: .*exec bash -c|\/4: .*jobId.* -> .*userId|: undefined -> \["redis","(hset|expire)","run:run-1:jobs")/,
+    };
+  }
+  if (recorded[`ssh_kill in ${kind}`]?.answer.content[0].success) {
+    CHANGED[`ssh_kill in ${kind}`] = {
+      why: 'the whole job is ended, and the answer says what is gone and what is not',
+      at: /^(\/sent\/\d+(\/2: .*exec bash -c|\/4: .*jobId)|\/answer\/content\/0\/(gone|ended|remaining|exitCode|note|processWasRunning): )/,
+      now: ({ answer }) => answer.content[0].ok && answer.content[0].gone && answer.content[0].exitCode === 143 && answer.content[0].terminatedAt,
+    };
   }
   if (recorded[`list_automations in ${kind}`]?.answer?.content?.[0]?.automations) {
     CHANGED[`list_automations in ${kind}`] = { why: 'a list is for choosing one, the rest is in get_automation', at: /^\/answer\/content\/0\/automations\/0\/(tags|triggers|triggerTypes): / };

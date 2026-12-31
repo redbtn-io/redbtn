@@ -178,7 +178,10 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
 
   // ── exec ────────────────────────────────────────────────────────────────
   exec(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
-    return this.serialize(async () => {
+    const inTurn = opts.alongside
+      ? (op: () => Promise<ExecResult>) => op()
+      : (op: () => Promise<ExecResult>) => this.serialize(op);
+    return inTurn(async () => {
       // The connector's command budget. Falling back to the session budget is
       // load-bearing, not tidiness: this used to be `opts.timeout` alone, so
       // every tool that calls exec without a timeout (`read_file`, `glob`,
@@ -219,6 +222,7 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
         commandTimeoutMs !== undefined ? commandTimeoutMs + RELAY_GRACE_MS : undefined,
         {
           onChunk,
+          onSent: opts.onSent,
           abortSignal: opts.abortSignal,
         },
       );
@@ -332,6 +336,7 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
     timeoutMs: number | undefined,
     extra?: {
       onChunk?: (chunk: ExecChunk) => void;
+      onSent?: () => void;
       abortSignal?: AbortSignal;
     },
   ): Promise<Record<string, unknown>> {
@@ -435,6 +440,7 @@ export class DesktopAgentSession extends EventEmitter implements IEnvironmentSes
         timeoutMs,
         payload,
         onChunk: extra?.onChunk,
+        onSent: extra?.onSent,
         abortSignal: extra?.abortSignal,
         deliveryWaitMs: PRESENCE_GAP_MS,
         keepWaiting: async () => {
