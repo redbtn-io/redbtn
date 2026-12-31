@@ -10,6 +10,7 @@ import { parseUsageEventEntry } from '@redbtn/redtoken';
 import { getOrCreateMeteringClient } from '../../src/lib/run/meteringClient';
 import { mapAgyUsage } from '../../src/lib/nodes/universal/executors/agyCliExecutor';
 import { mapModelUsageEntry, mapResultUsage } from '../../src/lib/nodes/universal/executors/claudeCodeExecutor';
+import { executeNeuron } from '../../src/lib/nodes/universal/executors/neuronExecutor';
 import { mapCodexUsage, parseCodexJsonl } from '../../src/lib/nodes/universal/executors/codexCliExecutor';
 import {
   createOpencodeStreamState, handleOpencodeLine, mapOpencodeUsage,
@@ -135,5 +136,44 @@ describe('a reported 0 stays 0', () => {
     expect(published(unified(mapCodexUsage({
       input_tokens: 100, output_tokens: 20, cached_input_tokens: 0, cache_write_input_tokens: 0, reasoning_output_tokens: 0,
     })))).toEqual({ inputTokens: 100, outputTokens: 20, ...zeros, reasoningTokens: 0 });
+  });
+});
+
+describe('parts are never larger than their total', () => {
+  // These raw formats count the tokens beside their total: 5 of 12 would be as wrong as 3146 of 12.
+  it.each([3146, 5])('raw Claude usage with %i cached tokens beside the input', (cache_read_input_tokens) => {
+    expect(published({ usage: {
+      input_tokens: 12, output_tokens: 3, cache_creation_input_tokens: 1, cache_read_input_tokens,
+    } })).toEqual({ inputTokens: 12, outputTokens: 3 });
+  });
+
+  it.each([250, 10])('raw Gemini usage with %i thinking tokens beside the output', (thoughtsTokenCount) => {
+    expect(published({ usageMetadata: {
+      promptTokenCount: 900, candidatesTokenCount: 40, cachedContentTokenCount: 512, thoughtsTokenCount,
+    } })).toEqual({ inputTokens: 900, outputTokens: 40, cachedInputTokens: 512 });
+  });
+
+  it('any other provider whose counts do not fit', () => {
+    const usage = (cache_read: number, cache_creation: number, reasoning: number) => published(unified({
+      input_tokens: 100, output_tokens: 20, input_token_details: { cache_read, cache_creation }, output_token_details: { reasoning },
+    }));
+    expect(usage(90, 11, 20)).toEqual({ inputTokens: 100, outputTokens: 20, reasoningTokens: 20 });
+    expect(usage(90, 10, 21)).toEqual({ inputTokens: 100, outputTokens: 20, cachedInputTokens: 90, cacheWriteInputTokens: 10 });
+  });
+
+  it('keeps the uncached input in the run sample when the cache is not part of it', async () => {
+    const sample: Any = { inputTokens: 12, outputTokens: 3 };
+    const usage = { input_tokens: 12, output_tokens: 3, cache_creation_input_tokens: 0, cache_read_input_tokens: 3146 };
+    await executeNeuron({ neuronId: 'n', userPrompt: 'hi', outputField: 'data.out', structuredOutput: { schema: {} } } as Any, {
+      neuronRegistry: {
+        getConfig: async () => ({ provider: 'custom', model: 'm' }),
+        getModel: async () => ({ withStructuredOutput() { return this; } }),
+        callNeuron: async () => ({ content: '{}', usage }),
+      },
+      meteringClient: { neuron: { recordNeuronCall: () => ({ sample }) } },
+      data: { runId: 'run-1' }, parameters: {},
+    } as Any);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(sample).toMatchObject({ inputTokens: 12, cacheReadInputTokens: 3146, uncachedInputTokens: 12 });
   });
 });

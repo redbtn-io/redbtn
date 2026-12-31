@@ -1,5 +1,5 @@
 import { MeteringPipeline, type UsageEventEnvelope } from '@redbtn/redtoken';
-import type { TokenBreakdown } from '../neurons/token-breakdown';
+import { partsOfTotals, type TokenBreakdown } from '../neurons/token-breakdown';
 
 /**
  * For the usage:events consumer. Construct this in place of MeteringPipeline
@@ -12,15 +12,9 @@ import type { TokenBreakdown } from '../neurons/token-breakdown';
 export class NeuronMetadataPipeline extends MeteringPipeline {
   protected override eventMetadata(event: UsageEventEnvelope): Record<string, unknown> {
     const metadata = super.eventMetadata(event);
-    if (event.payload.kind === 'neuron') {
-      const payload: typeof event.payload & TokenBreakdown = event.payload;
-      for (const key of ['cachedInputTokens', 'cacheWriteInputTokens', 'reasoningTokens'] as const) {
-        const count = payload[key];
-        if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) {
-          metadata[key] = count;
-        }
-      }
-    }
-    return metadata;
+    if (event.payload.kind !== 'neuron') return metadata;
+    // Checked again here: entries can't be corrected once they are posted.
+    const payload: typeof event.payload & TokenBreakdown = event.payload;
+    return { ...metadata, ...partsOfTotals(payload, payload) };
   }
 }

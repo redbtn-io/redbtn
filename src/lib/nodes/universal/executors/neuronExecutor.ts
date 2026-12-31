@@ -71,6 +71,7 @@ import {
   derivePromptCacheKey,
   promptCacheKeyInvokeOptions,
 } from '../../../neurons/prompt-cache';
+import { extractTokenBreakdown, partsOfTotals } from '../../../neurons/token-breakdown';
 import { runPullRequests } from '../../../workspaces/workspace-pull-requests';
 import { workspaceRepos, repositoryPrompt, checkoutRepos } from '../../../workspaces/repositories';
 import { resolveRunUserId } from '../../../tools/native/_run-identity';
@@ -2157,12 +2158,10 @@ function emitNeuronUsage(params: {
       if (cacheUsage && recorded?.sample) {
         recorded.sample.cacheCreationInputTokens = cacheUsage.cacheCreationInputTokens;
         recorded.sample.cacheReadInputTokens = cacheUsage.cacheReadInputTokens;
-        recorded.sample.uncachedInputTokens = Math.max(
-          0,
-          (recorded.sample.inputTokens ?? 0) -
-            cacheUsage.cacheCreationInputTokens -
-            cacheUsage.cacheReadInputTokens,
-        );
+        const { cachedInputTokens = 0, cacheWriteInputTokens = 0 } =
+          partsOfTotals(extractTokenBreakdown(params.providerResponse), recorded.sample);
+        recorded.sample.uncachedInputTokens =
+          (recorded.sample.inputTokens ?? 0) - cachedInputTokens - cacheWriteInputTokens;
       }
 
       const pub = getRunPublisher(params.state);

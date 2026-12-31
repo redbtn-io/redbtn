@@ -209,7 +209,7 @@ export interface CacheUsage {
 
 /** Run samples retain the original names and omit turns with no cache activity. */
 export function extractCacheUsage(response: unknown): CacheUsage | null {
-  const { cachedInputTokens = 0, cacheWriteInputTokens = 0 } = extractTokenBreakdown(response);
+  const { cachedInputTokens = 0, cacheWriteInputTokens = 0 } = extractTokenBreakdown(response, { besideTotals: true });
   if (!cachedInputTokens && !cacheWriteInputTokens) return null;
   return { cacheCreationInputTokens: cacheWriteInputTokens, cacheReadInputTokens: cachedInputTokens };
 }
