@@ -123,7 +123,7 @@
  * @module lib/nodes/universal/executors/codexCliExecutor
  */
 
-import { laneFor } from '../../../run/lane';
+import { laneFor, waitInLane } from '../../../run/lane';
 import { spawn, type ChildProcessByStdio } from 'child_process';
 import type { Readable, Writable } from 'stream';
 import * as fs from 'fs';
@@ -154,7 +154,6 @@ import { DEFAULT_CLI_STEP_TIMEOUT_MS, resolveStepTimeoutMs } from '../../../neur
 import { addReported, reported } from '../../../neurons/token-breakdown';
 import {
   StepResumeTracker,
-  noticeFor,
   packFile,
   unpackFile,
   pickTranscriptFiles,
@@ -1166,9 +1165,7 @@ export async function runCodexCliStep(
         : mount.tree;
     const preamble = BRIDGE_PREAMBLE.replace('%TREE%', preambleTree);
     const systemPrompt = buildSystemPrompt(config, state, preamble);
-    const userPrompt = resumeTracker.resumed
-      ? noticeFor(buildUserPrompt(config, state))
-      : buildUserPrompt(config, state);
+    const userPrompt = resumeTracker.userPrompt(buildUserPrompt(config, state));
 
     const promptBytes =
       Buffer.byteLength(systemPrompt, 'utf8') + Buffer.byteLength(userPrompt, 'utf8');
@@ -1182,7 +1179,7 @@ export async function runCodexCliStep(
     // ── Worker slot queue ──────────────────────────────────────────────────
     const queueBudgetMs = lane ? Infinity : Math.min(timeoutMs, queueWaitMs(timeoutMs));
     const queueStartedAt = Date.now();
-    await acquireSlot(
+    await waitInLane(lane, acquireSlot(
       abortSignal,
       queueBudgetMs,
       slotWaitReporter({
@@ -1192,7 +1189,7 @@ export async function runCodexCliStep(
         runId,
         logPrefix: 'CodexCli',
       }),
-    );
+    ));
     slotHeld = true;
     const queuedMs = Date.now() - queueStartedAt;
 

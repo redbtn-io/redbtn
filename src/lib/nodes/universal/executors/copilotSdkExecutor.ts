@@ -7,7 +7,7 @@
  * session's explicit `gitHubToken`; its runtime environment is an allowlist
  * and never inherits GH_TOKEN, GITHUB_TOKEN, or direct model API keys.
  */
-import { laneFor } from '../../../run/lane';
+import { laneFor, waitInLane } from '../../../run/lane';
 import {
   CopilotClient,
   ToolSet,
@@ -665,7 +665,7 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
     const rawWait = Number.parseInt(process.env.COPILOT_SDK_QUEUE_WAIT_MS || '', 10);
     const maxWaitMs = lane ? Infinity : Number.isFinite(rawWait) && rawWait > 0 ? Math.min(timeoutMs, rawWait) : timeoutMs;
     const localQueueStart = Date.now();
-    await slots.acquire(
+    await waitInLane(lane, slots.acquire(
       abortSignal,
       maxWaitMs,
       slotWaitReporter({
@@ -675,7 +675,7 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
         runId,
         logPrefix: 'CopilotSdk',
       }),
-    );
+    ));
     slotHeld = true;
     const localQueuedMs = Date.now() - localQueueStart;
     logSlotAdmission('CopilotSdk', stepId, localQueuedMs);

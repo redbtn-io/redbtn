@@ -8,6 +8,11 @@ export function laneFor(runId?: string | null): Lane | undefined {
   return runId ? lanes.get(runId) : undefined;
 }
 
+/** Wait in a queue; for a lane the wait is not idleness. */
+export function waitInLane<T>(lane: Lane | undefined, work: Promise<T>): Promise<T> {
+  return lane ? lane.waiting(work) : work;
+}
+
 export class Lane {
   lastActivity = Date.now();
   private askedAt?: number;

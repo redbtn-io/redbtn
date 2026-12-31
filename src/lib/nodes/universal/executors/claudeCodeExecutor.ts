@@ -58,7 +58,7 @@
  * @module lib/nodes/universal/executors/claudeCodeExecutor
  */
 
-import { laneFor } from '../../../run/lane';
+import { laneFor, waitInLane } from '../../../run/lane';
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -96,7 +96,6 @@ type AnyObject = Record<string, any>;
 
 import {
   StepResumeTracker,
-  noticeFor,
   packFile,
   unpackFile,
   claudeProjectSlug,
@@ -1394,7 +1393,7 @@ export async function runClaudeCodeStep(
     // (run_1789454327425_zvof94, 2026-09-15). `nodeProgress` is the channel
     // every other step event already uses, and publishing one refreshes the
     // heartbeat in `RunPublisher.publish`; there is no second channel here.
-    await acquireSlot(
+    await waitInLane(lane, acquireSlot(
       abortSignal,
       queueBudgetMs,
       slotWaitReporter({
@@ -1404,7 +1403,7 @@ export async function runClaudeCodeStep(
         runId,
         logPrefix: 'ClaudeCode',
       }),
-    );
+    ));
     slotHeld = true;
     const queuedMs = Date.now() - queueStartedAt;
 
@@ -1504,9 +1503,7 @@ export async function runClaudeCodeStep(
     const systemPrompt = buildSystemPrompt(config, state, preamble);
     // A continued step gets the new prompt behind the interrupt notice; its
     // earlier work is in the resumed session itself.
-    const userPrompt = resumeTracker.resumed
-      ? noticeFor(buildUserPrompt(config, state))
-      : buildUserPrompt(config, state);
+    const userPrompt = resumeTracker.userPrompt(buildUserPrompt(config, state));
 
     const systemFitsInArgv =
       Buffer.byteLength(systemPrompt, 'utf8') <= MAX_SYSTEM_PROMPT_ARG_BYTES;

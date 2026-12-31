@@ -138,8 +138,8 @@
  * @module lib/nodes/universal/executors/agyCliExecutor
  */
 
-import { laneFor } from '../../../run/lane';
-import { StepResumeTracker, noticeFor, packFile, unpackFile, pickTranscriptFiles } from '../../../run/step-resume';
+import { laneFor, waitInLane } from '../../../run/lane';
+import { StepResumeTracker, packFile, unpackFile, pickTranscriptFiles } from '../../../run/step-resume';
 import { spawn, execFileSync, type ChildProcessByStdio } from 'child_process';
 import type { Readable, Writable } from 'stream';
 import * as fs from 'fs';
@@ -1396,7 +1396,7 @@ export async function runAgyCliStep(
     // run interrupted before it had spawned anything at all. `nodeProgress` is
     // the channel every other step event already uses, and publishing one
     // refreshes the heartbeat in `RunPublisher.publish`.
-    await acquireSlot(
+    await waitInLane(lane, acquireSlot(
       abortSignal,
       queueBudgetMs,
       slotWaitReporter({
@@ -1406,7 +1406,7 @@ export async function runAgyCliStep(
         runId,
         logPrefix: 'AgyCli',
       }),
-    );
+    ));
     slotHeld = true;
     const queuedMs = Date.now() - queueStartedAt;
 
@@ -1523,9 +1523,7 @@ export async function runAgyCliStep(
         : mount.tree;
     const preamble = BRIDGE_PREAMBLE.replace('%TREE%', preambleTree);
     const systemPrompt = buildSystemPrompt(config, state, preamble);
-    const userPrompt = resumeTracker.resumed
-      ? noticeFor(buildUserPrompt(config, state))
-      : buildUserPrompt(config, state);
+    const userPrompt = resumeTracker.userPrompt(buildUserPrompt(config, state));
     const prompt = `=== SYSTEM INSTRUCTIONS ===\n${systemPrompt}\n=== END SYSTEM INSTRUCTIONS ===\n\n${userPrompt}`;
 
     const promptBytes = Buffer.byteLength(prompt, 'utf8');

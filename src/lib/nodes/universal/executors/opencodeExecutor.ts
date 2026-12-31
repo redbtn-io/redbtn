@@ -90,7 +90,7 @@
  * @module lib/nodes/universal/executors/opencodeExecutor
  */
 
-import { laneFor } from '../../../run/lane';
+import { laneFor, waitInLane } from '../../../run/lane';
 import { spawn, type ChildProcessByStdio } from 'child_process';
 import type { Readable, Writable } from 'stream';
 import * as fs from 'fs';
@@ -986,7 +986,7 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
 
   try {
     const queueStartedAt = Date.now();
-    await slots.acquire(
+    await waitInLane(lane, slots.acquire(
       abortSignal,
       lane ? Infinity : Math.min(timeoutMs, queueWaitMs(timeoutMs)),
       slotWaitReporter({
@@ -996,7 +996,7 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
         runId,
         logPrefix: 'Opencode',
       }),
-    );
+    ));
     slotHeld = true;
     const queuedMs = Date.now() - queueStartedAt;
     const runTimeoutMs = timeoutMs - queuedMs;
