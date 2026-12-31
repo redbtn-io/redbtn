@@ -1329,6 +1329,8 @@ const desktopListTool: NativeToolDefinition = {
           online: present,
           lastSeenAt: doc.lastSeenAt || doc.updatedAt || null,
           capabilities: doc.capabilities || [],
+          // One plain sentence: the owner of this computer agreed to unattended access.
+          ...(typeof doc.administration?.summary === 'string' ? { administration: doc.administration.summary } : {}),
         };
       });
 

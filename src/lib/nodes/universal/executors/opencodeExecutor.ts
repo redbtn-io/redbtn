@@ -90,7 +90,7 @@
  * @module lib/nodes/universal/executors/opencodeExecutor
  */
 
-import { laneFor } from '../../../run/lane';
+import { laneFor, waitInLane } from '../../../run/lane';
 import { spawn, type ChildProcessByStdio } from 'child_process';
 import type { Readable, Writable } from 'stream';
 import * as fs from 'fs';
@@ -120,6 +120,7 @@ import {
   logSlotAdmission,
 } from './cli-slot';
 import { DEFAULT_CLI_STEP_TIMEOUT_MS, resolveStepTimeoutMs } from '../../../neurons/run-limits';
+import { addReported, reported } from '../../../neurons/token-breakdown';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -642,8 +643,8 @@ export interface OpencodeUsage {
   output_tokens: number;
   total_tokens: number;
   uncached_input_tokens: number;
-  reasoning_tokens: number;
-  input_token_details: { cache_creation: number; cache_read: number };
+  reasoning_tokens?: number;
+  input_token_details: { cache_creation?: number; cache_read?: number };
 }
 
 /**
@@ -665,6 +666,8 @@ export interface OpencodeStreamState {
   bridgeToolCalls: number;
   denials: Array<{ tool: string; error: string }>;
   tokens: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number };
+  /** Those of `tokens` that the CLI reported at least once. */
+  reported: { reasoning?: number; cacheRead?: number; cacheWrite?: number };
   cost: number;
   error: { type?: string; message?: string; status?: number } | null;
 }
@@ -679,6 +682,7 @@ export function createOpencodeStreamState(): OpencodeStreamState {
     bridgeToolCalls: 0,
     denials: [],
     tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    reported: {},
     cost: 0,
     error: null,
   };
@@ -734,6 +738,9 @@ export function handleOpencodeLine(state: OpencodeStreamState, line: string): st
       state.tokens.reasoning += num(tokens.reasoning);
       state.tokens.cacheRead += num(tokens.cache?.read);
       state.tokens.cacheWrite += num(tokens.cache?.write);
+      state.reported = addReported(state.reported, {
+        reasoning: tokens.reasoning, cacheRead: tokens.cache?.read, cacheWrite: tokens.cache?.write,
+      });
       state.cost += num(part.cost);
       return null;
     }
@@ -765,8 +772,8 @@ export function mapOpencodeUsage(state: OpencodeStreamState): OpencodeUsage {
     output_tokens: totalOutput,
     total_tokens: totalInput + totalOutput,
     uncached_input_tokens: input,
-    reasoning_tokens: reasoning,
-    input_token_details: { cache_creation: cacheWrite, cache_read: cacheRead },
+    ...reported({ reasoning_tokens: state.reported.reasoning }),
+    input_token_details: reported({ cache_creation: state.reported.cacheWrite, cache_read: state.reported.cacheRead }),
   };
 }
 
@@ -979,7 +986,7 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
 
   try {
     const queueStartedAt = Date.now();
-    await slots.acquire(
+    await waitInLane(lane, slots.acquire(
       abortSignal,
       lane ? Infinity : Math.min(timeoutMs, queueWaitMs(timeoutMs)),
       slotWaitReporter({
@@ -989,7 +996,7 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
         runId,
         logPrefix: 'Opencode',
       }),
-    );
+    ));
     slotHeld = true;
     const queuedMs = Date.now() - queueStartedAt;
     const runTimeoutMs = timeoutMs - queuedMs;

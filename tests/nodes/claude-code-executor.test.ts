@@ -604,7 +604,7 @@ describe('usage mapping', () => {
       output_tokens: 0,
       total_tokens: 0,
       uncached_input_tokens: 0,
-      input_token_details: { cache_creation: 0, cache_read: 0 },
+      input_token_details: {},
     });
   });
 

@@ -97,6 +97,8 @@ export interface ICheckoutPullRequest {
  */
 export interface ICheckoutHistoryEntry {
   rescue?: import('./rescue').RescueReport[];
+  /** Only with a pending rescue: what the node verifies the queued job against. */
+  repos?: WorkspaceRepoStatus[];
   checkoutId: string;
   runId: string;
   mode: CheckoutMode;

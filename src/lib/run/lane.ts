@@ -8,13 +8,21 @@ export function laneFor(runId?: string | null): Lane | undefined {
   return runId ? lanes.get(runId) : undefined;
 }
 
+/** Wait in a queue; for a lane the wait is not idleness. */
+export function waitInLane<T>(lane: Lane | undefined, work: Promise<T>): Promise<T> {
+  return lane ? lane.waiting(work) : work;
+}
+
 export class Lane {
   lastActivity = Date.now();
   private askedAt?: number;
   private ask?: () => void;
   private unwinding = false;
+  private waits = 0;
   private cleanups = new Set<() => Promise<void>>();
   readonly reports: string[] = [];
+  /** Structured rescue results, recorded on the run once the lane settles. */
+  readonly rescue: unknown[] = [];
 
   constructor(private readonly runId: string) {
     lanes.set(runId, this);
@@ -31,8 +39,29 @@ export class Lane {
     this.askedAt = undefined;
   }
 
+  /** A lane queued for a workspace or CLI slot is waiting, not stuck. */
+  async waiting<T>(work: Promise<T>): Promise<T> {
+    this.waits++;
+    try {
+      return await work;
+    } finally {
+      this.waits--;
+      this.lastActivity = Date.now();
+    }
+  }
+
+  /** Whether every registered release has finished (or none was registered). */
+  get settled(): boolean {
+    return this.cleanups.size === 0;
+  }
+
   /** Infrastructure heartbeats, queue polls and our own check-in never count. */
   expired(now = Date.now()): boolean {
+    if (this.waits > 0) {
+      this.lastActivity = now;
+      this.askedAt = undefined;
+      return false;
+    }
     if (now - this.lastActivity < LANE_IDLE_MS) return false;
     if (this.askedAt !== undefined) return now - this.askedAt >= CHECK_IN_GRACE_MS;
     this.askedAt = now;

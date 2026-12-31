@@ -2,7 +2,7 @@ import { describe, expect, it, vi, afterEach } from 'vitest';
 import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Lane, LANE_IDLE_MS, CHECK_IN_GRACE_MS } from '../../src/lib/run/lane';
-import { laneCommand, observeCommand } from '../../src/lib/workspaces/lane-command';
+import { laneCommand, observeCommand, laneCommandSilentMs } from '../../src/lib/workspaces/lane-command';
 
 describe('lane activity', () => {
   afterEach(() => vi.useRealTimers());
@@ -101,4 +101,32 @@ describe('lane activity', () => {
     expect(result).toMatchObject({ stdout: 'it works\n', stderr: 'check\n', exitCode: 12 });
     lane.close();
   });
+  it('ends one command that only burns processor time without output, and the lane goes on', async () => {
+    const before = process.env.LANE_COMMAND_SILENT_MS;
+    process.env.LANE_COMMAND_SILENT_MS = '3000';
+    try {
+      expect(laneCommandSilentMs({})).toBe(4 * 60 * 60_000);
+      const lane = new Lane('silent');
+      const run = (command: string) => laneCommand(lane, {
+        exec: async (cmd: string) => {
+          const { stdout, stderr } = await promisify(exec)(cmd, { shell: '/bin/bash' });
+          return { stdout, stderr, exitCode: 0, durationMs: 0, truncated: false };
+        },
+      }, command, {});
+      const tag = 'lanesilent' + Date.now();
+      const busy = await run(`exec -a ${tag} bash -c 'echo start; while :; do :; done'`);
+      expect(busy.exitCode).toBe(124);
+      expect(busy.stdout).toBe('start\n');
+      expect(busy.stderr).toContain('without any output (LANE_COMMAND_SILENT_MS). The lane goes on.');
+      const left = await promisify(exec)(`pgrep -f '[l]${tag.slice(1)}' | wc -l`, { shell: '/bin/bash' });
+      expect(left.stdout.trim()).toBe('0');
+      // Output keeps a long busy command going past the same window.
+      const talking = await run(`for i in 1 2 3 4 5 6; do echo $i; t=$((SECONDS+1)); while [ $SECONDS -lt $t ]; do :; done; done`);
+      expect(talking).toMatchObject({ exitCode: 0, stdout: '1\n2\n3\n4\n5\n6\n' });
+      lane.close();
+    } finally {
+      if (before === undefined) delete process.env.LANE_COMMAND_SILENT_MS;
+      else process.env.LANE_COMMAND_SILENT_MS = before;
+    }
+  }, 60_000);
 });

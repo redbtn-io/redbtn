@@ -1677,6 +1677,22 @@ export class RunPublisher {
     await this.redis.set(RunKeys.state(this.runId), JSON.stringify(this.state), 'EX', this.stateTtl);
   }
 
+  /**
+   * A lane's rescue can finish after the run answered (a cancel never waits
+   * for it). Keep its result on the run: the live state `get_run` reads and
+   * the `runEvents` archive `get_recent_runs` shows to the owner.
+   */
+  async recordRescue(rescue: unknown[], messages: string[]): Promise<void> {
+    if (this.state) {
+      const state = this.state as RunState & { rescue?: unknown[]; rescueMessage?: string };
+      state.rescue = rescue;
+      if (messages.length) state.rescueMessage = messages.join('\n');
+      await this.saveState().catch((err) => console.warn(`[RunPublisher] could not save the rescue of ${this.runId}:`, err));
+    }
+    await this.runEventsCollection?.updateOne({ runId: this.runId }, { $set: { rescue } })
+      .catch((err) => console.warn(`[RunPublisher] could not archive the rescue of ${this.runId}:`, err));
+  }
+
   /** Keep the durable run and automation slot leased independently of lane idleness. */
   async refreshProgress(): Promise<void> {
     const heartbeat = await touchRunProgress({

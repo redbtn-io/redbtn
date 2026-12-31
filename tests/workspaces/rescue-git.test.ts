@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { rescueGit } from '../../src/lib/workspaces/rescue-git';
+import { rescueGit, rescueBranch } from '../../src/lib/workspaces/rescue-git';
 
 describe('lane rescue on a real bare remote', () => {
   let root: string, cwd: string, remote: string;
@@ -108,5 +108,55 @@ describe('lane rescue on a real bare remote', () => {
     }
     expect(await rescue()).toBe('secret');
     expect(git('ls-remote', remote, branch)).toBe('');
+  });
+  it('names a branch for any run id without throwing, never twice the same for different ids', async () => {
+    expect(rescueBranch('run_1')).toBe('red/rescue-run_1');
+    const odd = rescueBranch('auto:nightly.2026-12-30');
+    expect(odd).toMatch(/^red\/rescue-h[0-9a-f]{32}$/);
+    expect(rescueBranch('auto:nightly.2026-12-30')).toBe(odd);
+    expect(rescueBranch('auto:nightly.2026-12-31')).not.toBe(odd);
+    expect(rescueBranch('x'.repeat(111))).toMatch(/^red\/rescue-h/);
+    write('file', 'changed');
+    expect(await rescueGit(cwd, remote, 'auto:nightly.2026-12-30')).toBe('saved');
+    expect(git('--git-dir=' + remote, 'show', 'refs/heads/' + odd + ':file')).toBe('changed');
+  });
+
+  it('counts files and bytes before writing objects', async () => {
+    const before = { ...process.env };
+    try {
+      process.env.WORKSPACE_RESCUE_MAX_FILES = '5';
+      for (let i = 0; i < 10; i++) write('f' + i, String(i));
+      expect(await rescue()).toBe('too-large');
+      for (let i = 0; i < 10; i++) rmSync(join(cwd, 'f' + i));
+      process.env.WORKSPACE_RESCUE_MAX_FILES = '100';
+      process.env.WORKSPACE_RESCUE_MAX_FILE_BYTES = '1000';
+      write('big', 'x'.repeat(2000));
+      expect(await rescue()).toBe('too-large');
+      expect(git('ls-remote', remote, branch)).toBe('');
+    } finally {
+      process.env = before;
+    }
+  });
+
+  it('scans only what the push adds: code that names a credential is saved', async () => {
+    write('auth.ts', [
+      'const token = generateToken();',
+      'export default { apiKey: process.env.OPENAI_API_KEY };',
+      'user.password = hashedPassword;',
+      '// Send `Authorization: Bearer YOUR_TOKEN`.',
+    ].join('\n'));
+    expect(await rescue()).toBe('saved');
+    expect(read('auth.ts')).toContain('generateToken');
+  });
+
+  it('ignores a credential-like line that is already on the remote', async () => {
+    write('fixture', 'password = "hunter2hunter2"\n');
+    git('add', 'fixture');
+    git('commit', '-qm', 'fixture');
+    git('push', '-q', remote, 'HEAD');
+    write('file', 'other change');
+    expect(await rescue()).toBe('saved');
+    write('fixture', 'password = "hunter2hunter2"\nDB_PASS=Zx9vQ2mLp4Rt\n');
+    expect(await rescueGit(cwd, remote, 'run_2')).toBe('secret');
   });
 });

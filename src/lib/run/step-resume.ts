@@ -30,6 +30,7 @@ import * as zlib from 'zlib';
 import { RunKeys } from './types';
 import { getRunPublisher } from './contextLookup';
 import { activeRunContext } from './private-desktops';
+import { CHECK_IN } from './lane';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -399,7 +400,27 @@ export function fromStoredMessage(m: StoredMessage): AnyObject {
  * interrupted run's transcript (its own system dropped), then this run's new
  * user turn behind the interrupt notice.
  */
-export function buildContinuedMessages(baseMessages: AnyObject[], resumed: StoredMessage[]): AnyObject[] {
+/**
+ * A lane check-in without a transcript to resume: add the check-in to the
+ * last user message instead of sending two user turns in a row.
+ */
+export function appendToLastUser(baseMessages: AnyObject[], text: string): AnyObject[] {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const lc = require('@langchain/core/messages');
+  const out = [...baseMessages];
+  for (let i = out.length - 1; i >= 0; i--) {
+    const t = messageType(out[i]);
+    if (t !== 'human' && t !== 'user') continue;
+    const content = out[i].content;
+    out[i] = new lc.HumanMessage({
+      content: Array.isArray(content) ? [...content, { type: 'text', text }] as never : `${contentText(content ?? '')}\n\n${text}`,
+    });
+    return out;
+  }
+  return [...out, new lc.HumanMessage({ content: text })];
+}
+
+export function buildContinuedMessages(baseMessages: AnyObject[], resumed: StoredMessage[], notice?: string): AnyObject[] {
   const freshSystem = baseMessages.filter((m) => messageType(m) === 'system');
   let lastUser = -1;
   for (let i = baseMessages.length - 1; i >= 0; i--) {
@@ -415,7 +436,9 @@ export function buildContinuedMessages(baseMessages: AnyObject[], resumed: Store
   const newUser = lastUser >= 0 ? baseMessages[lastUser] : null;
   const newContent = newUser?.content;
   let continued: AnyObject;
-  if (Array.isArray(newContent)) {
+  if (notice) {
+    continued = new lc.HumanMessage({ content: notice });
+  } else if (Array.isArray(newContent)) {
     const text = contentText(newContent);
     const rest = newContent.filter((p: AnyObject) => !(p && p.type === 'text'));
     continued = new lc.HumanMessage({ content: [{ type: 'text', text: noticeFor(text) }, ...rest] as never });
@@ -443,6 +466,8 @@ export class StepResumeTracker {
     readonly kind: 'api' | 'cli',
     readonly neuronId: string | undefined,
     readonly previousRunId: string | undefined,
+    /** A lane check-in: continue this run's own silent attempt. */
+    readonly checkIn = false,
   ) {}
 
   static async create(
@@ -468,17 +493,23 @@ export class StepResumeTracker {
       kind,
       neuronId,
       previousRunIdFor(state, config),
+      config?.laneCheckIn === true,
     );
-    if (redis && tracker.previousRunId && tracker.previousRunId !== runId) {
+    // A check-in continues the silent attempt this run just stopped, whose
+    // record it saved under its own id; otherwise only a previous run counts.
+    const source = tracker.checkIn ? runId
+      : tracker.previousRunId && tracker.previousRunId !== runId ? tracker.previousRunId : null;
+    if (redis && source) {
       try {
-        const rec = await awaitStepResume(redis, tracker.previousRunId, tracker.stepKey, { kind });
+        const rec = await awaitStepResume(redis, source, tracker.stepKey, { kind });
         if (rec && rec.kind === kind) {
           tracker.resumed = rec;
           // Consumed: a second execution of this step in THIS run (a loop)
-          // must not be seeded again.
-          await deleteStepResume(redis, tracker.previousRunId, tracker.stepKey);
+          // must not be seeded again. The check-in's own record is replaced
+          // by the new attempt's checkpoints.
+          if (!tracker.checkIn) await deleteStepResume(redis, source, tracker.stepKey);
           (deps?.log ?? console.log)(
-            `[StepResume] ${tracker.stepKey}: continuing interrupted run ${tracker.previousRunId} ` +
+            `[StepResume] ${tracker.stepKey}: continuing ${tracker.checkIn ? 'the silent attempt of' : 'interrupted'} run ${source} ` +
               `(${kind}${rec.messages ? `, ${rec.messages.length} messages` : ''}${rec.sessionId ? `, session ${rec.sessionId}` : ''})`,
           );
         }
@@ -496,8 +527,8 @@ export class StepResumeTracker {
   /** API: the opening messages for this step (seeded when continuing). */
   seed(baseMessages: AnyObject[]): AnyObject[] {
     const msgs = this.resumed?.messages?.length
-      ? buildContinuedMessages(baseMessages, this.resumed.messages)
-      : [...baseMessages];
+      ? buildContinuedMessages(baseMessages, this.resumed.messages, this.checkIn ? CHECK_IN : undefined)
+      : this.checkIn ? appendToLastUser(baseMessages, CHECK_IN) : [...baseMessages];
     this.messagesRef = msgs;
     return msgs;
   }
@@ -514,6 +545,12 @@ export class StepResumeTracker {
     this.lastSavedAt = now;
     this.lastSavedCount = messages.length;
     await this.save({ status: 'in-progress', messages: toStoredTranscript(messages) });
+  }
+
+  /** CLI: the prompt for this attempt (resumed sessions get only the new message). */
+  userPrompt(original: string): string {
+    if (this.resumed) return this.checkIn ? CHECK_IN : noticeFor(original);
+    return this.checkIn ? `${original}\n\n${CHECK_IN}` : original;
   }
 
   /** CLI: record the session id the moment it is known. */

@@ -2,24 +2,34 @@ import { isMissingInstallation, resolveGithubInstallation } from './github-insta
 import { jobRepo, sameRepository, workerRemote, workspaceRepos } from './repositories';
 import type { LifecycleQueue } from './WorkspaceLifecycle';
 import type { IWorkspace, IWorkspaceCheckout } from './types';
+import { redactSensitive } from '../utils/redact-sensitive';
 import { rescueGit, rescueBranch, type RescueStatus } from './rescue-git';
 
 export interface RescueReport {
   repository: string;
   status: RescueStatus;
   branch: string;
+  /** A short sentence from the node, when it gave one. */
+  reason?: string;
 }
 
+/** Statuses a node may answer with. Anything else counts as failed. */
+const NODE_STATUSES: RescueStatus[] = ['saved', 'clean', 'pushed', 'exists', 'secret', 'too-large', 'missing', 'failed'];
+
+/** One sentence per repository; empty when nothing needs saying. */
 export function describeRescue(report: RescueReport): string {
   const { repository, status, branch } = report;
   switch (status) {
     case 'clean': case 'pushed': return '';
-    case 'saved': return repository + ' work saved on ' + branch;
-    case 'denied': return repository + ' rescue skipped because the lane lacks workspace write permission. Check the retained volume.';
-    case 'secret': return repository + ' rescue skipped because the changes contain a suspected secret.';
-    case 'exists': return repository + ' rescue skipped because ' + branch + ' already exists.';
-    case 'pending': return repository + ' rescue queued for ' + branch + ' when the machine returns. Push unconfirmed.';
-    default: return repository + ' rescue to ' + branch + ' failed. Check the retained volume.';
+    case 'saved': return repository + ': unsaved work was pushed to ' + branch + '.';
+    case 'denied': return repository + ': this lane may not push, so its unsaved work stays on the kept volume.';
+    case 'secret': return repository + ': unsaved work looks like it contains a secret, so it was not pushed and stays on the kept volume.';
+    case 'exists': return repository + ': ' + branch + ' already exists, so nothing was pushed and the work stays on the kept volume.';
+    case 'too-large': return repository + ': unsaved work is too large to push automatically and stays on the kept volume.';
+    case 'missing': return repository + ': nothing was left to save because the checkout is gone.';
+    case 'pending': return repository + ': saving to ' + branch + ' is queued until the machine returns, so the push is unconfirmed.';
+    case 'unsupported': return repository + ': the machine holding this checkout cannot save work yet, so it stays on the kept volume.';
+    default: return repository + ': saving to ' + branch + ' failed' + (report.reason ? ' (' + report.reason.replace(/[.\s]+$/, '') + ')' : '') + ', so the work stays on the kept volume.';
   }
 }
 
@@ -58,8 +68,13 @@ export async function handleWorkspaceRescue(job: Record<string, unknown>, target
 export async function rescueCheckout(
   queue: LifecycleQueue, nodeQueue: string, workspace: IWorkspace, checkout: IWorkspaceCheckout,
 ): Promise<RescueReport[]> {
-  const repos = workspaceRepos(workspace.config);
   const branch = rescueBranch(checkout.runId);
+  let repos: ReturnType<typeof workspaceRepos>;
+  try {
+    repos = workspaceRepos(workspace.config);
+  } catch {
+    return [{ repository: workspace.workspaceId, branch, status: 'failed' }];
+  }
   return Promise.all(repos.map(async target => {
     const repository = target.path || workspace.workspaceId;
     const report = (status: RescueStatus) => ({ repository, branch, status });
@@ -84,10 +99,13 @@ export async function rescueCheckout(
         return report('pending');
       }
       const result = await queue.runJob(nodeQueue, 'rescue', data, 5 * 60_000);
-      if (result?.branch !== branch || !['clean', 'pushed', 'secret', 'exists', 'saved'].includes(result.status)) return report('failed');
-      return report(result.status);
-    } catch {
-      return report('failed');
+      if (result?.branch !== branch || !NODE_STATUSES.includes(result.status)) return report('failed');
+      const reason = typeof result.reason === 'string' && result.reason
+        ? redactSensitive(result.reason).replace(/\s+/g, ' ').slice(0, 200) : undefined;
+      return { ...report(result.status), ...(reason ? { reason } : {}) };
+    } catch (error) {
+      // A node that predates the rescue job rejects it by name.
+      return report(/Unknown workspace lifecycle action/.test(String((error as Error)?.message)) ? 'unsupported' : 'failed');
     }
   }));
 }

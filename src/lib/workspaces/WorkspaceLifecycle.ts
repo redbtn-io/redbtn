@@ -31,7 +31,7 @@ import type { Db } from 'mongodb';
 import { WorkspaceRepository, warmTtlSeconds, hotIdleSeconds } from './WorkspaceRepository.js';
 import { createWorkspaceRegistrationToken } from './workspace-token.js';
 import { resolveGithubInstallation } from './github-installations.js';
-import { WorkspaceLockedError } from './types.js';
+import { WorkspaceLeaseLostError, WorkspaceLockedError } from './types.js';
 import type {
   IWorkspace,
   IWorkspaceCheckout,
@@ -466,6 +466,8 @@ export interface AcquiredWorkspace {
 export class WorkspaceSession {
   private renewTimer: ReturnType<typeof setInterval> | null = null;
   private released = false;
+  /** Recovery claimed this checkout (its lease could no longer be renewed). */
+  private leaseLost = false;
   rescue: RescueReport[] = [];
 
   constructor(
@@ -494,6 +496,7 @@ export class WorkspaceSession {
         .renewWorkspaceLease(workspace.workspaceId, checkout.checkoutId, checkout.runId, this.leaseDurationMs)
         .catch((err: Error) => {
           console.warn('[WorkspaceSession] lease renewal failed:', err.message);
+          if (err instanceof WorkspaceLeaseLostError) this.leaseLost = true;
           onLost?.(err);
         });
     }, LEASE_RENEW_INTERVAL_MS);
@@ -511,12 +514,18 @@ export class WorkspaceSession {
   /**
    * Snapshot and release. Idempotent: a second call is a no-op, so a `finally`
    * and an explicit release cannot double-release.
+   *
+   * `rescue`: the lane did not end normally (failed, cancelled, stuck). Only
+   * then is unpushed work saved; a lane that ended normally never pushes by
+   * itself. A checkout whose lease recovery has claimed is rescued there.
    */
-  async release(options: { skipSnapshot?: boolean; computeSeconds?: number } = {}): Promise<void> {
+  async release(options: { skipSnapshot?: boolean; computeSeconds?: number; rescue?: boolean } = {}): Promise<void> {
     if (this.released) return;
     this.released = true;
     const { workspace, checkout, nodeId } = this.acquired;
-    if (checkout.rescueOnRelease && checkout.repos?.length) {
+    if (options.rescue && this.leaseLost) {
+      console.warn(`[WorkspaceSession] ${workspace.workspaceId}/${checkout.checkoutId}: lease claimed by recovery; not rescuing twice`);
+    } else if (options.rescue && checkout.rescueOnRelease && checkout.repos?.length) {
       try {
         this.rescue = await rescueCheckout(this.queue, workspaceNodeQueue(nodeId), workspace, checkout);
       } catch {
@@ -525,7 +534,8 @@ export class WorkspaceSession {
     }
     this.stopRenewing();
 
-    const retain = this.rescue.some(r => !['saved', 'clean', 'pushed'].includes(r.status));
+    // Recovery owns a claimed checkout's volume; never remove it from here.
+    const retain = this.leaseLost || this.rescue.some(r => !['saved', 'clean', 'pushed'].includes(r.status));
     const skipSnapshot = retain || (options.skipSnapshot ?? checkout.mode === 'branch');
     // Branch checkouts never update trunk snapshots and never park a runner:
     // their per-run volume is removed on release so later runs start clean.

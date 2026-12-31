@@ -138,8 +138,8 @@
  * @module lib/nodes/universal/executors/agyCliExecutor
  */
 
-import { laneFor } from '../../../run/lane';
-import { StepResumeTracker, noticeFor, packFile, unpackFile, pickTranscriptFiles } from '../../../run/step-resume';
+import { laneFor, waitInLane } from '../../../run/lane';
+import { StepResumeTracker, packFile, unpackFile, pickTranscriptFiles } from '../../../run/step-resume';
 import { spawn, execFileSync, type ChildProcessByStdio } from 'child_process';
 import type { Readable, Writable } from 'stream';
 import * as fs from 'fs';
@@ -172,6 +172,7 @@ import {
   logSlotAdmission,
 } from './cli-slot';
 import { DEFAULT_CLI_STEP_TIMEOUT_MS, resolveStepTimeoutMs } from '../../../neurons/run-limits';
+import { reported } from '../../../neurons/token-breakdown';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -1091,8 +1092,9 @@ export interface AgyUsage {
   output_tokens: number;
   total_tokens: number;
   uncached_input_tokens: number;
-  thinking_tokens: number;
-  input_token_details: { cache_creation: number; cache_read: number };
+  thinking_tokens?: number;
+  /** The CLI has no counter for cache writes. */
+  input_token_details: { cache_read?: number };
 }
 
 export function mapAgyUsage(usage: AnyObject | undefined): AgyUsage {
@@ -1106,8 +1108,8 @@ export function mapAgyUsage(usage: AnyObject | undefined): AgyUsage {
     output_tokens: output,
     total_tokens: input + output,
     uncached_input_tokens: uncached,
-    thinking_tokens: num(u.thinking_tokens),
-    input_token_details: { cache_creation: 0, cache_read: cacheRead },
+    ...reported({ thinking_tokens: u.thinking_tokens }),
+    input_token_details: reported({ cache_read: u.cache_read_tokens }),
   };
 }
 
@@ -1394,7 +1396,7 @@ export async function runAgyCliStep(
     // run interrupted before it had spawned anything at all. `nodeProgress` is
     // the channel every other step event already uses, and publishing one
     // refreshes the heartbeat in `RunPublisher.publish`.
-    await acquireSlot(
+    await waitInLane(lane, acquireSlot(
       abortSignal,
       queueBudgetMs,
       slotWaitReporter({
@@ -1404,7 +1406,7 @@ export async function runAgyCliStep(
         runId,
         logPrefix: 'AgyCli',
       }),
-    );
+    ));
     slotHeld = true;
     const queuedMs = Date.now() - queueStartedAt;
 
@@ -1521,9 +1523,7 @@ export async function runAgyCliStep(
         : mount.tree;
     const preamble = BRIDGE_PREAMBLE.replace('%TREE%', preambleTree);
     const systemPrompt = buildSystemPrompt(config, state, preamble);
-    const userPrompt = resumeTracker.resumed
-      ? noticeFor(buildUserPrompt(config, state))
-      : buildUserPrompt(config, state);
+    const userPrompt = resumeTracker.userPrompt(buildUserPrompt(config, state));
     const prompt = `=== SYSTEM INSTRUCTIONS ===\n${systemPrompt}\n=== END SYSTEM INSTRUCTIONS ===\n\n${userPrompt}`;
 
     const promptBytes = Buffer.byteLength(prompt, 'utf8');

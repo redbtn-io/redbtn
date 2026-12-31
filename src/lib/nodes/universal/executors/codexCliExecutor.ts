@@ -123,7 +123,7 @@
  * @module lib/nodes/universal/executors/codexCliExecutor
  */
 
-import { laneFor } from '../../../run/lane';
+import { laneFor, waitInLane } from '../../../run/lane';
 import { spawn, type ChildProcessByStdio } from 'child_process';
 import type { Readable, Writable } from 'stream';
 import * as fs from 'fs';
@@ -151,9 +151,9 @@ import {
   logSlotAdmission,
 } from './cli-slot';
 import { DEFAULT_CLI_STEP_TIMEOUT_MS, resolveStepTimeoutMs } from '../../../neurons/run-limits';
+import { addReported, reported } from '../../../neurons/token-breakdown';
 import {
   StepResumeTracker,
-  noticeFor,
   packFile,
   unpackFile,
   pickTranscriptFiles,
@@ -725,8 +725,8 @@ export interface CodexUsage {
   output_tokens: number;
   total_tokens: number;
   uncached_input_tokens: number;
-  thinking_tokens: number;
-  input_token_details: { cache_creation: number; cache_read: number };
+  thinking_tokens?: number;
+  input_token_details: { cache_creation?: number; cache_read?: number };
 }
 
 export interface ParsedCodexStream {
@@ -762,33 +762,30 @@ export function mapCodexUsage(usage: AnyObject | undefined): CodexUsage {
   const cacheRead = num(u.cached_input_tokens);
   const cacheCreation = num(u.cache_write_input_tokens);
   const output = num(u.output_tokens);
-  const reasoning = num(u.reasoning_output_tokens);
   return {
     input_tokens: input,
     output_tokens: output,
     total_tokens: input + output,
     uncached_input_tokens: Math.max(0, input - cacheRead - cacheCreation),
-    thinking_tokens: reasoning,
-    input_token_details: {
-      cache_creation: cacheCreation,
-      cache_read: cacheRead,
-    },
+    ...reported({ thinking_tokens: u.reasoning_output_tokens }),
+    input_token_details: reported({
+      cache_creation: u.cache_write_input_tokens,
+      cache_read: u.cached_input_tokens,
+    }),
   };
 }
 
 function addUsage(acc: CodexUsage, next: CodexUsage): CodexUsage {
   const input = acc.input_tokens + next.input_tokens;
   const output = acc.output_tokens + next.output_tokens;
-  const cacheRead = acc.input_token_details.cache_read + next.input_token_details.cache_read;
-  const cacheCreation =
-    acc.input_token_details.cache_creation + next.input_token_details.cache_creation;
+  const details = addReported(acc.input_token_details, next.input_token_details);
   return {
     input_tokens: input,
     output_tokens: output,
     total_tokens: input + output,
-    uncached_input_tokens: Math.max(0, input - cacheRead - cacheCreation),
-    thinking_tokens: acc.thinking_tokens + next.thinking_tokens,
-    input_token_details: { cache_creation: cacheCreation, cache_read: cacheRead },
+    uncached_input_tokens: Math.max(0, input - (details.cache_read ?? 0) - (details.cache_creation ?? 0)),
+    ...addReported(reported({ thinking_tokens: acc.thinking_tokens }), { thinking_tokens: next.thinking_tokens }),
+    input_token_details: details,
   };
 }
 
@@ -1168,9 +1165,7 @@ export async function runCodexCliStep(
         : mount.tree;
     const preamble = BRIDGE_PREAMBLE.replace('%TREE%', preambleTree);
     const systemPrompt = buildSystemPrompt(config, state, preamble);
-    const userPrompt = resumeTracker.resumed
-      ? noticeFor(buildUserPrompt(config, state))
-      : buildUserPrompt(config, state);
+    const userPrompt = resumeTracker.userPrompt(buildUserPrompt(config, state));
 
     const promptBytes =
       Buffer.byteLength(systemPrompt, 'utf8') + Buffer.byteLength(userPrompt, 'utf8');
@@ -1184,7 +1179,7 @@ export async function runCodexCliStep(
     // ── Worker slot queue ──────────────────────────────────────────────────
     const queueBudgetMs = lane ? Infinity : Math.min(timeoutMs, queueWaitMs(timeoutMs));
     const queueStartedAt = Date.now();
-    await acquireSlot(
+    await waitInLane(lane, acquireSlot(
       abortSignal,
       queueBudgetMs,
       slotWaitReporter({
@@ -1194,7 +1189,7 @@ export async function runCodexCliStep(
         runId,
         logPrefix: 'CodexCli',
       }),
-    );
+    ));
     slotHeld = true;
     const queuedMs = Date.now() - queueStartedAt;
 
