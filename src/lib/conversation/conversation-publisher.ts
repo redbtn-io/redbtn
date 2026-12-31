@@ -713,10 +713,9 @@ export class ConversationPublisher {
       // Import dynamically to avoid circular deps and work in both webapp and worker
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const mongoose = require('mongoose');
-      // During a restart the existing Db can still select a server. Don't
-      // discard the completed answer just because Mongoose reports disconnected.
-      const runId = params.graphRun && typeof params.metadata?.runId === 'string' ? params.metadata.runId : undefined;
-      if (mongoose.connection.readyState !== 1 && !runId) return;
+      // Skip if not connected. Not the answer of a finished run: the driver finds
+      // the server again after a restart, whatever mongoose says meanwhile.
+      if (mongoose.connection.readyState !== 1 && !params.graphRun) return;
 
       const db = mongoose.connection.db;
       if (!db) return;
@@ -743,7 +742,8 @@ export class ConversationPublisher {
         ? { ...(params.metadata ?? {}), agentId: params.agentId }
         : params.metadata;
 
-      await guardedUpdate(db.collection('user_conversations'),
+      await guardedUpdate(
+        db.collection('user_conversations'),
         { ...filter, 'messages.id': { $ne: params.messageId } },
         {
           $push: {
@@ -765,7 +765,7 @@ export class ConversationPublisher {
             updatedAt: new Date(),
           },
         },
-        runId,
+        !!params.graphRun,
       );
 
       // Always bump lastMessageAt/updatedAt on the conversation doc, even if

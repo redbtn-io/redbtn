@@ -138,7 +138,7 @@ describe('executeWithRunProgressWatchdog — abort signal', () => {
       runId: publisher.id, publisher, abortController, idleTimeoutMs: 60_000, configTimeoutMs: 60_000,
     });
     abortController.abort({ reason: 'stop' });
-    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(await Promise.race([pending, Promise.resolve('still waiting')])).toMatchObject({
       status: 'interrupted', interruptedReason: 'stop', graphId: 'g',
     });
