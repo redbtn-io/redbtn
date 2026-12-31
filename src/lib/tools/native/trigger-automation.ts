@@ -19,9 +19,11 @@
  *     `GET /api/v1/automations/:automationId/runs/:runId` every 2 seconds
  *     (with exponential backoff capped at 8s) until the run reaches a terminal
  *     status (`completed`, `failed`, `cancelled`) OR the per-call timeout
- *     elapses (default 5 minutes, hard cap 30 minutes). On timeout the
+ *     elapses (default 5 minutes; none for a lane). On timeout the
  *     in-flight run is NOT cancelled — the response includes the last-seen
- *     status so the caller can decide whether to keep polling.
+ *     status so the caller can decide whether to keep polling. While it
+ *     waits, the run's progress is this run's own, and if this run is
+ *     cancelled or given up the run is interrupted (see run/waiting.ts).
  *
  * Stream-mode automations (those with a `streamId`) are accepted but the
  * polling path returns immediately with the session info — sessions don't
@@ -70,6 +72,8 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { MODEL_DRIVEN_STATE_KEY, isModelDrivenState } from '../caller-trust';
+import { followChild } from '../../run/waiting';
+import { laneFor } from '../../run/lane';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -93,7 +97,6 @@ const TERMINAL_STATUSES = new Set([
 ]);
 
 const DEFAULT_TIMEOUT_MS = 300_000; // 5 minutes
-const MAX_TIMEOUT_MS = 1_800_000; // 30 minutes hard cap
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const MAX_POLL_INTERVAL_MS = 8_000;
 
@@ -142,9 +145,8 @@ const triggerAutomationTool: NativeToolDefinition = {
       },
       timeoutMs: {
         type: 'integer',
-        description: `Maximum time to poll for completion when wait=true (default ${DEFAULT_TIMEOUT_MS}ms = 5min, max ${MAX_TIMEOUT_MS}ms = 30min). On timeout, returns the last-seen status without cancelling the run.`,
+        description: `Maximum time to wait for completion when wait=true (default ${DEFAULT_TIMEOUT_MS}ms = 5min; a lane waits without limit). The wait counts the run's progress as this run's own. On timeout, returns the last-seen status without cancelling the run.`,
         minimum: 1000,
-        maximum: MAX_TIMEOUT_MS,
       },
       pollIntervalMs: {
         type: 'integer',
@@ -177,10 +179,12 @@ const triggerAutomationTool: NativeToolDefinition = {
     }
 
     const wait = args.wait === true;
+    // The wait follows the run's progress, so the caller's own deadline is
+    // honoured as given, and a lane has none unless it sets one.
     const timeoutMs =
       args.timeoutMs !== undefined && Number.isFinite(Number(args.timeoutMs))
-        ? Math.min(MAX_TIMEOUT_MS, Math.max(1000, Math.floor(Number(args.timeoutMs))))
-        : DEFAULT_TIMEOUT_MS;
+        ? Math.max(1000, Math.floor(Number(args.timeoutMs)))
+        : laneFor(context?.runId ?? context?.state?.runId) ? Infinity : DEFAULT_TIMEOUT_MS;
     const initialPollIntervalMs =
       args.pollIntervalMs !== undefined && Number.isFinite(Number(args.pollIntervalMs))
         ? Math.min(
@@ -356,10 +360,28 @@ const triggerAutomationTool: NativeToolDefinition = {
     let pollInterval = initialPollIntervalMs;
     let lastSeenStatus = initialStatus;
     let lastSeenRun: AnyObject | null = null;
+    const follow = followChild({ runId: context?.runId, publisher: context?.publisher, signal: context?.abortSignal }, runId);
+    const stopped = new Promise<'stopped'>((resolve) =>
+      context?.abortSignal?.addEventListener('abort', () => resolve('stopped'), { once: true }));
+    let ended = 'unknown';
+    // Wakes the sleep once, when the run's state says it ended.
+    let endedState: Promise<string> | null = follow.ended;
 
+    try {
     while (Date.now() - startedAt < timeoutMs) {
-      // Sleep before the first poll so the worker has a beat to start.
-      await new Promise((r) => setTimeout(r, pollInterval));
+      // Sleep before the first poll so the worker has a beat to start. Wake at
+      // once when the run's state says it ended, or when this run stops.
+      const woke = await Promise.race([new Promise((r) => setTimeout(r, pollInterval)), endedState ?? stopped, stopped]);
+      if (woke && woke !== 'stopped') endedState = null;
+      if (woke === 'stopped') {
+        ended = 'interrupted';
+        return {
+          content: [{ type: 'text', text: JSON.stringify({
+            error: 'This run was stopped while waiting; the run it started was interrupted too.', runId, automationId,
+          }) }],
+          isError: true,
+        };
+      }
 
       let runResponse: Response;
       try {
@@ -436,6 +458,7 @@ const triggerAutomationTool: NativeToolDefinition = {
       lastSeenStatus = runStatus;
 
       if (TERMINAL_STATUSES.has(runStatus)) {
+        ended = runStatus;
         const durationMs = Date.now() - startedAt;
         const isError = runStatus === 'failed' || runStatus === 'error';
         return {
@@ -464,6 +487,7 @@ const triggerAutomationTool: NativeToolDefinition = {
     }
 
     // Timeout — surface the last-seen status without cancelling the run.
+    ended = 'timeout';
     return {
       content: [
         {
@@ -479,6 +503,9 @@ const triggerAutomationTool: NativeToolDefinition = {
         },
       ],
     };
+    } finally {
+      await follow.stop(ended);
+    }
   },
 };
 

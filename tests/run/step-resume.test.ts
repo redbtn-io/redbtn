@@ -85,6 +85,9 @@ describe('transcripts', () => {
     expect(out[4].content).toContain('message B');
     // a prompt that already carries a notice is not wrapped twice
     expect(noticeFor(`${INTERRUPT_NOTICE_TAG} custom\nB`)).toBe(`${INTERRUPT_NOTICE_TAG} custom\nB`);
+    // A continued run is told where to read how the earlier one ended.
+    expect(noticeFor('next', 'run_1')).toContain('get_recent_runs with {"runId": "run_1", "includeOutput": true}');
+    expect(noticeFor('next')).not.toContain('get_recent_runs');
   });
 
   it('step key = graph node id + step index', () => {

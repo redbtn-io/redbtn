@@ -12,7 +12,7 @@
  * 5. This executor resolves those templates to actual values before using them
  */
 
-import { StepResumeTracker, INTERRUPTED_TOOL_RESULT } from '../../../run/step-resume';
+import { StepResumeTracker, INTERRUPTED_TOOL_RESULT, appendToLastUser } from '../../../run/step-resume';
 import { describeToolResultImages } from '../../../media/describe-image';
 import { stripImageDataForRecord } from '../../../media/image-prep';
 import type { NeuronStepConfig, ToolRef } from '../types';
@@ -77,6 +77,8 @@ import { workspaceRepos, repositoryPrompt, checkoutRepos } from '../../../worksp
 import { resolveRunUserId } from '../../../tools/native/_run-identity';
 import { WorkspaceNotFoundError, type IWorkspace, type IWorkspaceCheckout } from '../../../workspaces/types';
 import { WorkspaceRepository } from '../../../workspaces/WorkspaceRepository';
+import { describeRescue } from '../../../workspaces/rescue';
+import { CHECK_IN, laneFor } from '../../../run/lane';
 import { acquireWorkspace, WorkspaceSession } from '../../../workspaces/WorkspaceLifecycle';
 import {
   snapshotWorkspaceBinding,
@@ -422,8 +424,16 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
 
   const profile = getCapabilityProfile(state);
   const delegatedFrom = delegatedFromUserId(state);
-  const session = await acquireWorkspace(db, {
-    authorize: workspace => authorizeCheckout(state, workspaceId, workspace),
+  const lane = laneFor(runId);
+  const mayWrite = (workspace: IWorkspace) => !!profile &&
+    decideWorkspace(profile, 'write', workspaceGroups(workspaceId, workspaceRepos(workspace.config))).allowed;
+  const rescue = lane && mayWrite(existing);
+  const acquiring = acquireWorkspace(db, {
+    authorize: workspace => {
+      authorizeCheckout(state, workspaceId, workspace);
+      // Recheck the atomic checkout in case its configured repositories changed.
+      if (rescue && !mayWrite(workspace)) throw new Error('Workspace write permission changed during checkout');
+    },
     userId: existing.userId,
     workspaceId,
     runId,
@@ -434,9 +444,12 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
     // belongs to the caller, so every credential this spawn uses is the
     // caller's. This just names the automation owner in the worker's log.
     ...(delegatedFrom ? { delegatedFromUserId: delegatedFrom } : {}),
-    waitForSlotMs: workspaceWaitMs(state),
+    rescueOnRelease: lane ? (rescue ? true : 'retain') : undefined,
+    waitForSlotMs: lane ? Infinity : workspaceWaitMs(state),
     signal: getRunSignal(state),
   });
+  // A lane queued for a busy workspace is waiting, not stuck.
+  const session = lane ? await lane.waiting(acquiring) : await acquiring;
 
   if (!state.data) state.data = {};
   state.data.environmentId = session.environmentId;
@@ -887,6 +900,7 @@ async function executeNeuronWithFallback(
  * @returns Partial state with output field set to LLM response
  */
 async function executeNeuronInternal(config: NeuronStepConfig, state: any): Promise<Partial<any>> {
+  if (config.laneCheckIn !== undefined) config = { ...config, laneCheckIn: undefined };
   console.log('[NeuronExecutor] ====== STARTING NEURON EXECUTION ======');
   console.log('[NeuronExecutor] config:', {
     neuronId: config.neuronId,
@@ -903,6 +917,11 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
   // workspace out; released in the `finally` below.
   let workspaceSession: WorkspaceSession | null = null;
   const workspaceStartedAt = Date.now();
+  let finish = release;
+  const lane = laneFor(state.runId || state.data?.runId);
+  // Set only when the agent turn returned on its own. A lane that ended
+  // normally never pushes anything by itself; every other end is rescued.
+  let completed = false;
   // What the binding looked like before we touched it. THE EXECUTOR ONLY STRIPS
   // WHAT IT WROTE: acquiring promotes environmentId/checkoutId/ws/workingDir
   // (and workspaceId, when it came from `parameters`) onto state, and once the
@@ -918,10 +937,15 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     // Bring a workspace container up if this step names one and nobody holds it,
     // then resolve the environmentId + workingDir before the bridge and tools
     // are initialised.
-    workspaceSession = await acquireWorkspaceForStep(state);
-    // The producer binds both new and already-held checkouts. Only a
-    // standalone environment or a missing binding still needs resolution.
-    if (!state.data?.ws?.environmentId) await resolveWorkspaceEnvironment(state);
+    try {
+      workspaceSession = await acquireWorkspaceForStep(state);
+      if (lane && workspaceSession) finish = lane.onExit(release);
+      // The producer binds both new and already-held checkouts. Only a
+      // standalone environment or a missing binding still needs resolution.
+      if (!state.data?.ws?.environmentId) await resolveWorkspaceEnvironment(state);
+    } catch (error) {
+      throw await neuronStepError(error, config, state);
+    }
     const repos = state.data?.ws?.repos;
     const block = Array.isArray(repos) ? repositoryPrompt(repos) : '';
     if (block) {
@@ -933,21 +957,56 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
       config = { ...config, systemPrompt: [config.systemPrompt, '{{state.data.ws.repositoryPrompt}}'].filter(Boolean).join('\n\n') };
     }
 
+    if (lane) {
+      // The check-in is its own message after the silent attempt's transcript
+      // (see step-resume.ts), never text glued onto a prompt template.
+      const result = await lane.agent(getRunSignal(state), (signal, checkIn) => executeAgentTurn(
+        checkIn ? { ...config, laneCheckIn: true } : config,
+        state, signal,
+      ));
+      completed = !getRunSignal(state)?.aborted;
+      return result;
+    }
+    return await executeAgentTurn(config, state, getRunSignal(state));
+  } finally {
+    await finish();
+  }
+
+  async function release() {
+    if (workspaceSession) {
+      try {
+        await workspaceSession.release({
+          computeSeconds: Math.max(1, Math.round((Date.now() - workspaceStartedAt) / 1000)),
+          skipSnapshot: workspaceSession.acquired.checkout.mode === 'branch',
+          rescue: !!lane && !completed,
+        });
+      } catch (releaseErr) {
+        console.error('[NeuronExecutor] Failed to release workspace checkout:', releaseErr);
+      }
+      if (lane && workspaceSession.rescue?.length) {
+        lane.rescue.push(...workspaceSession.rescue);
+        lane.reports.push(...workspaceSession.rescue.map(describeRescue).filter(Boolean));
+      }
+      revokeCheckoutGrants(state?.runId || state?.data?.runId, workspaceSession.environmentId);
+      restoreWorkspaceBinding(state, workspaceBindingBefore);
+    }
+  }
+}
+
+/** CLIs without a resumable transcript get the check-in after their prompt. */
+function withPromptCheckIn(config: NeuronStepConfig): NeuronStepConfig {
+  return config.laneCheckIn ? { ...config, userPrompt: `${config.userPrompt}\n\n${CHECK_IN}` } : config;
+}
+
+function hasModelOutput(chunk: any): boolean {
+  return !!(chunk?.content?.length || chunk?.tool_call_chunks?.length || chunk?.tool_calls?.length ||
+    chunk?.additional_kwargs?.reasoning_content);
+}
+
+async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSignal?: AbortSignal): Promise<Partial<any>> {
+  try {
     // Get neuron registry from run-context registry (with state fallback for tests)
     const neuronRegistry = getNeuronRegistry(state);
-
-    // Pull the run-level AbortSignal once. Sourced from RunControlRegistry
-    // so it survives any LangGraph checkpoint round-trip (state-stashed
-    // controllers are stripped between nodes — see RunControlRegistry.ts).
-    //
-    // LangChain's BaseChatModel (.invoke / .stream) accepts `{ signal }` as
-    // a call option and routes it through to the underlying transport — this
-    // is how mid-step interrupt cancels a long LLM generation cooperatively.
-    // For the cases LangChain's signal forwarding doesn't cover, we also
-    // route the call through `neuronRegistry.callNeuron()` which registers
-    // the in-flight call with RunControlRegistry so a process-level
-    // interrupt can force-close it.
-    const abortSignal: AbortSignal | undefined = getRunSignal(state);
 
     // Run identifier — needed by callNeuron for direct cancellation.
     const callRunId: string | undefined = state?.runId || state?.data?.runId;
@@ -1046,7 +1105,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     // fall through to an API model implementation.
     if (early?.provider === 'copilot-sdk') {
       return await runCopilotSdkStep({
-        config: cliConfig, state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
+        config: withPromptCheckIn(cliConfig), state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
       });
     }
 
@@ -1078,7 +1137,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
         !process.env.ZEN_API_KEY)
     ) {
       return await runOpencodeStep({
-        config: cliConfig, state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
+        config: withPromptCheckIn(cliConfig), state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
       });
     }
 
@@ -1462,6 +1521,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
 
     // Normalize messages before sending to LLM
     messages = normalizeMessages(messages);
+    if (config.laneCheckIn) messages = appendToLastUser(messages, CHECK_IN);
 
     // Check if this step should stream to user
     const streamToUser = config.stream === true;
@@ -1606,6 +1666,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
         },
       );
       const timeoutPromise = new Promise<never>((_, reject) => {
+        if (laneFor(callRunId)) return;
         setTimeout(() => {
           reject(
             new Error(
@@ -1788,11 +1849,11 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
           }
 
           // Race the next chunk against the inactivity timer
-          const inactivityPromise = makeInactivityPromise();
+          const inactivityPromise = laneFor(callRunId) ? undefined : makeInactivityPromise();
           let iterResult: IteratorResult<any>;
 
           try {
-            iterResult = await Promise.race([asyncIter.next(), inactivityPromise]);
+            iterResult = inactivityPromise ? await Promise.race([asyncIter.next(), inactivityPromise]) : await asyncIter.next();
           } finally {
             // Always cancel the timer before processing, whether we won or lost
             if (inactivityTimerId !== null) {
@@ -1806,6 +1867,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
           }
 
           const chunk = iterResult.value;
+          if (hasModelOutput(chunk)) laneFor(callRunId)?.activity();
           chunkCount++;
 
           streamUsage = addStreamUsage(streamUsage, chunk);
@@ -1904,63 +1966,44 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
       [config.outputField]: response
     };
   } catch (error) {
-    console.error('[NeuronExecutor] Neuron step failed', {
-      neuronId: config.neuronId,
-      outputField: config.outputField,
-      error: error instanceof Error ? error.message : String(error)
-    });
-
-    // Cancellation is not a step failure. `universalNode` and the outer run
-    // wrapper both route on `error.name`, so re-wrapping an interrupt/abort
-    // turned a clean cancellation into a reported run failure — and would now
-    // also hide the one signal the fallback dispatcher uses to refuse to
-    // re-run an abandoned step. `loopExecutor` already preserves these for the
-    // same reason; this brings the neuron step in line.
-    const name = (error as { name?: unknown } | null)?.name;
-    if (name === 'RunInterruptedError' || name === 'AbortError') {
-      throw error;
-    }
-
-    // A provider auth rejection from a neuron whose vault secret did not
-    // resolve gets the real cause (which secret, which account) instead of the
-    // provider's bare "401 Missing Authentication header". See missing-secret.ts.
-    const secretHint = await explainMissingSecret(error, config, state);
-    const wrapped = new Error(
-      `Neuron step failed: ${secretHint ?? (error instanceof Error ? error.message : String(error))}`
-    );
-    // Keep the original reachable. The message alone is lossy: a
-    // `ClaudeCodeError`'s `code`, a provider SDK's `status`, and a socket
-    // error's `ECONNRESET` all live on the object, and callers that route on
-    // them (fallback dispatch) can only see them through the cause chain.
-    // Assigned rather than passed to the constructor because the project
-    // targets ES2016, which has no `Error(message, { cause })` overload.
-    (wrapped as { cause?: unknown }).cause = error;
-    throw wrapped;
-  } finally {
-    if (workspaceSession) {
-      try {
-        await workspaceSession.release({
-          computeSeconds: Math.max(1, Math.round((Date.now() - workspaceStartedAt) / 1000)),
-          // A per-card ("branch") checkout is a pristine clone whose only
-          // output is the pull request it pushed; its volume is removed on
-          // release and snapshotting it would only overwrite the trunk's.
-          skipSnapshot: workspaceSession.acquired.checkout.mode === 'branch',
-        });
-      } catch (releaseErr) {
-        // A failed release must not mask the step's own outcome, but it must be
-        // loud: an unreleased checkout blocks the workspace until the reaper.
-        console.error('[NeuronExecutor] Failed to release workspace checkout:', releaseErr);
-      }
-      // The derived exec grant lives exactly as long as the checkout this step
-      // held: once released, the run has no exec authority over that environment.
-      revokeCheckoutGrants(state?.runId || state?.data?.runId, workspaceSession.environmentId);
-      // Unconditional: a release that threw still leaves the binding pointing at
-      // a checkout this step no longer owns. Only ever runs when WE owned it —
-      // when an outer owner holds the checkout `acquireWorkspaceForStep` returns
-      // null and the binding is still live.
-      restoreWorkspaceBinding(state, workspaceBindingBefore);
-    }
+    throw await neuronStepError(error, config, state);
   }
+}
+
+/** The error a failed neuron step throws: cancellation unchanged, anything else wrapped with its cause. */
+async function neuronStepError(error: unknown, config: NeuronStepConfig, state: any): Promise<unknown> {
+  console.error('[NeuronExecutor] Neuron step failed', {
+    neuronId: config.neuronId,
+    outputField: config.outputField,
+    error: error instanceof Error ? error.message : String(error)
+  });
+
+  // Cancellation is not a step failure. `universalNode` and the outer run
+  // wrapper both route on `error.name`, so re-wrapping an interrupt/abort
+  // turned a clean cancellation into a reported run failure — and would now
+  // also hide the one signal the fallback dispatcher uses to refuse to
+  // re-run an abandoned step. `loopExecutor` already preserves these for the
+  // same reason; this brings the neuron step in line.
+  const name = (error as { name?: unknown } | null)?.name;
+  if (name === 'RunInterruptedError' || name === 'AbortError') {
+    return error;
+  }
+
+  // A provider auth rejection from a neuron whose vault secret did not
+  // resolve gets the real cause (which secret, which account) instead of the
+  // provider's bare "401 Missing Authentication header". See missing-secret.ts.
+  const secretHint = await explainMissingSecret(error, config, state);
+  const wrapped = new Error(
+    `Neuron step failed: ${secretHint ?? (error instanceof Error ? error.message : String(error))}`
+  );
+  // Keep the original reachable. The message alone is lossy: a
+  // `ClaudeCodeError`'s `code`, a provider SDK's `status`, and a socket
+  // error's `ECONNRESET` all live on the object, and callers that route on
+  // them (fallback dispatch) can only see them through the cause chain.
+  // Assigned rather than passed to the constructor because the project
+  // targets ES2016, which has no `Error(message, { cause })` overload.
+  (wrapped as { cause?: unknown }).cause = error;
+  return wrapped;
 }
 
 // =============================================================================
@@ -2340,6 +2383,7 @@ export async function collectToolTurn(
   stream: AsyncIterable<any>,
   show: (text: string) => Promise<void>,
   stallMs = DEFAULT_STREAM_INACTIVITY_TIMEOUT,
+  activity?: () => void,
 ): Promise<{ message: any; shown: number }> {
   const iterator = stream[Symbol.asyncIterator]();
   let turn: any;
@@ -2351,6 +2395,7 @@ export async function collectToolTurn(
     while (true) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const stalled = new Promise<never>((_, reject) => {
+        if (!stallMs) return;
         timer = setTimeout(() => reject(new Error(`LLM stream stalled, no output for ${stallMs / 1000} seconds`)), stallMs);
       });
       let next: IteratorResult<any>;
@@ -2361,6 +2406,7 @@ export async function collectToolTurn(
       }
       if (next.done) break;
       const chunk = next.value;
+      if (hasModelOutput(chunk)) activity?.();
       turn = turn ? turn.concat(chunk) : chunk;
       usage = addStreamUsage(usage, chunk);
       text += textOf(chunk?.content ?? '');
@@ -2496,6 +2542,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
   let lastToolResult: unknown = undefined;
   let lastToolName: string | undefined;
   let finalContent = '';
+  const lane = laneFor(callRunId);
   const live = config.stream === true && config.streamToolTurns === true && !!runPublisher && !completionCheck;
 
   for (let iteration = 0; iteration < maxIterations; iteration++) {
@@ -2533,20 +2580,22 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       const answer: any = await neuronRegistry.callNeuron(neuronId, userId, cachedTurn.messages, {
         signal: abortSignal,
         runId: callRunId,
-        stream: live,
+        stream: live || !!lane,
         modelOverride: boundModel,
         // The run forwards streamed model text of a step named "respond" by
         // itself. This loop shows its own, so keep the two from doubling.
         invokeOptions: live ? { ...turnInvokeOptions, callbacks: [] } : turnInvokeOptions,
       });
-      if (live) {
+      if (live || lane) {
         ({ message: response, shown } = await collectToolTurn(answer, async (text) => {
+          if (!live) return;
           try {
             await runPublisher.chunk(text);
           } catch (chunkErr: any) {
             console.warn('[NeuronExecutor] Failed to publish streamed text:', chunkErr?.message ?? chunkErr);
           }
-        }));
+        }, lane ? 0 : undefined, () => lane?.activity()));
+        if (!live) shown = 0;
       } else {
         response = answer;
       }
@@ -2747,6 +2796,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       }
 
       // Emit tool_start
+      lane?.activity();
       if (runPublisher) {
         const subgraphTag = resolveSubgraphTag(state);
         await runPublisher.toolStart(toolId, displayName, resolved?.source ?? 'native', {
@@ -2770,7 +2820,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
           nodeId: state.nodeConfig?.graphNodeId || state.nodeConfig?.nodeId || state.nodeId || neuronStepId,
           callId: toolCallId || `${neuronStepId}:${iteration}:${toolCalls.indexOf(toolCall)}`,
           toolId,
-          abortSignal: localAbort.signal ?? null,
+          abortSignal: abortSignal ? AbortSignal.any([abortSignal, localAbort.signal]) : localAbort.signal,
           // Per-run credentials (templated from state) so MCP tool calls
           // authenticate as the END USER. The MCP resolver forwards this as
           // `_meta.credentials`, which the gateway reads
@@ -2803,6 +2853,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         result = abortSignal?.aborted ? INTERRUPTED_TOOL_RESULT : { error: errMsg, _toolError: true };
         lastToolResult = result;
       } finally {
+        if (!abortSignal?.aborted) lane?.activity();
         if (onCancelHandler && runCtx?.controller?.signal) {
           try { runCtx.controller.signal.removeEventListener('abort', onCancelHandler); } catch { /* ignore */ }
         }

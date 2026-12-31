@@ -109,7 +109,7 @@ export interface ReaperDb {
 export type ReaperDbProvider = () => Promise<ReaperDb | null>;
 
 /** Redis surface the reaper needs. A subset of ioredis, easy to fake in tests. */
-export type ReaperRedis = Pick<Redis, 'get' | 'set' | 'del' | 'exists' | 'scan' | 'eval' | 'expire'>;
+export type ReaperRedis = Pick<Redis, 'get' | 'set' | 'del' | 'exists' | 'scan' | 'eval' | 'expire'> & Partial<Pick<Redis, 'publish'>>;
 
 // ---------------------------------------------------------------------------
 // Durable run-status stores swept by the reaper.
@@ -192,6 +192,8 @@ export interface RunLivenessSnapshot {
   terminalStatus?: TerminalRunStatus;
   /** Cached terminal timestamp, used when reconciling lagging durable stores. */
   completedAt?: Date;
+  /** Runs it started and was still waiting for (see waiting.ts). */
+  waitingFor?: string[];
 }
 
 export interface OrphanDecision {
@@ -261,6 +263,7 @@ export async function readRunLiveness(
       conversationId?: unknown;
       status?: unknown;
       completedAt?: unknown;
+      waitingFor?: unknown;
     };
     const lastProgressAt = typeof state.lastProgressAt === 'string' ? state.lastProgressAt : undefined;
     const conversationId = typeof state.conversationId === 'string' ? state.conversationId : undefined;
@@ -274,6 +277,7 @@ export async function readRunLiveness(
       isStale: staleness.isStale,
       terminalStatus,
       completedAt,
+      waitingFor: Array.isArray(state.waitingFor) ? state.waitingFor.filter((id): id is string => typeof id === 'string') : undefined,
     };
   } catch {
     // Corrupt state blob — cannot prove liveness → treat as stale.
@@ -563,6 +567,7 @@ interface RunCandidate {
   runId: string;
   conversationId?: string;
   agentId?: string;
+  waitingFor?: string[];
 }
 
 export interface ReapOrphanedRunsOptions {
@@ -605,6 +610,7 @@ function collectCandidates(docs: any[], into: Map<string, RunCandidate>): void {
 /** A `running` run that detection judged a dead orphan (no side effects taken). */
 export interface OrphanRunInfo {
   runId: string;
+  waitingFor?: string[];
   /** conversationId (run-state authoritative, else durable doc) for key cleanup / re-lock. */
   conversationId?: string;
   agentId?: string;
@@ -686,6 +692,7 @@ export async function findOrphanedRuns(options: ReapOrphanedRunsOptions): Promis
         agentId: candidate.agentId,
         status: snapshot.terminalStatus,
         completedAt: snapshot.completedAt,
+        waitingFor: snapshot.waitingFor,
       });
       continue;
     }
@@ -703,7 +710,7 @@ export async function findOrphanedRuns(options: ReapOrphanedRunsOptions): Promis
       kept++;
       continue;
     }
-    orphans.push({ runId: candidate.runId, conversationId, agentId: candidate.agentId, reason: decision.reason });
+    orphans.push({ runId: candidate.runId, conversationId, agentId: candidate.agentId, reason: decision.reason, waitingFor: snapshot.waitingFor });
   }
 
   return { scanned: candidates.size, orphans, terminalRuns, kept };
@@ -761,6 +768,7 @@ export async function reapOrphanedRuns(options: ReapOrphanedRunsOptions): Promis
     });
     if (marked.durableFailed) failed.push(terminal.runId);
     if (marked.durableModified > 0) reconciled++;
+    await endWaitedFor(redis, terminal);
   }
 
   for (const orphan of found.orphans) {
@@ -786,6 +794,7 @@ export async function reapOrphanedRuns(options: ReapOrphanedRunsOptions): Promis
       continue;
     }
     if (marked.durableFailed) failed.push(orphan.runId);
+    await endWaitedFor(redis, orphan);
     reaped++;
     details.push({ runId: orphan.runId, reason: orphan.reason });
   }
@@ -798,6 +807,18 @@ export async function reapOrphanedRuns(options: ReapOrphanedRunsOptions): Promis
     details,
     failed,
   };
+}
+
+/**
+ * A run given up here (its engine is gone, or redworker gave it up) leaves the
+ * runs it started and was still waiting for: nobody reads their answer.
+ */
+async function endWaitedFor(redis: ReaperRedis, run: { waitingFor?: string[] }): Promise<void> {
+  for (const runId of run.waitingFor ?? []) {
+    // The message publishRunInterrupt sends (run-publisher.ts imports this module).
+    const message = { type: 'interrupt', runId, reason: 'The run waiting for it ended', mode: 'abort', timestamp: Date.now() };
+    await redis.publish?.(RunKeys.interrupt(runId), JSON.stringify(message)).catch(() => 0);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -876,6 +897,8 @@ export interface OrphanReaperDeps {
   redis: ReaperRedis;
   /** Resolves the Mongo db handle (bundled mongoose connection). May return null pre-connect. */
   getDb: ReaperDbProvider;
+  /** Separate from the run verdict. A workspace lease can expire much later. */
+  reapLanes?: (db: ReaperDb) => Promise<unknown>;
   nodeId?: string;
   staleAfterMs?: number;
   intervalMs?: number;
@@ -892,6 +915,7 @@ export class OrphanReaper {
   private readonly deps: OrphanReaperDeps;
   private timer: ReturnType<typeof setInterval> | null = null;
   private sweeping = false;
+  private rescuing = false;
   private indexesEnsured = false;
   /** Runs a durable store refused to mark, and when to try each one again. */
   private readonly putOff = new Map<string, { tries: number; until: number }>();
@@ -959,6 +983,13 @@ export class OrphanReaper {
       if (!db) {
         console.warn(`[orphan-reaper] ${kind} sweep skipped — Mongo not available`);
         return null;
+      }
+      if (this.deps.reapLanes && !this.rescuing) {
+        // An offline node must not hold up run reconciliation or engine boot.
+        this.rescuing = true;
+        void this.deps.reapLanes(db)
+          .catch(() => console.warn('[orphan-reaper] lane recovery failed, will retry'))
+          .finally(() => { this.rescuing = false; });
       }
       await this.ensureIndexes(db);
       const now = this.now();

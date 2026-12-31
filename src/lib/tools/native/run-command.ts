@@ -67,6 +67,8 @@
  * the mark cannot be read, and PowerShell, where the script cannot run.
  */
 
+import { laneCommand } from '../../workspaces/lane-command';
+import { laneFor } from '../../run/lane';
 import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
@@ -75,6 +77,7 @@ import { randomBytes } from 'crypto';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
 import { endCommand, JOB_MARK, parseEnd, type JobEnd } from './_job-script';
 import { runControlRegistry, waitAtMost } from '../../run/RunControlRegistry';
+import { outputCounts } from '../../run/waiting';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -165,7 +168,7 @@ const runCommandTool: NativeToolDefinition = {
       },
       timeout: {
         type: 'integer',
-        description: `Hard timeout in milliseconds; the command is killed when it elapses. Defaults to ${DEFAULT_TIMEOUT_MS} when omitted. Raise it for a slow build, or use ssh_run_async for anything genuinely long-running.`,
+        description: `Hard timeout in milliseconds; the command is killed when it elapses. When omitted, lanes monitor inactivity and other runs default to ${DEFAULT_TIMEOUT_MS}. Raise it for a slow build, or use ssh_run_async for anything genuinely long-running.`,
         minimum: 100,
       },
       env: {
@@ -224,8 +227,9 @@ const runCommandTool: NativeToolDefinition = {
 
     const command = args.command;
     const workingDir = args.cwd;
-    // Omitted timeout = DEFAULT_TIMEOUT_MS, NOT "unbounded" (see the constant).
-    const timeout = args.timeout ?? DEFAULT_TIMEOUT_MS;
+    // Lanes use command CPU and output under the run watchdog unless a caller sets a deadline.
+    const lane = laneFor(context.runId ?? state?.runId);
+    const timeout = args.timeout ?? (lane ? 0 : DEFAULT_TIMEOUT_MS);
     const envVars = args.env;
     const startTime = Date.now();
     const publisher = context?.publisher ?? null;
@@ -287,8 +291,9 @@ const runCommandTool: NativeToolDefinition = {
       }
     }
 
-    // See "What is left of an ended command". SSH environments need none of it.
-    const mark = resolvedEnv.kind === 'self-hosted' ? null : `cmd_${randomBytes(9).toString('base64url')}`;
+    // See "What is left of an ended command". SSH environments need none of it, and a
+    // lane's command runs in a group of its own that `laneCommand` ends.
+    const mark = lane || resolvedEnv.kind === 'self-hosted' ? null : `cmd_${randomBytes(9).toString('base64url')}`;
     let sentAt = Infinity;
     let overdue: ReturnType<typeof setTimeout> | undefined;
     let leftovers: Promise<JobEnd | undefined> | undefined;
@@ -320,12 +325,16 @@ const runCommandTool: NativeToolDefinition = {
 
     try {
       let streamedBytes = 0;
+      const outputCounted = outputCounts(runId);
       // Isolate nested CLI invocations: a `redbtn` run inside this tool
       // must not resolve the parent session pointer (phantom turns).
       // The CLI honors REDBTN_NO_SESSION=1 (SessionManager.existing);
       // the connector allowlists it through its env scrub.
       const childEnv = { ...(envVars ?? {}), REDBTN_NO_SESSION: '1', ...(mark ? { [JOB_MARK]: mark } : {}) };
-      const result = await session.exec(command, {
+      const exec: typeof session.exec = lane
+        ? (cmd, opts) => laneCommand(lane, session, cmd, opts ?? {})
+        : session.exec.bind(session);
+      const result = await exec(command, {
         cwd: workingDir,
         env: childEnv,
         timeout: timeout > 0 ? timeout : undefined,
@@ -333,7 +342,7 @@ const runCommandTool: NativeToolDefinition = {
         // Its time starts here, not when it was queued behind another command.
         onSent: () => {
           sentAt = Date.now();
-          if (!localAbortController.signal.aborted) endLeftoversIn(timeout + OVERDUE_MS);
+          if (timeout > 0 && !localAbortController.signal.aborted) endLeftoversIn(timeout + OVERDUE_MS);
         },
         onChunk: (chunk) => {
           streamedBytes += chunk.chunk.length;
@@ -345,6 +354,7 @@ const runCommandTool: NativeToolDefinition = {
               console.warn('[run_command] onChunk callback error:', msg);
             }
           }
+          if (!publisher) outputCounted();
           if (publisher) {
             try {
               (publisher as AnyObject).publish({

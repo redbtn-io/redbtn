@@ -13,7 +13,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { DIST } from '../run/_real-run';
 import { callTool, KINDS, WAY_CALLS, WAYS } from './calls';
 import { jobs } from './jobs';
@@ -23,15 +23,36 @@ const RECORD = process.env.COMPAT_RECORD;
 const FILE = path.resolve(__dirname, 'recorded.json');
 const dist = RECORD || process.env.COMPAT_DIST || DIST;
 
-/** Cases that answer differently on purpose: why, the places that differ, and what must be true now. */
-const CHANGED: Record<string, { why: string; at: RegExp; now?: (outcome: any) => boolean }> = {
+const RECORD_OF_BEFORE = 'How the earlier run ended is recorded: get_recent_runs with {"runId": "run-before", "includeOutput": true} '
+  + 'gives its status and error, where unsaved work was saved, and the runs it was waiting for with how each ended. ';
+
+/**
+ * Cases that answer differently on purpose: why, the places that differ, and what must be true now (`whole` has the
+ * long texts in full). `added`: requests that are new, by their number in `sent`. Each must be there exactly so, and
+ * everything else is compared without them.
+ */
+const CHANGED: Record<string, { why: string; at?: RegExp; now?: (outcome: any, whole: any) => boolean; added?: Record<number, any[]> }> = {
   'job: a graph that uses names of its own': { why: 'no tool signs in with, or sees, a field the graph calls authToken', at: /\/(authToken|authorization|resultLength): / },
   'job: a graph that stores a card in data.runId': { why: 'tools are counted for the run, not for the card', at: /^\/sent\/\d+\/2\/(runId|idempotencyKey): "card-7/ },
   'job: a private desktop and a card in data.runId': { why: 'the second call works too', at: /./, now: ({ result }) => result.status === 'completed' && result.data.later.status === 'ready' },
   'private_desktop in a run whose steps wrote other ids': { why: 'the same', at: /./, now: ({ answer }) => answer.content[0].status === 'ready' },
   'job: loops and branches': { why: 'a loop does not report the run id as written by it', at: /\/updatedFields: without runId$/ },
   'job: a loop of a run for its caller': { why: 'nor the caller', at: /\/updatedFields: without (runId|callerUserId)$/ },
-  'job: a run that continues another': { why: 'the snapshot of the earlier run leaves its _secrets out', at: /\/previousRun\/(newTrigger|state\/data\/input)\/_secrets: .* -> undefined$/ },
+  'job: a run that continues another': {
+    why: 'the snapshot of the earlier run leaves its _secrets out, and the notice says how to read what that run did',
+    at: /\/previousRun\/(newTrigger|state\/data\/input)\/_secrets: .* -> undefined$|^\/sent\/\d+\/3\/3\/1: "\[INTERRUPT NOTICE\] /,
+    now: (_, { sent }) => {
+      const notices = sent.filter(([kind]: string[]) => kind === 'model').map((call: any) => call[3][3][1]);
+      return notices.length === 2 && notices.every((text: string) => text.startsWith('[INTERRUPT NOTICE] ') && text.includes(RECORD_OF_BEFORE));
+    },
+  },
+  'job: a run inside a given grant': {
+    why: 'the run writes down which run it waits for, and how that one ended',
+    added: {
+      34: ['db', 'runEvents', 'updateOne', { runId: 'run-job-12' }, { $push: { waitedFor: { runId: 'run_1796083200000_ijepmtij6', status: 'running' } } }],
+      49: ['db', 'runEvents', 'updateOne', { runId: 'run-job-12', 'waitedFor.runId': 'run_1796083200000_ijepmtij6' }, { $set: { 'waitedFor.$.status': 'completed' } }],
+    },
+  },
   'job: a list in data.options': { why: 'a subgraph gets the list, not an object made of it', at: /\/(options|resultLength): / },
 };
 
@@ -110,16 +131,24 @@ for (const kind of Object.keys(KINDS)) {
  * check before them says from which subgraphs or voice session. Only in what is sent, never in an answer.
  */
 const WHO = /^\/sent\/\d+\/[34]\/(_by: undefined -> \{"name":"[^"]+","via":"agent"\}|subgraphs: undefined -> \[.*\]|streamSessionId: undefined -> (null|"[^"]+"))$/;
-const keep = (name: string, outcome: any) => { current[name] = short(steady(outcome)); };
+const whole: Record<string, any> = {};
+const keep = (name: string, outcome: any) => {
+  const all = steady(outcome);
+  current[name] = short(all);
+  if (CHANGED[name]?.now) whole[name] = all;
+};
 
 /** What is wrong with a case, if anything. */
 function complaints(name: string): string[] {
   if (RECORD) return [];
-  const found = differences(recorded[name], current[name]).filter((d) => !WHO.test(d));
   const change = CHANGED[name];
-  if (change && !found.length) return [`${name}: is listed as changed (${change.why}) but is the same`];
-  if (change?.now && !change.now(current[name])) return [`${name}: ${change.why}, but it does not`, ...found];
-  return found.filter((d) => !change?.at.test(d)).map((d) => `${name} ${d}`);
+  const { added = {} } = change ?? {};
+  const sent = current[name].sent.filter((entry: any, i: number) => !(i in added) || differences(added[i], entry).length);
+  const found = differences(recorded[name], { ...current[name], sent }).filter((d) => !WHO.test(d));
+  if (change?.at && !found.length) return [`${name}: is listed as changed (${change.why}) but is the same`];
+  const missing = current[name].sent.length - sent.length !== Object.keys(added).length;
+  if (missing || (change?.now && !change.now(current[name], whole[name]))) return [`${name}: ${change.why}, but it does not`, ...found];
+  return found.filter((d) => !change?.at?.test(d)).map((d) => `${name} ${d}`);
 }
 
 describe.skipIf(!existsSync(dist) && !process.env.CI)('compared with 0.0.354-alpha', () => {
@@ -128,6 +157,7 @@ describe.skipIf(!existsSync(dist) && !process.env.CI)('compared with 0.0.354-alp
     if (!process.env.COMPAT_LOUD) for (const m of ['log', 'warn', 'error', 'info', 'debug'] as const) console[m] = () => {};
     world = openWorld(dist);
   });
+  beforeEach(() => world.restart()); // also before a test is repeated: runs of the first attempt would be resumed
 
   it('every tool, in every kind of context', { timeout: 240_000 }, async () => {
     const tools = world.engine.native.listTools().filter((t: any) => t.server !== 'test');

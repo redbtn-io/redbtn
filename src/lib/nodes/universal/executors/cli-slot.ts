@@ -564,7 +564,7 @@ export function createCliMemoryPool(options: CliMemoryPoolOptions = {}): CliMemo
           progressTimer.unref?.();
         }
 
-        timer = setTimeout(() => {
+        if (Number.isFinite(maxWaitMs)) timer = setTimeout(() => {
           if (settled) return;
           settled = true;
           unqueue();
@@ -574,7 +574,7 @@ export function createCliMemoryPool(options: CliMemoryPoolOptions = {}): CliMemo
           notify();
           reject(queueTimeoutError(maxWaitMs, maxConcurrent()));
         }, maxWaitMs);
-        timer.unref?.();
+        timer?.unref?.();
 
         waiters.push(entry);
         abortSignal?.addEventListener('abort', onAbort, { once: true });

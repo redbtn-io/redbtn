@@ -39,6 +39,7 @@ import type { Db } from 'mongodb';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { isSystemResource } from '../../system-resource';
 import { redactSensitive } from '../../utils/redact-sensitive';
+import { describeRescue } from '../../workspaces/rescue';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -52,6 +53,7 @@ interface GetRecentRunsArgs {
   maxBytes?: number;
   status?: 'completed' | 'error' | 'interrupted' | 'running';
   since?: string;
+  runId?: string;
 }
 
 const DEFAULT_LIMIT = 10;
@@ -188,10 +190,12 @@ async function resourceNames(db: Db, runs: AnyObject[], kind: 'graph' | 'automat
 async function recentActivity(
   db: Db, query: AnyObject, limit: number, includeOutput: boolean, maxOutputBytes: number,
 ) {
+  // Recovery details belong in this owner-only view. Graph and stream
+  // listings below can include runs belonging to other participants.
   // Bring back only the last terminal event, even for runs with long traces.
   // Consume the cursor incrementally so we don't retain a page of final states.
   const projection = {
-    _id: 0, runId: 1, graphId: 1, graphName: 1, automationId: 1, automationName: 1,
+    _id: 0, runId: 1, rescue: 1, waitedFor: 1, graphId: 1, graphName: 1, automationId: 1, automationName: 1,
     streamId: 1, trigger: 1, status: 1, startedAt: 1, completedAt: 1,
     terminal: {
       $arrayElemAt: [
@@ -218,6 +222,8 @@ async function recentActivity(
     const output = data?.output ?? null;
     const run: AnyObject = {
       runId: doc.runId,
+      ...(doc.rescue ? { rescue: doc.rescue, rescueMessage: doc.rescue.map(describeRescue).filter(Boolean).join('\n') } : {}),
+      ...(doc.waitedFor ? { waitedFor: doc.waitedFor } : {}),
       graphId: doc.graphId ?? null,
       graphName: doc.graphName ?? null,
       automationId: doc.automationId ?? null,
@@ -285,6 +291,10 @@ const getRecentRuns: NativeToolDefinition = {
         type: 'string',
         format: 'date-time',
         description: 'Only return runs started after this ISO timestamp.',
+      },
+      runId: {
+        type: 'string',
+        description: 'One of your own runs: how it ended, its rescue and the runs it waited for.',
       },
       maxBytes: {
         type: 'integer',
@@ -399,6 +409,7 @@ const getRecentRuns: NativeToolDefinition = {
       if (activity) {
         // Sharing a graph never broadens the caller's personal history.
         const query: AnyObject = { ...filters, userId: callerUserId };
+        if (typeof args.runId === 'string' && args.runId) query.runId = args.runId;
         const automationsOnly = args.automationsOnly === true;
         if (automationsOnly) query.automationId = { $type: 'string', $ne: '' };
         const limit = Math.max(1, requestedLimit); // MongoDB limit(0) is unbounded.
