@@ -95,6 +95,9 @@ export type { ParserToolExecutor } from "./lib/nodes/universal/executors/parserE
 
 // Export graph execution
 export { run, isStreamingResult } from "./functions/run";
+
+/** For the `mongoose.connect()` of a process that executes runs: starting one then outlasts a 45 s restart. */
+export const runMongoOptions = { serverSelectionTimeoutMS: 60_000 };
 export type { RunOptions, RunResult, StreamingRunResult, ConnectionFetcher } from "./functions/run";
 
 export { setGatewaySigner, type GatewaySigner } from "./lib/tools/all/gateway";
@@ -600,8 +603,9 @@ export class Red {
     // Stop thinking if active
     this.stopThinking();
 
-    // Stop heartbeat
-    await background.stopHeartbeat(this.nodeId, this.redis, this.heartbeatInterval);
+    // Stop heartbeat. Awaited further down: with Redis gone it must not keep the
+    // runs below from being marked in MongoDB.
+    const heartbeatStopped = background.stopHeartbeat(this.nodeId, this.redis, this.heartbeatInterval);
     this.heartbeatInterval = undefined;
 
     // SIGTERM graceful marking: stop the periodic sweep and best-effort mark
@@ -620,19 +624,23 @@ export class Red {
       try {
         this.orphanReaper.stop();
         if (markInFlightInterrupted) {
-          const entries = runControlRegistry.runIds().map((runId) => {
-            const ctx = runControlRegistry.get(runId);
-            return {
-              runId,
-              publisher: ctx?.runPublisher as { interrupt(reason?: string): Promise<void> } | undefined,
-            };
-          });
-          if (entries.length > 0) {
-            const marked = await this.orphanReaper.markShutdownInFlight(
-              entries,
-              'engine-restart orphan — engine shutdown (SIGTERM) before run completion',
-            );
-            console.log(`[Red] Orphan reaper marked ${marked}/${entries.length} in-flight run(s) interrupted on shutdown`);
+          const reason = 'engine-restart orphan — engine shutdown (SIGTERM) before run completion';
+          // Twice: at once, and again when Redis has answered, for the runs that
+          // were still starting and had not registered yet.
+          for (const ready of [undefined, heartbeatStopped]) {
+            await ready;
+            const entries = runControlRegistry.runIds().map((runId) => {
+              const ctx = runControlRegistry.get(runId);
+              runControlRegistry.cancel(runId, reason); // the run releases its lock
+              return {
+                runId,
+                publisher: ctx?.runPublisher as { interrupt(reason?: string): Promise<void> } | undefined,
+              };
+            });
+            if (entries.length > 0) {
+              const marked = await this.orphanReaper.markShutdownInFlight(entries, reason);
+              console.log(`[Red] Orphan reaper marked ${marked}/${entries.length} in-flight run(s) interrupted on shutdown`);
+            }
           }
         } else {
           console.log('[Red] Shutdown drain elapsed — leaving in-flight run(s) running for requeue-on-boot recovery');
@@ -652,9 +660,12 @@ export class Red {
     }
 
     // Close Redis connection
+    await heartbeatStopped;
     if (this.redis) {
-      await this.redis.quit();
+      await this.redis.quit().catch((error: unknown) => console.warn('[Red] Redis did not confirm the close:', error));
+      this.redis.disconnect(); // or it reconnects for ever
     }
+    this.memory?.close().catch(() => {}); // has its own; nothing depends on it now
 
     this.isLoaded = false;
     console.log('[Red] Shutdown complete');
