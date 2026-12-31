@@ -53,6 +53,9 @@ export {
   createToolExecution,
 } from './types';
 
+// For the usage:events consumer: writes the cache and reasoning counts to the ledger.
+export { NeuronMetadataPipeline } from './NeuronMetadataPipeline';
+
 export {
   RunPublisher,
   type RunPublisherOptions,
