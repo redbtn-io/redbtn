@@ -810,6 +810,22 @@ describe('runClaudeCodeStep', () => {
     return { promise, usage, state, publisher, runId };
   }
 
+  it('files of the messages are a line in the prompt, never an empty turn', async () => {
+    const dump = path.join(tmpRoot, 'dump-files.json');
+    process.env.CLAUDE_CODE_BIN = writeFakeCli(`${dumpLine(dump)}\n${EMIT_INIT}\nemit(${JSON.stringify(RESULT_EVENT)});\nprocess.exit(0);`);
+    const messages = [
+      { role: 'user', content: '', attachments: [{ attachmentId: 'att_1', kind: 'image', filename: 'cat.jpg' }] },
+      { role: 'assistant', content: 'Nice.' },
+      { role: 'user', content: 'Which colour?' },
+    ];
+    const { promise } = run({ userPrompt: '{{state.data.messages}}' }, { data: { messages, input: { attachments: [{ attachmentId: 'att_2', kind: 'document', filename: 'a.pdf' }] } } });
+    await promise;
+    expect(JSON.parse(fs.readFileSync(dump, 'utf8')).stdin).toBe(
+      'user: [Attached image "cat.jpg", attachmentId att_1, not shown here]\n\nassistant: Nice.\n\n' +
+      'user: Which colour?\n[Attached document "a.pdf", attachmentId att_2]',
+    );
+  });
+
   it('runs a turn, streams the text, meters the usage and cleans up', async () => {
     const dump = path.join(tmpRoot, 'dump.json');
     // The `result` text is the final assistant message, so it MUST agree with

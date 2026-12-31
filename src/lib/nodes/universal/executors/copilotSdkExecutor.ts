@@ -23,6 +23,7 @@ import * as path from 'path';
 
 import type { NeuronStepConfig } from '../types';
 import { renderTemplate, getNestedProperty } from '../templateRenderer';
+import { attachmentsAsText } from './messageAttachments';
 import {
   startRunToolBridge,
   cleanupOrphanedBridges,
@@ -322,7 +323,7 @@ function buildPrompts(config: NeuronStepConfig, state: AnyObject, tree: string):
     system.push(state.data.workspaceInstructions);
   }
   const match = config.userPrompt?.match(/^\{\{state\.([\w.]+)\}\}$/);
-  const messages = match ? getNestedProperty(state, match[1]) : undefined;
+  const messages = match ? attachmentsAsText(getNestedProperty(state, match[1]), config, state) : undefined;
   const user = Array.isArray(messages)
     ? messages.map((message: AnyObject) => {
         const content = typeof message?.content === 'string'

@@ -189,6 +189,24 @@ export interface NeuronStepConfig {
      */
     imageFallback?: 'ocr' | 'describe' | 'skip';
     /**
+     * Pictures of EARLIER messages, when `userPrompt` is a messages array: how
+     * many go along with the text at most. When a new one passes the limit, the
+     * oldest go until half of it is left (rarer, bigger steps keep the prompt
+     * cache). A picture outside is one line of text. `0` switches it off. The
+     * pictures of the message that started the run always go along. Only for a
+     * model that sees: vision-matrix, or `capabilities.vision` on the neuron.
+     *
+     * @default 10
+     */
+    historyImages?: number;
+    /**
+     * Total size of those pictures in bytes, after scaling down; same steps as
+     * `historyImages`. `0` switches it off.
+     *
+     * @default 8000000
+     */
+    historyImageBytes?: number;
+    /**
      * Images RETURNED BY TOOLS (view_image, screenshots). `'pass'` (default):
      * the model gets the pixels (API neurons as a vision turn; CLI neurons as
      * the MCP image block, which claude-code and agy were verified to see on

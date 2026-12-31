@@ -71,6 +71,17 @@ describe('resolveImageAttachments', () => {
     expect(out).toEqual([]);
   });
 
+  it('asks the hub every time: a picture deleted since is gone, whatever was prepared before', async () => {
+    const fetchFn = vi.fn(async () => okResponse(tinyPng()));
+    const opts = { fetchFn: fetchFn as any, serviceKey: 'k', userId: 'u1' };
+    const [first] = await resolveImageAttachments([hubRef], opts);
+    const [again] = await resolveImageAttachments([hubRef], opts);
+    expect(again).toEqual(first);
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    fetchFn.mockImplementation(async () => new Response('{}', { status: 404 }));
+    expect(await resolveImageAttachments([hubRef], opts)).toEqual([]);
+  });
+
   it('drops bytes that are not an image', async () => {
     const fetchFn = vi.fn(async () => okResponse(Buffer.from('<html>nope</html>')));
     const out = await resolveImageAttachments([hubRef], { fetchFn: fetchFn as any, serviceKey: 'k' });

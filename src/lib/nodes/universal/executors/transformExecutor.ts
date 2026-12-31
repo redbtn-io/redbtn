@@ -657,6 +657,10 @@ function sameChatMessage(a: any, b: any): boolean {
  * overlap is removed, so an earlier turn that happens to repeat text is never
  * touched, and a history that does NOT yet contain the current turn
  * (voice/stream subgraph calls) is joined unchanged.
+ *
+ * The copy of `first` is the one that stays: the stored message also says who
+ * wrote it and which files came with it, and it is what the next turn loads,
+ * so the model reads the same beginning again (prompt cache).
  */
 export function concatMessagesDeduped(first: any[], second: any[]): any[] {
     const max = Math.min(first.length, second.length);
@@ -669,7 +673,7 @@ export function concatMessagesDeduped(first: any[], second: any[]): any[] {
             }
         }
         if (match) {
-            return [...first.slice(0, first.length - k), ...second];
+            return [...first, ...second.slice(k)];
         }
     }
     return [...first, ...second];

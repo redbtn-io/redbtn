@@ -15,24 +15,39 @@
  * image that cannot be loaded is dropped with a warning; it never fails the
  * step.
  */
-import type { AttachmentRef } from './multimodalMessage';
-import { prepareImageForModel } from '../../../media/image-prep';
+import { createHash } from 'node:crypto';
+import { LRUCache } from 'lru-cache';
+import { isImageAttachment as isImage, type AttachmentRef } from '../../../conversation/attachments';
+import { DEFAULT_MAX_DIMENSION, prepareImageForModel, type PreparedImage } from '../../../media/image-prep';
 
 const HUB_ATTACHMENT_PATH = /^\/api\/v1\/attachments\/([A-Za-z0-9_-]+)(?:[/?#].*)?$/;
 /** Refuse bigger downloads before decoding (a 4K PNG screenshot is ~10 MB). */
 const MAX_DOWNLOAD_BYTES = 25_000_000;
 const FETCH_TIMEOUT_MS = 20_000;
 
+/**
+ * Prepared pictures by the hash of the downloaded bytes. A chat sends the same
+ * pictures again on every turn, and scaling a 12-megapixel photo down takes
+ * over a second of CPU. Only this step is remembered: the hub is asked, and
+ * checks the user's access, every time.
+ */
+const prepared = new LRUCache<string, PreparedImage>({ maxSize: 64_000_000, sizeCalculation: (img) => img.data.length });
+
+function prepare(buf: Buffer, maxDimension = DEFAULT_MAX_DIMENSION): PreparedImage {
+  const key = `${maxDimension}:${createHash('sha256').update(buf).digest('hex')}`;
+  let img = prepared.get(key);
+  if (!img) prepared.set(key, (img = prepareImageForModel(buf, { maxDimension })));
+  return img;
+}
+
 export interface ResolveImageAttachmentsOptions {
   /** The run's user; the hub only serves attachments this user may read. */
   userId?: string;
+  /** Longest side in pixels after scaling down. */
+  maxDimension?: number;
   fetchFn?: typeof fetch;
   baseUrl?: string;
   serviceKey?: string;
-}
-
-function isImage(a: AttachmentRef): boolean {
-  return a?.kind === 'image' || (a?.mimeType ?? '').startsWith('image/');
 }
 
 /** The hub attachment id behind a ref, or null when the url is already fetchable. */
@@ -55,38 +70,48 @@ export async function resolveImageAttachments(
   const baseUrl = (opts.baseUrl || process.env.WEBAPP_URL || process.env.BASE_URL || 'http://localhost:3000').replace(/\/+$/, '');
   const serviceKey = opts.serviceKey ?? process.env.INTERNAL_SERVICE_KEY ?? '';
 
+  const download = async (id: string): Promise<Buffer> => {
+    if (!serviceKey) throw new Error('INTERNAL_SERVICE_KEY is not set');
+    const headers: Record<string, string> = { 'x-internal-key': serviceKey };
+    if (opts.userId) headers['x-on-behalf-of-user'] = String(opts.userId);
+    const res = await fetchFn(`${baseUrl}/api/v1/attachments/${encodeURIComponent(id)}`, {
+      headers,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new Error(`hub returned HTTP ${res.status}`);
+    const declared = Number(res.headers.get('content-length') || 0);
+    if (declared > MAX_DOWNLOAD_BYTES) throw new Error(`${declared} bytes is over the ${MAX_DOWNLOAD_BYTES}-byte limit`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > MAX_DOWNLOAD_BYTES) throw new Error(`${buf.length} bytes is over the ${MAX_DOWNLOAD_BYTES}-byte limit`);
+    return buf;
+  };
+
+  // All downloads at the same time, and only then the CPU work, so that
+  // scaling one picture cannot run another one's download into its timeout.
+  const ids = attachments.map((a) => (isImage(a) ? hubAttachmentId(a) : null));
+  const loaded = await Promise.all(ids.map((id) => (id ? download(id).catch((err: Error) => err) : null)));
+
   const out: AttachmentRef[] = [];
-  for (const a of attachments) {
-    const id = isImage(a) ? hubAttachmentId(a) : null;
+  for (const [i, a] of attachments.entries()) {
+    const id = ids[i];
+    const got = loaded[i];
     if (!id) {
       out.push(a);
       continue;
     }
-    if (!serviceKey) {
-      console.warn(`[NeuronExecutor] image attachment ${id} dropped: INTERNAL_SERVICE_KEY is not set`);
-      continue;
-    }
     try {
-      const headers: Record<string, string> = { 'x-internal-key': serviceKey };
-      if (opts.userId) headers['x-on-behalf-of-user'] = String(opts.userId);
-      const res = await fetchFn(`${baseUrl}/api/v1/attachments/${encodeURIComponent(id)}`, {
-        headers,
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
-      if (!res.ok) throw new Error(`hub returned HTTP ${res.status}`);
-      const declared = Number(res.headers.get('content-length') || 0);
-      if (declared > MAX_DOWNLOAD_BYTES) throw new Error(`${declared} bytes is over the ${MAX_DOWNLOAD_BYTES}-byte limit`);
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > MAX_DOWNLOAD_BYTES) throw new Error(`${buf.length} bytes is over the ${MAX_DOWNLOAD_BYTES}-byte limit`);
-      const img = prepareImageForModel(buf);
-      out.push({ ...a, mimeType: img.mimeType, url: `data:${img.mimeType};base64,${img.data}` });
+      if (!Buffer.isBuffer(got)) throw got;
+      const img = prepare(got, opts.maxDimension);
+      out.push({ ...a, attachmentId: a.attachmentId ?? id, mimeType: img.mimeType, size: img.bytes, url: `data:${img.mimeType};base64,${img.data}` });
       console.log(
-        `[NeuronExecutor] image attachment ${id} loaded from the hub (${buf.length} bytes -> ${img.bytes}${img.resized ? ', resized' : ''})`,
+        `[NeuronExecutor] image attachment ${id} loaded from the hub (${got.length} bytes -> ${img.bytes}${img.resized ? ', resized' : ''})`,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.warn(`[NeuronExecutor] image attachment ${id} dropped: ${msg}`);
     }
+    // Let the worker's other runs breathe between two pictures.
+    await new Promise((resolve) => setImmediate(resolve));
   }
   return out;
 }

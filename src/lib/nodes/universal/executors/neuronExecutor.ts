@@ -71,6 +71,7 @@ import {
   derivePromptCacheKey,
   promptCacheKeyInvokeOptions,
 } from '../../../neurons/prompt-cache';
+import { resolveVisionCapability } from '../../../neurons/vision-matrix';
 import { extractTokenBreakdown, partsOfTotals, reported } from '../../../neurons/token-breakdown';
 import { runPullRequests } from '../../../workspaces/workspace-pull-requests';
 import { workspaceRepos, repositoryPrompt, checkoutRepos } from '../../../workspaces/repositories';
@@ -226,6 +227,7 @@ function resolveConfigValue(value: any, state: any): any {
 // './multimodalMessage'` directly. See Phase 8 (media-wire-attachments-neuron).
 import { buildMultimodalMessage, resolveAttachmentSource, isImageAttachment, type AttachmentRef } from './multimodalMessage';
 import { resolveImageAttachments } from './attachmentImages';
+import { DEFAULT_HISTORY_IMAGES, DEFAULT_HISTORY_IMAGE_BYTES, attachmentsAsText, pictureTool, placeAttachments } from './messageAttachments';
 export { buildMultimodalMessage };
 export type { AttachmentRef };
 
@@ -1056,9 +1058,13 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
     const userId = state.userId || state.data?.userId;
 
     // Prompt attachments as the model will see them: hub-stored chat images
-    // (relative, auth-gated urls) become data: urls. Resolved once per call.
+    // (relative, auth-gated urls) become data: urls. Resolved once per call,
+    // with the access of the person the run acts for.
+    const pictureUserId = resolveRunUserId({ state }) ?? undefined;
     const promptAttachments =
-      config.multimodal === false ? [] : await resolveImageAttachments(resolveAttachmentSource(state), { userId });
+      config.multimodal === false
+        ? []
+        : await resolveImageAttachments(resolveAttachmentSource(state), { userId: pictureUserId });
 
     // redToken usage metering (shadow mode) — see emitNeuronUsage(). Thin
     // closure binding the common per-execution args; each call path passes its
@@ -1181,6 +1187,31 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
         messages: applySystemCacheControl(msgs),
         invokeOptions: shouldCacheHistoryPrefix(msgs) ? historyCacheInvokeOptions() : undefined,
       };
+    };
+
+    // ── Files of the messages ───────────────────────────────────────────────
+    // A messages array names the files each message came with. The pictures go
+    // to a model that takes them, within the step's limits; everything else is
+    // a line of text. A model that cannot see gets only lines: the pictures of
+    // the past are not described again on every turn.
+    const sees = !!early && resolveVisionCapability(early.provider, early.model, early.capabilities?.vision);
+    const limit = (value: unknown, fallback: number): number => {
+      const resolved = resolveConfigValue(value, state);
+      const n = resolved === null || resolved === '' ? NaN : Number(resolved);
+      return n >= 0 ? n : fallback;
+    };
+    const withFiles = async (list: any[], toolsBound: boolean): Promise<any[]> => {
+      const tools = toolsBound ? config.tools : [];
+      if (config.multimodal === false) return attachmentsAsText(list, { ...config, tools }, state);
+      return placeAttachments(list, {
+        current: resolveAttachmentSource(state),
+        loaded: promptAttachments,
+        maxImages: sees ? limit(config.historyImages, DEFAULT_HISTORY_IMAGES) : 0,
+        maxBytes: limit(config.historyImageBytes, DEFAULT_HISTORY_IMAGE_BYTES),
+        userId: pictureUserId,
+        // What the tool returns is a picture again: only for a model that gets something out of it.
+        openWith: sees || config.toolImages === 'describe' ? pictureTool({ tools }) : undefined,
+      });
     };
 
     let model: any = await neuronRegistry.getModel(
@@ -1328,7 +1359,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
             config,
             state,
             model,
-            baseMessages: await buildBaseMessagesForToolLoop(config, state, promptAttachments),
+            baseMessages: await buildBaseMessagesForToolLoop(config, state, promptAttachments, (list) => withFiles(list, true)),
             resolvedTools: resolved,
             hostedSpecs,
             promptCache,
@@ -1413,7 +1444,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
       );
 
       if (Array.isArray(messagesArray)) {
-        messages = [...messagesArray]; // Clone array to avoid mutating state
+        messages = [...await withFiles(messagesArray, false)]; // New array: state is not mutated
 
         // If config.systemPrompt is provided or systemPrefix exists, prepend/replace system message
         if (config.systemPrompt || state.systemPrefix) {
@@ -1452,6 +1483,12 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
               messageCount: messages.length
             });
         }
+
+        // Audio of the run goes to the last user message, when configured or
+        // together with a picture.
+        if (config.audioInput || config.imageInput || config.multimodal || promptAttachments.some(isImageAttachment)) {
+          addAudioToLastUserMessage(messages, config, state);
+        }
       } else {
         // The field resolved to a non-array (string, undefined, etc.).
         // Fall through to standard template rendering rather than throwing —
@@ -1482,15 +1519,6 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
         }
       }
 
-      // In messages-array mode, if multimodal is configured and audio/image data
-      // exists, upgrade the last user message to a multimodal HumanMessage.
-      // We extract the text from the last user message and pass it to
-      // buildMultimodalMessage so the content parts are: [audio/images..., text].
-      // Image attachments upgrade it too, flag or not (the same auto-inference
-      // as the string-prompt path): chat graphs feed history here.
-      if (config.audioInput || config.imageInput || config.multimodal || promptAttachments.some(isImageAttachment)) {
-        upgradeLastUserMessage(messages, config, state, promptAttachments);
-      }
     } else {
       // Standard template rendering for prompts
       let systemPrompt: string | undefined = config.systemPrompt
@@ -2030,7 +2058,8 @@ async function neuronStepError(error: unknown, config: NeuronStepConfig, state: 
 async function buildBaseMessagesForToolLoop(
   config: NeuronStepConfig,
   state: any,
-  promptAttachments?: AttachmentRef[],
+  promptAttachments: AttachmentRef[],
+  withFiles: (messages: any[]) => Promise<any[]>,
 ): Promise<any[]> {
   const messagesFieldMatch = config.userPrompt.match(/^\{\{state\.([\w\.]+)\}\}$/);
   let messages: any[];
@@ -2050,7 +2079,7 @@ async function buildBaseMessagesForToolLoop(
       messages.push(mm ?? { role: 'user', content: resolvedPrompt });
       return normalizeMessages(messages);
     }
-    messages = [...messagesArray];
+    messages = [...await withFiles(messagesArray)];
 
     if (config.systemPrompt || state.systemPrefix) {
       let systemPrompt = config.systemPrompt
@@ -2067,9 +2096,7 @@ async function buildBaseMessagesForToolLoop(
         messages.unshift({ role: 'system', content: systemPrompt });
       }
     }
-    // Same upgrade as the plain path: the tool loop used to send chat
-    // history text-only, so image attachments never reached the model.
-    upgradeLastUserMessage(messages, config, state, promptAttachments);
+    addAudioToLastUserMessage(messages, config, state);
   } else {
     let systemPrompt: string | undefined = config.systemPrompt
       ? renderTemplate(config.systemPrompt, state)
@@ -2090,29 +2117,17 @@ async function buildBaseMessagesForToolLoop(
 }
 
 /**
- * Messages-array mode: swap the LAST user message for a multimodal one
- * carrying the step's audio / image parts (+ its text). No-op when there is
- * nothing multimodal or no user message.
+ * Messages-array mode: put the run's audio in front of the last user message's
+ * content. No-op without audio or a user message.
  */
-function upgradeLastUserMessage(
-  messages: any[],
-  config: NeuronStepConfig,
-  state: any,
-  promptAttachments?: AttachmentRef[],
-): void {
-  const lastUserIdx = messages.reduceRight((found, msg, idx) =>
-    found === -1 && (msg?.role === 'user' || msg instanceof HumanMessage) ? idx : found, -1
-  );
-  if (lastUserIdx === -1) return;
-  const lastMsg = messages[lastUserIdx];
-  const existingText = typeof lastMsg.content === 'string'
-    ? lastMsg.content
-    : (lastMsg.content?.find?.((p: any) => p.type === 'text')?.text ?? '');
-  const multimodalMsg = buildMultimodalMessage(config, existingText, state, promptAttachments);
-  if (multimodalMsg) {
-    messages[lastUserIdx] = multimodalMsg;
-    console.log('[NeuronExecutor] Upgraded last user message to multimodal HumanMessage');
-  }
+function addAudioToLastUserMessage(messages: any[], config: NeuronStepConfig, state: any): void {
+  const audio = buildMultimodalMessage(config, '', state, [])?.content;
+  const last = messages.map((m) => m?.role === 'user' || m instanceof HumanMessage).lastIndexOf(true);
+  if (!Array.isArray(audio) || last === -1) return;
+  const { content } = messages[last];
+  messages[last] = new HumanMessage({
+    content: [...audio, ...(Array.isArray(content) ? content : content ? [{ type: 'text', text: content }] : [])] as any,
+  });
 }
 
 /**

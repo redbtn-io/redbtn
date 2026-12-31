@@ -375,6 +375,24 @@ describe('Copilot SDK isolation and authorization', () => {
 });
 
 describe('Copilot SDK typed events, usage, and lifecycle', () => {
+  it('a picture of an earlier message is a line of text and does not fail the step', async () => {
+    runRoot();
+    const harness = makeHarness();
+    await runCopilotSdkStep({
+      config: { outputField: 'data.answer', userPrompt: '{{state.data.messages}}', tools: [], timeoutMs: 5_000 } as never,
+      state: { runId: 'earlier-picture', data: { messages: [
+        { role: 'user', content: '', attachments: [{ attachmentId: 'att_1', kind: 'image', mimeType: 'image/png', filename: 'cat.png' }] },
+        { role: 'assistant', content: 'Nice.' },
+        { role: 'user', content: 'Which colour?' },
+      ] } },
+      neuronCfg: { model: 'gpt-5', apiKey: 'placeholder-token', secretName: 'COPILOT_GITHUB_TOKEN' },
+      neuronId: 'copilot-test', callRunId: 'earlier-picture', emitUsage: vi.fn(), dependencies: harness.dependencies,
+    });
+    expect(JSON.stringify(harness.session.sendAndWait.mock.calls)).toContain(
+      'user: [Attached image \\"cat.png\\", attachmentId att_1, not shown here]\\n\\nassistant: Nice.',
+    );
+  });
+
   it('retains the lease and private run state until bridge.close acknowledges completion', async () => {
     let acknowledgeBridgeClose!: () => void;
     const bridgeCloseGate = new Promise<void>((resolve) => { acknowledgeBridgeClose = resolve; });
