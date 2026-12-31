@@ -79,6 +79,7 @@ import { WorkspaceNotFoundError, type IWorkspace, type IWorkspaceCheckout } from
 import { WorkspaceRepository } from '../../../workspaces/WorkspaceRepository';
 import { describeRescue } from '../../../workspaces/rescue';
 import { CHECK_IN, laneFor } from '../../../run/lane';
+import { endLaneJobs } from '../../../run/background-jobs';
 import { waitedForBy } from '../../../run/waiting';
 import { acquireWorkspace, WorkspaceSession } from '../../../workspaces/WorkspaceLifecycle';
 import {
@@ -921,6 +922,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
   const workspaceStartedAt = Date.now();
   let finish = release;
   const lane = laneFor(state.runId || state.data?.runId);
+  const laneRun = lane && runControlRegistry.get(state.runId || state.data?.runId);
   // Set only when the agent turn returned on its own. A lane that ended
   // normally never pushes anything by itself; every other end is rescued.
   let completed = false;
@@ -975,6 +977,8 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
   }
 
   async function release() {
+    // Before the workspace goes, and before a rescue reads its folder.
+    if (lane) await endLaneJobs(lane, laneRun, !!workspaceSession).catch(err => console.warn('[NeuronExecutor] Failed to end the jobs of the lane:', err));
     if (workspaceSession) {
       try {
         await workspaceSession.release({

@@ -54,6 +54,13 @@
  * pass `timeout` explicitly; anything genuinely long-running belongs in
  * `ssh_run_async`.
  *
+ * # In a lane
+ *
+ * No default timeout. A command that has been quiet for 45 minutes, or has used
+ * the processor for 4 hours without output, is not ended: the call answers with
+ * `isRunning: true` and a `jobId`, and the agent goes on waiting (`ssh_tail` with
+ * `follow`), looks at its output, or ends it (`ssh_kill`). See `lane-command.ts`.
+ *
  * # What is left of an ended command
  *
  * Over SSH the session ends the command's whole process group. A push connector
@@ -67,15 +74,18 @@
  * the mark cannot be read, and PowerShell, where the script cannot run.
  */
 
-import { laneCommand } from '../../workspaces/lane-command';
+import { laneCommand, type StillRunning } from '../../workspaces/lane-command';
 import { laneFor } from '../../run/lane';
 import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
+import type { ExecOptions, ExecResult } from '../../environments/types';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { randomBytes } from 'crypto';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
 import { endCommand, JOB_MARK, parseEnd, type JobEnd } from './_job-script';
+import { saveNewJob, type AsyncJobMetadata } from './_job-store';
+import { endJobs } from '../../run/background-jobs';
 import { runControlRegistry, waitAtMost } from '../../run/RunControlRegistry';
 import { outputCounts } from '../../run/waiting';
 
@@ -152,6 +162,7 @@ const runCommandTool: NativeToolDefinition = {
     'Execute a shell command on the configured coding environment. SSH and connection details are handled automatically — just provide the command. ' +
     'Returns stdout, stderr, exit code, and duration. Use `cwd` to set working directory. ' +
     'For long-running processes (builds, tests, watchers) use ssh_run_async instead. ' +
+    'In a lane a command has no time limit: one that has been quiet for 45 minutes goes on as a background job, and the answer (isRunning: true, with a jobId) asks you what to do. ' +
     'A timeout or a cancel ends the command with its child processes. Not covered: a computer without /proc (macOS) or with PowerShell, where child processes may go on running after that.',
   server: 'system',
 
@@ -331,9 +342,9 @@ const runCommandTool: NativeToolDefinition = {
       // The CLI honors REDBTN_NO_SESSION=1 (SessionManager.existing);
       // the connector allowlists it through its env scrub.
       const childEnv = { ...(envVars ?? {}), REDBTN_NO_SESSION: '1', ...(mark ? { [JOB_MARK]: mark } : {}) };
-      const exec: typeof session.exec = lane
-        ? (cmd, opts) => laneCommand(lane, session, cmd, opts ?? {})
-        : session.exec.bind(session);
+      const exec = (cmd: string, opts: ExecOptions): Promise<ExecResult & Partial<StillRunning>> => lane
+        ? laneCommand(lane, session, cmd, opts)
+        : session.exec(cmd, opts);
       const result = await exec(command, {
         cwd: workingDir,
         env: childEnv,
@@ -372,6 +383,41 @@ const runCommandTool: NativeToolDefinition = {
         },
       });
       const duration = Date.now() - startTime;
+      if (result.running) {
+        // Quiet for long: the agent decides. From here on it is a background job like any
+        // other, for ssh_tail, ssh_kill and ssh_jobs, and for a cancel of the run.
+        const { running, startTime: started } = result;
+        const meta: AsyncJobMetadata = {
+          jobId: running.jobId, command, cwd: workingDir, env: envVars, startedAt: new Date(running.startedAt).toISOString(),
+          status: 'running', pid: running.pid, startTime: started, userId, fromCommand: true,
+        };
+        const run = runControlRegistry.get(runId ?? undefined);
+        if (run) (run.backgroundJobs ??= new Map()).set(meta.jobId, { environmentId, meta });
+        if (localAbortController.signal.aborted) {
+          await endJobs(session, environmentId, [meta]);
+          throw Object.assign(new Error('Command killed by interrupt'), { code: 'command_cancelled' });
+        }
+        await saveNewJob(environmentId, meta, runId).catch((err: unknown) =>
+          console.warn(`[run_command] Redis stash failed (job ${meta.jobId} still runs):`, err instanceof Error ? err.message : err));
+        console.log(`[run_command] env=${environmentId} quiet after ${duration}ms, goes on as jobId=${meta.jobId} pid=${meta.pid}`);
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              success: true,
+              isRunning: true,
+              message: running.question(true) + (args.timeout ? ' Its timeout no longer applies.' : ''),
+              jobId: meta.jobId,
+              environmentId,
+              command,
+              startedAt: meta.startedAt,
+              stdout: result.stdout,
+              stderr: result.stderr,
+              durationMs: duration,
+            }),
+          }],
+        };
+      }
       if (localAbortController.signal.aborted && result.exitCode !== 0) {
         throw Object.assign(new Error('Command killed by interrupt'), { code: 'command_cancelled' });
       }

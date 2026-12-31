@@ -113,6 +113,7 @@ import { runControlRegistry } from '../run/RunControlRegistry';
 import { conversationOfCall } from '../run/pin-identity';
 import { endPrivateDesktopAgents } from '../run/private-desktops';
 import { awaitWithCancelGrace } from '../run/tool-cancel';
+import { laneFor } from '../run/lane';
 import { callerIsTrusted } from '../tools/native/_outbound-url';
 import type { ToolInvocationContext } from '../tools/tool-resolver';
 import {
@@ -259,6 +260,9 @@ const PROTOCOL_VERSION_PATTERN = /^[A-Za-z0-9._:-]+$/;
  * A missed archive write is logged and abandoned; it never fails the call.
  */
 const PUBLISHER_TIMEOUT_MS = 15_000;
+
+/** How often a lane's waiting call says that it goes on. OpenCode 1 gives up after 60 s without. */
+const CALL_PROGRESS_MS = 25_000;
 
 /** The tool that keeps an agent's work, and how many calls to it a used-up budget still allows. */
 const SAVE_TOOL = 'workspace_ship';
@@ -1202,7 +1206,7 @@ export async function startRunToolBridge(
     write(socket, { jsonrpc: '2.0', id, error });
   }
 
-  function write(socket: net.Socket, payload: JsonRpcResponse): void {
+  function write(socket: net.Socket, payload: JsonRpcResponse | { jsonrpc: '2.0'; method: string; params: unknown }): void {
     if (socket.destroyed) return;
     let line: string;
     try {
@@ -1636,7 +1640,16 @@ export async function startRunToolBridge(
         reply(socket, id, { prompts: [] });
         return;
       case 'tools/call': {
-        const outcome = await handleToolsCall(params as AnyObject | undefined, JSON.stringify([neuronStepId, id]));
+        // A lane's call may be silent for 45 minutes. Without a word Claude Code gives it up
+        // after 30, OpenCode 1 after one, and nobody would hear the answer.
+        const progressToken = laneFor(runId) && (params as AnyObject | undefined)?._meta?.progressToken;
+        let progress = 0;
+        const alive = isEchoableRpcId(progressToken) ? setInterval(
+          () => write(socket, { jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken, progress: ++progress } }),
+          CALL_PROGRESS_MS,
+        ) : undefined;
+        const outcome = await handleToolsCall(params as AnyObject | undefined, JSON.stringify([neuronStepId, id]))
+          .finally(() => clearInterval(alive));
         if ('rpcError' in outcome) replyError(socket, id, outcome.rpcError);
         else reply(socket, id, outcome);
         return;

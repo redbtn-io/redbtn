@@ -3,6 +3,22 @@ export const LANE_IDLE_MS = 45 * 60_000;
 export const CHECK_IN_GRACE_MS = 5 * 60_000;
 export const CHECK_IN = 'Are you still working? No activity was seen for 45 minutes. Check the current workspace and report progress or continue from there. Do not repeat completed actions.';
 
+/** A command of a lane that is alive, as far as the lane knows (`LaneCommand` in `lane-command.ts`). */
+export interface AliveCommand {
+  readonly command: string;
+  readonly startedAt: number;
+  /** When it last used the processor or wrote output. */
+  lastSign: number;
+  /** When its machine last said that it is alive. */
+  lastSeen: number;
+  /** A tool call waits for it. That call asks the agent, and looks at it. */
+  waited: boolean;
+  /** Look at it once. When it is over it leaves the lane's `commands`. */
+  look(): Promise<unknown>;
+  /** Ends it. Only while it is no background job: those end with `endLaneJobs`. */
+  end?(): Promise<unknown>;
+}
+
 const lanes = new Map<string, Lane>();
 export function laneFor(runId?: string | null): Lane | undefined {
   return runId ? lanes.get(runId) : undefined;
@@ -19,10 +35,13 @@ export class Lane {
   private ask?: () => void;
   private unwinding = false;
   private waits = 0;
+  private agents = 0;
   private cleanups = new Set<() => Promise<void>>();
   readonly reports: string[] = [];
   /** Structured rescue results, recorded on the run once the lane settles. */
   readonly rescue: unknown[] = [];
+  /** By job id: commands a tool call waits for, and those it has handed back to the agent alive. */
+  readonly commands = new Map<string, AliveCommand>();
 
   constructor(private readonly runId: string) {
     lanes.set(runId, this);
@@ -56,8 +75,34 @@ export class Lane {
     return this.cleanups.size === 0;
   }
 
+  /** An agent is at work, so there is somebody to ask. A graph's own tool step has nobody. */
+  get hasAgent(): boolean {
+    return this.agents > 0;
+  }
+
+  /** Alive: seen on its machine lately, or its call will ask the agent. A machine that is gone holds nothing up. */
+  private commandAlive(now: number): boolean {
+    let alive = false;
+    for (const command of this.commands.values()) {
+      if (!command.waited) void command.look().catch(() => {});
+      alive ||= (command.waited && this.hasAgent) || now - command.lastSeen < LANE_IDLE_MS;
+    }
+    return alive;
+  }
+
+  /** The agent has finished. A command line agent can have given up a call that still waits. */
+  async endCommands(): Promise<void> {
+    await Promise.allSettled([...this.commands.values()].map(command => command.end?.()));
+    this.commands.clear();
+  }
+
   /** Infrastructure heartbeats, queue polls and our own check-in never count. */
   expired(now = Date.now()): boolean {
+    // The agent is asked about a quiet command by the call that waits for it, never by ending its turn.
+    if (this.commandAlive(now)) {
+      this.askedAt = undefined;
+      return false;
+    }
     if (this.waits > 0) {
       this.lastActivity = now;
       this.askedAt = undefined;
@@ -82,12 +127,14 @@ export class Lane {
         this.unwinding = true;
         attempt.abort(CHECK_IN);
       };
+      this.agents++;
       try {
         const result = await turn(combined, checkIn);
         if (!attempt.signal.aborted || signal?.aborted) return result;
       } catch (error) {
         if (!attempt.signal.aborted || signal?.aborted) throw error;
       } finally {
+        this.agents--;
         this.ask = undefined;
         this.unwinding = false;
       }

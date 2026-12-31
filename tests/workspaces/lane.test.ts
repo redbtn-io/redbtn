@@ -6,6 +6,12 @@ import { Lane, LANE_IDLE_MS, CHECK_IN_GRACE_MS } from '../../src/lib/run/lane';
 import { laneCommand, observeCommand, laneCommandSilentMs } from '../../src/lib/workspaces/lane-command';
 import { LocalSession, wait } from '../tools/_job-world';
 
+/** Only an agent can be asked. */
+const atWork = <T>(lane: Lane, work: () => Promise<T>) => lane.agent(undefined, work);
+/** Nobody ends a command that was handed back but the agent. */
+const end = ({ pid, jobId }: { pid: number; jobId: string }) =>
+  promisify(exec)(`kill -s KILL -- -${pid}; rm -rf $(dirname $(readlink /tmp/${jobId}_out)) /tmp/${jobId}_*`, { shell: '/bin/bash' });
+
 describe('lane activity', () => {
   afterEach(() => vi.useRealTimers());
 
@@ -103,7 +109,7 @@ describe('lane activity', () => {
     expect(result).toMatchObject({ stdout: 'it works\n', stderr: 'check\n', exitCode: 12 });
     lane.close();
   });
-  it('ends one command that only burns processor time without output, and the lane goes on', async () => {
+  it('asks about a command that only burns processor time without output, and does not end it', async () => {
     const before = process.env.LANE_COMMAND_SILENT_MS;
     process.env.LANE_COMMAND_SILENT_MS = '3000';
     try {
@@ -116,14 +122,13 @@ describe('lane activity', () => {
         },
       }, command, {});
       const tag = 'lanesilent' + Date.now();
-      const busy = await run(`exec -a ${tag} bash -c 'echo start; while :; do :; done'`);
-      expect(busy.exitCode).toBe(124);
-      expect(busy.stdout).toBe('start\n');
-      expect(busy.stderr).toContain('without any output (LANE_COMMAND_SILENT_MS). The lane goes on.');
-      const left = await promisify(exec)(`pgrep -f '[l]${tag.slice(1)}' | wc -l`, { shell: '/bin/bash' });
-      expect(left.stdout.trim()).toBe('0');
+      const busy = await atWork(lane, () => run(`exec -a ${tag} bash -c 'echo start; while :; do :; done'`));
+      expect(busy).toMatchObject({ exitCode: null, stdout: 'start\n', stderr: '' });
+      expect(busy.running!.question(true)).toMatch(/still running.* uses the processor, but has written no output for \d+ seconds/);
+      expect(await alive(tag)).toBe(true);
+      await end(busy.running!);
       // Output keeps a long busy command going past the same window.
-      const talking = await run(`for i in 1 2 3 4 5 6; do echo $i; t=$((SECONDS+1)); while [ $SECONDS -lt $t ]; do :; done; done`);
+      const talking = await atWork(lane, () => run(`for i in 1 2 3 4 5 6; do echo $i; t=$((SECONDS+1)); while [ $SECONDS -lt $t ]; do :; done; done`));
       expect(talking).toMatchObject({ exitCode: 0, stdout: '1\n2\n3\n4\n5\n6\n' });
       lane.close();
     } finally {
@@ -171,20 +176,22 @@ describe('a command of a lane while the machine is busy with another one', () =>
     await other.done;
   }, 20_000);
 
-  it('gives its result, and is ended for its silence, without waiting', async () => {
+  it('gives its result, and is asked about for its silence, without waiting', async () => {
     const session = new LocalSession('own');
     const before = process.env.LANE_COMMAND_SILENT_MS;
     process.env.LANE_COMMAND_SILENT_MS = '1500';
     try {
-      const ended = laneCommand(lane, session, 'sleep 0.5; echo fine', {});
+      const ended = atWork(lane, () => laneCommand(lane, session, 'sleep 0.5; echo fine', {}));
       const tag = 'lanequiet' + Date.now();
-      const silent = laneCommand(lane, session, tagged(tag, 'echo start; while :; do sleep 1; done'), {});
+      const silent = atWork(lane, () => laneCommand(lane, session, tagged(tag, 'echo start; while :; do sleep 1; done'), {}));
       await vi.waitFor(() => expect(session.commands.filter(isLaunch)).toHaveLength(2));
       const other = occupy(session, 8);
       expect(await ended).toMatchObject({ exitCode: 0, stdout: 'fine\n' });
-      expect(await silent).toMatchObject({ exitCode: 124, stdout: 'start\n' });
-      expect(await alive(tag)).toBe(false);
+      const asked = await silent;
+      expect(asked).toMatchObject({ exitCode: null, stdout: 'start\n' });
+      expect(await alive(tag)).toBe(true);
       expect(other.over).toBe(false);
+      await end(asked.running!);
       await other.done;
     } finally {
       if (before === undefined) delete process.env.LANE_COMMAND_SILENT_MS;

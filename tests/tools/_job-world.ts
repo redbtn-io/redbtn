@@ -207,7 +207,7 @@ export class Cleanup {
       if (pid > 1 && alive(pid)) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
     }
     for (const f of readdirSync('/tmp')) {
-      if (/^(?:job|cmd)_/.test(f) && !this.before.has(f)) rmSync(`/tmp/${f}`, { recursive: true, force: true });
+      if (/^(?:job|cmd|lane)_/.test(f) && !this.before.has(f)) rmSync(`/tmp/${f}`, { recursive: true, force: true });
     }
   }
 }
