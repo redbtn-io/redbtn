@@ -25,6 +25,7 @@ import { loadAndResolveEnvironment } from '../environments/loadAndResolveEnviron
 import type { IEnvironmentSession } from '../environments/IEnvironmentSession';
 import { endCommand, isJobId, parseEnd, type JobEnd } from '../tools/native/_job-script';
 import { loadRunJobs, updateJob, type AsyncJobMetadata } from '../tools/native/_job-store';
+import type { Lane } from './lane';
 import { runControlRegistry, waitAtMost, type RunControlContext } from './RunControlRegistry';
 
 /** Time a job gets between TERM and KILL. */
@@ -73,7 +74,24 @@ export async function endJobs(
 
 /** End every job of a cancelled run, except those started to outlive it. */
 export async function endRunJobs(run: RunControlContext, redis?: unknown): Promise<void> {
-  if (run.keepJobs) return;
+  if (!run.keepJobs) await endJobsOf(run, redis);
+}
+
+/**
+ * The agent of a lane has finished, however: its commands end, those somebody still
+ * waits for and those that became background jobs (`fromCommand`).
+ * `released`: its workspace goes now, and what `ssh_run_async` started there ends
+ * too, unless another run goes on with it. On a machine that stays, that was left
+ * on purpose.
+ */
+export async function endLaneJobs(lane: Lane, run: RunControlContext | undefined, released: boolean): Promise<void> {
+  await lane.endCommands();
+  if (!run) return;
+  const ends = (meta: AsyncJobMetadata) => !!meta.fromCommand || (released && !run.keepJobs);
+  await waitAtMost(endJobsOf(run, run.runPublisher?.redis, ends), 45_000);
+}
+
+async function endJobsOf(run: RunControlContext, redis?: unknown, which: (meta: AsyncJobMetadata) => boolean = () => true): Promise<void> {
   const jobs = new Map<string, RunJob>(run.backgroundJobs);
   const userId = run.identity?.callerUserId ?? run.identity?.userId;
   const stored = await waitAtMost(loadRunJobs(run.runId, redis).catch((err: unknown) => {
@@ -89,7 +107,7 @@ export async function endRunJobs(run: RunControlContext, redis?: unknown): Promi
   const byEnvironment = new Map<string, AsyncJobMetadata[]>();
   for (const { environmentId, meta } of jobs.values()) {
     // Whatever its record says: something of a job that is over may still run.
-    if (meta.outliveRun) continue;
+    if (meta.outliveRun || !which(meta)) continue;
     byEnvironment.set(environmentId, [...(byEnvironment.get(environmentId) ?? []), meta]);
   }
   await Promise.all([...byEnvironment].map(async ([environmentId, metas]) => {
@@ -100,7 +118,7 @@ export async function endRunJobs(run: RunControlContext, redis?: unknown): Promi
       const ends = await endJobs(session, environmentId, metas);
       if (!ends) throw new Error('the answer was cut short');
       const left = [...ends].filter(([, end]) => end.remaining.length || end.leftAlone.length);
-      console.log(`[jobs] ${what}: cancelled, ended ${metas.length - left.length}/${metas.length} background job(s)`);
+      console.log(`[jobs] ${what}: ended ${metas.length - left.length}/${metas.length} background job(s)`);
       for (const [jobId, end] of left) console.warn(`[jobs] ${what} job=${jobId} left behind:`, JSON.stringify(end));
     } catch (err: unknown) {
       console.warn(`[jobs] ${what}: could not end ${metas.length} background job(s):`, err instanceof Error ? err.message : err);

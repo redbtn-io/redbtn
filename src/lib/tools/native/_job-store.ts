@@ -38,6 +38,8 @@ export interface AsyncJobMetadata {
   userId?: string;
   /** Not ended when the run that started it is cancelled. */
   outliveRun?: boolean;
+  /** Began as a `run_command` of a lane: ends with the agent's work. */
+  fromCommand?: boolean;
   /** Exit code, once seen. */
   exitCode?: number | null;
   /** When the job was observed exiting. */

@@ -39,8 +39,9 @@
  * # Cancelling the run
  *
  * A cancelled run takes its jobs with it (`lib/run/background-jobs.ts`), except
- * those started with `outliveRun: true`. A run that ends by itself leaves them,
- * and so do a steer and a restart of the worker: the run that goes on has them.
+ * those started with `outliveRun: true`. A run that ends by itself leaves them
+ * (but not in the workspace that a lane gives back), and so do a steer and a
+ * restart of the worker: the run that goes on has them.
  * Cancelled while the job is being started: the command is not sent any more, or
  * the job is ended as soon as the start has answered.
  *
@@ -156,7 +157,7 @@ function jobBody(command: string, cwd: string | undefined, env: Record<string, s
 const sshRunAsync: NativeToolDefinition = {
   annotations: destroys(),
   description:
-    'Start a long-running shell command on a managed Environment without waiting for it to finish. Returns { jobId, startedAt } immediately. Use ssh_tail to inspect output, ssh_kill to terminate, ssh_jobs to enumerate. The command runs under nohup in a process group of its own, with stdout/stderr captured to /tmp/<jobId>_out and /tmp/<jobId>_err on the remote — survives SSH drops. Cancelling the run ends the job, unless outliveRun is set. The job counts as running until the last process in its group has ended. Needs bash on the machine: not covered is one whose shell is PowerShell.',
+    'Start a long-running shell command on a managed Environment without waiting for it to finish. Returns { jobId, startedAt } immediately. Use ssh_tail to inspect output, ssh_kill to terminate, ssh_jobs to enumerate. The command runs under nohup in a process group of its own, with stdout/stderr captured to /tmp/<jobId>_out and /tmp/<jobId>_err on the remote — survives SSH drops. Cancelling the run ends the job, and so does the end of a lane that gives its workspace back, unless outliveRun is set. The job counts as running until the last process in its group has ended. Needs bash on the machine: not covered is one whose shell is PowerShell.',
   server: 'system',
 
   inputSchema: {

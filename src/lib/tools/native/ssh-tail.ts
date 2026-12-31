@@ -48,15 +48,16 @@
  *
  * # Inputs / outputs
  *
- *   Input:   { environmentId, jobId, lines? (default 50), follow? (future) }
- *   Output:  { stdout, stderr, exitCode?, isRunning, status }
+ *   Input:   { environmentId, jobId, lines? (default 50), follow? }
+ *   Output:  { stdout, stderr, exitCode?, isRunning, status, message? }
  *
- * # follow: true is reserved for future
+ * # follow: true waits, in a lane
  *
- * The spec mentions a `follow` flag as a future hook. v1 always returns a
- * single snapshot — we accept the flag for forward-compat but do not yet
- * stream. (Streaming would require a different transport contract because the
- * native-tool result type is request/response.)
+ * The answer comes when the job has ended. A lane has no time limit, so when the
+ * job has been quiet for 45 minutes the answer comes with the job still running,
+ * and `message` asks the agent what to do. Waiting on is the same call again. See
+ * `workspaces/lane-command.ts`. In other runs, whose tools have a time limit, and
+ * outside a run the flag does nothing: one snapshot, at once.
  *
  * @module lib/tools/native/ssh-tail
  */
@@ -69,8 +70,11 @@ import type {
 } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
+import { runControlRegistry } from '../../run/RunControlRegistry';
+import { laneFor } from '../../run/lane';
+import { LaneCommand } from '../../workspaces/lane-command';
 import { isJobId, jobCommand, JOB_LIVES } from './_job-script';
-import { fromRecord, jobsHashKey, getRedisClient, updateJob, type AsyncJobMetadata } from './_job-store';
+import { fromRecord, jobsHashKey, getRedisClient, saveNewJob, updateJob, type AsyncJobMetadata } from './_job-store';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -186,7 +190,7 @@ const sshTail: NativeToolDefinition = {
       },
       follow: {
         type: 'boolean',
-        description: 'Reserved for future streaming mode. Currently always returns a single snapshot.',
+        description: 'In a lane: wait until the job has ended instead of answering at once. A job that is quiet for 45 minutes goes on, and the answer asks you what to do; to wait on, call this again, as often as you want. Elsewhere it does nothing.',
         default: false,
       },
     },
@@ -301,6 +305,27 @@ const sshTail: NativeToolDefinition = {
       };
     }
 
+    // ── In a lane: wait first ───────────────────────────────────────────────
+    const runId = context?.runId ?? (context?.state as AnyObject | undefined)?.runId;
+    const lane = args.follow ? laneFor(runId) : undefined;
+    let asked: LaneCommand | undefined;
+    if (lane && meta.pid && meta.status === 'running') {
+      const job = lane.commands.get(jobId) as LaneCommand | undefined
+        ?? new LaneCommand(lane, session, jobId, meta.pid, meta.command, Date.parse(meta.startedAt));
+      job.session = session; // the one it began with can be closed by now
+      const signals = [context?.abortSignal, runControlRegistry.get(runId)?.controller.signal].filter((s) => !!s);
+      try {
+        if (!await job.wait({ signal: AbortSignal.any(signals) })) {
+          asked = job;
+          // The record lasts for 24 h, and the agent may wait for days.
+          await saveNewJob(environmentId, meta, meta.outliveRun ? null : runId).catch(() => {});
+        }
+      } catch (err: unknown) {
+        console.warn(`[ssh_tail] The wait for env=${environmentId} job=${jobId} ended early:`, err instanceof Error ? err.message : err);
+        return validationError(`The wait for job ${jobId} was interrupted.`, 'KILLED_BY_INTERRUPT');
+      }
+    }
+
     // ── Composite read ──────────────────────────────────────────────────────
     let composite;
     try {
@@ -372,6 +397,7 @@ const sshTail: NativeToolDefinition = {
         type: 'text',
         text: JSON.stringify({
           success: true,
+          ...(asked && parsed.isRunning ? { message: asked.question(!!meta.fromCommand) } : {}),
           jobId,
           environmentId,
           stdout: parsed.stdout,
