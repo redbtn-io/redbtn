@@ -17,6 +17,7 @@
  */
 
 import { destroys } from '../tool-annotations';
+import { keepStoredSecrets, UncertainTriggerError, withoutStoredSecrets } from './_stored-secrets';
 import type {
   NativeToolDefinition,
   NativeToolContext,
@@ -107,7 +108,7 @@ function validateConcurrency(value: unknown, label: string): string | null {
 const updateAutomationTool: NativeToolDefinition = {
   annotations: destroys(),
   description:
-    "Surgically update an existing automation's configuration (name, description, tags, triggers, defaultInput, inputMapping, configOverrides, concurrency, scheduleMode, status). Owner-only. Pass `status: 'paused'` to pause or `status: 'active'` to resume — this is the single canonical knob for pause/resume.",
+    "Surgically update an existing automation's configuration (name, description, tags, triggers, defaultInput, inputMapping, configOverrides, concurrency, scheduleMode, status). Owner-only. Pass `status: 'paused'` to pause or `status: 'active'` to resume — this is the single canonical knob for pause/resume. `triggers` replaces the whole list: send every trigger with its `id`. A trigger that leaves out `config.secret` keeps the stored one, a value replaces it, null removes it.",
   server: 'automation',
   inputSchema: {
     type: 'object',
@@ -158,7 +159,7 @@ const updateAutomationTool: NativeToolDefinition = {
 
     // Protection: don't even send forbidden fields if the LLM hallucinated them into the patch.
     // The API enforces this too, but we catch it early for better feedback.
-    const forbidden = ['userId', 'graphId', 'createdAt', 'updatedAt'];
+    const forbidden = ['userId', 'graphId', 'createdAt', 'updatedAt', 'secretsSet'];
     for (const key of forbidden) {
       if (key in patch) delete patch[key];
     }
@@ -216,6 +217,20 @@ const updateAutomationTool: NativeToolDefinition = {
     const url = `${baseUrl}/api/v1/automations/${encodeURIComponent(automationId)}`;
 
     try {
+      if (Array.isArray(patch.triggers) || patch.trigger) {
+        const current = await fetch(url, { headers: buildHeaders(context) });
+        const stored = current.ok ? await current.json() : null;
+        const automation = stored?.automation ?? stored;
+        if (!automation) {
+          throw new Error(`Nothing was changed: the stored triggers could not be read (Automation API ${current.status})`);
+        }
+        const old = automation.trigger ? [automation.trigger] : [];
+        if (Array.isArray(patch.triggers)) {
+          patch.triggers = keepStoredSecrets(patch.triggers, automation.triggers?.length ? automation.triggers : old);
+        }
+        if (patch.trigger) [patch.trigger] = keepStoredSecrets([patch.trigger], old);
+      }
+
       const response = await fetch(url, {
         method: 'PATCH',
         headers: buildHeaders(context),
@@ -232,12 +247,12 @@ const updateAutomationTool: NativeToolDefinition = {
       }
 
       return {
-        content: [{ type: 'text', text: JSON.stringify({ success: true, automation: data.automation || data }) }],
+        content: [{ type: 'text', text: JSON.stringify({ success: true, automation: withoutStoredSecrets(data.automation || data) }) }],
       };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       return {
-        content: [{ type: 'text', text: JSON.stringify({ error: message, automationId }) }],
+        content: [{ type: 'text', text: JSON.stringify({ error: message, automationId, ...(err instanceof UncertainTriggerError ? { code: 'VALIDATION' } : {}) }) }],
         isError: true,
       };
     }

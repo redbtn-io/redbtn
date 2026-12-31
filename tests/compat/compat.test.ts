@@ -78,6 +78,9 @@ for (const kind of Object.keys(KINDS)) {
   if (recorded[`ssh_tail in ${kind}`]?.answer.content[0].success) {
     CHANGED[`ssh_tail in ${kind}`] = { why: 'a failed read ends the script, the answer is the same', at: /^\/sent\/\d+\/2: .*exec bash -c/ };
   }
+  if (recorded[`list_automations in ${kind}`]?.answer?.content?.[0]?.automations) {
+    CHANGED[`list_automations in ${kind}`] = { why: 'a list is for choosing one, the rest is in get_automation', at: /^\/answer\/content\/0\/automations\/0\/(tags|triggers|triggerTypes): / };
+  }
   const name = `search_tools in ${kind}`;
   if (!recorded[name]?.answer?.content?.[0]?.results?.length) continue;
   CHANGED[name] = {
