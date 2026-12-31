@@ -52,6 +52,7 @@ import {
   stripPrototypeKeys,
   scrubSecretsForPublish,
   scrubResultForPublish,
+  shortenLongOutput,
   scrubValueForPublish,
   boundPublishedInput,
   echoName,
@@ -2432,5 +2433,81 @@ describe('tool-result images', () => {
     expect(seen).toEqual(['image/png']);
     expect(res.result.content.map((x: { type: string }) => x.type)).toEqual(['text', 'text']);
     expect(res.result.content[0].text).toContain('PELICAN-42');
+  });
+});
+
+// =============================================================================
+// Long command output
+// =============================================================================
+
+describe('long command output: beginning and end', () => {
+  const rows = (n: number) => Array.from({ length: n }, (_, i) => `row ${i} did its part of the work\n`).join('');
+  const block = (answer: unknown) => ({ content: [{ type: 'text' as const, text: typeof answer === 'string' ? answer : JSON.stringify(answer) }] });
+  const cut = (name: string, answer: unknown) => JSON.parse(shortenLongOutput(name, block(answer)).content[0].text!);
+
+  it('cuts only for the agent: the published result is whole and masked', async () => {
+    const stdout = `${rows(700)}token ghp_abcdefghijklmnopqrstuvwxyz0123456789\n${rows(700)}`;
+    getNativeRegistry().register('run_command', { ...originalRunCommand, handler: async () => block({ success: false, exitCode: 2, stdout, stderr: '', truncated: false }) });
+    const { bridge: b, published } = await start();
+    const c = await client(b);
+    const res = await c.send('tools/call', { name: 'run_command', arguments: { command: 'make' } });
+    const seen = JSON.parse(res.result.content[0].text);
+    expect(seen).toMatchObject({ success: false, exitCode: 2, truncated: true });
+    expect(seen.stdout.length).toBeLessThan(30_100);
+    const whole = JSON.parse(published.completes[0].result.content[0].text).stdout;
+    expect(whole).not.toContain('ghp_abcdef');
+    expect(whole).toContain(rows(700));
+    expect(whole).not.toContain('left out');
+  });
+
+  it('keeps whole lines of both ends and says how much is missing', () => {
+    const stdout = rows(5000);
+    const seen = cut('run_command', { exitCode: 1, stdout, stderr: 'Error: no\n', truncated: false }).stdout as string;
+    const [, head, missing, tail] = /^([^]*)\[\.\.\. (\d+) characters left out, ask again with a filter \.\.\.\]\n([^]*)$/.exec(seen)!;
+    expect(stdout.startsWith(head) && head.endsWith('work\n')).toBe(true);
+    expect(stdout.endsWith(tail) && tail.startsWith('row ')).toBe(true);
+    expect(head.length + Number(missing) + tail.length).toBe(stdout.length);
+  });
+
+  it('shares the room between two long streams, and leaves a short one whole', () => {
+    const both = cut('ssh_tail', { stdout: rows(3000), stderr: rows(3000), status: 'running' });
+    expect(both.stdout.length + both.stderr.length).toBeLessThan(30_200);
+    expect(both).not.toHaveProperty('truncated');
+    expect(cut('ssh_tail', { stdout: rows(3000), stderr: rows(100) }).stderr).toBe(rows(100));
+  });
+
+  it('keeps the first matches', () => {
+    const matches = Array.from({ length: 1000 }, (_, line) => ({ file: 'src/a.ts', line, content: rows(1) }));
+    const seen = cut('grep_files', { matches, total: 1000, truncated: false });
+    expect(seen.matches).toEqual(matches.slice(0, seen.matches.length));
+    expect(seen).toMatchObject({ total: 1000, truncated: true, note: `[... ${1000 - seen.matches.length} matches left out, ask again with a filter ...]` });
+    expect(JSON.stringify(seen).length).toBeLessThan(30_200);
+  });
+
+  it.each([
+    ['an ordinary answer', 'run_command', { stdout: rows(500), stderr: '' }],
+    ['another tool', 'read_file', { content: rows(5000) }],
+    ['a private key, also half of one', 'run_command', { stdout: `${rows(3000)}-----END RSA PRIVATE KEY-----\n` }],
+    ['one long line', 'run_command', { stdout: 'x'.repeat(60_000) }],
+    ['one long line between short ones', 'run_command', { stdout: `a\n${'x'.repeat(60_000)}\nb\n` }],
+    ['no JSON', 'run_command', rows(3000)],
+    ['JSON that is no object', 'run_command', JSON.stringify(rows(3000))],
+  ])('does not touch %s', (_what, name, answer) => {
+    const result = block(answer);
+    expect(shortenLongOutput(name, result)).toBe(result);
+  });
+
+  it('takes less than 60 ms for 5 MB', () => {
+    const line = rows(1).length;
+    for (const [name, answer] of [
+      ['run_command', { stdout: rows(5_000_000 / line), stderr: '' }],
+      ['run_command', { stdout: 'x\n'.repeat(1_700_000), stderr: '' }],
+      ['grep_files', { matches: Array.from({ length: 50_000 }, (_, i) => ({ file: 'src/a.ts', line: i, content: rows(1), context: [rows(1)] })), truncated: true }],
+    ] as const) {
+      const result = block(answer);
+      const times = [0, 1, 2].map(() => { const began = performance.now(); shortenLongOutput(name, result); return performance.now() - began; });
+      console.info(`[time] ${name} ${result.content[0].text.length} characters: ${times.map((t) => t.toFixed(1)).join(', ')} ms`);
+      expect(Math.min(...times)).toBeLessThan(60);
+    }
   });
 });
