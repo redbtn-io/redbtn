@@ -647,8 +647,8 @@ function sameChatMessage(a: any, b: any): boolean {
 }
 
 /**
- * Join two message arrays, dropping the overlap where the tail of `first`
- * repeats the head of `second`.
+ * Join two message arrays without a message being there twice: the overlap
+ * where the tail of `first` repeats the head of `second` is dropped.
  *
  * Why: the conversation dispatch path (web chat, terminal/CLI sessions)
  * persists the triggering user message BEFORE the run starts, so the history
@@ -658,6 +658,12 @@ function sameChatMessage(a: any, b: any): boolean {
  * overlap is removed, so an earlier turn that happens to repeat text is never
  * touched, and a history that does NOT yet contain the current turn
  * (voice/stream subgraph calls) is joined unchanged.
+ *
+ * Without such an overlap other messages may stand between: somebody else was
+ * waiting too. The messages `first` ends with after its last answer are open,
+ * so one of `second` that is among them (or has the id of any) is taken out
+ * there and stands where `second` has it. get_context_history does the same
+ * with what only it knows: who answered, and which files a message came with.
  *
  * The copy of `first` is the one that stays: the stored message also says who
  * wrote it and which files came with it, and it is what the next turn loads,
@@ -677,7 +683,17 @@ export function concatMessagesDeduped(first: any[], second: any[]): any[] {
             return [...first, ...second.slice(k)];
         }
     }
-    return [...first, ...second];
+    const open = first.map((m) => m?.role !== 'user').lastIndexOf(true) + 1;
+    const stored = new Set<any>();
+    const rest = [...second].reverse().map((m) => {
+        if (m?.role !== 'user') return m;
+        const copies = first.filter((f, i) =>
+            !stored.has(f) && sameChatMessage(f, m) && (i >= open || (f.id !== undefined && f.id === m.id)));
+        const copy = copies.pop();
+        if (copy) stored.add(copy);
+        return copy ?? m;
+    }).reverse();
+    return [...first.filter((m) => !stored.has(m)), ...rest];
 }
 
 /**

@@ -21,6 +21,7 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { isUsableConversationId } from '../../conversation/conversation-id';
+import { inReadingOrder, messageTime } from '../../conversation/message-order';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -51,6 +52,13 @@ function buildHeaders(context: NativeToolContext): Record<string, string> {
   if (internalKey) headers['X-Internal-Key'] = internalKey;
 
   return headers;
+}
+
+/** A page of messages with every answer behind what it answers, whichever way round the page came. */
+function inOrder(messages: AnyObject[]): AnyObject[] {
+  const sent = messages.filter((m) => m?.role === 'user').map((m) => messageTime(m.timestamp) ?? 0).filter(Boolean);
+  const newestFirst = sent.length > 1 && sent[0] > sent[sent.length - 1];
+  return newestFirst ? inReadingOrder([...messages].reverse()).reverse() : inReadingOrder(messages);
 }
 
 const getMessagesTool: NativeToolDefinition = {
@@ -165,7 +173,7 @@ const getMessagesTool: NativeToolDefinition = {
           {
             type: 'text',
             text: JSON.stringify({
-              messages: Array.isArray(data?.messages) ? data.messages : [],
+              messages: Array.isArray(data?.messages) ? inOrder(data.messages) : [],
               hasMore: Boolean(data?.hasMore),
             }),
           },
