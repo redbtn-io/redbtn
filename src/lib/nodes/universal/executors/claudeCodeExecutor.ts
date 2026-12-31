@@ -68,6 +68,7 @@ import * as readline from 'readline';
 import type { NeuronStepConfig } from '../types';
 import { CLAUDE_CODE_EFFORT_LEVELS, DEFAULT_CLAUDE_CODE_EFFORT } from '../../../types/neuron';
 import { renderTemplate, getNestedProperty } from '../templateRenderer';
+import { attachmentsAsText } from './messageAttachments';
 import { resolveTools, partitionToolRefs } from '../../../tools/tool-resolver';
 import {
   startRunToolBridge,
@@ -2106,7 +2107,7 @@ function buildSystemPrompt(config: NeuronStepConfig, state: AnyObject, preamble:
 function buildUserPrompt(config: NeuronStepConfig, state: AnyObject): string {
   const match = config.userPrompt?.match(/^\{\{state\.([\w.]+)\}\}$/);
   if (match) {
-    const value = getNestedProperty(state, match[1]);
+    const value = attachmentsAsText(getNestedProperty(state, match[1]), config, state);
     if (Array.isArray(value)) {
       return value
         .map((msg: AnyObject) => {

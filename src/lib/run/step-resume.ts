@@ -27,6 +27,7 @@
  * boundaries, and an interrupted node never reaches one.
  */
 import * as zlib from 'zlib';
+import { createHash } from 'node:crypto';
 import { RunKeys } from './types';
 import { getRunPublisher } from './contextLookup';
 import { activeRunContext } from './private-desktops';
@@ -204,7 +205,9 @@ function slimContent(content: unknown, isToolResult: boolean): unknown {
     return content.map((part: AnyObject) => {
       if (!part || typeof part !== 'object') return part;
       if (part.type === 'image_url' || part.type === 'image' || part.type === 'media') {
-        return { type: 'text', text: '[image omitted on resume]' };
+        // The digest tells one picture from another (see buildContinuedMessages).
+        const digest = createHash('sha256').update(JSON.stringify(part)).digest('hex').slice(0, 8);
+        return { type: 'text', text: `[image omitted on resume] ${digest}` };
       }
       if (part.type === 'text' && typeof part.text === 'string') {
         return { ...part, text: slimContent(part.text, isToolResult) };
@@ -437,7 +440,14 @@ export function buildContinuedMessages(
       break;
     }
   }
-  const history = closeDanglingToolCalls(resumed.filter((m) => m.role !== 'system')).map(fromStoredMessage);
+  // The transcript was saved without pictures. As far as this run's own opening
+  // is the same conversation, take it from there: it has them.
+  const opening = baseMessages.filter((m) => messageType(m) !== 'system');
+  let same = true;
+  const history = closeDanglingToolCalls(resumed.filter((m) => m.role !== 'system')).map((m, i) => {
+    same &&= !!opening[i] && JSON.stringify(toStoredMessage(opening[i])) === JSON.stringify(m);
+    return same ? opening[i] : fromStoredMessage(m);
+  });
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const lc = require('@langchain/core/messages');
   const newUser = lastUser >= 0 ? baseMessages[lastUser] : null;
