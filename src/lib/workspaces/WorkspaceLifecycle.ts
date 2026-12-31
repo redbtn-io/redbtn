@@ -31,6 +31,7 @@ import type { Db } from 'mongodb';
 import { WorkspaceRepository, warmTtlSeconds, hotIdleSeconds } from './WorkspaceRepository.js';
 import { createWorkspaceRegistrationToken } from './workspace-token.js';
 import { resolveGithubInstallation } from './github-installations.js';
+import { waitAtMost } from '../run/RunControlRegistry.js';
 import { WorkspaceLeaseLostError, WorkspaceLockedError } from './types.js';
 import type {
   IWorkspace,
@@ -66,6 +67,9 @@ export function spawnTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
  * checkout is never coming up on two machines at once.
  */
 const NODE_GIVES_UP_EARLY_MS = 10_000;
+
+/** So many runs that wait for each other are looked at for the one that holds a checkout. */
+const MAX_WAITING_RUNS = 10;
 const REGISTER_TIMEOUT_MS = 3 * 60 * 1000;
 const SNAPSHOT_TIMEOUT_MS = 15 * 60 * 1000;
 /**
@@ -462,10 +466,10 @@ export interface AcquireOptions {
   /** Stops the wait. */
   signal?: AbortSignal;
   /**
-   * The run that started this one and waits for it (`waitedForBy` in
+   * The run that started the given one and waits for it (`waitedForBy` in
    * run/waiting.ts). Asked right before the spawn: the wait can end earlier.
    */
-  waitedForBy?: () => Promise<string | null>;
+  waitedForBy?: (runId: string) => Promise<string | null>;
 }
 
 export interface AcquiredWorkspace {
@@ -839,14 +843,21 @@ export async function acquireWorkspace(
       if (installation.code === 'repository_renamed') throw new WorkspaceSpawnError(REPOSITORY_RENAMED);
       return jobRepo(workerRemote(workspace.config, repo), installation.installationId);
     }));
-    // Only a hint for redRun: without it the spawn is an ordinary one.
-    const startedBy = await (async () => {
-      const waiting = await options.waitedForBy?.();
-      return waiting ? repo.checkoutHeldBy(waiting) : null;
+    // Only a hint for redRun: without it the spawn is an ordinary one, so it is not
+    // waited for long. A run in between can wait without a checkout of its own.
+    const startedBy = await waitAtMost((async () => {
+      let run: string | null | undefined = options.runId;
+      for (let depth = 0; depth < MAX_WAITING_RUNS; depth++) {
+        run = await options.waitedForBy?.(run);
+        if (!run || run === options.runId) return null;
+        const held = await repo.checkoutHeldBy(run);
+        if (held) return held;
+      }
+      return null;
     })().catch((err: unknown) => {
       console.warn(`[acquireWorkspace] ${workspace.workspaceId}: could not look up who waits for run ${options.runId}:`, err);
       return null;
-    });
+    }), 1_000);
     const spawnData = {
       action: 'spawn',
       workspaceId: workspace.workspaceId,

@@ -449,7 +449,7 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
     rescueOnRelease: lane ? (rescue ? true : 'retain') : undefined,
     waitForSlotMs: lane ? Infinity : workspaceWaitMs(state),
     signal: getRunSignal(state),
-    waitedForBy: () => waitedForBy(runId),
+    waitedForBy: (run) => waitedForBy(run, runId),
   });
   // A lane queued for a busy workspace is waiting, not stuck.
   const session = lane ? await lane.waiting(acquiring) : await acquiring;

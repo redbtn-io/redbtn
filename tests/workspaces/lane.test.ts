@@ -4,7 +4,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { Lane, LANE_IDLE_MS, CHECK_IN_GRACE_MS } from '../../src/lib/run/lane';
 import { laneCommand, observeCommand, laneCommandSilentMs } from '../../src/lib/workspaces/lane-command';
-import { LocalSession, wait } from '../tools/_job-world';
+import { alive as isAlive, Cleanup, LocalSession, wait } from '../tools/_job-world';
 
 /** Only an agent can be asked. */
 const atWork = <T>(lane: Lane, work: () => Promise<T>) => lane.agent(undefined, work);
@@ -140,6 +140,8 @@ describe('lane activity', () => {
 
 const isLaunch = (command: string) => command.includes('nohup setsid');
 const folderOf = (command: string) => /\/tmp\/lane_[0-9a-f]{32}/.exec(command)![0];
+/** What an end leaves behind so that a launch still on its way starts nothing. */
+const cancelOf = (command: string) => `/tmp/job_${folderOf(command).slice(10, 22)}_cancel`;
 /** A process has this in its arguments. A zombie has none. */
 const alive = async (tag: string) =>
   Number((await promisify(exec)(`pgrep -f '[${tag[0]}]${tag.slice(1)}' | wc -l`, { shell: '/bin/bash' })).stdout) > 0;
@@ -213,7 +215,8 @@ describe('a command of a lane while the machine is busy with another one', () =>
     await session.exec('true'); // the launch had its turn
     await wait(500);
     expect(existsSync(mark)).toBe(false);
-    rmSync(folder(session), { recursive: true, force: true });
+    expect(existsSync(folder(session))).toBe(false);
+    rmSync(cancelOf(session.commands.find(isLaunch)!));
   }, 20_000);
 });
 
@@ -264,31 +267,34 @@ describe('a launch whose answer is lost', () => {
     expect((await session.exec(launch)).exitCode).not.toBe(0);
     await wait(500);
     expect(existsSync(mark)).toBe(false);
-    rmSync(folderOf(launch), { recursive: true, force: true });
+    expect(existsSync(folderOf(launch))).toBe(false);
+    rmSync(cancelOf(launch));
   }, 20_000);
 
-  it.each([
-    ['2345678', '-s KILL -- -2345678\n'],
-    ...['', '0', '1', '-1', '007', '12x', '12 34', '*'].map(number => [number, '']),
-  ])('with %j written down signals %j', async (number, signalled) => {
-    const session = new LocalSession('own');
-    const log = `/tmp/lanekill${Date.now()}`;
-    let real = 0;
-    // What would be signalled is only written down.
-    session.edit = (command) => isLaunch(command) ? command : `kill() { echo "$@" >> ${log}; }\n${command}`;
-    session.after = async (command) => {
-      if (!isLaunch(command)) return;
-      const file = folderOf(command) + '/pid';
-      await vi.waitFor(() => expect(real = Number(readFileSync(file, 'utf8'))).toBeGreaterThan(1));
-      writeFileSync(file, number + '\n');
-      throw lost;
-    };
-    try {
-      await expect(laneCommand(lane, session, 'sleep 20', {})).rejects.toBe(lost);
-      expect(existsSync(log) ? readFileSync(log, 'utf8') : '').toBe(signalled);
-    } finally {
-      if (real > 1) process.kill(-real, 'SIGKILL');
-      rmSync(log, { force: true });
-    }
-  }, 20_000);
+  it.each(['', '0', '1', '-1', '007', '12x', '12 34', '*', '2345678', 'a stranger', 'a stranger 77'])(
+    'with %j written down it ends its own command, and nobody else\'s', async (number) => {
+      const session = new LocalSession('own');
+      const cleanup = new Cleanup();
+      const mark = `/tmp/lanewrong${Date.now()}`;
+      try {
+        const other = await cleanup.stranger();
+        session.after = async (command) => {
+          if (!isLaunch(command)) return;
+          const file = folderOf(command) + '/job_pid';
+          await vi.waitFor(async () => {
+            expect(Number(readFileSync(file, 'utf8').split(' ')[0])).toBeGreaterThan(1);
+            expect(await alive(mark)).toBe(true);
+          });
+          writeFileSync(file, number.replace('a stranger', String(other.pid)) + '\n');
+          throw lost;
+        };
+        await expect(laneCommand(lane, session, `(setsid sleep 2; echo ran > ${mark}) & wait`, {})).rejects.toBe(lost);
+        expect(await alive(mark)).toBe(false);
+        expect([other.pid, other.child].map(isAlive)).toEqual([true, true]);
+        await wait(2_000);
+        expect(existsSync(mark)).toBe(false);
+      } finally {
+        cleanup.run();
+      }
+    }, 20_000);
 });

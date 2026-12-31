@@ -7,7 +7,8 @@
  *
  * 1. Look up the job in the Redis hash.
  * 2. On its machine (`END` in `_job-script.ts`): signal the job's whole process
- *    group and everything that descends from it, wait up to 5 s, send KILL to
+ *    group, everything that descends from it and everything that carries its mark,
+ *    whatever group that is in, wait up to 5 s, send KILL to
  *    what is left, and look again.
  * 3. Update the job's hash entry with what was seen.
  *
@@ -18,9 +19,9 @@
  *
  * What was seen after the last look, not what was asked for: `gone`, the numbers
  * that `ended`, the processes `remaining` (then the call is an error,
- * `STILL_RUNNING`), and those `leftAlone`: they moved to a group of their own, or
- * nothing proves that they belong to the job. A job that had already ended keeps
- * its status and exit code and is a success.
+ * `STILL_RUNNING`), and those `leftAlone`: nothing proves that they belong to the
+ * job, or the signal was only delivered and they have broken away from it. A job
+ * that had already ended keeps its status and exit code and is a success.
  *
  * A job of an older version shares its connector's group and has no recorded
  * start time. It is ended through its children, and `note` says so.
@@ -49,9 +50,7 @@ import type {
 } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
-import { endJobs, JOB_KILL_AFTER_SECONDS } from '../../run/background-jobs';
-import { isJobId } from './_job-script';
-import { fromRecord, jobsHashKey, getRedisClient, type AsyncJobMetadata } from './_job-store';
+import { endJobs, findJob, JOB_KILL_AFTER_SECONDS } from '../../run/background-jobs';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -151,19 +150,7 @@ const sshKill: NativeToolDefinition = {
     const { environmentId, jobId } = args;
 
     // ── Look up PID ─────────────────────────────────────────────────────────
-    let meta: AsyncJobMetadata | null = null;
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const redis: any = await getRedisClient();
-      const raw = await redis.hget(jobsHashKey(environmentId), jobId);
-      if (raw && isJobId(jobId)) {
-        meta = fromRecord(raw, jobId);
-      }
-    } catch (redisErr: unknown) {
-      const msg = redisErr instanceof Error ? redisErr.message : String(redisErr);
-      console.warn(`[ssh_kill] Redis lookup failed for env=${environmentId} job=${jobId}: ${msg}`);
-    }
-
+    const meta = await findJob(environmentId, jobId, context?.runId);
     if (!meta) {
       return {
         content: [{
