@@ -46,6 +46,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { extractTokenBreakdown } from './token-breakdown';
 
 /** The only cache type Anthropic exposes today (5-minute TTL). */
 export const EPHEMERAL_CACHE_CONTROL = { type: 'ephemeral' as const };
@@ -206,54 +207,9 @@ export interface CacheUsage {
   cacheReadInputTokens: number;
 }
 
-export interface TokenBreakdown {
-  cachedInputTokens?: number;
-  cacheWriteInputTokens?: number;
-  reasoningTokens?: number;
-}
-
-/** Preserve reported zeroes and omit absent or invalid counters. */
-function firstCount(...values: unknown[]): number | undefined {
-  return values.find((v): v is number =>
-    typeof v === 'number' && Number.isSafeInteger(v) && v >= 0);
-}
-
-/**
- * These counters describe the reported totals. Never add reads or writes to
- * input, or reasoning to output. Prefer unified usage over raw copies.
- */
-export function extractTokenBreakdown(response: unknown): TokenBreakdown {
-  if (!response || typeof response !== 'object') return {};
-  const r = response as any;
-  const unified = r.usage_metadata;
-  const input = unified?.input_token_details;
-  const raw = r.usage ?? r.response_metadata?.usage;
-  const gemini = r.usageMetadata;
-  const result: TokenBreakdown = {};
-
-  const read = firstCount(
-    input?.cache_read, unified?.cacheReadInputTokens, raw?.cache_read_input_tokens,
-    raw?.prompt_tokens_details?.cached_tokens,
-    raw?.input_tokens_details?.cached_tokens, gemini?.cachedContentTokenCount,
-  );
-  const write = firstCount(
-    input?.cache_creation, unified?.cacheCreationInputTokens, raw?.cache_creation_input_tokens,
-  );
-  const reasoning = firstCount(
-    unified?.output_token_details?.reasoning, unified?.thinking_tokens, unified?.reasoning_tokens,
-    unified?.reasoningTokens,
-    raw?.completion_tokens_details?.reasoning_tokens, raw?.output_tokens_details?.reasoning_tokens,
-    raw?.output_tokens_details?.thinking_tokens, gemini?.thoughtsTokenCount,
-  );
-  if (read !== undefined) result.cachedInputTokens = read;
-  if (write !== undefined) result.cacheWriteInputTokens = write;
-  if (reasoning !== undefined) result.reasoningTokens = reasoning;
-  return result;
-}
-
 /** Run samples retain the original names and omit turns with no cache activity. */
 export function extractCacheUsage(response: unknown): CacheUsage | null {
-  const { cachedInputTokens = 0, cacheWriteInputTokens = 0 } = extractTokenBreakdown(response);
+  const { cachedInputTokens = 0, cacheWriteInputTokens = 0 } = extractTokenBreakdown(response, { besideTotals: true });
   if (!cachedInputTokens && !cacheWriteInputTokens) return null;
   return { cacheCreationInputTokens: cacheWriteInputTokens, cacheReadInputTokens: cachedInputTokens };
 }

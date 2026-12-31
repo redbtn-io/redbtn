@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import { MeteringPipeline, parseUsageEventEntry, Rater } from '@redbtn/redtoken';
-import { NeuronMetadataPipeline } from '../../src/lib/run/NeuronMetadataPipeline';
+// From the package root: that's the only path the ledger consumer can import.
+import { NeuronMetadataPipeline } from '../../src/index';
 import { getOrCreateMeteringClient } from '../../src/lib/run/meteringClient';
 import { mapCodexUsage } from '../../src/lib/nodes/universal/executors/codexCliExecutor';
 import { mapAgyUsage } from '../../src/lib/nodes/universal/executors/agyCliExecutor';
@@ -9,6 +10,9 @@ import { mapResultUsage, mapModelUsageEntry } from '../../src/lib/nodes/universa
 import {
   createOpencodeStreamState, handleOpencodeLine, mapOpencodeUsage,
 } from '../../src/lib/nodes/universal/executors/opencodeExecutor';
+
+// The compiler loads its built siblings with require(), which can't resolve here.
+vi.mock('../../src/lib/graphs/compiler', () => ({}));
 
 // Exercise the real redToken sample builder, publisher and stream parser. Inspect
 // the serialized data, since mutating the returned sample is already too late.
@@ -53,7 +57,7 @@ it.each([
   })), 16611, 110, { cachedInputTokens: 16302, cacheWriteInputTokens: 0, reasoningTokens: 24 }],
   ['agy-cli/gemini', unified(mapAgyUsage({
     input_tokens: 165673, output_tokens: 13529, thinking_tokens: 10137, cache_read_tokens: 839027,
-  })), 1004700, 13529, { cachedInputTokens: 839027, cacheWriteInputTokens: 0, reasoningTokens: 10137 }],
+  })), 1004700, 13529, { cachedInputTokens: 839027, reasoningTokens: 10137 }],
   [claude, unified(mapResultUsage(result.usage)), 3669, 119,
     { cachedInputTokens: 0, cacheWriteInputTokens: 3667, reasoningTokens: 0 }],
   ['claude-code/claude-haiku', unified(mapModelUsageEntry({
@@ -69,7 +73,7 @@ it.each([
   }), 3148, 4, { cachedInputTokens: 3000, cacheWriteInputTokens: 146 }],
   ['anthropic-raw', { usage: {
     input_tokens: 12, output_tokens: 3, cache_creation_input_tokens: 0, cache_read_input_tokens: 3146,
-  } }, 12, 3, { cachedInputTokens: 3146, cacheWriteInputTokens: 0 }],
+  } }, 12, 3, {}],
   ['openai', unified({
     input_tokens: 500, output_tokens: 25,
     input_token_details: { cache_read: 300 }, output_token_details: { reasoning: 2 },
@@ -86,7 +90,7 @@ it.each([
   }, 900, 40, { cachedInputTokens: 768, reasoningTokens: 12 }],
   ['gemini', { usageMetadata: {
     promptTokenCount: 900, candidatesTokenCount: 40, cachedContentTokenCount: 512, thoughtsTokenCount: 10,
-  } }, 900, 40, { cachedInputTokens: 512, reasoningTokens: 10 }],
+  } }, 900, 40, { cachedInputTokens: 512 }],
   ['ollama', { prompt_eval_count: 10, eval_count: 4 }, 10, 4, {}],
   ['legacy', unified({ input_tokens: 10, output_tokens: 4 }), 10, 4, {}],
 ] as const)('preserves %s totals, charge and settlement metadata', async (model, response, inputTokens, outputTokens, details) => {
@@ -123,6 +127,21 @@ it('passes only neuron counters into the spend-order charge', async () => {
   expect(context).not.toHaveProperty('cacheWriteInputTokens');
   expect(context).not.toHaveProperty('reasoningTokens');
   expect(context).not.toHaveProperty('accountId');
+});
+
+it.each([
+  ['input', { cachedInputTokens: 20, cacheWriteInputTokens: 5, reasoningTokens: 7 }, { reasoningTokens: 7 }],
+  ['output', { cachedInputTokens: 20, cacheWriteInputTokens: 4, reasoningTokens: 8 }, { cachedInputTokens: 20, cacheWriteInputTokens: 4 }],
+])('does not post parts of the %s that are larger than their total', async (_total, counts, kept) => {
+  const event = publish('api', unified({ input_tokens: 24, output_tokens: 7 }));
+  Object.assign(event.payload, counts);
+  const post = vi.fn();
+  await new NeuronMetadataPipeline({
+    redis: { get: async () => null, set: vi.fn() } as any, ledger: { post } as any, rater,
+  }).process(event);
+  const { cachedInputTokens, cacheWriteInputTokens, reasoningTokens, inputTokens, outputTokens } = post.mock.calls[0][0].context;
+  expect({ inputTokens, outputTokens }).toEqual({ inputTokens: 24, outputTokens: 7 });
+  expect({ cachedInputTokens, cacheWriteInputTokens, reasoningTokens }).toEqual(kept);
 });
 
 it('omits invalid counters and retains an explicit zero without falling through to a raw copy', () => {

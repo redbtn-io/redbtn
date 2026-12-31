@@ -17,8 +17,8 @@
  * Metering is strictly optional: any failure here is swallowed and disables
  * metering for the process — it must never affect a run.
  */
-import type { RecordNeuronCallInput, UsageEventInput } from '@redbtn/redtoken';
-import { extractTokenBreakdown } from '../neurons/prompt-cache';
+import type { NeuronUsageEvent, RecordNeuronCallInput, UsageEventInput } from '@redbtn/redtoken';
+import { extractTokenBreakdown, partsOfTotals } from '../neurons/token-breakdown';
 import { channelKey } from '../channel';
 
 /**
@@ -109,7 +109,8 @@ export function getOrCreateMeteringClient(redis: any): any {
           const breakdown = extractTokenBreakdown(input.providerResponse);
           const client = new NeuronMeteringClient({
             publish(event: UsageEventInput) {
-              return publisher.publish({ ...event, payload: { ...event.payload, ...breakdown } });
+              const totals = event.payload as NeuronUsageEvent;
+              return publisher.publish({ ...event, payload: { ...totals, ...partsOfTotals(breakdown, totals) } });
             },
           });
           return client.recordNeuronCall(input);
