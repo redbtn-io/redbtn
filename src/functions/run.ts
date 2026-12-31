@@ -874,10 +874,33 @@ async function failRunFromWatchdog(
   };
 }
 
-async function terminalMessage(publisher: RunPublisher, message?: string): Promise<string> {
+/** Said when a lane answers before its rescue has finished. One sentence. */
+const RESCUE_PENDING = 'Unsaved work in the workspace is being checked; the result will be added to this run.';
+
+/**
+ * A lane's terminal message never waits for its rescue: whatever has already
+ * been saved is reported, a pending rescue says so, and `settleLane` records
+ * the result on the run once it is known. Without a lane the message is
+ * returned unchanged (an absent reason stays absent).
+ */
+async function terminalMessage(publisher: RunPublisher, message: string, ended?: 'normally'): Promise<string>;
+async function terminalMessage(publisher: RunPublisher, message?: string): Promise<string | undefined>;
+async function terminalMessage(publisher: RunPublisher, message?: string, ended?: 'normally'): Promise<string | undefined> {
   const lane = laneFor(publisher.id);
-  if (lane) await lane.finish();
-  return [message, ...(lane?.reports ?? [])].filter(Boolean).join('\n\n');
+  if (!lane) return message;
+  // A lane that ended normally is never rescued, so nothing is pending.
+  const extra = lane.settled || ended ? lane.reports : [RESCUE_PENDING];
+  return extra.length ? [message, ...extra].filter(Boolean).join('\n\n') : message;
+}
+
+/** Finish a lane's releases after the run answered and keep any rescue result on the run. */
+async function settleLane(lane: Lane, publisher: RunPublisher): Promise<void> {
+  try {
+    await lane.finish();
+    if (lane.rescue.length) await publisher.recordRescue(lane.rescue, lane.reports);
+  } catch (err) {
+    console.warn(`[run] ${publisher.id}: could not record the lane rescue:`, err);
+  }
 }
 
 async function executeWithRunProgressWatchdog(
@@ -1181,7 +1204,7 @@ async function executeNonStreaming(
         ? rawResponse
         : rawResponse?.content || '';
     const { thinking, cleanedContent: answer } = extractThinkingFromContent(responseContent);
-    const cleanedContent = await terminalMessage(publisher, answer);
+    const cleanedContent = await terminalMessage(publisher, answer, 'normally');
     // A node failure that reached END with no output is a FAILED run, not a
     // completed one — report it as such instead of a silent empty success.
     const nodeError = unconsumedNodeError(result.data, answer);
@@ -1484,7 +1507,7 @@ async function executeStreaming(
     // Use tool-parser-streamed content/thinking if local buffers are empty
     const cachedState = publisher.getCachedState();
     const answer = fullContent || cachedState?.output?.content || '';
-    const finalContent = await terminalMessage(publisher, answer);
+    const finalContent = await terminalMessage(publisher, answer, 'normally');
     const finalThinking = thinkingBuffer || cachedState?.output?.thinking || '';
     // Use graph output data if available, fall back to initial state data
     const finalData = graphOutputData || initialState.data || {};
@@ -2151,9 +2174,17 @@ export async function run(
   }
 
   const lane = isLane(compiledGraph) ? new Lane(runId) : undefined;
+  const configuredTimeout = Number(compiledGraph?.config?.config?.timeout ?? compiledGraph?.config?.timeout);
+  if (lane && configuredTimeout > 0) {
+    console.warn(`[run] ${runId}: graph timeout ${configuredTimeout}s is ignored; a lane ends on inactivity, never on time`);
+  }
   const cleanup = async () => {
-    await lane?.finish();
-    lane?.close();
+    // Answer first. A rescue still running continues here and records its
+    // result on the run, so a cancel never waits for it.
+    if (lane) {
+      lane.close();
+      void settleLane(lane, publisher);
+    }
     // Stop renewing the lock first: nothing below may be allowed to keep an
     // abandoned run's lock alive. release() below still deletes it only if
     // we hold the token.
