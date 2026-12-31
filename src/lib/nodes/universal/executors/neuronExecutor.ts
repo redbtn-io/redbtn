@@ -71,6 +71,7 @@ import {
   derivePromptCacheKey,
   promptCacheKeyInvokeOptions,
 } from '../../../neurons/prompt-cache';
+import { extractTokenBreakdown, partsOfTotals, reported } from '../../../neurons/token-breakdown';
 import { runPullRequests } from '../../../workspaces/workspace-pull-requests';
 import { workspaceRepos, repositoryPrompt, checkoutRepos } from '../../../workspaces/repositories';
 import { resolveRunUserId } from '../../../tools/native/_run-identity';
@@ -2165,26 +2166,16 @@ function emitNeuronUsage(params: {
         loopIteration: typeof s?.loopIteration === 'number' ? s.loopIteration : undefined,
         conversationId: s?.data?.conversationId || s?.conversationId,
         graphId: s?.graphId || s?.data?.graphId || s?.data?.options?.graphId,
-        // Forwarded for a future redToken that reads them directly; the
-        // installed client ignores unknown input keys, hence the sample
-        // enrichment below.
-        ...(cacheUsage ?? {}),
       });
-      // Surface the cache split on the usage sample redToken just appended to
-      // `state.metadata.tokens` (`recordNeuronCall` returns the very object it
-      // pushed). Strictly ADDITIVE — `inputTokens` keeps its meaning, which on
-      // every provider that reports a cache is the TOTAL input including the
-      // cached tokens, so the Rater's arithmetic is untouched and a later rate
-      // card can price `cacheReadInputTokens` at its own rate.
+      // The publisher handles the wire payload separately. Keep the existing
+      // run sample names and inclusive input total for progress consumers.
       if (cacheUsage && recorded?.sample) {
         recorded.sample.cacheCreationInputTokens = cacheUsage.cacheCreationInputTokens;
         recorded.sample.cacheReadInputTokens = cacheUsage.cacheReadInputTokens;
-        recorded.sample.uncachedInputTokens = Math.max(
-          0,
-          (recorded.sample.inputTokens ?? 0) -
-            cacheUsage.cacheCreationInputTokens -
-            cacheUsage.cacheReadInputTokens,
-        );
+        const { cachedInputTokens = 0, cacheWriteInputTokens = 0 } =
+          partsOfTotals(extractTokenBreakdown(params.providerResponse), recorded.sample);
+        recorded.sample.uncachedInputTokens =
+          (recorded.sample.inputTokens ?? 0) - cachedInputTokens - cacheWriteInputTokens;
       }
 
       const pub = getRunPublisher(params.state);
@@ -2313,21 +2304,31 @@ const textOf = (content: unknown): string => typeof content === 'string'
  * The totals arrive in pieces: Claude sends the input first and the output
  * last, Gemini sends the difference with every chunk. Keeping one chunk lost
  * the rest. The details (cached tokens) are repeated in full instead, so for
- * those the highest value counts. Without `usage_metadata`, the last chunk
- * with raw provider usage is kept.
+ * those the highest value counts, wherever in the chunk it was reported.
+ * Without `usage_metadata`, the last chunk with raw provider usage is kept.
  */
 export function addStreamUsage(total: any, chunk: any): any {
+  const before = total?.usage_metadata;
   const next = chunk?.usage_metadata;
-  if (!next) {
-    const raw = chunk?.response_metadata?.usage || chunk?.usageMetadata;
-    return raw && !total?.usage_metadata ? chunk : total;
-  }
-  const before = total?.usage_metadata ?? {};
-  const sum = (key: string) => (before[key] ?? 0) + (next[key] ?? 0);
+  if (!next && !(chunk?.response_metadata?.usage || chunk?.usageMetadata)) return total;
+  if (!next && !before) return chunk;
+
+  const sum = (key: string) => (before?.[key] ?? 0) + (next?.[key] ?? 0);
+  const details = (part: any): Record<string, Record<string, unknown>> => {
+    const counts = extractTokenBreakdown(part);
+    const usage = part?.usage_metadata;
+    return {
+      input_token_details: {
+        ...usage?.input_token_details, cache_creation: counts.cacheWriteInputTokens, cache_read: counts.cachedInputTokens,
+      },
+      output_token_details: { ...usage?.output_token_details, reasoning: counts.reasoningTokens },
+    };
+  };
+  const [seen, added] = [details(total), details(chunk)];
   const highest = (key: string) => {
-    const merged = { ...before[key] };
-    for (const [name, value] of Object.entries(next[key] ?? {})) {
-      if (typeof value === 'number') merged[name] = Math.max(merged[name] ?? 0, value);
+    const merged = reported(seen[key]);
+    for (const [name, count] of Object.entries(reported(added[key]))) {
+      merged[name] = Math.max(merged[name] ?? 0, count as number);
     }
     return Object.keys(merged).length ? { [key]: merged } : {};
   };

@@ -110,6 +110,7 @@ import {
   resolveStepTimeoutMs,
   resolveToolIterationLimit,
 } from '../../../neurons/run-limits';
+import { reported } from '../../../neurons/token-breakdown';
 
 // =============================================================================
 // Constants
@@ -1089,17 +1090,25 @@ export interface ClaudeCodeUsage {
   output_tokens: number;
   total_tokens: number;
   uncached_input_tokens: number;
-  input_token_details: { cache_creation: number; cache_read: number };
+  thinking_tokens?: number;
+  input_token_details: { cache_creation?: number; cache_read?: number };
 }
 
-function buildUsage(uncached: number, cacheCreation: number, cacheRead: number, output: number): ClaudeCodeUsage {
-  const input = uncached + cacheCreation + cacheRead;
+function buildUsage(
+  uncached: number,
+  cacheCreation: unknown,
+  cacheRead: unknown,
+  output: number,
+  thinking: unknown,
+): ClaudeCodeUsage {
+  const input = uncached + num(cacheCreation) + num(cacheRead);
   return {
     input_tokens: input,
     output_tokens: output,
     total_tokens: input + output,
     uncached_input_tokens: uncached,
-    input_token_details: { cache_creation: cacheCreation, cache_read: cacheRead },
+    ...reported({ thinking_tokens: thinking }),
+    input_token_details: reported({ cache_creation: cacheCreation, cache_read: cacheRead }),
   };
 }
 
@@ -1108,9 +1117,10 @@ export function mapResultUsage(usage: AnyObject | undefined): ClaudeCodeUsage {
   const u = usage || {};
   return buildUsage(
     num(u.input_tokens),
-    num(u.cache_creation_input_tokens),
-    num(u.cache_read_input_tokens),
+    u.cache_creation_input_tokens,
+    u.cache_read_input_tokens,
     num(u.output_tokens),
+    u.output_tokens_details?.thinking_tokens,
   );
 }
 
@@ -1119,9 +1129,10 @@ export function mapModelUsageEntry(entry: AnyObject | undefined): ClaudeCodeUsag
   const e = entry || {};
   return buildUsage(
     num(e.inputTokens),
-    num(e.cacheCreationInputTokens),
-    num(e.cacheReadInputTokens),
+    e.cacheCreationInputTokens,
+    e.cacheReadInputTokens,
     num(e.outputTokens),
+    e.thinkingTokens,
   );
 }
 

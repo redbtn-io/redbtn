@@ -172,6 +172,7 @@ import {
   logSlotAdmission,
 } from './cli-slot';
 import { DEFAULT_CLI_STEP_TIMEOUT_MS, resolveStepTimeoutMs } from '../../../neurons/run-limits';
+import { reported } from '../../../neurons/token-breakdown';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -1091,8 +1092,9 @@ export interface AgyUsage {
   output_tokens: number;
   total_tokens: number;
   uncached_input_tokens: number;
-  thinking_tokens: number;
-  input_token_details: { cache_creation: number; cache_read: number };
+  thinking_tokens?: number;
+  /** The CLI has no counter for cache writes. */
+  input_token_details: { cache_read?: number };
 }
 
 export function mapAgyUsage(usage: AnyObject | undefined): AgyUsage {
@@ -1106,8 +1108,8 @@ export function mapAgyUsage(usage: AnyObject | undefined): AgyUsage {
     output_tokens: output,
     total_tokens: input + output,
     uncached_input_tokens: uncached,
-    thinking_tokens: num(u.thinking_tokens),
-    input_token_details: { cache_creation: 0, cache_read: cacheRead },
+    ...reported({ thinking_tokens: u.thinking_tokens }),
+    input_token_details: reported({ cache_read: u.cache_read_tokens }),
   };
 }
 

@@ -23,6 +23,7 @@ afterEach(() => {
 function makeHarness(options: {
   hang?: boolean;
   usageCount?: number;
+  usageData?: Record<string, unknown>;
   deltas?: string[];
   finalText?: string;
   denyTool?: boolean;
@@ -50,7 +51,8 @@ function makeHarness(options: {
       for (let index = 0; index < (options.usageCount ?? 1); index += 1) {
         handlers.get('assistant.usage')?.({
           agentId: undefined,
-          data: { model: 'gpt-5', inputTokens: 10, outputTokens: 4, cacheReadTokens: 2, cacheWriteTokens: 1 },
+          data: options.usageData
+            ?? { model: 'gpt-5', inputTokens: 10, outputTokens: 4, cacheReadTokens: 2, cacheWriteTokens: 1, reasoningTokens: 3 },
         });
       }
       return { data: { content, model: 'gpt-5' } };
@@ -119,6 +121,7 @@ function stepHarness(args: {
   abortSignal?: AbortSignal;
   structuredOutput?: unknown;
   secretName?: string;
+  usageData?: Record<string, unknown>;
   hang?: boolean;
   hangChunk?: boolean;
   hangReplace?: boolean;
@@ -135,6 +138,7 @@ function stepHarness(args: {
   const root = runRoot();
   const harness = makeHarness({
     hang: args.hang,
+    usageData: args.usageData,
     denyTool: args.denyTool,
     deltas: args.deltas,
     finalText: args.finalText,
@@ -474,12 +478,24 @@ describe('Copilot SDK typed events, usage, and lifecycle', () => {
     expect(run.usage.mock.calls[0][0]).toEqual({
       usage_metadata: {
         input_tokens: 10, output_tokens: 4, total_tokens: 14,
-        uncached_input_tokens: 7,
+        uncached_input_tokens: 7, reasoning_tokens: 3,
         input_token_details: { cache_creation: 1, cache_read: 2 },
       },
     });
     expect(run.usage.mock.calls[0][1]).toBe('copilot-sdk/gpt-5');
     expect((run.state.data as { _cli: Record<string, { provider: string }> })._cli['data.answer'].provider).toBe('copilot-sdk');
+  });
+
+  it('leaves out the counts the SDK did not report', async () => {
+    const run = stepHarness({ usageData: { model: 'gpt-5', inputTokens: 100, outputTokens: 20 } });
+    await run.promise;
+    expect(run.usage.mock.calls[0][0]).toEqual({
+      usage_metadata: {
+        input_tokens: 100, output_tokens: 20, total_tokens: 120, uncached_input_tokens: 100, input_token_details: {},
+      },
+    });
+    const { usage } = (run.state.data as { _cli: Record<string, { usage: unknown[] }> })._cli['data.answer'];
+    expect(usage).toEqual([{ model: 'gpt-5', calls: 1, inputTokens: 100, outputTokens: 20 }]);
   });
 
   it('never publishes a token split across multiple assistant delta events', async () => {

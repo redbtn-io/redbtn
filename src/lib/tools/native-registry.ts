@@ -24,6 +24,7 @@ import { isGuardedExecTool, runExecGuard, ExecBlockedError, auditAttempt } from 
 import { getDataToolRule, isDataTool } from '../permissions/tool-map';
 import { resolveWorkspaceToolAddress } from '../permissions/workspace-address';
 import { resolvePinnedEnvironmentId } from './native/library-upload';
+import { asCallingAgent } from './calling-agent';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -648,7 +649,7 @@ export class NativeToolRegistry {
       }
     }
 
-    return tool.handler(args, context);
+    return asCallingAgent(context, () => tool.handler(args, context));
   }
 }
 

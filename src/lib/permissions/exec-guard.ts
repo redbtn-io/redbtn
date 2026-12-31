@@ -31,6 +31,7 @@ import type { NativeToolContext } from '../tools/native-registry';
 import { getDataToolRule, PRIVATE_DESKTOP_ADDRESS } from './tool-map';
 import { isFailClosedResource } from './enforce';
 import { resolveWebappBase, buildAuthHeaders, resolveField } from './persist-denial';
+import { activeSubgraphs } from '../run/private-desktops';
 
 /** Thrown when a runtime gate (kill switch / rate limit / audit) blocks an exec op. */
 export class ExecBlockedError extends Error {
@@ -239,6 +240,9 @@ export async function auditAttempt(
       callerUserId: resolveField(context, 'callerUserId') ?? null,
       conversationId: resolveField(context, 'conversationId') ?? null,
       agentId: resolveField(context, 'agentId') ?? null,
+      // From the running code, not from state a step can write: some environments only take the owner's own agents.
+      subgraphs: activeSubgraphs(),
+      streamSessionId: context.privateDesktopStream?.sessionId ?? null,
       // The ledger knows exec/computer/environment; workspace tools are exec there.
       resource: resource === 'workspace' ? 'exec' : resource,
       action, address, toolName: name, outcome,
