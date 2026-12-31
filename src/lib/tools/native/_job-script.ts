@@ -32,8 +32,18 @@
  *     of this job's leader (all there is for a job of an older version),
  *   - it is in the leader's group, while the leader is there (a zombie counts, it
  *     keeps the number taken) or a member carries the job's mark in its environment,
+ *   - it carries the mark itself, whatever group or session it is in (`timeout`,
+ *     `setsid`, `set -m`, a daemon). Ending a job ends these too. A signal that is
+ *     only delivered does not reach the ones that broke away,
  *   - it descends from such a process.
  * 0, 1 and an empty number are never signalled.
+ *
+ * Not found: a process that has left the group and lost its parent AND has no mark
+ * any more, because it was started with `env -i` or wrote its title over its
+ * environment (nginx and redis do, as daemons).
+ *
+ * A `run_command` of a lane (`lane-command.ts`) is ended by the same script. It has
+ * a leader of its own, with the same files, mark and `_cancel`.
  *
  * # Portability
  *
@@ -71,7 +81,7 @@ export interface JobEnd extends JobState {
   ended: number[];
   /** Processes of the job that are still there. */
   remaining: JobProcess[];
-  /** Not touched: they left the job's group, or nothing proves that they are the job's. */
+  /** Not touched: a signal that is only delivered passes them by, or nothing proves that they are the job's. */
   leftAlone: Array<JobProcess & { reason: 'left the group' | 'not provably of this job' }>;
 }
 
@@ -154,6 +164,7 @@ job() {
   id=\${1%%:*} s=\${1#*:}
   p=\${s%%:*} s=\${s#*:} j=/tmp/$id
   [ -n "$p" ] || read -r p s < "\${j}_pid"
+  case $p in 0*|1|*[!0-9]*) p= s=;; esac
 } 2>/dev/null
 nap() { sleep 0.1 || sleep 1; } 2>/dev/null
 marked() {
@@ -306,21 +317,28 @@ export function parseStates(stdout: string): Map<string, JobState> | null {
  * itself once the command is gone. Where that wrapper has been killed already,
  * the command is found by the output file it writes to.
  *
- * `cmd_` is a `run_command`: no leader, it is found by its mark, and only in the
- * group this script runs in. A connector that gives every command a group of its
- * own ends that group itself.
+ * `cmd_` is a `run_command` outside a lane: no leader, it is found by its mark.
+ *
+ * M  the marks of every process, by its number. `grep` looks at all of them at
+ *    once; only the few it finds are read here. After T, whose start times are
+ *    checked again before a signal: so a number used again is never hit.
  */
 const END = `${LIB}
 G=$1 S=$2
 shift 2
 A=("$@") K=() B=() O=() W=() X=()
-me=($(table $$))
-me=\${me[2]}
 snap() {
+  local f a
   T=($(table | while read -r a b c d e; do
     case $d in ([ZXx]*) continue;; esac
     [ "$a" -gt 1 ] && [ "$a" != $$ ] && echo "$a $b $c $e"
   done))
+  M=()
+  for f in $(set +f; grep -ls "${JOB_MARK}=" /proc/[0-9]*/environ); do
+    while IFS= read -r -d "" a; do
+      case $a in ${JOB_MARK}=*) a=\${a#*=} f=\${f//[!0-9]/}; M[f]="\${M[f]} $a ";; esac
+    done < "$f"
+  done 2>/dev/null
 }
 name() {
   c=
@@ -343,7 +361,7 @@ gather() {
     elif [ "\${O[n]}" ] && [ "$q" = "$p" ]; then :
     elif [ "\${O[n]}" ] && [ -n "$s" ] && [ "$g" = "$p" ]; then :
     elif [ -n "$p" ] && [ -z "$s" ] && writes "$q"; then :
-    elif [[ $id == cmd_* ]] && [ "$g" = "$me" ] && marked "$q"; then :
+    elif [ "$G" ] && [[ "\${M[q]}" == *" $id "* ]]; then :
     else continue
     fi
     new="$new$q:\${T[i+3]} "
@@ -364,8 +382,13 @@ each() {
   done
 }
 look() {
+  local q
   gather
   [ "\${K[n]}" = " " ] || any=1
+  # Started while this look was going on.
+  [ "$G" ] && for q in "\${!M[@]}"; do
+    [[ "\${M[q]}" != *" $id "* || "\${K[n]}" == *" $q:"* ]] || any=1
+  done
 }
 all() {
   any=
@@ -420,8 +443,9 @@ tell() {
     q=\${q#/proc/} q=\${q%/environ}
     [[ "\${K[n]}" == *" $q:"* ]] || ! marked "$q" && continue
     k=($(table "$q"))
-    # In the job's group it has only started since the last look.
-    if [ -n "$s" ] && [ "\${k[2]}" = "$p" ]; then echo "LEFT $id $q $(name "$q")"
+    case \${k[3]} in [ZXx]*) continue;; esac
+    # It has only started since the last look.
+    if [ "$G" ] || { [ -n "$s" ] && [ "\${k[2]}" = "$p" ]; }; then echo "LEFT $id $q $(name "$q")"
     elif [ -n "\${k[2]}" ]; then echo "AWAY $id $q $(name "$q")"
     fi
   done

@@ -70,11 +70,12 @@ import type {
 } from '../native-registry';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
+import { findJob } from '../../run/background-jobs';
 import { runControlRegistry } from '../../run/RunControlRegistry';
 import { laneFor } from '../../run/lane';
 import { LaneCommand } from '../../workspaces/lane-command';
-import { isJobId, jobCommand, JOB_LIVES } from './_job-script';
-import { fromRecord, jobsHashKey, getRedisClient, saveNewJob, updateJob, type AsyncJobMetadata } from './_job-store';
+import { jobCommand, JOB_LIVES, parseStart } from './_job-script';
+import { saveNewJob, updateJob, type AsyncJobMetadata } from './_job-store';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -236,22 +237,8 @@ const sshTail: NativeToolDefinition = {
     // We need the PID and start time to know its process. The job hash entry
     // also gives us the original metadata so we can fold updated status back
     // without a fresh exec.
-    let meta: AsyncJobMetadata | null = null;
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const redis: any = await getRedisClient();
-      const raw = await redis.hget(jobsHashKey(environmentId), jobId);
-      if (raw && isJobId(jobId)) {
-        meta = fromRecord(raw, jobId);
-      }
-    } catch (redisErr: unknown) {
-      const msg = redisErr instanceof Error ? redisErr.message : String(redisErr);
-      console.warn(`[ssh_tail] Redis lookup failed for env=${environmentId} job=${jobId}: ${msg}`);
-      // Fall through — we can't recover without the PID, so this is a
-      // user-visible error. (We don't return early here so the response
-      // shape is consistent with the JOB_NOT_FOUND path below.)
-    }
-
+    const runId = context?.runId ?? (context?.state as AnyObject | undefined)?.runId;
+    const meta = await findJob(environmentId, jobId, runId);
     if (!meta) {
       return {
         content: [{
@@ -306,12 +293,17 @@ const sshTail: NativeToolDefinition = {
     }
 
     // ── In a lane: wait first ───────────────────────────────────────────────
-    const runId = context?.runId ?? (context?.state as AnyObject | undefined)?.runId;
     const lane = args.follow ? laneFor(runId) : undefined;
     let asked: LaneCommand | undefined;
+    if (lane && !meta.pid && meta.status === 'running') {
+      // The answer to its start was lost. Its own file has the number.
+      const file = await session.exec(`cat /tmp/${jobId}_pid`, { timeout: 15_000, alongside: true }).catch(() => null);
+      Object.assign(meta, parseStart(file?.stdout ?? ''));
+    }
     if (lane && meta.pid && meta.status === 'running') {
       const job = lane.commands.get(jobId) as LaneCommand | undefined
-        ?? new LaneCommand(lane, session, jobId, meta.pid, meta.command, Date.parse(meta.startedAt));
+        ?? new LaneCommand(lane, session, jobId, meta.pid, meta.command, Date.parse(meta.startedAt), meta.startTime);
+      job.group = true;
       job.session = session; // the one it began with can be closed by now
       const signals = [context?.abortSignal, runControlRegistry.get(runId)?.controller.signal].filter((s) => !!s);
       try {
@@ -409,7 +401,7 @@ const sshTail: NativeToolDefinition = {
           status,
           pid: meta.pid,
           ...(!parsed.isRunning && exitCode === undefined
-            ? { note: 'The job is gone and left no exit code: it was killed from outside, or its machine was restarted.' }
+            ? { note: 'The job is gone and left no exit code: it was killed from outside, its machine was restarted, or its files in /tmp were removed or could not be written (a full disk).' }
             : {}),
         }),
       }],

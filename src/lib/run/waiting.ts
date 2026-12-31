@@ -48,11 +48,12 @@ export function outputCounts(runId: string | null | undefined): () => void {
 }
 
 /**
- * The run that started this one and waits for it right now; null when none does.
+ * The run that started `runId` and waits for it right now; null when none does.
  * Written by the engine of the waiting run (`followChild`), never read from an input.
+ * `asking`: the run of this engine that wants to know.
  */
-export async function waitedForBy(runId: string): Promise<string | null> {
-  const redis = runPublisher(runId)?.redis as Redis | undefined;
+export async function waitedForBy(runId: string, asking = runId): Promise<string | null> {
+  const redis = runPublisher(asking)?.redis as Redis | undefined;
   return (await redis?.get(RunKeys.waitedForBy(runId))) || null;
 }
 

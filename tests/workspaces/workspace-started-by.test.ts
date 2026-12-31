@@ -27,6 +27,7 @@ vi.mock('../../src/lib/workspaces/github-installations', async (orig) => ({
 import { acquireWorkspaceForStep } from '../../src/lib/nodes/universal/executors/neuronExecutor';
 import triggerAutomationTool from '../../src/lib/tools/native/trigger-automation';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
+import { RunKeys } from '../../src/lib/run/types';
 import { WorkspaceRepository } from '../../src/lib/workspaces/WorkspaceRepository';
 
 const URI = process.env.WORKSPACE_TEST_MONGODB_URI || process.env.MONGODB_TEST_URI || 'mongodb://127.0.0.1:27017';
@@ -131,6 +132,38 @@ describe.skipIf(!db)('startedBy in the spawn job', () => {
     await waiting();
     expect((await spawnOfChild()).startedBy).toBe(parentCheckout);
   });
+
+  /** `run` is waited for by `by`. */
+  const waits = (by: string, run: string) => kept.set(RunKeys.waitedForBy(run), { value: by, options: [] });
+
+  it('names the checkout above a run that has none of its own', async () => {
+    waits('run_middle', CHILD);
+    waits('run_middle_2', 'run_middle');
+    waits(PARENT, 'run_middle_2');
+    expect((await spawnOfChild()).startedBy).toBe(parentCheckout);
+    // The nearest one counts.
+    const nearer = await checkout('run_middle');
+    expect((await spawnOfChild()).startedBy).toBe(nearer);
+  });
+
+  it('gives up on runs that wait in a circle', async () => {
+    waits('run_middle', CHILD);
+    waits(CHILD, 'run_middle');
+    expect(await spawnOfChild()).not.toHaveProperty('startedBy');
+    waits('run_middle_2', 'run_middle');
+    waits('run_middle', 'run_middle_2');
+    expect(await spawnOfChild()).not.toHaveProperty('startedBy');
+  });
+
+  it('does not hold up the start when Redis does not answer', async () => {
+    waits(PARENT, CHILD);
+    const get = vi.spyOn(redis, 'get').mockImplementation(() => new Promise(() => {}));
+    const at = Date.now();
+    expect(await spawnOfChild()).not.toHaveProperty('startedBy');
+    expect(Date.now() - at).toBeLessThan(3_000);
+    expect(get).toHaveBeenCalled();
+    get.mockRestore();
+  }, 10_000);
 
   it('is not there when the waiting run holds no checkout (any more)', async () => {
     await db!.collection('agentWorkspaces').deleteMany({});

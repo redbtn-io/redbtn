@@ -283,15 +283,31 @@ describe('ending a job', () => {
     expect(await call(sshTail, { jobId: other.jobId })).toMatchObject({ isRunning: false, exitCode: 5, stdout: 'started\n' });
   });
 
-  test.runIf(HAS_PROC)('a child in another group ends with its parent; one that broke away is named and left alone', async () => {
-    const { jobId } = await start(`setsid sleep 804 & echo $! >> ${dir}/pids; (setsid sleep 805 & echo $! >> ${dir}/pids); wait`);
+  test.runIf(HAS_PROC)('one in another group ends too, with its parent or without; a signal that is only delivered passes the latter by', async () => {
+    const { jobId } = await start(`trap : USR1; setsid sleep 804 & echo $! >> ${dir}/pids; (setsid sleep 805 & echo $! >> ${dir}/pids); while :; do wait; done`);
     const [child, away] = await pidsIn(`${dir}/pids`, 2);
     cleanup.pids.add(child).add(away);
     await until(() => processState(child)?.group === child && processState(away)?.group === away);
-    expect(await call(sshKill, { jobId })).toMatchObject({
-      gone: true, ended: expect.arrayContaining([child]), leftAlone: [{ pid: away, command: 'sleep', reason: 'left the group' }],
+    expect(await call(sshKill, { jobId, signal: 'USR1' })).toMatchObject({
+      gone: false, leftAlone: [{ pid: away, command: 'sleep', reason: 'left the group' }],
     });
     expect([child, away].map(alive)).toEqual([false, true]);
+    const killed = await call(sshKill, { jobId });
+    expect(killed).toMatchObject({ gone: true, ended: expect.arrayContaining([away]) });
+    expect(killed.leftAlone).toBeUndefined();
+    expect(alive(away)).toBe(false);
+  });
+
+  test.runIf(HAS_PROC)('what a job left in a group of its own when it was over ends with the cancel of the run', async () => {
+    newRun('run-daemon');
+    const { jobId } = await start(`(setsid sleep 822 & echo $! > ${dir}/pids)`, {}, 'run-daemon');
+    const [daemon] = await pidsIn(`${dir}/pids`, 1);
+    cleanup.pids.add(daemon);
+    await until(() => existsSync(`/tmp/${jobId}_exit`));
+    expect(await call(sshTail, { jobId })).toMatchObject({ isRunning: false, exitCode: 0 });
+    expect(alive(daemon)).toBe(true);
+    runControlRegistry.cancel('run-daemon', 'stop');
+    await until(() => !alive(daemon));
   });
 
   test('HUP, USR1 and USR2 are delivered and end nothing', async () => {
@@ -637,6 +653,19 @@ describe.runIf(HAS_PROC)('run_command on a connector that kills only the shell',
     expect(pids.filter(alive)).toEqual([]);
     expect(alive(other.pid)).toBe(true);
     expect((await beside).stdout).toBe('fine\n');
+  });
+
+  test.each(['shared', 'own'] as const)('what has left the group of the command ends too, at a cancel and at the timeout (connector: %s)', async (groups) => {
+    use(new LocalSession(groups));
+    const command = (name: string) => `(setsid sleep 823 & echo $! >> ${dir}/${name}); timeout 600 bash -c 'echo $$ >> ${dir}/${name}; while :; do sleep 0.1; done'`;
+    newRun(`run-away-${groups}`);
+    const answer = run({ command: command('cancel') }, `run-away-${groups}`);
+    const cancelled = await pidsIn(`${dir}/cancel`, 2);
+    runControlRegistry.cancel(`run-away-${groups}`, 'stop');
+    expect(await answer).toMatchObject({ code: 'KILLED_BY_INTERRUPT' });
+    expect(cancelled.filter(alive)).toEqual([]);
+    expect(await run({ command: command('timeout'), timeout: 700 })).toMatchObject({ success: false });
+    expect((await pidsIn(`${dir}/timeout`, 2)).filter(alive)).toEqual([]);
   });
 
   test('waiting for its turn does not count: a queued command gets its full time', async () => {

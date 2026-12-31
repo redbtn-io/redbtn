@@ -60,32 +60,34 @@
  * the processor for 4 hours without output, is not ended: the call answers with
  * `isRunning: true` and a `jobId`, and the agent goes on waiting (`ssh_tail` with
  * `follow`), looks at its output, or ends it (`ssh_kill`). See `lane-command.ts`.
+ * `note` says what the exit code and the output do not: that the shell was killed and
+ * there is no code, that the command's files were removed, that the disk is full.
  *
  * # What is left of an ended command
  *
  * Over SSH the session ends the command's whole process group. A push connector
  * up to 0.0.17 does not: at a timeout it kills only the shell it started, a cancel
- * it does not know, and the command goes on in the connector's own group. So a
- * command there carries a mark in its environment, and when it is overdue its
- * processes are found by that and ended (`_job-script.ts`). A newer connector
- * ends the group itself and leaves nothing to find.
+ * it does not know, and the command goes on in the connector's own group. A newer
+ * one ends the group, but not what has left it (`timeout`, `setsid`). So a command
+ * there carries a mark in its environment, and when it is overdue or was ended, its
+ * processes are found by that and ended (`_job-script.ts`).
  *
  * Not covered with such an old connector: a machine without `/proc` (macOS), where
  * the mark cannot be read, and PowerShell, where the script cannot run.
  */
 
-import { laneCommand, type StillRunning } from '../../workspaces/lane-command';
+import { laneCommand, type LaneResult } from '../../workspaces/lane-command';
 import { laneFor } from '../../run/lane';
 import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
-import type { ExecOptions, ExecResult } from '../../environments/types';
+import type { ExecOptions } from '../../environments/types';
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { randomBytes } from 'crypto';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
 import { endCommand, JOB_MARK, parseEnd, type JobEnd } from './_job-script';
 import { saveNewJob, type AsyncJobMetadata } from './_job-store';
-import { endJobs } from '../../run/background-jobs';
+import { endAtOnce } from '../../run/background-jobs';
 import { runControlRegistry, waitAtMost } from '../../run/RunControlRegistry';
 import { outputCounts } from '../../run/waiting';
 
@@ -342,7 +344,7 @@ const runCommandTool: NativeToolDefinition = {
       // The CLI honors REDBTN_NO_SESSION=1 (SessionManager.existing);
       // the connector allowlists it through its env scrub.
       const childEnv = { ...(envVars ?? {}), REDBTN_NO_SESSION: '1', ...(mark ? { [JOB_MARK]: mark } : {}) };
-      const exec = (cmd: string, opts: ExecOptions): Promise<ExecResult & Partial<StillRunning>> => lane
+      const exec = (cmd: string, opts: ExecOptions): Promise<LaneResult> => lane
         ? laneCommand(lane, session, cmd, opts)
         : session.exec(cmd, opts);
       const result = await exec(command, {
@@ -386,15 +388,15 @@ const runCommandTool: NativeToolDefinition = {
       if (result.running) {
         // Quiet for long: the agent decides. From here on it is a background job like any
         // other, for ssh_tail, ssh_kill and ssh_jobs, and for a cancel of the run.
-        const { running, startTime: started } = result;
+        const { running } = result;
         const meta: AsyncJobMetadata = {
           jobId: running.jobId, command, cwd: workingDir, env: envVars, startedAt: new Date(running.startedAt).toISOString(),
-          status: 'running', pid: running.pid, startTime: started, userId, fromCommand: true,
+          status: 'running', pid: running.pid, startTime: running.startTime, userId, fromCommand: true,
         };
         const run = runControlRegistry.get(runId ?? undefined);
         if (run) (run.backgroundJobs ??= new Map()).set(meta.jobId, { environmentId, meta });
         if (localAbortController.signal.aborted) {
-          await endJobs(session, environmentId, [meta]);
+          await endAtOnce(session, meta).catch((err: unknown) => console.warn(`[run_command] env=${environmentId}:`, err instanceof Error ? err.message : err));
           throw Object.assign(new Error('Command killed by interrupt'), { code: 'command_cancelled' });
         }
         await saveNewJob(environmentId, meta, runId).catch((err: unknown) =>
@@ -406,7 +408,7 @@ const runCommandTool: NativeToolDefinition = {
             text: JSON.stringify({
               success: true,
               isRunning: true,
-              message: running.question(true) + (args.timeout ? ' Its timeout no longer applies.' : ''),
+              message: running.question(true, result.unread) + (args.timeout && !running.overdue ? ' Its timeout no longer applies.' : ''),
               jobId: meta.jobId,
               environmentId,
               command,
@@ -453,6 +455,7 @@ const runCommandTool: NativeToolDefinition = {
             totalBytes: result.stdout.length + result.stderr.length,
             truncated: result.truncated,
             durationMs: duration,
+            ...(result.note ? { note: result.note } : {}),
             ...(timedOut ? { timedOut } : {}),
             ...(left?.remaining.length ? { stillRunning: left.remaining } : {}),
           }),
@@ -474,6 +477,8 @@ const runCommandTool: NativeToolDefinition = {
       const code = isAbort
         ? 'KILLED_BY_INTERRUPT'
         : (typeof sessionCode === 'string' && sessionCode ? sessionCode : 'EXEC_FAILED');
+      // Its group is gone by now. What has left the group is not.
+      if (mark && sentAt !== Infinity && (isAbort || sessionCode === 'command_timeout')) await waitAtMost(endLeftovers(), LEFTOVER_TIMEOUT_MS);
       const errorMessage = isAbort ? 'Command killed by interrupt' : msg;
       console.error(`[run_command] env=${environmentId} exec failed after ${duration}ms (${code}): ${msg}`);
       return {

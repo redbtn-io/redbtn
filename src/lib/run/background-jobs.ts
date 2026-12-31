@@ -23,20 +23,53 @@
 import { environmentManager } from '../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../environments/loadAndResolveEnvironment';
 import type { IEnvironmentSession } from '../environments/IEnvironmentSession';
-import { endCommand, isJobId, parseEnd, type JobEnd } from '../tools/native/_job-script';
-import { loadRunJobs, updateJob, type AsyncJobMetadata } from '../tools/native/_job-store';
+import { endCommand, isJobId, parseEnd, type JobAddress, type JobEnd } from '../tools/native/_job-script';
+import { fromRecord, getRedisClient, jobsHashKey, loadRunJobs, updateJob, type AsyncJobMetadata } from '../tools/native/_job-store';
 import type { Lane } from './lane';
-import { runControlRegistry, waitAtMost, type RunControlContext } from './RunControlRegistry';
+import { again, runControlRegistry, waitAtMost, type RunControlContext } from './RunControlRegistry';
 
 /** Time a job gets between TERM and KILL. */
 export const JOB_KILL_AFTER_SECONDS = 5;
 
 /** Covers TERM, KILL, both waits and a slow machine. */
 const END_TIMEOUT_MS = 30_000;
+/** For so long an end is sent again whose answer was lost. It may well arrive twice. */
+const END_AGAIN_MS = 20_000;
 
 export interface RunJob {
   environmentId: string;
   meta: AsyncJobMetadata;
+}
+
+/** A job by its id: its record, or what the run that has it still knows when there is none (Redis was away). */
+export async function findJob(environmentId: string, jobId: string, runId?: string | null): Promise<AsyncJobMetadata | null> {
+  if (!isJobId(jobId)) return null;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const redis: any = await getRedisClient();
+    const raw = await redis.hget(jobsHashKey(environmentId), jobId);
+    if (raw) return fromRecord(raw, jobId);
+  } catch (err: unknown) {
+    console.warn(`[jobs] Redis lookup failed for env=${environmentId} job=${jobId}: ${err instanceof Error ? err.message : err}`);
+  }
+  const known = runControlRegistry.get(runId ?? undefined)?.backgroundJobs?.get(jobId);
+  return known?.environmentId === environmentId ? known.meta : null;
+}
+
+/** Null when the answer was cut short, so nothing is known. */
+async function askToEnd(session: Pick<IEnvironmentSession, 'exec'>, jobs: JobAddress[], signal: string, killAfterSeconds: number | null) {
+  const result = await session.exec(endCommand(jobs, signal, killAfterSeconds), { timeout: END_TIMEOUT_MS, alongside: true });
+  const ends = parseEnd(result.stdout);
+  return ends && jobs.every((job) => ends.has(job.jobId)) ? ends : null;
+}
+
+/** End a command and all it started, at once. Throws when the machine has not said that they are gone. */
+export function endAtOnce(session: Pick<IEnvironmentSession, 'exec'>, job: JobAddress): Promise<JobEnd> {
+  return again(async () => {
+    const end = (await askToEnd(session, [job], 'KILL', 0))?.get(job.jobId);
+    if (!end || end.isRunning || end.remaining.length) throw new Error(`The machine has not confirmed the end of ${job.jobId}`);
+    return end;
+  }, END_AGAIN_MS);
 }
 
 /**
@@ -51,12 +84,8 @@ export async function endJobs(
   signal = 'TERM',
   killAfterSeconds: number | null = JOB_KILL_AFTER_SECONDS,
 ): Promise<Map<string, JobEnd> | null> {
-  const result = await session.exec(endCommand(jobs, signal, killAfterSeconds), {
-    timeout: END_TIMEOUT_MS,
-    alongside: true,
-  });
-  const ends = parseEnd(result.stdout);
-  if (!ends || !jobs.every((job) => ends.has(job.jobId))) return null;
+  const ends = await askToEnd(session, jobs, signal, killAfterSeconds);
+  if (!ends) return null;
   await Promise.all(jobs.map((job) => {
     const end = ends.get(job.jobId)!;
     // Something is still there, or it is known to be over: the record is right as it is.
@@ -115,8 +144,11 @@ async function endJobsOf(run: RunControlContext, redis?: unknown, which: (meta: 
     try {
       const { env, sshKey } = await loadAndResolveEnvironment(environmentId, metas[0].userId!);
       const session = await environmentManager.acquire(env, sshKey, metas[0].userId!);
-      const ends = await endJobs(session, environmentId, metas);
-      if (!ends) throw new Error('the answer was cut short');
+      const ends = await again(async () => {
+        const answer = await endJobs(session, environmentId, metas);
+        if (!answer) throw new Error('the answer was cut short');
+        return answer;
+      }, END_AGAIN_MS);
       const left = [...ends].filter(([, end]) => end.remaining.length || end.leftAlone.length);
       console.log(`[jobs] ${what}: ended ${metas.length - left.length}/${metas.length} background job(s)`);
       for (const [jobId, end] of left) console.warn(`[jobs] ${what} job=${jobId} left behind:`, JSON.stringify(end));
