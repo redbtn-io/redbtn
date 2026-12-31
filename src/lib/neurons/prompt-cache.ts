@@ -46,6 +46,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { extractTokenBreakdown } from './token-breakdown';
 
 /** The only cache type Anthropic exposes today (5-minute TTL). */
 export const EPHEMERAL_CACHE_CONTROL = { type: 'ephemeral' as const };
@@ -206,58 +207,11 @@ export interface CacheUsage {
   cacheReadInputTokens: number;
 }
 
-function num(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
-}
-
-/**
- * Pull the cache split out of a provider response, whatever shape it arrived
- * in. Returns null when the response carries no cache counters at all (every
- * non-Anthropic provider before a cache hit, and Ollama always), so callers
- * can leave the usage sample untouched rather than writing zeroes.
- *
- * Recognised shapes:
- *  - LangChain unified: `usage_metadata.input_token_details.{cache_creation,cache_read}`
- *    (what `ChatAnthropic` emits, and what `claudeCodeExecutor` now synthesises)
- *  - Anthropic raw:     `usage.{cache_creation_input_tokens,cache_read_input_tokens}`
- *  - OpenAI:            `usage.prompt_tokens_details.cached_tokens` (implicit
- *                        caching — reads only, OpenAI never charges a write)
- *  - Google Gemini:     `usageMetadata.cachedContentTokenCount` (ditto)
- *
- * IMPORTANT: on every one of these providers the headline input-token number
- * (`usage_metadata.input_tokens`) ALREADY INCLUDES the cached tokens. This is
- * a breakdown of that number, never an addition to it.
- */
+/** Run samples retain the original names and omit turns with no cache activity. */
 export function extractCacheUsage(response: unknown): CacheUsage | null {
-  if (!response || typeof response !== 'object') return null;
-  const r = response as any;
-
-  const details = r.usage_metadata?.input_token_details;
-  if (details && typeof details === 'object') {
-    const created = num(details.cache_creation);
-    const read = num(details.cache_read);
-    if (created > 0 || read > 0) {
-      return { cacheCreationInputTokens: created, cacheReadInputTokens: read };
-    }
-    return null;
-  }
-
-  const usage = r.usage;
-  if (usage && typeof usage === 'object') {
-    const created = num(usage.cache_creation_input_tokens);
-    const read =
-      num(usage.cache_read_input_tokens) || num(usage.prompt_tokens_details?.cached_tokens);
-    if (created > 0 || read > 0) {
-      return { cacheCreationInputTokens: created, cacheReadInputTokens: read };
-    }
-  }
-
-  const gemini = num(r.usageMetadata?.cachedContentTokenCount);
-  if (gemini > 0) {
-    return { cacheCreationInputTokens: 0, cacheReadInputTokens: gemini };
-  }
-
-  return null;
+  const { cachedInputTokens = 0, cacheWriteInputTokens = 0 } = extractTokenBreakdown(response, { besideTotals: true });
+  if (!cachedInputTokens && !cacheWriteInputTokens) return null;
+  return { cacheCreationInputTokens: cacheWriteInputTokens, cacheReadInputTokens: cachedInputTokens };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

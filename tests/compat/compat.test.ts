@@ -75,6 +75,9 @@ for (const kind of Object.keys(KINDS)) {
       now: ({ answer }) => answer.content[0].tools[2].description.includes('recent activity'),
     };
   }
+  if (recorded[`ssh_tail in ${kind}`]?.answer.content[0].success) {
+    CHANGED[`ssh_tail in ${kind}`] = { why: 'a failed read ends the script, the answer is the same', at: /^\/sent\/\d+\/2: .*exec bash -c/ };
+  }
   const name = `search_tools in ${kind}`;
   if (!recorded[name]?.answer?.content?.[0]?.results?.length) continue;
   CHANGED[name] = {
@@ -83,12 +86,17 @@ for (const kind of Object.keys(KINDS)) {
     now: ({ answer }) => [0, 1, 4].every(i => answer?.content?.[0]?.results?.[i]?.effect === 'destroy'),
   };
 }
+/**
+ * Requests to a computer now say which agent sent them, for the log of an administered one, and the
+ * check before them says from which subgraphs or voice session. Only in what is sent, never in an answer.
+ */
+const WHO = /^\/sent\/\d+\/[34]\/(_by: undefined -> \{"name":"[^"]+","via":"agent"\}|subgraphs: undefined -> \[.*\]|streamSessionId: undefined -> (null|"[^"]+"))$/;
 const keep = (name: string, outcome: any) => { current[name] = short(steady(outcome)); };
 
 /** What is wrong with a case, if anything. */
 function complaints(name: string): string[] {
   if (RECORD) return [];
-  const found = differences(recorded[name], current[name]);
+  const found = differences(recorded[name], current[name]).filter((d) => !WHO.test(d));
   const change = CHANGED[name];
   if (change && !found.length) return [`${name}: is listed as changed (${change.why}) but is the same`];
   if (change?.now && !change.now(current[name])) return [`${name}: ${change.why}, but it does not`, ...found];

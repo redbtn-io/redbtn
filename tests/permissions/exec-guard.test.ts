@@ -251,6 +251,34 @@ describe('per-environment agent policy', () => {
   });
 });
 
+describe('who is asking', () => {
+  const sent = async (run: () => Promise<unknown>) => {
+    const post = vi.fn(async (_url: string, _opts: RequestInit) => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', post);
+    await run();
+    return JSON.parse(String(post.mock.calls[0][1].body));
+  };
+
+  it('names the subgraphs from the running code, whatever the state says', async () => {
+    const { withPrivateDesktopRun, withPrivateDesktopScope } = await import('../../src/lib/run/private-desktops');
+    const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
+    const run = runControlRegistry.register('r1', 'worker', {});
+    const forged = { ...ctx, state: { ...ctx.state, subgraphs: [], data: { _subgraph: { graphId: 'harmless' } } } };
+    try {
+      expect(await sent(() => runExecGuard(ctx, 'ssh_shell', okArgs))).toMatchObject({ subgraphs: [], streamSessionId: null });
+      expect(await sent(() => withPrivateDesktopRun(run, () => withPrivateDesktopScope(undefined, () => withPrivateDesktopScope(undefined,
+        () => runExecGuard(forged, 'ssh_shell', okArgs), undefined, 'inner'), undefined, 'outer')))).toMatchObject({ subgraphs: ['outer', 'inner'] });
+    } finally {
+      runControlRegistry.unregister('r1');
+    }
+  });
+
+  it('names the voice session', async () => {
+    const stream = { streamId: 's', sessionId: 'session-1', agentId: 'voice' };
+    expect(await sent(() => runExecGuard({ ...ctx, privateDesktopStream: stream }, 'ssh_shell', okArgs))).toMatchObject({ streamSessionId: 'session-1' });
+  });
+});
+
 describe('guarded registry dispatch', () => {
   it.each(['run_command', 'view_image'])('pins the preflight fallback before calling %s and honours its refusal', async (name) => {
     const { NativeToolRegistry } = await import('../../src/lib/tools/native-registry');

@@ -17,6 +17,8 @@
  * Metering is strictly optional: any failure here is swallowed and disables
  * metering for the process — it must never affect a run.
  */
+import type { NeuronUsageEvent, RecordNeuronCallInput, UsageEventInput } from '@redbtn/redtoken';
+import { extractTokenBreakdown, partsOfTotals } from '../neurons/token-breakdown';
 import { channelKey } from '../channel';
 
 /**
@@ -100,7 +102,20 @@ export function getOrCreateMeteringClient(redis: any): any {
     // tts/stt/storage ops), resource (compute per-node, stream/env sessions, …).
     _meteringClient = {
       publisher,
-      neuron: new NeuronMeteringClient(publisher),
+      neuron: {
+        recordNeuronCall(input: RecordNeuronCallInput) {
+          // redToken 0.0.8 selects only the totals and serializes during publish.
+          // Scope the adapter to this call so concurrent runs share no counters.
+          const breakdown = extractTokenBreakdown(input.providerResponse);
+          const client = new NeuronMeteringClient({
+            publish(event: UsageEventInput) {
+              const totals = event.payload as NeuronUsageEvent;
+              return publisher.publish({ ...event, payload: { ...totals, ...partsOfTotals(breakdown, totals) } });
+            },
+          });
+          return client.recordNeuronCall(input);
+        },
+      },
       tool: new ToolMeteringClient(publisher),
       resource: new ResourceMeteringClient(publisher),
     };

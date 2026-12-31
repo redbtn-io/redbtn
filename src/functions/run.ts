@@ -2112,7 +2112,8 @@ export async function run(
     const nodeCount = compiledGraph.config?.nodes?.length || 0;
     const entryNodeId = compiledGraph.config?.nodes?.[0]?.id || 'entry';
     console.log(`[run] ${new Date().toISOString()} Publishing graph_start for run ${runId}`);
-    await publisher.graphStart(nodeCount, entryNodeId);
+    const caller = runCtx.identity?.callerUserId;
+    await publisher.graphStart(nodeCount, entryNodeId, !!caller && caller !== userId);
   } catch (err) {
     // Any failure here (state builder throws, graphStart publish fails) must
     // still emit a terminal error via the initialised publisher — and if that

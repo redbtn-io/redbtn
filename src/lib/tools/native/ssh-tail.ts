@@ -31,14 +31,16 @@
  * We bundle the four sub-queries into ONE SSH exec call so we only pay the
  * channel-open cost once per `ssh_tail`:
  *
- *   tail -n N /tmp/jobId_out 2>/dev/null; printf '\0\0STDERR\0\0'
- *   tail -n N /tmp/jobId_err 2>/dev/null; printf '\0\0ALIVE\0\0'
- *   kill -0 PID 2>/dev/null && echo 1 || echo 0; printf '\0\0EXIT\0\0'
- *   cat /tmp/jobId_exit 2>/dev/null || echo NONE
+ *   tail -n N /tmp/jobId_out; printf '\0\0STDERR\0\0'
+ *   tail -n N /tmp/jobId_err; printf '\0\0ALIVE\0\0'
+ *   kill -0 PID && echo 1 || echo 0; printf '\0\0EXIT\0\0'
+ *   cat /tmp/jobId_exit, or echo NONE when there is none
  *
  * The `\0\0<TAG>\0\0` separators are pairs of NUL bytes around an ASCII tag
  * — extremely unlikely to appear in legitimate command output. We split on
- * those tags to recover each section.
+ * those tags to recover each section. The state comes last: unless every section
+ * is there and says exactly what it should, the tool reports STATE_UNKNOWN and
+ * leaves the job as it was.
  *
  * # Status reconciliation back to Redis
  *
@@ -122,9 +124,9 @@ const TAG_EXIT = '\0\0EXIT\0\0';
  * because plain `echo` will quote-mangle the NULs on some shells. printf is
  * portable.
  *
- * `tail -n N FILE 2>/dev/null` returns empty (and a 0 exit) if the file
- * doesn't exist yet — fine for our purposes (an agent might race the wrapper
- * and call ssh_tail before the redirect targets are even created).
+ * A stream file that does not exist yet reads as empty: an agent might race the
+ * wrapper and call ssh_tail before the redirect targets are even created. Any
+ * other failed read ends the script there, so the later sections are missing.
  */
 function buildReadScript(jobId: string, pid: number, lines: number): string {
   const outFile = `/tmp/${jobId}_out`;
@@ -133,50 +135,31 @@ function buildReadScript(jobId: string, pid: number, lines: number): string {
   // printf with \0 produces literal NUL bytes; the surrounding quoting keeps
   // bash from interpreting any of the tag characters.
   const sep = (label: string) => `printf '\\0\\0${label}\\0\\0'`;
+  const read = (file: string) => `{ [ ! -e ${file} ] || tail -n ${lines} ${file} 2>/dev/null; }`;
   return [
-    `tail -n ${lines} ${outFile} 2>/dev/null`,
-    `${sep('STDERR')}`,
-    `tail -n ${lines} ${errFile} 2>/dev/null`,
-    `${sep('ALIVE')}`,
-    `kill -0 ${pid} 2>/dev/null && echo 1 || echo 0`,
-    `${sep('EXIT')}`,
-    `cat ${exitFile} 2>/dev/null || echo NONE`,
-  ].join('; ');
+    read(outFile),
+    sep('STDERR'),
+    read(errFile),
+    sep('ALIVE'),
+    `{ kill -0 ${pid} 2>/dev/null && echo 1 || echo 0; }`,
+    sep('EXIT'),
+    `{ [ ! -e ${exitFile} ] && echo NONE || cat ${exitFile} 2>/dev/null; }`,
+  ].join(' && ');
 }
 
-/**
- * Split the composite stdout into stdout / stderr / alive / exitCode
- * sections. The separators are NUL-flanked tags written by printf.
- *
- * Robustness: if a tag is missing (e.g. SSH closed the channel mid-read) we
- * fall back to reasonable defaults. This is rare enough that we don't bother
- * surfacing it as an error — the next poll will get a clean read.
- */
-function parseReadOutput(raw: string): {
-  stdout: string;
-  stderr: string;
-  isRunning: boolean;
-  exitCodeRaw: string;
-} {
-  const parts = raw.split(TAG_STDERR);
-  const stdout = parts[0] ?? '';
-  const rest1 = parts[1] ?? '';
+/** The sections of a complete answer. Anything else says nothing about the job. */
+function parseReadOutput(raw: string): { stdout: string; stderr: string; isRunning: boolean; exitCodeRaw: string } | null {
+  // From the end: the state comes last, and the output may contain anything.
+  const [beforeExit, exit] = splitLast(raw, TAG_EXIT);
+  const [beforeAlive, alive] = splitLast(beforeExit, TAG_ALIVE);
+  const [stdout, stderr] = splitLast(beforeAlive, TAG_STDERR);
+  if (stderr === null || !/^[01]\r?\n$/.test(alive ?? '') || !/^(?:NONE|\d+)\r?\n$/.test(exit ?? '')) return null;
+  return { stdout, stderr, isRunning: alive!.startsWith('1'), exitCodeRaw: exit!.trim() };
+}
 
-  const parts2 = rest1.split(TAG_ALIVE);
-  const stderr = parts2[0] ?? '';
-  const rest2 = parts2[1] ?? '';
-
-  const parts3 = rest2.split(TAG_EXIT);
-  const aliveRaw = (parts3[0] ?? '').trim();
-  const exitCodeRaw = (parts3[1] ?? '').trim();
-
-  // `kill -0 PID && echo 1 || echo 0` produces exactly "0" or "1" on its own
-  // line. If the line ends up multi-line (shouldn't happen but defensive),
-  // take the last token.
-  const aliveToken = aliveRaw.split(/\s+/).pop() ?? '0';
-  const isRunning = aliveToken === '1';
-
-  return { stdout, stderr, isRunning, exitCodeRaw };
+function splitLast(text: string, tag: string): [string, string | null] {
+  const at = text.lastIndexOf(tag);
+  return at < 0 ? [text, null] : [text.slice(0, at), text.slice(at + tag.length)];
 }
 
 const sshTail: NativeToolDefinition = {
@@ -343,15 +326,14 @@ const sshTail: NativeToolDefinition = {
       };
     }
 
-    // The composite script ALWAYS exits 0 because every step uses `... ||
-    // <fallback>` — non-zero would mean ssh2 itself failed (which we caught
-    // above). Defensive: if exitCode is non-zero, surface it but still try
-    // to parse what we got.
-    if (composite.exitCode !== 0) {
-      console.warn(`[ssh_tail] Composite read exited ${composite.exitCode} for env=${environmentId} job=${jobId}`);
-    }
-
     const parsed = parseReadOutput(composite.stdout);
+    if (!parsed) {
+      console.warn(`[ssh_tail] Incomplete read (exit ${composite.exitCode}) for env=${environmentId} job=${jobId}`);
+      return validationError(
+        `The state of job ${jobId} is not known: its files could not be read, the answer ended early, or it was too long. Ask again with fewer lines.`,
+        'STATE_UNKNOWN',
+      );
+    }
 
     // ── Resolve exitCode ────────────────────────────────────────────────────
     // The exit-code file may legitimately not yet exist (cat returned NONE),
