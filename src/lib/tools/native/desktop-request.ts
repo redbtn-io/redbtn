@@ -453,8 +453,8 @@ export interface RequestDesktopRawArgs {
   onChunk?: (chunk: { stream: 'stdout' | 'stderr'; chunk: string; seq: number }) => void;
   abortSignal?: AbortSignal;
   /**
-   * Wait for a single hub to subscribe before publishing. Other callers
-   * omit this and retain the original one-shot PUBLISH.
+   * Publish again until a hub listens, for this long. Other callers omit
+   * this and retain the original one-shot PUBLISH.
    */
   deliveryWaitMs?: number;
   onOpen?: (link: RelayLink) => void;
@@ -474,15 +474,6 @@ function readExecStatus(parsed: AnyObject): ExecStatus | null {
   const status = parsed.status ?? parsed.state ?? parsed.result?.status;
   return status === 'running' || status === 'done' || status === 'unknown' ? status : null;
 }
-
-// The hub subscribes per install. Check and publish atomically so a restart
-// between the presence probe and dispatch cannot lose or duplicate a request.
-// Zero means PUBLISH was never called. Never retry an ambiguous result.
-const PUBLISH_TO_ONE_HUB = `
-  if redis.call('PUBSUB', 'NUMSUB', ARGV[1])[2] ~= 1 then return 0 end
-  redis.call('PUBLISH', ARGV[1], ARGV[2])
-  return 1
-`;
 
 /**
  * Generic desktop round-trip for non-computer message kinds (exec, settings).
@@ -575,8 +566,9 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
         finish({ ...parsed, ok });
       });
 
-      const send = async (frame: AnyObject): Promise<boolean> =>
-        (await pub.publish(cmdChannel, JSON.stringify(frame))) !== 0;
+      /** False when no hub listened: nobody got the frame. */
+      const publish = async (message: string): Promise<boolean> => (await pub.publish(cmdChannel, message)) !== 0;
+      const send = (frame: AnyObject): Promise<boolean> => publish(JSON.stringify(frame));
       const cancelled = {
         ok: false,
         error: { code: 'command_cancelled', message: 'Command killed by interrupt' },
@@ -636,8 +628,10 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
           if (timer) clearTimeout(timer);
           timer = setTimeout(giveUp, timeoutMs);
           delivered = true; // uncertain until Redis answers
-          const sent = await pub.eval(PUBLISH_TO_ONE_HUB, 0, cmdChannel, message);
-          if (settled || sent !== 0) return;
+          // Nobody listened, so nobody has it: the only case in which it may be
+          // published again. Several may listen (two connectors on one machine, a
+          // hub that hangs): the claim of the hub decides which one runs it.
+          if ((await publish(message)) || settled) return;
           delivered = false;
           if (args.abortSignal?.aborted) return finish(cancelled);
           if (Date.now() >= deadline) {
@@ -645,7 +639,7 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
               ok: false,
               error: {
                 code: 'ENV_OFFLINE',
-                message: `No single hub took the ${args.kind} request within ${args.deliveryWaitMs}ms, so it was not run`,
+                message: `No hub took the ${args.kind} request within ${args.deliveryWaitMs}ms, so it was not run`,
               },
             });
           }

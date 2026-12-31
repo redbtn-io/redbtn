@@ -93,9 +93,11 @@ describe('a command that runs across a restart of the hub', () => {
 
       const parts: string[] = [];
       const disturbed = watch(session.exec('build', { onChunk: (c) => parts.push(c.chunk) }));
+      // An older pair survives only a hub that is killed; see the clean stop below.
+      const forgets = knows.hub && knows.connector;
       for (let i = 0; i < 3; i++) {
         await pass(MIN);
-        replaceHub(15_000);
+        replaceHub(15_000, { forgets });
       }
       await pass(5 * MIN);
 
@@ -266,7 +268,7 @@ describe('a result that does not come after the gap', () => {
       const session = start({ test: { ms: 60_000 } }, knows);
       const seen = watch(session.exec('test', { timeout: 2 * MIN }));
       await pass(55_000);
-      replaceHub(20_000); // the result falls into the gap
+      replaceHub(20_000, { forgets: false }); // the result falls into the gap
       await pass(80_000);
       expect(redis.sent('exec_status')).toHaveLength(1);
       expect(seen.at).toBeUndefined();
@@ -276,6 +278,36 @@ describe('a result that does not come after the gap', () => {
       expect(connector.runs).toEqual(['test']);
     });
   }
+});
+
+describe('two connectors on one address', () => {
+  /** A second connector of the same install, such as a desktop app next to a CLI. */
+  function another(commands: Record<string, ScriptedCommand>): ConnectorStandIn {
+    const other = new ConnectorStandIn(commands);
+    other.hubUp = new HubStandIn(redis, ADDRESS);
+    other.connect();
+    return other;
+  }
+
+  it('run a command once, and the one that runs it answers for it', async () => {
+    const commands = { build: FIVE_MINUTES };
+    const session = start(commands);
+    const other = another(commands);
+    const seen = watch(session.exec('build'));
+    await pass(100);
+    expect([...connector.runs, ...other.runs]).toEqual(['build']);
+    await pass(5 * MIN);
+    expect(seen.value?.stdout).toBe(FIVE_MINUTES.parts!.join(''));
+    expect([...connector.runs, ...other.runs]).toEqual(['build']);
+  });
+
+  it('take a file operation too', async () => {
+    const session = start({});
+    another({});
+    watch(session.sftpRead('/file'));
+    await pass(100);
+    expect(redis.sent('sftp_read')).toHaveLength(1);
+  });
 });
 
 describe('a new command while the hub is away', () => {
@@ -315,39 +347,19 @@ describe('a new command while the hub is away', () => {
     expect(connector.runs).toEqual(['ls']);
   });
 
-  it('waits out overlapping subscriptions instead of running on two hubs', async () => {
+  it('runs although a hub that hangs still holds its subscription', async () => {
     const session = start({ ls: { ms: 100, parts: ['a'] } });
-    const other = new RedisClient(redis);
-    await other.subscribe('desktop:cmd:user_1:cli-abc');
+    await new RedisClient(redis).subscribe('desktop:cmd:user_1:cli-abc');
     const seen = watch(session.exec('ls'));
-    await pass(5_000);
-    expect(redis.published).toHaveLength(0);
-    other.disconnect();
-    await pass(3_000);
+    await pass(200);
     expect(seen.value?.stdout).toBe('a');
     expect(connector.runs).toEqual(['ls']);
   });
 
-  it('cancels without publishing if two hubs are still subscribed', async () => {
-    const session = start({ ls: { ms: 100 } });
-    const other = new RedisClient(redis);
-    await other.subscribe('desktop:cmd:user_1:cli-abc');
-    const stop = new AbortController();
-    const seen = watch(session.exec('ls', { abortSignal: stop.signal }));
-    await pass(1_500);
-    stop.abort();
-    other.disconnect();
-    await pass(2 * MIN);
-    expect(seen.error).toMatchObject({ code: 'command_cancelled' });
-    expect(redis.published).toHaveLength(0);
-    expect(connector.runs).toEqual([]);
-    expect(redis.clients.size).toBe(1); // only the hub remains
-  });
-
   it('never retries an ambiguous dispatch, even when Redis lost the acknowledgement', async () => {
     const session = start({ ls: { ms: 100 } });
-    const original = RedisClient.prototype.eval;
-    const dispatch = vi.spyOn(RedisClient.prototype, 'eval').mockImplementationOnce(async function (
+    const original = RedisClient.prototype.publish;
+    const dispatch = vi.spyOn(RedisClient.prototype, 'publish').mockImplementationOnce(async function (
       this: RedisClient, ...args
     ) {
       await original.apply(this, args);

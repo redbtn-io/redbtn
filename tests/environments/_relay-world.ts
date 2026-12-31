@@ -6,8 +6,12 @@
  *   - `resultAck` on `register` / `registered`: only if BOTH sides send it does
  *     the connector keep results and parts, and the hub confirm them
  *   - kept frames are sent again after every `registered`, oldest first, `resent: true`
+ *   - several connections may listen on one address; the hub claims a request in
+ *     Redis, so one of them passes it on, and later frames for it go the same way
  *   - the hub passes a result on once per request id (claim in Redis)
  *   - `exec_status` is answered with running / done / unknown
+ *   - an older pair does none of this. When its hub is stopped cleanly it answers
+ *     every open request with `connector_disconnected`, though the command goes on
  *
  * Time is `setTimeout`, so tests drive it with fake timers.
  */
@@ -19,6 +23,8 @@ type Frame = Record<string, any>;
 export class RedisStandIn {
   readonly clients = new Set<RedisClient>();
   readonly keys = new Map<string, number>();
+  /** Which connector runs a request (`desktop:route:{id}`). */
+  readonly routes = new Map<string, unknown>();
   readonly published: Array<{ channel: string; frame: Frame; receivers: number }> = [];
 
   has(key: string): boolean {
@@ -59,10 +65,6 @@ export class RedisClient extends EventEmitter {
   async pubsub(_command: 'NUMSUB', channel: string): Promise<[string, number]> {
     return [channel, [...this.server.clients].filter((c) => c.channels.has(channel)).length];
   }
-  async eval(_script: string, _keys: number, channel: string, message: string) {
-    const [, count] = await this.pubsub('NUMSUB', channel);
-    return count === 1 ? this.publish(channel, message) : 0;
-  }
   async publish(channel: string, message: string) { return this.server.publish(channel, message); }
   async subscribe(...names: string[]) { names.forEach((n) => this.channels.add(n)); return names.length; }
   async unsubscribe() { this.channels.clear(); return 0; }
@@ -77,6 +79,8 @@ export class HubStandIn {
   private redis: RedisClient | null = null;
   private connector: ConnectorStandIn | null = null;
   private acks = false;
+  /** Requests passed on and not answered yet. */
+  private readonly open = new Set<string>();
 
   constructor(
     private readonly server: RedisStandIn,
@@ -91,12 +95,26 @@ export class HubStandIn {
     this.acks = this.opts.resultAck && frame.resultAck === true;
     this.redis = new RedisClient(this.server);
     void this.redis.subscribe(`desktop:cmd:${this.address.userId}:${this.address.installId}`);
-    this.redis.on('message', (_channel: string, raw: string) => this.connector?.receive(JSON.parse(raw)));
+    this.redis.on('message', (_channel: string, raw: string) => this.passOn(JSON.parse(raw)));
     this.ping();
     return { kind: 'registered', ...(this.opts.resultAck && frame.resultAck ? { resultAck: true } : {}) };
   }
 
   ping(): void { this.server.set(this.presence, PRESENCE_TTL_MS); }
+
+  /** A frame from the engine. */
+  private passOn(frame: Frame): void {
+    if (this.opts.resultAck) {
+      if (frame.kind === 'exec_cancel' || frame.kind === 'exec_status') {
+        if (this.server.routes.get(frame.id) !== this.connector) return;
+      } else {
+        if (!this.server.claim(`desktop:sent:${frame.id}`)) return;
+        this.server.routes.set(frame.id, this.connector);
+      }
+    }
+    if (frame.kind === 'exec') this.open.add(frame.id);
+    this.connector?.receive(frame);
+  }
 
   /** A frame from the connector. */
   receive(frame: Frame): void {
@@ -111,6 +129,7 @@ export class HubStandIn {
       // An older hub does not know this frame and drops it.
       if (this.opts.resultAck) this.server.publish(`desktop:reply:${id}`, JSON.stringify(frame));
     } else {
+      this.open.delete(id);
       if (!this.opts.resultAck || this.server.claim(`desktop:claim:${id}`)) {
         this.server.publish(`desktop:reply:${id}`, JSON.stringify(frame));
       }
@@ -122,6 +141,12 @@ export class HubStandIn {
   stop({ forgets }: { forgets: boolean }): void {
     this.redis?.disconnect();
     if (forgets) this.server.keys.delete(this.presence);
+    if (forgets && !this.acks) {
+      for (const id of this.open) {
+        const error = { code: 'connector_disconnected', message: 'The connector disconnected' };
+        this.server.publish(`desktop:reply:${id}`, JSON.stringify({ kind: 'exec_result', id, ok: false, error }));
+      }
+    }
     const connector = this.connector;
     this.connector = null;
     connector?.disconnected();
@@ -151,11 +176,7 @@ export class ConnectorStandIn {
 
   connect(): void {
     if (this.hub) return;
-    if (!this.hubUp) {
-      setTimeout(() => this.connect(), this.retryMs);
-      this.retryMs = Math.min(this.retryMs * 2, 30_000);
-      return;
-    }
+    if (!this.hubUp) return this.retry();
     this.retryMs = 1_000;
     this.hub = this.hubUp;
     const registered = this.hub.register(this, { kind: 'register', ...(this.opts.resultAck ? { resultAck: true } : {}) });
@@ -167,13 +188,25 @@ export class ConnectorStandIn {
 
   disconnected(): void {
     this.hub = null;
+    this.retry();
+  }
+
+  /** 1, 3, 7, 15, 31, 61, 91 ... seconds after the connection was lost. */
+  private retry(): void {
     setTimeout(() => this.connect(), this.retryMs);
+    this.retryMs = Math.min(this.retryMs * 2, 30_000);
   }
 
   /** Lose everything it knew, as a restarted container does. */
   forget(): void {
     this.running.clear();
     this.kept = [];
+  }
+
+  /** The process dies and is started again: a new socket within seconds, the hub stays up. */
+  crash(): void {
+    this.forget();
+    this.hub?.stop({ forgets: false });
   }
 
   private send(frame: Frame): void {
