@@ -1,4 +1,4 @@
-import { rescueCheckout, type RescueReport } from './rescue';
+import { endLane, type RescueDeps, type RescueReport } from './rescue';
 import { checkoutRepos, jobRepo, REPOSITORY_RENAMED, repositoryFields, stripRepoCredentials, workerRemote, workspaceRepos } from './repositories';
 import type { WorkspaceRepo, WorkspaceRepoStatus } from './types';
 /**
@@ -409,6 +409,12 @@ export function mongoEnvironmentLookup(db: Db): EnvironmentLookup {
 
 export interface AcquireOptions {
   rescueOnRelease?: boolean | 'retain';
+  /**
+   * Open a lane's kept volume again for its rescue, on its machine: the spawn
+   * gets no repositories and no branch, so nothing in the folder is fetched,
+   * refreshed or checked out, and the runner is never parked.
+   */
+  reopen?: boolean;
   userId?: string;
   /** Recheck the actual document after waiting for a slot, before spawning. */
   authorize?: (workspace: IWorkspace) => void;
@@ -461,6 +467,7 @@ export interface AcquiredWorkspace {
   nodeId: string;
   containerName: string;
   volumeName: string;
+  reopened?: boolean;
 }
 
 export class WorkspaceSession {
@@ -476,7 +483,8 @@ export class WorkspaceSession {
     private readonly queue: LifecycleQueue,
     private readonly leaseDurationMs: number,
     /** See `AcquireOptions.delegatedFromUserId`. Audit only; usually absent. */
-    private readonly delegatedFromUserId?: string
+    private readonly delegatedFromUserId?: string,
+    private readonly connect?: RescueDeps['connect'],
   ) {}
 
   get environmentId(): string {
@@ -516,26 +524,24 @@ export class WorkspaceSession {
    * and an explicit release cannot double-release.
    *
    * `rescue`: the lane did not end normally (failed, cancelled, stuck). Only
-   * then is unpushed work saved; a lane that ended normally never pushes by
+   * then is unpushed work saved, from the volume opened again after this
+   * runner is gone (see rescue.ts); a lane that ended normally never pushes by
    * itself. A checkout whose lease recovery has claimed is rescued there.
+   * `keep`: the volume stays whatever the mode.
    */
-  async release(options: { skipSnapshot?: boolean; computeSeconds?: number; rescue?: boolean } = {}): Promise<void> {
+  async release(options: { skipSnapshot?: boolean; computeSeconds?: number; rescue?: boolean; keep?: boolean } = {}): Promise<void> {
     if (this.released) return;
     this.released = true;
-    const { workspace, checkout, nodeId } = this.acquired;
-    if (options.rescue && this.leaseLost) {
-      console.warn(`[WorkspaceSession] ${workspace.workspaceId}/${checkout.checkoutId}: lease claimed by recovery; not rescuing twice`);
-    } else if (options.rescue && checkout.rescueOnRelease && checkout.repos?.length) {
-      try {
-        this.rescue = await rescueCheckout(this.queue, workspaceNodeQueue(nodeId), workspace, checkout);
-      } catch {
-        this.rescue = [{ repository: workspace.workspaceId, branch: '', status: 'failed' }];
-      }
-    }
     this.stopRenewing();
+    const { workspace, checkout, nodeId } = this.acquired;
+    if (options.rescue && checkout.rescueOnRelease && checkout.repos?.length) {
+      if (this.leaseLost) return;
+      this.rescue = await endLane(this.repo, { queue: this.queue, connect: this.connect }, workspace, checkout);
+      return;
+    }
 
     // Recovery owns a claimed checkout's volume; never remove it from here.
-    const retain = this.leaseLost || this.rescue.some(r => !['saved', 'clean', 'pushed'].includes(r.status));
+    const retain = this.leaseLost || options.keep === true;
     const skipSnapshot = retain || (options.skipSnapshot ?? checkout.mode === 'branch');
     // Branch checkouts never update trunk snapshots and never park a runner:
     // their per-run volume is removed on release so later runs start clean.
@@ -543,7 +549,7 @@ export class WorkspaceSession {
     // Above zero the node keeps the runner alive instead of destroying it, and
     // the next checkout adopts it. The environment id travels with the request
     // so an operator finding the marker knows what is registered in there.
-    const idleSeconds = retain || checkout.mode === 'branch' ? 0 : hotIdleSeconds(workspace.config);
+    const idleSeconds = retain || this.acquired.reopened || checkout.mode === 'branch' ? 0 : hotIdleSeconds(workspace.config);
     let snapshotMeta:
       | { snapshotId: string; snapshotSizeBytes: number; fileCount: number; computeSeconds: number }
       | undefined;
@@ -582,15 +588,9 @@ export class WorkspaceSession {
             : {}),
           ...(this.delegatedFromUserId ? { delegatedFromUserId: this.delegatedFromUserId } : {}),
         }),
-        ...(retain ? { removeVolume: false, failed: true } : {}),
+        ...(retain ? { removeVolume: false } : {}),
       };
-      const nodeQueue = workspaceNodeQueue(nodeId);
-      // The offline node must see the rescue before any teardown. Never
-      // spend the snapshot deadline waiting for a node known to be down.
-      const pending = this.rescue.some(r => r.status === 'pending');
-      const result = pending && this.queue.enqueue
-        ? await this.queue.enqueue(nodeQueue, 'snapshot', data)
-        : await this.queue.runJob(nodeQueue, 'snapshot', data, SNAPSHOT_TIMEOUT_MS);
+      const result = await this.queue.runJob(workspaceNodeQueue(nodeId), 'snapshot', data, SNAPSHOT_TIMEOUT_MS);
       volumeRemoved = result?.volumeRemoved === true;
       parked = checkout.mode !== 'branch' && result?.parked === true;
       parkedUntil = typeof result?.parkedUntil === 'number' ? new Date(result.parkedUntil) : null;
@@ -653,7 +653,6 @@ export class WorkspaceSession {
       commitTrunkSnapshot: allowTrunkSnapshot && !!snapshotMeta,
       snapshotMeta,
       outcome,
-      ...(this.rescue.length ? { rescue: this.rescue } : {}),
       volumeRemoved,
       parked: parked && !volumeRemoved,
       ...(retention ? { retention } : {}),
@@ -763,6 +762,7 @@ export async function acquireWorkspace(
     environments?: EnvironmentLookup;
     now?: () => number;
     sleep?: (ms: number) => Promise<void>;
+    connect?: RescueDeps['connect'];
   } = {}
 ): Promise<WorkspaceSession> {
   const queue = deps.queue ?? bullLifecycleQueue;
@@ -809,7 +809,7 @@ export async function acquireWorkspace(
 
   try {
     options.authorize?.(workspace);
-    const repos = workspaceRepos(workspace.config);
+    const repos = options.reopen ? [] : workspaceRepos(workspace.config);
     // A branch checkout starts from a fresh clone, so the machine that ran this
     // repository last has nothing for it. Following the pin put four lanes of one
     // repository on one machine. The shared queue knows how busy each machine is,
@@ -819,7 +819,7 @@ export async function acquireWorkspace(
       : await resolveSpawnQueue(queue, workspace, options.nodeId, now());
     // A parked runner only counts for exclusive trunk checkouts on the node
     // holding it. Branch checkouts start clean and never adopt a parked runner.
-    const parked = checkout.mode === 'exclusive' ? activeParkedCheckout(workspace, now()) : null;
+    const parked = checkout.mode === 'exclusive' && !options.reopen ? activeParkedCheckout(workspace, now()) : null;
     preferParked = !!parked && spawnQueue === workspaceNodeQueue(parked.nodeId);
     const jobRepos = await Promise.all(repos.map(async repo => {
       const installation = await resolveGithubInstallation(workspace.userId, repo.url);
@@ -834,10 +834,10 @@ export async function acquireWorkspace(
       rregToken,
       mode: checkout.mode,
       checkoutKey: checkout.checkoutKey,
-      branch: checkout.branch,
+      ...(options.reopen ? {} : { branch: checkout.branch }),
       apiUrl: options.apiUrl ?? process.env.WEBAPP_PUBLIC_URL ?? 'https://app.redbtn.io',
       ...repositoryFields(jobRepos),
-      ...(!repos.length ? { gitBranch: workspace.config?.gitBranch || 'main' } : {}),
+      ...(!repos.length && !options.reopen ? { gitBranch: workspace.config?.gitBranch || 'main' } : {}),
       // The workspace's own user: the caller on a delegated run, and the
       // only identity the worker resolves credentials against.
       ownerUserId: workspace.userId,
@@ -962,8 +962,9 @@ export async function acquireWorkspace(
       nodeId: spawn.nodeId,
       containerName: spawn.containerName,
       volumeName: spawn.volumeName,
+      ...(options.reopen ? { reopened: true } : {}),
     };
-    return new WorkspaceSession(repo, acquired, queue, leaseDurationMs, options.delegatedFromUserId);
+    return new WorkspaceSession(repo, acquired, queue, leaseDurationMs, options.delegatedFromUserId, deps.connect);
   } catch (err) {
     // A spawn-side failure leaves nothing running — the worker destroys the
     // container itself — but a failure AFTER the spawn resolved leaves one up

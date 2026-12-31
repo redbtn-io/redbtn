@@ -545,9 +545,8 @@ export class Red {
         redis: this.redis,
         getDb: getReaperDb,
         reapLanes: async db => {
-          const { WorkspaceRepository } = await import('./lib/workspaces/WorkspaceRepository');
-          return new WorkspaceRepository(db as unknown as import('mongodb').Db)
-            .reapStaleCheckouts(undefined, { lanesOnly: true });
+          const { recoverLanes } = await import('./lib/workspaces/rescue');
+          return recoverLanes(db as unknown as import('mongodb').Db);
         },
         nodeId: this.nodeId,
       });
