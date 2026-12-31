@@ -300,6 +300,38 @@ describe('WorkspaceRepository (real MongoDB CAS engine)', () => {
     expect(ws!.checkoutHistory![0].rescue).toEqual(archived!.rescue);
   });
 
+  it.skipIf(!available).each([
+    ['a run id that is not branch-safe', 'auto:nightly.2026-12-30', async () => ({ status: 'saved' })],
+    ['a rescue that throws', 'run_throws', async () => { throw new Error('node exploded'); }],
+  ] as const)('never wedges the workspace on %s', async (_label, runId, answer) => {
+    const target = { url: 'https://github.com/org/repo', path: '', branch: 'main' };
+    const { workspaceId } = await mkWorkspace({ config: { repos: [target] } });
+    const { checkout } = await repo.checkoutWorkspace({
+      workspaceId, runId, workerId: 'w', mode: 'exclusive', leaseDurationMs: 1, rescueOnRelease: true,
+    });
+    await repo.bindCheckoutRuntime(workspaceId, checkout.checkoutId, runId, {
+      environmentId: 'env', nodeId: 'n1', volumeName: 'v', repos: [{ ...target, commit: '' }],
+    });
+    await new Promise(r => setTimeout(r, 25));
+    const branches: string[] = [];
+    const queue = {
+      async hasWorkers() { return true; },
+      async enqueue() {},
+      async runJob(_q: string, _name: string, data: Record<string, unknown>) {
+        branches.push(String(data.branch));
+        return { branch: data.branch, ...(await answer()) };
+      },
+    };
+    const result = await repo.reapStaleCheckouts(undefined, { lanesOnly: true, queue });
+    expect(result.reapedCount).toBe(1);
+    expect(branches[0]).toMatch(/^red\/rescue-(h[0-9a-f]{32}|run_throws)$/);
+    const ws = await repo.getWorkspace(workspaceId);
+    expect(ws!.activeCheckouts).toHaveLength(0);
+    expect(ws!.checkoutHistory!.at(-1)!.rescue![0].status).toBe(runId === 'run_throws' ? 'failed' : 'saved');
+    // The slot is free again.
+    await expect(repo.checkoutWorkspace({ workspaceId, runId: 'next', workerId: 'w', mode: 'exclusive' })).resolves.toBeTruthy();
+  });
+
   it.skipIf(!available)('reaps only expired checkouts', async () => {
     const ws = await mkWorkspace({ maxConcurrentCheckouts: 4 } as any);
     await repo.checkoutWorkspace({ workspaceId: ws.workspaceId, runId: 'dead', workerId: 'w', mode: 'branch', checkoutKey: 'dead', leaseDurationMs: 1 });
