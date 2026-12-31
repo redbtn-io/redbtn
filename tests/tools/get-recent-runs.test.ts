@@ -226,6 +226,16 @@ describe('get_recent_runs — recent activity', () => {
     expect(JSON.parse(result.content[0].text).runs[0]).toMatchObject({ runId: 'r', rescue });
   });
 
+  test('reads one run by id with the runs it waited for, for a run that continues it', async () => {
+    const waitedFor = [{ runId: 'child', status: 'interrupted' }];
+    const db = activity([{ runId: 'r', status: 'interrupted', waitedFor }]);
+    const result = await getRecentRunsTool.handler({ runId: 'r' }, ctx);
+    expect(db.find).toHaveBeenCalledWith({ userId: 'me', runId: 'r' }, expect.objectContaining({
+      projection: expect.objectContaining({ waitedFor: 1 }),
+    }));
+    expect(JSON.parse(result.content[0].text).runs[0]).toMatchObject({ runId: 'r', waitedFor });
+  });
+
   test('filters before limiting and falls back to state.data.userId', async () => {
     const db = activity([]);
     const since = row.startedAt.toISOString();

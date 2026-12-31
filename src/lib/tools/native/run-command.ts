@@ -63,6 +63,7 @@ import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { resolveRunUserIdOrEmpty } from './_run-identity';
 import { runControlRegistry } from '../../run/RunControlRegistry';
+import { outputCounts } from '../../run/waiting';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -276,6 +277,7 @@ const runCommandTool: NativeToolDefinition = {
 
     try {
       let streamedBytes = 0;
+      const outputCounted = outputCounts(runId);
       // Isolate nested CLI invocations: a `redbtn` run inside this tool
       // must not resolve the parent session pointer (phantom turns).
       // The CLI honors REDBTN_NO_SESSION=1 (SessionManager.existing);
@@ -299,6 +301,7 @@ const runCommandTool: NativeToolDefinition = {
               console.warn('[run_command] onChunk callback error:', msg);
             }
           }
+          if (!publisher) outputCounted();
           if (publisher) {
             try {
               (publisher as AnyObject).publish({
@@ -374,6 +377,7 @@ const runCommandTool: NativeToolDefinition = {
             exitCode: isAbort ? 130 : 1,
             error: errorMessage,
             code,
+            mayHaveRun: (err as { mayHaveRun?: boolean })?.mayHaveRun,
             durationMs: duration,
           }),
         }],

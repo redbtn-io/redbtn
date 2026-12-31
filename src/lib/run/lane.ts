@@ -32,10 +32,11 @@ export class Lane {
     if (lanes.get(this.runId) === this) lanes.delete(this.runId);
   }
 
-  activity(): void {
+  /** `at`: when it happened, for activity copied from a run this lane waits for. */
+  activity(at = Date.now()): void {
     // A tool error caused by cancelling the silent attempt is not a reply.
-    if (this.unwinding) return;
-    this.lastActivity = Date.now();
+    if (this.unwinding || at < this.lastActivity) return;
+    this.lastActivity = at;
     this.askedAt = undefined;
   }
 

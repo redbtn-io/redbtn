@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { rescueFixture } from '../workspaces/rescue-fixture';
 import { RunKeys } from '../../src/lib/run/types';
 
 vi.mock('../../src/lib/workspaces/github-installations', () => ({
@@ -213,8 +212,24 @@ describe('run progress watchdog', () => {
       const { describeRescue } = await import('../../src/lib/workspaces/rescue');
       const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
       const { redis, values } = makeRedis();
-      const fixture = rescueFixture(reason);
-      const { runId, session } = fixture;
+      const runId = 'run_' + reason.replace(/ /g, '_');
+      const branch = 'red/rescue-' + runId;
+      // The real release and rescue are covered with MongoDB and Git in rescue-reopen.test.ts.
+      const releases: boolean[] = [];
+      // A cancel or a stuck lane answers before its rescue ends; the test lets it end.
+      let finishRescue!: () => void;
+      const rescued = new Promise<void>(resolve => { finishRescue = resolve; });
+      if (reason !== 'cancelled' && reason !== 'stuck') finishRescue();
+      const session = {
+        rescue: [] as any[],
+        async release({ rescue }: { rescue?: boolean }) {
+          releases.push(!!rescue);
+          if (!rescue) return;
+          await rescued;
+          const status = reason === 'secret' ? 'secret' : reason === 'offline' ? 'waiting' : 'saved';
+          session.rescue = [{ repository: '', branch, status, node: 'n1' }];
+        },
+      };
       const normal = reason === 'done';
       const graph = {
         config: { name: 'Lane', config: { lane: true }, nodes: [{ id: 'agent' }] },
@@ -255,40 +270,27 @@ describe('run progress watchdog', () => {
         expect(values.has(RunKeys.lock('conv-rescue'))).toBe(false);
         if (normal) {
           // A lane that ended normally never pushes anything by itself.
-          expect(fixture.jobs).toEqual(['snapshot']);
-          expect(fixture.removeVolume()).toBe(true);
-          expect(fixture.branchExists()).toBe(false);
-          expect(message).not.toMatch(/rescue|kept volume|being checked/);
+          expect(releases).toEqual([false]);
+          expect(message).not.toMatch(/saved|Waiting|being checked/);
           return;
         }
         if (reason === 'cancelled' || reason === 'stuck') {
           // The run answered before the rescue finished; the result follows on the run.
           expect(message).toContain('being checked');
-          if (reason === 'cancelled') expect(readState(values, runId).rescue).toBeUndefined();
+          expect(readState(values, runId).rescue).toBeUndefined();
+          finishRescue();
         }
         await vi.waitFor(() => expect(readState(values, runId).rescue).toBeDefined(), { timeout: 30_000, interval: 50 });
-        const recorded = readState(values, runId).rescue[0];
-        expect(fixture.jobs).toEqual(['rescue', 'snapshot']);
-        expect(fixture.released).toHaveBeenCalledTimes(1);
-        expect(fixture.removeVolume()).toBe(!['secret', 'offline'].includes(reason));
-        if (reason === 'secret') {
-          expect(recorded.status).toBe('secret');
-          expect(message).toMatch(/contains a secret.*kept volume/);
-          expect(fixture.branchExists()).toBe(false);
-        } else if (reason === 'offline') {
-          expect(recorded.status).toBe('pending');
-          expect(message).toContain('unconfirmed');
-          expect(fixture.branchExists()).toBe(false);
-          await fixture.reconnect();
-          expect(fixture.read()).toBe(reason);
-        } else {
-          expect(recorded.status).toBe('saved');
-          if (reason === 'failed' || reason === 'limit reached') expect(message).toContain('pushed to red/rescue-' + runId);
-          expect(fixture.read()).toBe(reason);
-        }
+        const recorded = readState(values, runId);
+        expect(releases).toEqual([true]);
+        expect(recorded.rescue[0].status).toBe(reason === 'secret' ? 'secret' : reason === 'offline' ? 'waiting' : 'saved');
+        expect(recorded.rescueMessage).toBe(reason === 'secret'
+          ? 'Not saved: it looks like it contains a secret; it stays on the kept volume.'
+          : reason === 'offline' ? 'Waiting for n1.' : 'Work saved to ' + branch + '.');
+        if (reason === 'failed' || reason === 'limit reached') expect(message).toContain('Work saved to ' + branch);
         expect(readState(values, runId).status).toBe(final.status);
       } finally {
-        fixture.cleanup();
+        runControlRegistry.unregister(runId);
       }
     });
 

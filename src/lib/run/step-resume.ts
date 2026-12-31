@@ -292,11 +292,16 @@ export function shrinkMessages(messages: StoredMessage[], maxBytes: number): Sto
   return out;
 }
 
-export function noticeFor(newPrompt: string): string {
+export function noticeFor(newPrompt: string, previousRunId?: string): string {
   if (newPrompt.includes(INTERRUPT_NOTICE_TAG)) return newPrompt;
+  // What the archive holds: how it ended, saved work, and the runs it waited for.
+  const record = previousRunId
+    ? `How the earlier run ended is recorded: get_recent_runs with {"runId": "${previousRunId}", "includeOutput": true} ` +
+      `gives its status and error, where unsaved work was saved, and the runs it was waiting for with how each ended. `
+    : '';
   return (
     `${INTERRUPT_NOTICE_TAG} You were interrupted mid-turn. Everything above is your own work so far, exactly as ` +
-    `you left it; a tool call that was still running did not finish. A new message has arrived. Decide from it ` +
+    `you left it; a tool call that was still running did not finish. ${record}A new message has arrived. Decide from it ` +
     `whether to continue the interrupted work or pivot: do not redo work you already did, and if the new message ` +
     `is about something else, answer it and say what is left of the earlier task.\n\nNew message:\n${newPrompt}`
   );
@@ -420,7 +425,9 @@ export function appendToLastUser(baseMessages: AnyObject[], text: string): AnyOb
   return [...out, new lc.HumanMessage({ content: text })];
 }
 
-export function buildContinuedMessages(baseMessages: AnyObject[], resumed: StoredMessage[], notice?: string): AnyObject[] {
+export function buildContinuedMessages(
+  baseMessages: AnyObject[], resumed: StoredMessage[], notice?: string, previousRunId?: string,
+): AnyObject[] {
   const freshSystem = baseMessages.filter((m) => messageType(m) === 'system');
   let lastUser = -1;
   for (let i = baseMessages.length - 1; i >= 0; i--) {
@@ -441,9 +448,9 @@ export function buildContinuedMessages(baseMessages: AnyObject[], resumed: Store
   } else if (Array.isArray(newContent)) {
     const text = contentText(newContent);
     const rest = newContent.filter((p: AnyObject) => !(p && p.type === 'text'));
-    continued = new lc.HumanMessage({ content: [{ type: 'text', text: noticeFor(text) }, ...rest] as never });
+    continued = new lc.HumanMessage({ content: [{ type: 'text', text: noticeFor(text, previousRunId) }, ...rest] as never });
   } else {
-    continued = new lc.HumanMessage({ content: noticeFor(contentText(newContent ?? '')) });
+    continued = new lc.HumanMessage({ content: noticeFor(contentText(newContent ?? ''), previousRunId) });
   }
   return [...freshSystem, ...history, continued];
 }
@@ -527,7 +534,7 @@ export class StepResumeTracker {
   /** API: the opening messages for this step (seeded when continuing). */
   seed(baseMessages: AnyObject[]): AnyObject[] {
     const msgs = this.resumed?.messages?.length
-      ? buildContinuedMessages(baseMessages, this.resumed.messages, this.checkIn ? CHECK_IN : undefined)
+      ? buildContinuedMessages(baseMessages, this.resumed.messages, this.checkIn ? CHECK_IN : undefined, this.previousRunId)
       : this.checkIn ? appendToLastUser(baseMessages, CHECK_IN) : [...baseMessages];
     this.messagesRef = msgs;
     return msgs;
@@ -549,7 +556,7 @@ export class StepResumeTracker {
 
   /** CLI: the prompt for this attempt (resumed sessions get only the new message). */
   userPrompt(original: string): string {
-    if (this.resumed) return this.checkIn ? CHECK_IN : noticeFor(original);
+    if (this.resumed) return this.checkIn ? CHECK_IN : noticeFor(original, this.previousRunId);
     return this.checkIn ? `${original}\n\n${CHECK_IN}` : original;
   }
 

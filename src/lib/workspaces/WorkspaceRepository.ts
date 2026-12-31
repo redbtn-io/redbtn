@@ -1,5 +1,5 @@
 import { normalizeRepos, repositoryFields, workspaceRepos } from './repositories';
-import type { LifecycleQueue } from './WorkspaceLifecycle';
+import type { RescueDeps, RescueReport } from './rescue';
 import type { WorkspaceRepo, WorkspaceRepoStatus } from './types';
 import { decideRepositoryChange, normalizePullRequestUrl } from '../permissions/workspace-grants';
 import type { CapabilityProfile } from '../permissions/types';
@@ -101,7 +101,7 @@ export const CHECKOUT_HISTORY_LIMIT = 50;
 export class WorkspaceRepository {
   private collectionName = 'agentWorkspaces';
 
-  constructor(private db: Db) {}
+  constructor(readonly db: Db) {}
 
   private get collection(): Collection<IWorkspace> {
     return this.db.collection<IWorkspace>(this.collectionName);
@@ -113,6 +113,7 @@ export class WorkspaceRepository {
     await this.collection.createIndex({ 'activeCheckouts.checkoutId': 1 });
     await this.collection.createIndex({ 'activeCheckouts.checkoutKey': 1 });
     await this.collection.createIndex({ 'activeCheckouts.environmentId': 1 });
+    await this.collection.createIndex({ 'checkoutHistory.rescue.status': 1 }, { sparse: true });
     await this.collection.createIndex({ 'activeCheckouts.leaseExpiresAt': 1 });
   }
 
@@ -564,10 +565,9 @@ export class WorkspaceRepository {
       releasedAt,
       durationMs: Math.max(0, releasedAt.getTime() - acquiredAt.getTime()),
       outcome: options.outcome === 'error' ? 'error' : 'released',
-      ...(options.rescue?.length ? { rescue: options.rescue } : {}),
-      // A rescue queued for an offline node runs after this release. The node
-      // verifies it against this entry, including the base commit it cloned.
-      ...(options.rescue?.some(r => r.status === 'pending') && checkout.repos?.length ? { repos: checkout.repos } : {}),
+      // A rescue tried later works from this entry: the repositories and
+      // their base commits, and the volume it keeps.
+      ...(options.rescue?.length ? { rescue: options.rescue, repos: checkout.repos ?? [], volumeName: checkout.volumeName } : {}),
       ...(options.volumeRemoved === true ? { volumeRemoved: true } : {}),
       ...(options.parked === true ? { parked: true } : {}),
       ...(snapshotId ? { snapshotId } : {}),
@@ -665,9 +665,27 @@ export class WorkspaceRepository {
     }
   }
 
+  /** Only while the rescue still waits: a later attempt never overwrites an earlier result. */
+  async recordRescue(workspaceId: string, checkoutId: string, rescue: RescueReport[]): Promise<boolean> {
+    const res = await this.collection.updateOne(
+      { workspaceId, checkoutHistory: { $elemMatch: { checkoutId, 'rescue.status': 'waiting' } } } as Filter<IWorkspace>,
+      { $set: { 'checkoutHistory.$.rescue': rescue, updatedAt: new Date() } } as any,
+    );
+    return res.modifiedCount === 1;
+  }
+
+  async waitingRescues(): Promise<Array<{ workspaceId: string; checkoutId: string }>> {
+    const docs = await this.collection
+      .find({ 'checkoutHistory.rescue.status': 'waiting' } as Filter<IWorkspace>, { projection: { workspaceId: 1, checkoutHistory: 1 } })
+      .limit(200).maxTimeMS(5000).toArray();
+    return docs.flatMap(ws => (ws.checkoutHistory ?? [])
+      .filter(h => h.rescue?.some(r => r.status === 'waiting'))
+      .map(h => ({ workspaceId: ws.workspaceId, checkoutId: h.checkoutId })));
+  }
+
   async reapStaleCheckouts(
     workspaceId?: string,
-    options: { lanesOnly?: boolean; queue?: LifecycleQueue } = {},
+    options: { lanesOnly?: boolean; rescue?: RescueDeps } = {},
   ): Promise<{ reapedCount: number }> {
     const now = new Date();
     const query: Record<string, any> = {
@@ -705,30 +723,14 @@ export class WorkspaceRepository {
             } },
           );
           if (claimed.modifiedCount !== 1) continue;
-          // One checkout must never stop the sweep or keep its claim forever:
-          // the claim refreshes the lease, so a throw here would hold the slot.
-          let rescue: import('./rescue').RescueReport[];
+          // One checkout must never stop the sweep. A throw before the release
+          // leaves the claim to expire, and the next sweep takes it again.
           try {
-            const { rescueCheckout } = await import('./rescue');
-            const { bullLifecycleQueue, workspaceNodeQueue } = await import('./WorkspaceLifecycle');
-            rescue = await rescueCheckout(options.queue ?? bullLifecycleQueue, workspaceNodeQueue(checkout.nodeId), ws, checkout);
-          } catch (err) {
-            console.warn('[WorkspaceRepository] rescue of expired lane failed', checkout.runId, (err as Error)?.message);
-            rescue = [{ repository: ws.workspaceId, branch: '', status: 'failed' }];
-          }
-          // An orphan's publisher has gone. Preserve the branch or skip reason
-          // on the archived result without changing its terminal verdict.
-          await this.db.collection('runEvents').updateOne(
-            { runId: checkout.runId, userId: ws.userId },
-            { $set: { rescue } },
-          ).catch(() => console.warn('[WorkspaceRepository] could not annotate rescued run', checkout.runId));
-          try {
-            await this.releaseWorkspace({ workspaceId: ws.workspaceId, checkoutId: checkout.checkoutId,
-              runId: checkout.runId, outcome: 'error', rescue });
+            const { endLane } = await import('./rescue');
+            await endLane(this, options.rescue ?? { queue: (await import('./WorkspaceLifecycle')).bullLifecycleQueue }, ws, checkout);
             reapedCount++;
           } catch (err) {
-            // Its original owner released it meanwhile; nothing is held.
-            console.warn('[WorkspaceRepository] expired lane already released', checkout.runId, (err as Error)?.message);
+            console.warn('[WorkspaceRepository] expired lane not ended', checkout.runId, (err as Error)?.message);
           }
         } else expiredIds.push(checkout.checkoutId);
       }

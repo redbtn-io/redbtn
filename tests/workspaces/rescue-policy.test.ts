@@ -1,13 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { lineHasSecret, patchHasSecret } from '../../src/lib/workspaces/rescue-secrets';
-import { describeRescue, rescueCheckout } from '../../src/lib/workspaces/rescue';
-import { WorkspaceSession, LEASE_RENEW_INTERVAL_MS, type LifecycleQueue } from '../../src/lib/workspaces/WorkspaceLifecycle';
-import { WorkspaceLeaseLostError } from '../../src/lib/workspaces/types';
-
-vi.mock('../../src/lib/workspaces/github-installations', () => ({
-  resolveGithubInstallation: async () => ({ installationId: 7 }),
-  isMissingInstallation: () => false,
-}));
+import { describeRescue } from '../../src/lib/workspaces/rescue';
 
 describe('rescue secret detection', () => {
   it('lets code that only names a credential through', () => {
@@ -42,90 +35,19 @@ describe('rescue secret detection', () => {
 });
 
 describe('rescue reports', () => {
-  it('says one sentence per repository and nothing when nothing was needed', () => {
-    const base = { repository: 'org/app', branch: 'red/rescue-run_1' };
+  it('says what the run shows in one sentence, and nothing when nothing was needed', () => {
+    const base = { repository: '', branch: 'red/rescue-run_1', node: '10.100.0.4' };
     expect(describeRescue({ ...base, status: 'clean' })).toBe('');
-    expect(describeRescue({ ...base, status: 'denied' })).toBe('org/app: this lane may not push, so its unsaved work stays on the kept volume.');
-    for (const status of ['saved', 'secret', 'exists', 'too-large', 'missing', 'pending', 'unsupported', 'failed'] as const) {
+    expect(describeRescue({ ...base, status: 'saved' })).toBe('Work saved to red/rescue-run_1.');
+    expect(describeRescue({ ...base, status: 'waiting' })).toBe('Waiting for 10.100.0.4.');
+    expect(describeRescue({ ...base, status: 'denied' })).toBe('Not saved: this lane may not push; it stays on the kept volume.');
+    expect(describeRescue({ ...base, status: 'expired' })).toBe('Not saved: 10.100.0.4 did not come back within 7 days.');
+    expect(describeRescue({ ...base, status: 'reused' })).toBe('Not saved: a newer run used the folder after this lane ended.');
+    expect(describeRescue({ ...base, repository: 'api', status: 'failed', reason: 'the push did not complete.' }))
+      .toBe('api: Not saved: the push did not complete; it stays on the kept volume.');
+    for (const status of ['secret', 'exists', 'too-large', 'missing', 'failed'] as const) {
       const text = describeRescue({ ...base, status });
-      expect(text.split(/\.\s/).length, status).toBe(1);
-      expect(text.endsWith('.'), status).toBe(true);
-    }
-    expect(describeRescue({ ...base, status: 'failed', reason: 'Took longer than 240 s; nothing was pushed.' }))
-      .toBe('org/app: saving to red/rescue-run_1 failed (Took longer than 240 s; nothing was pushed), so the work stays on the kept volume.');
-  });
-
-  const workspace: any = { workspaceId: 'ws', userId: 'u', config: { repos: [{ url: 'https://github.com/org/app', path: '', branch: 'main' }] } };
-  const checkout: any = { checkoutId: 'c', runId: 'run_1', rescueOnRelease: true, repos: [{ url: 'https://github.com/org/app', path: '', branch: 'main' }] };
-  const queue = (runJob: LifecycleQueue['runJob']): LifecycleQueue => ({ runJob, hasWorkers: async () => true, enqueue: async () => {} });
-
-  it('reports a node that predates the rescue job as unsupported', async () => {
-    const [report] = await rescueCheckout(queue(async () => {
-      throw new Error('rescue failed on workspace-lifecycle--n: Unknown workspace lifecycle action: rescue (job: rescue)');
-    }), 'q', workspace, checkout);
-    expect(report.status).toBe('unsupported');
-  });
-
-  it('accepts the new node answers and never repeats a credential in a reason', async () => {
-    const [report] = await rescueCheckout(queue(async (_q, _n, data) => ({
-      branch: data.branch, status: 'too-large', reason: 'Push to https://x:ghp_' + 'A'.repeat(36) + '@github.com refused',
-    })), 'q', workspace, checkout);
-    expect(report.status).toBe('too-large');
-    expect(report.reason).not.toContain('ghp_');
-  });
-});
-
-describe('release gate', () => {
-  function setup(rescueOnRelease: true | 'retain') {
-    const jobs: Array<{ name: string; data: any }> = [];
-    const store: any = {
-      releaseWorkspace: vi.fn(async () => {}), clearWorkspaceNode: async () => {}, setWorkspaceNode: async () => {},
-      setParkedCheckout: async () => {}, clearParkedCheckout: async () => {},
-      renewWorkspaceLease: vi.fn(async () => { throw new WorkspaceLeaseLostError('claimed by recovery'); }),
-    };
-    const q: LifecycleQueue = {
-      hasWorkers: async () => true, enqueue: async () => {},
-      async runJob(_q, name, data) {
-        jobs.push({ name, data });
-        return name === 'rescue' ? { branch: data.branch, status: 'saved' } : { volumeRemoved: data.removeVolume === true };
-      },
-    };
-    const repo = { url: 'https://github.com/org/app', path: '', branch: 'main' };
-    const session = new WorkspaceSession(store, {
-      workspace: { workspaceId: 'ws', userId: 'u', config: { repos: [repo] } },
-      checkout: { checkoutId: 'c', runId: 'run_1', mode: 'branch', checkoutKey: 'k', rescueOnRelease, repos: [repo] },
-      nodeId: 'n',
-    } as any, q, 1_800_000);
-    return { session, jobs, store };
-  }
-
-  it('a normal end never asks the node to push', async () => {
-    const { session, jobs } = setup(true);
-    await session.release({ skipSnapshot: true });
-    expect(jobs.map(j => j.name)).toEqual(['snapshot']);
-    expect(jobs[0].data.removeVolume).toBe(true);
-  });
-
-  it('a lane that may not push keeps its volume after an abnormal end', async () => {
-    const { session, jobs } = setup('retain');
-    await session.release({ skipSnapshot: true, rescue: true });
-    expect(session.rescue.map(r => r.status)).toEqual(['denied']);
-    expect(jobs.map(j => j.name)).toEqual(['snapshot']);
-    expect(jobs[0].data).toMatchObject({ removeVolume: false, failed: true });
-  });
-
-  it('a lease that recovery claimed is not rescued twice and its volume stays', async () => {
-    vi.useFakeTimers();
-    try {
-      const { session, jobs, store } = setup(true);
-      session.startRenewing();
-      await vi.advanceTimersByTimeAsync(LEASE_RENEW_INTERVAL_MS + 10);
-      expect(store.renewWorkspaceLease).toHaveBeenCalled();
-      await session.release({ skipSnapshot: true, rescue: true });
-      expect(jobs.map(j => j.name)).toEqual(['snapshot']);
-      expect(jobs[0].data.removeVolume).toBe(false);
-    } finally {
-      vi.useRealTimers();
+      expect(text, status).toMatch(/^Not saved: [^.]+\.$/);
     }
   });
 });

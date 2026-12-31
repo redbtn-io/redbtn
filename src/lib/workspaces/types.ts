@@ -97,8 +97,10 @@ export interface ICheckoutPullRequest {
  */
 export interface ICheckoutHistoryEntry {
   rescue?: import('./rescue').RescueReport[];
-  /** Only with a pending rescue: what the node verifies the queued job against. */
+  /** Only with a rescue: the repositories and base commits it saves from. */
   repos?: WorkspaceRepoStatus[];
+  /** Only with a rescue: the kept volume on `nodeId`. Not deleted while the rescue waits. */
+  volumeName?: string;
   checkoutId: string;
   runId: string;
   mode: CheckoutMode;
