@@ -468,6 +468,8 @@ export interface AcquiredWorkspace {
   containerName: string;
   volumeName: string;
   reopened?: boolean;
+  /** A reopening found no volume (redRun created or restored one). */
+  volumeMissing?: boolean;
 }
 
 export class WorkspaceSession {
@@ -962,7 +964,7 @@ export async function acquireWorkspace(
       nodeId: spawn.nodeId,
       containerName: spawn.containerName,
       volumeName: spawn.volumeName,
-      ...(options.reopen ? { reopened: true } : {}),
+      ...(options.reopen ? { reopened: true, ...(spawn.volumeExisted === false ? { volumeMissing: true } : {}) } : {}),
     };
     return new WorkspaceSession(repo, acquired, queue, leaseDurationMs, options.delegatedFromUserId, deps.connect);
   } catch (err) {

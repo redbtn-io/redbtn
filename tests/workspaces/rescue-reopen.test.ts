@@ -6,7 +6,7 @@
  * rescue-fleet.ts. Skipped without a database.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import { MongoClient, type Db } from 'mongodb';
 import { WorkspaceRepository } from '../../src/lib/workspaces/WorkspaceRepository';
 import { acquireWorkspace, type AcquireOptions } from '../../src/lib/workspaces/WorkspaceLifecycle';
@@ -237,6 +237,17 @@ describe.skipIf(!available)('lane rescue by reopening the kept volume', () => {
     fleet.jobs.length = 0;
     await recoverLanes(db!, deps());
     expect(fleet.jobs).toEqual([]);
+    expect(fleet.branch(url, branch)).toBe('');
+  });
+
+  it('says the work is gone when its volume was deleted meanwhile', async () => {
+    const { session, folder, branch } = await lane('run_deleted', { mode: 'exclusive', checkoutKey: 'trunk' });
+    fleet.online.delete('n1');
+    await session.release({ rescue: true });
+    rmSync(folder, { recursive: true, force: true });
+    fleet.online.add('n1');
+    await recoverLanes(db!, deps());
+    expect(describeRescue((await history('run_deleted')).rescue![0])).toBe('Not saved: the folder is gone.');
     expect(fleet.branch(url, branch)).toBe('');
   });
 

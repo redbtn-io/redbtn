@@ -109,7 +109,7 @@ export function rescueFleet(db: Db) {
       const containerName = `ws_${data.workspaceId}_${data.checkoutId}`;
       containers.set('env_' + data.checkoutId, { name: containerName, node, dir, alive: true, procs: new Set() });
       await db.collection('environments').insertOne({ userId: data.ownerUserId, installId: data.installId, environmentId: 'env_' + data.checkoutId });
-      return { ok: true, nodeId: node, containerName, volumeName: dir.split('/').pop(), repos };
+      return { ok: true, nodeId: node, containerName, volumeName: dir.split('/').pop(), repos, volumeExisted: !fresh };
     }
     if (name === 'snapshot') {
       const container = [...containers.values()].find(c => c.name === `ws_${data.workspaceId}_${data.checkoutId}`);

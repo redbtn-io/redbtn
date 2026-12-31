@@ -49,7 +49,7 @@ async function connectRunner(environmentId: string, userId: string): Promise<Run
   return environmentManager.acquire(env, sshKey, userId);
 }
 
-const ok = (status: RescueStatus) => status === 'saved' || status === 'clean';
+const ok = (status: RescueStatus) => status === 'saved' || status === 'clean' || status === 'missing';
 
 /**
  * A lane that did not end normally. Its runner is stopped with the volume
@@ -122,8 +122,8 @@ export async function retryRescue(
       if (report.status !== 'waiting') { next.push(report); continue; }
       const held = entry.repos?.find(r => r.path === report.repository);
       const target = workspaceRepos(workspace.config).find(r => r.path === report.repository);
-      const result = held && target && sameRepository(held.url, target.url)
-        ? await rescueInRunner(runner, report.repository, entry.runId, held.commit,
+      const result = session.acquired.volumeMissing ? { status: 'missing' as const }
+        : held && target && sameRepository(held.url, target.url) ? await rescueInRunner(runner, report.repository, entry.runId, held.commit,
           () => push(deps.queue, workspace, session.acquired.checkout, target, report.branch))
         : { status: 'failed' as const, reason: 'the workspace repositories changed' };
       next.push({ ...report, ...result });
