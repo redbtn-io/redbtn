@@ -2,8 +2,8 @@ import type { Db } from 'mongodb';
 import { isMissingInstallation, resolveGithubInstallation } from './github-installations';
 import { jobRepo, sameRepository, workerRemote, workspaceRepos } from './repositories';
 import { rescueBranch, rescueInRunner, type RescueStatus, type Runner } from './rescue-git';
-import type { LifecycleQueue, WorkspaceSession } from './WorkspaceLifecycle';
-import type { WorkspaceRepository } from './WorkspaceRepository';
+import { acquireWorkspace, bullLifecycleQueue, buildReleaseJobData, workspaceNodeQueue, type LifecycleQueue, type WorkspaceSession } from './WorkspaceLifecycle';
+import { WorkspaceRepository } from './WorkspaceRepository';
 import { WorkspaceLockedError, type ICheckoutHistoryEntry, type IWorkspace, type IWorkspaceCheckout, type WorkspaceRepo } from './types';
 
 export { rescueBranch, type RescueStatus };
@@ -23,26 +23,16 @@ export const RESCUE_WAIT_MS = 7 * 24 * 60 * 60_000;
 const PUSH_TIMEOUT_MS = 5 * 60_000;
 const SNAPSHOT_TIMEOUT_MS = 15 * 60_000;
 
-const WHY: Partial<Record<RescueStatus, string>> = {
-  denied: 'this lane may not push',
-  secret: 'it looks like it contains a secret',
-  'too-large': 'it is too large to push automatically',
-  missing: 'the folder is gone',
-  reused: 'a newer run used the folder after this lane ended',
-};
-
 /** What the run shows: "Work saved to <branch>", "Waiting for <machine>" or "Not saved: <reason>". */
-export function describeRescue({ repository, status, branch, node, reason }: RescueReport): string {
-  const prefix = repository ? repository + ': ' : '';
-  const machine = node || 'the machine';
-  if (status === 'clean') return '';
-  if (status === 'saved') return prefix + 'Work saved to ' + branch + '.';
-  if (status === 'waiting') return prefix + 'Waiting for ' + machine + '.';
-  const why = status === 'exists' ? branch + ' already holds other work'
-    : status === 'expired' ? machine + ' did not come back within 7 days'
-    : WHY[status] ?? (reason ? reason.replace(/[.\s]+$/, '') : 'the rescue failed');
+export function describeRescue({ repository, status, branch, node = 'the machine', reason }: RescueReport): string {
+  const why = {
+    denied: 'this lane may not push', secret: 'it looks like it contains a secret', exists: branch + ' already holds other work',
+    'too-large': 'it is too large to push automatically', missing: 'the folder is gone',
+    reused: 'a newer run used the folder after this lane ended', expired: node + ' did not come back within 7 days',
+  }[status as string] ?? reason?.replace(/[.\s]+$/, '') ?? 'the rescue failed';
   const kept = ['missing', 'reused', 'expired'].includes(status) ? '' : '; it stays on the kept volume';
-  return prefix + 'Not saved: ' + why + kept + '.';
+  const text = status === 'saved' ? 'Work saved to ' + branch : status === 'waiting' ? 'Waiting for ' + node : 'Not saved: ' + why + kept;
+  return status === 'clean' ? '' : (repository ? repository + ': ' : '') + text + '.';
 }
 
 export interface RescueDeps {
@@ -79,8 +69,7 @@ export async function endLane(
   await repo.releaseWorkspace({ workspaceId, checkoutId, runId, outcome: 'error', rescue: reports });
   await noteRun(repo.db, runId, workspace.userId, reports);
   if (status === 'waiting') return retryRescue(repo, deps, workspaceId, checkoutId);
-  const entry = { checkoutId, mode: checkout.mode, checkoutKey: checkout.checkoutKey, nodeId: checkout.nodeId };
-  if (await reachable(deps.queue, entry.nodeId)) await stopRunner(deps.queue, workspaceId, entry).catch(() => {});
+  if (await reachable(deps.queue, checkout.nodeId)) await stopRunner(deps.queue, workspaceId, checkout).catch(() => {});
   return reports;
 }
 
@@ -115,7 +104,6 @@ export async function retryRescue(
   try {
     // One writer: the lane's runner is gone before the folder opens again.
     await stopRunner(deps.queue, workspaceId, entry);
-    const { acquireWorkspace } = await import('./WorkspaceLifecycle');
     session = await acquireWorkspace(repo.db, {
       workspaceId, userId: workspace.userId, runId: entry.runId, workerId: process.env.HOSTNAME || 'engine',
       checkoutKey: entry.checkoutKey, mode: entry.mode, nodeId: entry.nodeId, reopen: true,
@@ -151,8 +139,6 @@ export async function retryRescue(
 
 /** Every engine's orphan sweep: lanes whose engine died, then rescues waiting for a machine. */
 export async function recoverLanes(db: Db, deps: Partial<RescueDeps> = {}): Promise<void> {
-  const { WorkspaceRepository } = await import('./WorkspaceRepository');
-  const { bullLifecycleQueue } = await import('./WorkspaceLifecycle');
   const repo = new WorkspaceRepository(db);
   const full = { queue: bullLifecycleQueue, ...deps };
   await repo.reapStaleCheckouts(undefined, { lanesOnly: true, rescue: full });
@@ -162,18 +148,14 @@ export async function recoverLanes(db: Db, deps: Partial<RescueDeps> = {}): Prom
   }
 }
 
-async function reachable(queue: LifecycleQueue, nodeId?: string): Promise<boolean> {
-  if (!nodeId) return false;
-  const { workspaceNodeQueue } = await import('./WorkspaceLifecycle');
-  return queue.hasWorkers ? queue.hasWorkers(workspaceNodeQueue(nodeId)) : true;
-}
+const reachable = async (queue: LifecycleQueue, nodeId?: string) =>
+  !!nodeId && (await queue.hasWorkers?.(workspaceNodeQueue(nodeId)) ?? true);
 
 /** Stop and remove the lane's runner; the volume stays. Harmless when it is already gone. */
 async function stopRunner(
   queue: LifecycleQueue, workspaceId: string,
   entry: Pick<ICheckoutHistoryEntry, 'checkoutId' | 'mode' | 'checkoutKey' | 'nodeId'>,
 ): Promise<void> {
-  const { buildReleaseJobData, workspaceNodeQueue } = await import('./WorkspaceLifecycle');
   await queue.runJob(workspaceNodeQueue(entry.nodeId!), 'snapshot', {
     ...buildReleaseJobData({ workspaceId, checkoutId: entry.checkoutId, mode: entry.mode, checkoutKey: entry.checkoutKey, skipSnapshot: true }),
     removeVolume: false,
@@ -184,7 +166,6 @@ async function stopRunner(
 async function push(
   queue: LifecycleQueue, workspace: IWorkspace, checkout: IWorkspaceCheckout, target: WorkspaceRepo, branch: string,
 ): Promise<unknown> {
-  const { workspaceNodeQueue } = await import('./WorkspaceLifecycle');
   const installation = await resolveGithubInstallation(workspace.userId, target.url);
   if (isMissingInstallation(installation.code) || installation.code === 'repository_renamed') {
     throw new Error('No GitHub installation for ' + target.url);

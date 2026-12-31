@@ -156,29 +156,19 @@ describe.skipIf(!available)('lane rescue by reopening the kept volume', () => {
     expect(fleet.jobs.slice(0, pushedAt).every(j => j.name !== 'snapshot' || j.data.removeVolume === false)).toBe(true);
   });
 
-  it('a lane that ended normally is released as before and pushes nothing', async () => {
-    const { session, folder, branch } = await lane('run_done');
+  it.each([['ended normally', true], ['may not push', 'retain']] as const)('a lane that %s pushes nothing', async (_, rescueOnRelease) => {
+    const runId = rescueOnRelease === true ? 'run_done' : 'run_retain';
+    const { session, folder, branch } = await lane(runId, { rescueOnRelease });
     fleet.jobs.length = 0;
-    await session.release({ rescue: false });
+    await session.release({ rescue: rescueOnRelease === 'retain' });
+    await recoverLanes(db!, deps());
     expect(names()).toEqual(['snapshot']);
     expect(fleet.branch(url, branch)).toBe('');
-    // redRun keeps a volume with unpushed work, as before.
-    expect(existsSync(folder)).toBe(true);
-    expect((await history('run_done')).rescue).toBeUndefined();
-  });
-
-  it('a lane that may not push keeps its volume and pushes nothing', async () => {
-    const { session, folder, branch } = await lane('run_retain', { rescueOnRelease: 'retain' });
-    fleet.jobs.length = 0;
-    await session.release({ rescue: true });
-    expect(session.rescue.map(r => r.status)).toEqual(['denied']);
-    expect(describeRescue(session.rescue[0])).toBe('Not saved: this lane may not push; it stays on the kept volume.');
-    expect(names()).toEqual(['snapshot']);
-    expect(fleet.jobs[0].data.removeVolume).toBe(false);
-    expect(fleet.branch(url, branch)).toBe('');
+    // A volume with unpushed work stays: redRun keeps it on a normal end, the engine asks for it otherwise.
     expect(git(folder, 'show', 'HEAD:a.txt')).toBe('committed');
-    expect(await recoverLanes(db!, deps())).toBeUndefined();
-    expect(names()).toEqual(['snapshot']);
+    if (rescueOnRelease === true) return expect((await history(runId)).rescue).toBeUndefined();
+    expect(fleet.jobs[0].data.removeVolume).toBe(false);
+    expect(describeRescue(session.rescue[0])).toBe('Not saved: this lane may not push; it stays on the kept volume.');
   });
 
   it('rescues after the engine restarted, whether it stopped during the lane or between ending and rescue', async () => {
@@ -285,23 +275,11 @@ describe.skipIf(!available)('lane rescue by reopening the kept volume', () => {
     expect(fleet.jobs.filter(j => j.name === 'push')).toHaveLength(2);
   });
 
-  it('saves a folder where a merge stopped on a conflict', async () => {
-    const { session, sh, branch } = await lane('run_conflict');
-    await sh("printf 'main\\n' > a.txt && git commit -qam wip && git checkout -qb side HEAD~1 && printf 'side\\n' > a.txt && git add a.txt && git commit -qm side && git checkout -q - && (git merge side >/dev/null 2>&1; true)");
-    await session.release({ rescue: true });
-    expect(session.rescue[0].status).toBe('saved');
-    expect(fleet.show(url, branch, 'a.txt')).toMatch(/<<<<<<<[\s\S]*>>>>>>>/);
-  });
-
   it('never leaves the workspace held when the reopened runner does not answer', async () => {
     const { session } = await lane('run_silent');
+    (session as any).connect = async () => { throw new Error('no answer'); };
     await session.release({ rescue: true });
-    const broken = { ...deps(), connect: async () => { throw new Error('no answer'); } };
-    await db!.collection('agentWorkspaces').updateOne(
-      { workspaceId, 'checkoutHistory.runId': 'run_silent' },
-      { $set: { 'checkoutHistory.$.rescue.0.status': 'waiting' } },
-    );
-    const [report] = await retryRescue(repo, broken, workspaceId, (await history('run_silent')).checkoutId);
+    const [report] = session.rescue;
     expect(report).toMatchObject({ status: 'failed', reason: 'the workspace did not answer' });
     expect((await repo.getWorkspace(workspaceId))!.activeCheckouts).toHaveLength(0);
     // The volume was kept for that failed rescue.

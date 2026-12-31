@@ -726,8 +726,7 @@ export class WorkspaceRepository {
           // leaves the claim to expire, and the next sweep takes it again.
           try {
             const { endLane } = await import('./rescue');
-            const { bullLifecycleQueue } = await import('./WorkspaceLifecycle');
-            await endLane(this, options.rescue ?? { queue: bullLifecycleQueue }, ws, checkout);
+            await endLane(this, options.rescue ?? { queue: (await import('./WorkspaceLifecycle')).bullLifecycleQueue }, ws, checkout);
             reapedCount++;
           } catch (err) {
             console.warn('[WorkspaceRepository] expired lane not ended', checkout.runId, (err as Error)?.message);
