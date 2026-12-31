@@ -39,14 +39,13 @@ describe('mergeMessageContent', () => {
     ]);
   });
 
-  it('array + array → splices a "\\n\\n" text bridge when boundary is text→text', () => {
+  it('array + array → the second text starts with "\\n\\n" when the boundary is text→text', () => {
     const a = [{ type: 'text', text: 'first' }];
     const b = [{ type: 'text', text: 'second' }];
     const out = mergeMessageContent(a, b);
     expect(out).toEqual([
       { type: 'text', text: 'first' },
-      { type: 'text', text: '\n\n' },
-      { type: 'text', text: 'second' },
+      { type: 'text', text: '\n\nsecond' },
     ]);
   });
 
@@ -57,8 +56,7 @@ describe('mergeMessageContent', () => {
     ]);
     expect(out).toEqual([
       { type: 'text', text: 'intro' },
-      { type: 'text', text: '\n\n' },
-      { type: 'text', text: 'body' },
+      { type: 'text', text: '\n\nbody' },
       { type: 'image_url', image_url: { url: 'u' } },
     ]);
   });
@@ -67,8 +65,7 @@ describe('mergeMessageContent', () => {
     const out = mergeMessageContent([{ type: 'text', text: 'open' }], 'close');
     expect(out).toEqual([
       { type: 'text', text: 'open' },
-      { type: 'text', text: '\n\n' },
-      { type: 'text', text: 'close' },
+      { type: 'text', text: '\n\nclose' },
     ]);
   });
 
@@ -143,13 +140,11 @@ describe('normalizeMessages — multimodal-safe (image part survives merge)', ()
     const parts = out[0].content as Array<Record<string, unknown>>;
     // image_url part remains intact, in position 0, identity-preserved.
     expect(parts[0]).toEqual(imagePart);
-    // The text→text boundary between the trailing text of msg 1 and the
-    // leading text of msg 2 gets a "\n\n" bridge.
+    // Two texts that meet stay apart by a blank line, inside the second one.
     expect(parts).toEqual([
       imagePart,
       { type: 'text', text: 'what is this?' },
-      { type: 'text', text: '\n\n' },
-      { type: 'text', text: 'follow up' },
+      { type: 'text', text: '\n\nfollow up' },
     ]);
   });
 
@@ -190,6 +185,36 @@ describe('normalizeMessages — multimodal-safe (image part survives merge)', ()
     expect(typeof out[0].content).toBe('object');
     expect(JSON.stringify(out[0].content)).not.toContain('[object Object]');
     expect((out[0].content as Array<unknown>).length).toBe(2);
+  });
+});
+
+describe('normalizeMessages — no text part without text', () => {
+  const imagePart = { type: 'image_url', image_url: { url: 'u' } };
+  const blank = (messages: any[]) => messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((p: any) => p.type === 'text' && !p.text.trim());
+
+  it('a picture next to an empty message of the same person', () => {
+    expect(normalizeMessages([{ role: 'user', content: [imagePart] }, { role: 'user', content: '' }])).toEqual([{ role: 'user', content: [imagePart] }]);
+    expect(normalizeMessages([{ role: 'user', content: '' }, { role: 'user', content: [imagePart] }])).toEqual([{ role: 'user', content: [imagePart] }]);
+  });
+
+  it('empty and blank parts that came in', () => {
+    const out = normalizeMessages([
+      { role: 'user', content: [{ type: 'text', text: '' }, imagePart, { type: 'text', text: ' \n' }] },
+      { role: 'assistant', content: 'ok' },
+      { role: 'user', content: [{ type: 'text', text: '' }] },
+    ]);
+    expect(out[0].content).toEqual([imagePart]);
+    expect(out[2].content).toBe('');
+  });
+
+  it('nor does joining make one, also when it runs twice', () => {
+    const out = normalizeMessages([
+      { role: 'user', content: [imagePart, { type: 'text', text: 'my cat' }] },
+      { role: 'user', content: 'Which colour is it?' },
+    ]);
+    expect(blank(out)).toEqual([]);
+    expect(normalizeMessages(out)).toEqual(out);
+    expect(out[0].content.slice(1).map((p: any) => p.text).join('')).toBe('my cat\n\nWhich colour is it?');
   });
 });
 

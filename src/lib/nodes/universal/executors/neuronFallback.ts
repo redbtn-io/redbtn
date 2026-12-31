@@ -226,7 +226,7 @@ function errorChain(err: unknown, max = 5): unknown[] {
 }
 
 /** First numeric HTTP status found anywhere on the error chain. */
-function httpStatusOf(err: unknown): number | undefined {
+export function httpStatusOf(err: unknown): number | undefined {
   for (const node of errorChain(err)) {
     const e = node as Record<string, any>;
     const candidates = [e?.status, e?.statusCode, e?.response?.status, e?.error?.status];
@@ -239,7 +239,7 @@ function httpStatusOf(err: unknown): number | undefined {
 }
 
 /** Lower-cased concatenation of every message/name/code on the chain. */
-function errorText(err: unknown): string {
+export function errorText(err: unknown): string {
   const parts: string[] = [];
   for (const node of errorChain(err)) {
     const e = node as Record<string, any>;

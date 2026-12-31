@@ -14,12 +14,15 @@
  * Here pictures only go when a limit is passed, and then the oldest go until
  * half of it is left: the beginning stays the same for the next N/2 pictures.
  * The choice is replayed from the messages alone (`recentPictures`), so the
- * next turn comes to the same one without anything being stored.
+ * next turn comes to the same one without anything being stored. Only pictures
+ * that a provider refused are remembered (earlierPictures.ts).
  */
 import { attachmentLine, isImageAttachment, withAttachmentLines, type AttachmentRef } from '../../../conversation/attachments';
 import { isToolRefShape, toolRefKey } from '../../../tools/tool-resolver';
 import type { NeuronStepConfig } from '../types';
-import { hubAttachmentId, resolveImageAttachments } from './attachmentImages';
+import { DEFAULT_MAX_IMAGE_BYTES } from '../../../media/image-prep';
+import { MAX_DOWNLOAD_BYTES, hubAttachmentId, resolveImageAttachments } from './attachmentImages';
+import type { EarlierPictures } from './earlierPictures';
 import { resolveAttachmentSource } from './multimodalMessage';
 
 /** Pictures that go along at most: an album of ten still fits. */
@@ -39,6 +42,8 @@ export interface PlaceAttachmentsOptions {
   userId?: string | null;
   /** The agent's tool that opens a picture by its attachment id. */
   openWith?: string;
+  /** Knows which pictures of earlier messages the model refused, and gets to know the ones that go along now. */
+  earlier?: EarlierPictures;
 }
 
 const filesOf = (m: any): AttachmentRef[] =>
@@ -51,6 +56,18 @@ const isUserMessage = (m: any): boolean => m?.role === 'user' || (!m?.role && m?
 export function pictureTool(config: Pick<NeuronStepConfig, 'tools'>): string | undefined {
   const tools: unknown[] = Array.isArray(config.tools) ? config.tools : [];
   return tools.some((ref) => isToolRefShape(ref) && toolRefKey(ref) === 'native:view_image') ? 'view_image' : undefined;
+}
+
+/**
+ * Can that tool open this file? The formats of lib/media/image-prep; a GIF or
+ * WebP only as it is, because it cannot be scaled down. An iPhone's HEIC cannot
+ * be decoded at all.
+ */
+function canOpen(a: AttachmentRef): boolean {
+  const named = /^image\/([\w.+-]+)$/i.exec(a.mimeType ?? '') ?? /\.(\w+)\s*$/.exec(a.filename ?? '');
+  const format = named?.[1].toLowerCase() ?? '';
+  if (/^(gif|webp)$/.test(format)) return (a.size ?? 0) <= DEFAULT_MAX_IMAGE_BYTES;
+  return /^(png|jpe?g)$/.test(format) && (a.size ?? 0) <= MAX_DOWNLOAD_BYTES;
 }
 
 /**
@@ -94,21 +111,23 @@ function withCurrent(messages: any[], current: AttachmentRef[]): { placed: any[]
   return { placed: messages.map((m, i) => (i === last ? { ...m, attachments: [...inLast, ...missing] } : m)), own };
 }
 
-/** Pictures first, then the message's own content, then a line for every file that is not shown. */
-function render(messages: any[], shown: Map<AttachmentRef, string>, openWith?: string): any[] {
+/**
+ * Pictures first, then the message's own content, then a line for every file
+ * that is not shown. `lost`: pictures `openWith` would not get to see either.
+ */
+function render(messages: any[], shown: Map<AttachmentRef, unknown>, openWith?: string, lost: Set<AttachmentRef> = new Set()): any[] {
+  const line = (a: AttachmentRef) => attachmentLine(a, canOpen(a) && !lost.has(a) ? openWith : undefined);
   return messages.map((m) => {
     if (!Array.isArray(m?.attachments)) return m;
     const { attachments: _attachments, ...message } = m;
     const files = filesOf(m);
-    const pictures = files
-      .filter((a) => shown.has(a))
-      .map((a) => ({ type: 'image_url', image_url: { url: shown.get(a) } }));
+    const pictures = files.filter((a) => shown.has(a)).map((a) => shown.get(a));
     const others = files.filter((a) => !shown.has(a));
     if (Array.isArray(message.content)) {
-      const lines = others.map((a) => ({ type: 'text', text: attachmentLine(a, openWith) }));
+      const lines = others.map((a) => ({ type: 'text', text: line(a) }));
       return { ...message, content: [...pictures, ...message.content, ...lines] };
     }
-    const text = withAttachmentLines(String(message.content ?? ''), others, openWith);
+    const text = withAttachmentLines(String(message.content ?? ''), others, line);
     if (!pictures.length) return { ...message, content: text };
     return { ...message, content: text ? [...pictures, { type: 'text', text }] : pictures };
   });
@@ -127,14 +146,19 @@ export async function placeAttachments(messages: any[], options: PlaceAttachment
     .filter(isUserMessage)
     .map((m) => filesOf(m).filter(isImageAttachment))
     .filter((pictures) => pictures.length);
+  const all = perMessage.flat();
   const pixels = new Map(options.loaded.filter((a) => isImageAttachment(a) && a.url).map((a) => [fileKey(a), a]));
 
   const near = recentPictures(perMessage, options.maxBytes > 0 ? options.maxImages : 0, () => 1);
+  // What the model refused, and everything before it: older pictures would only come back in its place.
+  const refused = new Set(all.slice(0, all.map((a) => !!options.earlier?.wasRefused(fileKey(a))).lastIndexOf(true) + 1));
+  const isOwn = (a: AttachmentRef) => own.has(fileKey(a));
+  const goes = (a: AttachmentRef) => isOwn(a) || (near.has(a) && !refused.has(a));
   // By id from the hub, never by a foreign url: such a link may have expired and would fail the model call.
   const tried = new Set(options.current.map(fileKey));
   const wanted = new Set(
-    perMessage.flat()
-      .filter((a) => (near.has(a) || own.has(fileKey(a))) && !tried.has(fileKey(a)))
+    all
+      .filter((a) => goes(a) && !tried.has(fileKey(a)))
       .map((a) => hubAttachmentId({ attachmentId: a.attachmentId })),
   );
   wanted.delete(null);
@@ -147,10 +171,14 @@ export async function placeAttachments(messages: any[], options: PlaceAttachment
   // which stays the same one until the number limit moves it.
   const loaded = perMessage.map((list) => list.filter((a) => near.has(a) && pixels.has(fileKey(a))));
   const light = recentPictures(loaded, options.maxBytes, (a) => pixels.get(fileKey(a))?.size ?? 0);
-  const shown = new Map<AttachmentRef, string>();
-  for (const a of perMessage.flat()) {
+  const shown = new Map<AttachmentRef, unknown>();
+  for (const a of all) {
     const url = pixels.get(fileKey(a))?.url;
-    if (url && (light.has(a) || own.has(fileKey(a)))) shown.set(a, url);
+    if (!url || !goes(a) || !(light.has(a) || isOwn(a))) continue;
+    const part = { type: 'image_url', image_url: { url } };
+    shown.set(a, part);
+    if (!isOwn(a)) options.earlier?.add(part, fileKey(a), attachmentLine(a));
   }
-  return render(placed, shown, options.openWith);
+  const lost = new Set(all.filter((a) => refused.has(a) || (goes(a) && !pixels.has(fileKey(a)))));
+  return render(placed, shown, options.openWith, lost);
 }

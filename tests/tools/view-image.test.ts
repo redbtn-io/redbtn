@@ -117,6 +117,9 @@ describe('view_image', () => {
       expect((await viewImageTool.handler({ attachmentId: 'att_gone' }, ctx())).content[0].text).toContain('NOT_FOUND');
       expect((await viewImageTool.handler({ attachmentId: '../secrets' }, ctx())).content[0].text).toContain('NOT_FOUND');
       expect(hub).toHaveBeenCalledTimes(2);
+      // Asked for by name: tried again, whatever failed a moment ago.
+      hub.mockImplementation(async () => new Response(new Uint8Array(png(40, 30))));
+      expect((await viewImageTool.handler({ attachmentId: 'att_gone' }, ctx())).isError).toBeFalsy();
     } finally {
       vi.unstubAllGlobals();
       vi.unstubAllEnvs();

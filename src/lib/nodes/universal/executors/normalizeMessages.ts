@@ -35,17 +35,22 @@ export function flattenSystemContent(content: unknown): string {
   return '';
 }
 
+/** Content as parts, without text parts that have no text: some providers refuse the whole request over one. */
+function partsOf(content: unknown): any[] {
+  const parts = Array.isArray(content) ? content : [{ type: 'text', text: String(content ?? '') }];
+  return parts.filter((p) => p?.type !== 'text' || String(p.text ?? '').trim());
+}
+
 /**
  * Merge the `content` of two same-role messages, parts-array-safe.
  *
  *   - both strings → `${a}\n\n${b}` (matches pre-multimodal behavior
  *                     byte-for-byte — regression target).
  *   - both arrays  → `[...a, ...b]`. When the join boundary is text-to-text
- *                    we splice a `{ type:'text', text:'\n\n' }` separator
- *                    so the historic double-newline boundary is preserved.
+ *                    the second text starts with the historic double newline
+ *                    (not a part of its own: that would be one without text).
  *   - mixed (string + array OR array + string) → promote the string side to
- *                    a text part and concat, again with a double-newline
- *                    bridge when the join lands between two text parts.
+ *                    a text part and concat in the same way.
  */
 export function mergeMessageContent(a: unknown, b: unknown): string | unknown[] {
   const aIsArr = Array.isArray(a);
@@ -56,17 +61,11 @@ export function mergeMessageContent(a: unknown, b: unknown): string | unknown[] 
     return `${a}\n\n${b}`;
   }
 
-  const aParts: unknown[] = aIsArr ? (a as unknown[]) : [{ type: 'text', text: String(a ?? '') }];
-  const bParts: unknown[] = bIsArr ? (b as unknown[]) : [{ type: 'text', text: String(b ?? '') }];
-
-  const lastOfA = aParts[aParts.length - 1] as { type?: string } | undefined;
-  const firstOfB = bParts[0] as { type?: string } | undefined;
-  const bridgeText =
-    lastOfA?.type === 'text' && firstOfB?.type === 'text'
-      ? [{ type: 'text', text: '\n\n' }]
-      : [];
-
-  return [...aParts, ...bridgeText, ...bParts];
+  const aParts = partsOf(a);
+  const [firstOfB, ...restOfB] = partsOf(b);
+  if (!firstOfB) return aParts;
+  const meet = aParts[aParts.length - 1]?.type === 'text' && firstOfB.type === 'text';
+  return [...aParts, meet ? { ...firstOfB, text: `\n\n${firstOfB.text}` } : firstOfB, ...restOfB];
 }
 
 /**
@@ -80,6 +79,7 @@ export function mergeMessageContent(a: unknown, b: unknown): string | unknown[] 
  * Multimodal-safe: when a message's `content` is an array of parts, the
  * merge concatenates parts arrays instead of string-coercing them (the
  * pre-fix path produced `"[object Object]"` and destroyed image content).
+ * No text part without text leaves here.
  *
  * Many LLM APIs (including Ollama) hang or error with malformed inputs.
  */
@@ -101,7 +101,8 @@ export function normalizeMessages(messages: any[]): any[] {
         systemContent = flat;
       }
     } else {
-      nonSystemMessages.push({ ...msg });
+      const parts = Array.isArray(msg.content) ? partsOf(msg.content) : null;
+      nonSystemMessages.push(parts ? { ...msg, content: parts.length ? parts : '' } : { ...msg });
     }
   }
 

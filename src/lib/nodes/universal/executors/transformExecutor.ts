@@ -640,8 +640,9 @@ function sameChatMessage(a: any, b: any): boolean {
     const ac = a.content.trim();
     const bc = b.content.trim();
     if (ac === bc) return true;
-    if (typeof a.name === 'string' && a.name && ac === `${a.name}: ${bc}`) return true;
-    if (typeof b.name === 'string' && b.name && bc === `${b.name}: ${ac}`) return true;
+    // Trimmed like the two: a picture without text is only the name.
+    if (typeof a.name === 'string' && a.name && ac === `${a.name}: ${bc}`.trim()) return true;
+    if (typeof b.name === 'string' && b.name && bc === `${b.name}: ${ac}`.trim()) return true;
     return false;
 }
 

@@ -31,14 +31,14 @@ export function storedAttachments(message: { attachments?: unknown }): Attachmen
   if (!Array.isArray(message?.attachments)) return undefined;
   const refs = message.attachments
     .filter((a) => a && typeof a === 'object')
-    .map(({ attachmentId, kind, mimeType, filename }: AttachmentRef) => ({ attachmentId, kind, mimeType, filename }));
+    .map(({ attachmentId, kind, mimeType, filename, size }: AttachmentRef) => ({ attachmentId, kind, mimeType, filename, size }));
   return refs.length ? refs : undefined;
 }
 
 /**
  * The line that stands for a file the model does not get. A picture says that it
  * is missing; of any other file the message may already hold the text.
- * `openWith`: the agent's tool that opens pictures.
+ * `openWith`: the agent's tool that opens this picture.
  */
 export function attachmentLine(a: AttachmentRef, openWith?: string): string {
   const image = isImageAttachment(a);
@@ -50,7 +50,7 @@ export function attachmentLine(a: AttachmentRef, openWith?: string): string {
 }
 
 /** A message's text with one line for each of `files`. */
-export function withAttachmentLines(text: string, files: AttachmentRef[] = [], openWith?: string): string {
+export function withAttachmentLines(text: string, files: AttachmentRef[] = [], line: (a: AttachmentRef) => string = (a) => attachmentLine(a)): string {
   if (!files.length) return text;
-  return [...(text.trim() ? [text] : []), ...files.map((a) => attachmentLine(a, openWith))].join('\n');
+  return [...(text.trim() ? [text] : []), ...files.map(line)].join('\n');
 }

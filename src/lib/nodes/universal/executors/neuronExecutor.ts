@@ -227,6 +227,7 @@ function resolveConfigValue(value: any, state: any): any {
 // './multimodalMessage'` directly. See Phase 8 (media-wire-attachments-neuron).
 import { buildMultimodalMessage, resolveAttachmentSource, isImageAttachment, type AttachmentRef } from './multimodalMessage';
 import { resolveImageAttachments } from './attachmentImages';
+import { EarlierPictures } from './earlierPictures';
 import { DEFAULT_HISTORY_IMAGES, DEFAULT_HISTORY_IMAGE_BYTES, attachmentsAsText, pictureTool, placeAttachments } from './messageAttachments';
 export { buildMultimodalMessage };
 export type { AttachmentRef };
@@ -1200,6 +1201,8 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
       const n = resolved === null || resolved === '' ? NaN : Number(resolved);
       return n >= 0 ? n : fallback;
     };
+    const conversationId = runControlRegistry.get(callRunId ?? '')?.identity?.conversationId || state.data?.conversationId || callRunId;
+    const earlierPictures = new EarlierPictures(`${conversationId}:${neuronId}`);
     const withFiles = async (list: any[], toolsBound: boolean): Promise<any[]> => {
       const tools = toolsBound ? config.tools : [];
       if (config.multimodal === false) return attachmentsAsText(list, { ...config, tools }, state);
@@ -1211,6 +1214,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
         userId: pictureUserId,
         // What the tool returns is a picture again: only for a model that gets something out of it.
         openWith: sees || config.toolImages === 'describe' ? pictureTool({ tools }) : undefined,
+        earlier: earlierPictures,
       });
     };
 
@@ -1360,6 +1364,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
             state,
             model,
             baseMessages: await buildBaseMessagesForToolLoop(config, state, promptAttachments, (list) => withFiles(list, true)),
+            earlierPictures,
             resolvedTools: resolved,
             hostedSpecs,
             promptCache,
@@ -1586,24 +1591,29 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
         // For Ollama, pass the format option at invocation time.
         // Signal threads through to the underlying HTTP request so external
         // interrupt cancels a stuck Ollama call instead of hanging.
-        const cached = withPromptCache(messages);
-        rawResponse = await neuronRegistry.callNeuron(neuronId, userId, cached.messages, {
-          signal: abortSignal,
-          runId: callRunId,
-          stream: false,
-          modelOverride: model,
-          invokeOptions: { ...cached.invokeOptions, format: config.structuredOutput.schema },
-        });
+        const { schema } = config.structuredOutput;
+        rawResponse = (await earlierPictures.send(messages, (list) => {
+          const cached = withPromptCache(list);
+          return neuronRegistry.callNeuron(neuronId, userId, cached.messages, {
+            signal: abortSignal,
+            runId: callRunId,
+            stream: false,
+            modelOverride: model,
+            invokeOptions: { ...cached.invokeOptions, format: schema },
+          });
+        })).answer;
       } else {
         // For other providers using withStructuredOutput
-        const cached = withPromptCache(messages);
-        rawResponse = await neuronRegistry.callNeuron(neuronId, userId, cached.messages, {
-          signal: abortSignal,
-          runId: callRunId,
-          stream: false,
-          modelOverride: model,
-          invokeOptions: cached.invokeOptions,
-        });
+        rawResponse = (await earlierPictures.send(messages, (list) => {
+          const cached = withPromptCache(list);
+          return neuronRegistry.callNeuron(neuronId, userId, cached.messages, {
+            signal: abortSignal,
+            runId: callRunId,
+            stream: false,
+            modelOverride: model,
+            invokeOptions: cached.invokeOptions,
+          });
+        })).answer;
       }
 
       // Emit usage for the non-streaming (structured-output) call. rawResponse
@@ -1689,19 +1699,21 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
       // providers where signal forwarding is incomplete.
       // Cache markers go on AFTER this path's own `normalizeMessages()` pass —
       // normalization flattens a marked system block array back to a string.
-      const cachedStream = withPromptCache(normalizedMessages);
-      const streamPromise = neuronRegistry.callNeuron(
-        neuronId,
-        userId,
-        cachedStream.messages,
-        {
-          signal: abortSignal,
-          runId: callRunId,
-          stream: true,
-          modelOverride: model,
-          invokeOptions: cachedStream.invokeOptions,
-        },
-      );
+      const streamPromise = earlierPictures.send(normalizedMessages, (list) => {
+        const cachedStream = withPromptCache(list);
+        return neuronRegistry.callNeuron(
+          neuronId,
+          userId,
+          cachedStream.messages,
+          {
+            signal: abortSignal,
+            runId: callRunId,
+            stream: true,
+            modelOverride: model,
+            invokeOptions: cachedStream.invokeOptions,
+          },
+        );
+      });
       const timeoutPromise = new Promise<never>((_, reject) => {
         if (laneFor(callRunId)) return;
         setTimeout(() => {
@@ -1713,7 +1725,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
         }, STREAM_START_TIMEOUT);
       });
 
-      const stream: any = await Promise.race([streamPromise, timeoutPromise]);
+      const stream: any = (await Promise.race([streamPromise, timeoutPromise])).answer;
 
       console.log(`[NeuronExecutor] Stream started after ${Date.now() - streamStartTime}ms`);
 
@@ -2161,6 +2173,8 @@ export interface NativeToolUseLoopArgs {
    * of the previous one. Undefined disables it.
    */
   promptCacheKeyScope?: string;
+  /** Pictures of earlier messages in `baseMessages`: a refused request is made once more without them. */
+  earlierPictures?: EarlierPictures;
   neuronId: string;
   userId: string;
   callRunId: string | undefined;
@@ -2474,6 +2488,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
     neuronRegistry,
   } = args;
   const promptCache = args.promptCache === true;
+  const earlierPictures = args.earlierPictures ?? new EarlierPictures('');
 
   const runPublisher: any = getRunPublisher(state);
   // lib/neurons/run-limits: default 25 (was 5); `maxToolIterations: 0` /
@@ -2553,7 +2568,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
   // Working message list — grows as the loop appends assistant + tool messages.
   // APPEND-ONLY: every request must be a byte-for-byte prefix extension of the
   // previous one, or the provider's prompt cache misses. Never insert, rewrite
-  // or trim earlier entries here.
+  // or trim earlier entries here. (Only pictures the provider refuses go.)
   // Seeded with the interrupted run's own history when this step continues it.
   const messages: any[] = tracker.seed(baseMessages);
 
@@ -2587,29 +2602,34 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
     let response: any;
     let shown = 0;
     try {
-      // Mark the system block, and (from the second iteration on, once the
-      // list holds an assistant turn + tool results) the history prefix, so
-      // each iteration re-reads the previous one instead of re-paying for it.
-      const cachedTurn = promptCache
-        ? {
-            messages: applySystemCacheControl(messages),
-            invokeOptions: shouldCacheHistoryPrefix(messages)
-              ? historyCacheInvokeOptions()
-              : undefined,
-          }
-        : { messages, invokeOptions: undefined };
-      const turnInvokeOptions = cacheKeyOptions || cachedTurn.invokeOptions
-        ? { ...cachedTurn.invokeOptions, ...cacheKeyOptions }
-        : undefined;
-      const answer: any = await neuronRegistry.callNeuron(neuronId, userId, cachedTurn.messages, {
-        signal: abortSignal,
-        runId: callRunId,
-        stream: live || !!lane,
-        modelOverride: boundModel,
-        // The run forwards streamed model text of a step named "respond" by
-        // itself. This loop shows its own, so keep the two from doubling.
-        invokeOptions: live ? { ...turnInvokeOptions, callbacks: [] } : turnInvokeOptions,
+      const sent = await earlierPictures.send(messages, (list): Promise<any> => {
+        // Mark the system block, and (from the second iteration on, once the
+        // list holds an assistant turn + tool results) the history prefix, so
+        // each iteration re-reads the previous one instead of re-paying for it.
+        const cachedTurn = promptCache
+          ? {
+              messages: applySystemCacheControl(list),
+              invokeOptions: shouldCacheHistoryPrefix(list)
+                ? historyCacheInvokeOptions()
+                : undefined,
+            }
+          : { messages: list, invokeOptions: undefined };
+        const turnInvokeOptions = cacheKeyOptions || cachedTurn.invokeOptions
+          ? { ...cachedTurn.invokeOptions, ...cacheKeyOptions }
+          : undefined;
+        return neuronRegistry.callNeuron(neuronId, userId, cachedTurn.messages, {
+          signal: abortSignal,
+          runId: callRunId,
+          stream: live || !!lane,
+          modelOverride: boundModel,
+          // The run forwards streamed model text of a step named "respond" by
+          // itself. This loop shows its own, so keep the two from doubling.
+          invokeOptions: live ? { ...turnInvokeOptions, callbacks: [] } : turnInvokeOptions,
+        });
       });
+      const answer = sent.answer;
+      // In place: the resume tracker holds this very list.
+      if (sent.messages !== messages) messages.splice(0, messages.length, ...sent.messages);
       if (live || lane) {
         ({ message: response, shown } = await collectToolTurn(answer, async (text) => {
           if (!live) return;

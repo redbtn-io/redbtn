@@ -2,9 +2,9 @@
  * resolveImageAttachments: hub-stored chat images (relative, auth-gated urls)
  * become data: urls the model can read; everything else passes through.
  */
-import { describe, it, expect, vi } from 'vitest';
+import { beforeEach, describe, it, expect, vi } from 'vitest';
 import { PNG } from 'pngjs';
-import { resolveImageAttachments, hubAttachmentId } from '../../src/lib/nodes/universal/executors/attachmentImages';
+import { forgetFailedPictures, resolveImageAttachments, hubAttachmentId } from '../../src/lib/nodes/universal/executors/attachmentImages';
 
 function tinyPng(): Buffer {
   const png = new PNG({ width: 2, height: 2 });
@@ -17,6 +17,8 @@ function okResponse(buf: Buffer) {
 }
 
 const hubRef = { attachmentId: 'att_abc-1', kind: 'image' as const, mimeType: 'image/png', url: '/api/v1/attachments/att_abc-1' };
+
+beforeEach(() => forgetFailedPictures());
 
 describe('hubAttachmentId', () => {
   it('reads the id from a relative hub url', () => {
@@ -80,6 +82,41 @@ describe('resolveImageAttachments', () => {
     expect(fetchFn).toHaveBeenCalledTimes(2);
     fetchFn.mockImplementation(async () => new Response('{}', { status: 404 }));
     expect(await resolveImageAttachments([hubRef], opts)).toEqual([]);
+  });
+
+  describe('a picture that failed is left alone for some minutes', () => {
+    const answers: Array<[string, () => Response]> = [
+      ['not found', () => new Response('{}', { status: 404 })],
+      ['not a picture', () => okResponse(Buffer.from('ftypheic, which nothing here decodes'))],
+    ];
+    for (const [why, answer] of answers) {
+      it(why, async () => {
+        const fetchFn = vi.fn(async () => answer());
+        const opts = { fetchFn: fetchFn as any, serviceKey: 'k', userId: 'u1' };
+        for (let step = 0; step < 4; step++) expect(await resolveImageAttachments([hubRef], opts)).toEqual([]);
+        expect(fetchFn).toHaveBeenCalledTimes(1);
+        // Somebody else may be allowed to read it.
+        await resolveImageAttachments([hubRef], { ...opts, userId: 'u2' });
+        expect(fetchFn).toHaveBeenCalledTimes(2);
+
+        const now = performance.now();
+        const clock = vi.spyOn(performance, 'now').mockImplementation(() => now + 6 * 60_000);
+        await new Promise((r) => setTimeout(r, 5));
+        fetchFn.mockImplementation(async () => okResponse(tinyPng()));
+        expect(await resolveImageAttachments([hubRef], opts)).toHaveLength(1);
+        clock.mockRestore();
+      });
+    }
+
+    it('unless somebody asks for exactly this one; when that works it is forgotten', async () => {
+      const fetchFn = vi.fn(async () => new Response('{}', { status: 503 }));
+      const opts = { fetchFn: fetchFn as any, serviceKey: 'k', userId: 'u1' };
+      await resolveImageAttachments([hubRef], opts);
+      fetchFn.mockImplementation(async () => okResponse(tinyPng()));
+      expect(await resolveImageAttachments([hubRef], opts)).toEqual([]);
+      expect(await resolveImageAttachments([hubRef], { ...opts, retryFailed: true })).toHaveLength(1);
+      expect(await resolveImageAttachments([hubRef], opts)).toHaveLength(1);
+    });
   });
 
   it('drops bytes that are not an image', async () => {

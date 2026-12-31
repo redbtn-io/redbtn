@@ -178,7 +178,7 @@ const viewImageTool: NativeToolDefinition = {
     if (attachmentId) {
       const userId = resolveRunUserIdOrEmpty(context);
       if (!userId) return toolError('NO_USER', 'view_image requires a userId in graph state (called outside a run?)');
-      const [found] = await resolveImageAttachments([{ attachmentId, kind: 'image' }], { userId, maxDimension });
+      const [found] = await resolveImageAttachments([{ attachmentId, kind: 'image' }], { userId, maxDimension, retryFailed: true });
       const [, mimeType, data] = found?.url?.match(/^data:([^;]+);base64,(.*)$/) ?? [];
       if (!data) return toolError('NOT_FOUND', 'no such picture: deleted, not an image, or not one this user may read', { attachmentId });
       return answer({ data, mimeType: mimeType as ImageMime, bytes: found.size as number }, attachmentId, args.describe === true);

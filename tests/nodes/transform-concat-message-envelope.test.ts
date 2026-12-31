@@ -80,6 +80,16 @@ describe('concat: get_context_history {messages} envelope', () => {
     expect(result).toEqual(history);
   });
 
+  it('a group: a picture without text is the same message, not a second one', async () => {
+    const history = [
+      { role: 'user', content: 'Alice: hi', name: 'Alice' },
+      { role: 'user', content: 'George: ', name: 'George', attachments: [{ attachmentId: 'att_1', kind: 'image' }] },
+    ];
+    const result = await run(CONTEXT_NODE_CONCAT, { contextMessages: envelope(history), messages: [{ role: 'user', content: '' }] });
+    expect(result).toEqual(history);
+    expect(concatMessagesDeduped([{ role: 'user', content: '' }], [history[1]])).toHaveLength(1);
+  });
+
   it('does not drop an earlier turn that merely repeats the current text', async () => {
     const history = [
       { role: 'user', content: 'again' },
