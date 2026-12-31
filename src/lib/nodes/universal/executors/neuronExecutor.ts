@@ -1620,7 +1620,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
         previews: messages.map((m: any, i: number) => ({
           idx: i,
           role: m.role,
-          contentStart: m.content?.substring(0, 80),
+          contentStart: textOf(m.content).substring(0, 80),
           contentLength: m.content?.length
         }))
       });
