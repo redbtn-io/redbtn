@@ -11,6 +11,12 @@
  * `cancel(…, { keepJobs: true })` leaves the jobs, and `adoptRunJobs` hands them
  * to the next run. A run that ended by itself has none to hand on (`forgetRunJobs`).
  *
+ * A child run a lane waits for does lose its jobs when the lane's worker shuts
+ * down. The lane keeps its own, but its cancel interrupts the child (`followChild`
+ * in `waiting.ts`), and to the child that is an ordinary cancel. Leaving its jobs
+ * would help nobody: the retried lane starts a new child, so no run ever takes
+ * over the old child's jobs, and they would run on without an owner.
+ *
  * @module lib/run/background-jobs
  */
 
