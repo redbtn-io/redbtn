@@ -45,7 +45,7 @@ import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvi
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { waitAtMost } from '../../run/RunControlRegistry';
 import { isJobId, parseStates, statesCommand, type JobState } from './_job-script';
-import { jobsHashKey, getRedisClient, updateJob, type AsyncJobMetadata } from './_job-store';
+import { fromRecord, jobsHashKey, getRedisClient, updateJob, type AsyncJobMetadata } from './_job-store';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -157,7 +157,7 @@ const sshJobs: NativeToolDefinition = {
     const metas: AsyncJobMetadata[] = [];
     for (const [jobId, json] of Object.entries(raw)) {
       try {
-        metas.push({ ...(JSON.parse(json) as AsyncJobMetadata), jobId });
+        metas.push(fromRecord(json, jobId));
       } catch (parseErr: unknown) {
         // A malformed entry shouldn't block the rest of the listing. Log it
         // and move on — Redis hash entries can occasionally get scrambled if
@@ -190,7 +190,7 @@ const sshJobs: NativeToolDefinition = {
       status: 'running' | 'exited' | 'killed';
       exitCode?: number | null;
       isRunning: boolean;
-      pid: number;
+      pid?: number;
       exitedAt?: string;
       outliveRun?: boolean;
       verified?: boolean;

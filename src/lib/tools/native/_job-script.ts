@@ -11,14 +11,19 @@
  * own through `set -m`). The leader
  *   - writes its process number and start time to `/tmp/<jobId>_pid`,
  *   - runs the command, output to `/tmp/<jobId>_out` and `/tmp/<jobId>_err`,
+ *   - waits until nothing else is left in its group: USR1 ends the command's shell,
+ *     but not a program under it that knows the signal,
  *   - writes the exit code to `/tmp/<jobId>_exit`, in one piece (rename).
  * It lets TERM and the like pass, so the command dies and the code is written.
+ * Once the command is over it ignores them, and so do the `sleep` and `mv` it needs.
  *
  * # Running
  *
- * No exit code file AND the process exists AND it is no zombie. In a workspace
- * container process 1 is the connector, which never collects orphans: every job
- * stays there as `<defunct>` and `kill -0` succeeds for ever.
+ * No exit code (an empty file is none) AND the process exists AND it is no zombie.
+ * In a workspace container process 1 is the connector, which never collects
+ * orphans: every job stays there as `<defunct>` and `kill -0` succeeds for ever.
+ * Where the leader was killed, the job runs as long as a process that is provably
+ * its own.
  *
  * # Whose process is it
  *
@@ -98,6 +103,9 @@ function word({ jobId, pid, startTime }: JobAddress): string {
  * is pid start job    the leader is there, maybe as a zombie; sets st
  * live pid start job  the same, and it is no zombie
  * job word        sets id, p (number), s (start time) and j (file prefix)
+ * marked pid      it carries the mark of the job set by `job`; never without /proc
+ * writes pid      it writes to that job's output; never without /proc
+ * runs            that job runs
  */
 const LIB = `
 table() {
@@ -148,10 +156,44 @@ job() {
   [ -n "$p" ] || read -r p s < "\${j}_pid"
 } 2>/dev/null
 nap() { sleep 0.1 || sleep 1; } 2>/dev/null
+marked() {
+  local a
+  while IFS= read -r -d "" a; do
+    [ "$a" = "${JOB_MARK}=$id" ] && return 0
+  done < "/proc/$1/environ"
+  return 1
+} 2>/dev/null
+writes() {
+  [ "/proc/$1/fd/1" -ef "\${j}_out" ] || [ "/proc/$1/fd/2" -ef "\${j}_err" ]
+}
+runs() {
+  local a b c d e
+  [ -n "$p" ] && [ ! -s "\${j}_exit" ] || return 1
+  live "$p" "$s" "$id" && return 0
+  while read -r a b c d e; do
+    case $d in [ZXx]*) continue;; esac
+    if [ -n "$s" ]; then [ "$c" = "$p" ] && marked "$a"; else writes "$a"; fi && return 0
+  done < <(table)
+  return 1
+}
 `;
 
-/** Arguments: job id, command. Its own arguments are how `leads` knows it. */
+/**
+ * Arguments: job id, command. Its own arguments are how `leads` knows it.
+ *
+ * `others`: something else lives in its group. Its own children do not count, they
+ * are what `table` needs. The one found (m) is all it looks at until that is gone.
+ */
 const LEADER = `${LIB}
+others() {
+  local a b c d e own=" $$ "
+  while read -r a b c d e; do
+    case $own in *" $a "*) continue;; *" $b "*) own="$own$a "; continue;; esac
+    case $d in [ZXx]*) continue;; esac
+    [ "$c" = $$ ] && m=$a && return 0
+  done < <(table $m)
+  [ -n "$m" ] && m= && others
+}
 job "$1::"
 trap : TERM INT HUP QUIT USR1 USR2
 f=($(table $$))
@@ -164,6 +206,11 @@ else
   nohup bash -c "$2" > "\${j}_out" 2> "\${j}_err"
   c=$?
 fi
+trap "" TERM INT HUP QUIT USR1 USR2
+i=0 m=
+while [ -n "$s" ] && others; do
+  if [ $((i++)) -lt 10 ]; then nap; else sleep 1; fi
+done
 echo $c > "\${j}_exit.new" && mv -f "\${j}_exit.new" "\${j}_exit"
 `;
 
@@ -213,8 +260,8 @@ export function parseStart(stdout: string): { pid: number; startTime?: string } 
   return Number.isSafeInteger(pid) && pid > 1 ? { pid, ...(m![2] ? { startTime: m![2] } : {}) } : null;
 }
 
-/** Shell that prints 1 or 0 for the job set by `job`: its process lives. Read the exit code AFTER it. */
-export const JOB_LIVES = '{ live "$p" "$s" "$id" && echo 1 || echo 0; }';
+/** Shell that prints 1 or 0 for the job set by `job`: it runs. Read the exit code AFTER it. */
+export const JOB_LIVES = '{ runs && echo 1 || echo 0; }';
 
 /** Run `body` with the functions above and the job's variables set. */
 export function jobCommand(job: JobAddress, body: string): string {
@@ -226,7 +273,7 @@ export function statesCommand(jobs: JobAddress[]): string {
 for a; do
   job "$a"
   r=$(${JOB_LIVES}) e=NONE
-  [ ! -e "\${j}_exit" ] || e=$(cat "\${j}_exit")
+  [ ! -s "\${j}_exit" ] || e=$(cat "\${j}_exit")
   echo "JOB $id $r $e"
 done
 echo END`, 'redbtn-jobs', ...jobs.map(word));
@@ -274,16 +321,6 @@ snap() {
     case $d in ([ZXx]*) continue;; esac
     [ "$a" -gt 1 ] && [ "$a" != $$ ] && echo "$a $b $c $e"
   done))
-}
-marked() {
-  local a
-  while IFS= read -r -d "" a; do
-    [ "$a" = "${JOB_MARK}=$id" ] && return 0
-  done < "/proc/$1/environ"
-  return 1
-} 2>/dev/null
-writes() {
-  [ "/proc/$1/fd/1" -ef "\${j}_out" ] || [ "/proc/$1/fd/2" -ef "\${j}_err" ]
 }
 name() {
   c=
@@ -336,12 +373,12 @@ all() {
   each look
 }
 begin() {
-  if [ "$G" ] && [[ $id == job_* ]] && [ ! -e "\${j}_exit" ]; then
+  if [ "$G" ] && [[ $id == job_* ]] && [ ! -s "\${j}_exit" ]; then
     : > "\${j}_cancel"
     job "\${A[n]}"
   fi
   W[n]=0
-  live "$p" "$s" "$id" && [ ! -e "\${j}_exit" ] && W[n]=1
+  runs && W[n]=1
 }
 hit() {
   local k q o=
@@ -363,10 +400,10 @@ hit() {
 tell() {
   local k q i e=NONE
   if [ "\${K[n]}" = " " ] && [ -n "$p" ]; then
-    [ "\${X[n]}" ] && [ "\${W[n]}" = 1 ] && [ ! -e "\${j}_exit" ] && echo 137 > "\${j}_exit"
+    [ "\${X[n]}" ] && [ "\${W[n]}" = 1 ] && [ ! -s "\${j}_exit" ] && echo 137 > "\${j}_exit.new" && mv -f "\${j}_exit.new" "\${j}_exit"
     rm -f "\${j}_cancel"
   fi
-  [ ! -e "\${j}_exit" ] || e=$(cat "\${j}_exit")
+  [ ! -s "\${j}_exit" ] || e=$(cat "\${j}_exit")
   live "$p" "$s" "$id" && k=1 || k=0
   echo "JOB $id $k $e \${W[n]} \${p:-0}"
   for k in \${B[n]}; do
@@ -381,7 +418,12 @@ tell() {
   [[ $id == job_* ]] || return
   for q in $(set +f; grep -ls "${JOB_MARK}=$id" /proc/[0-9]*/environ 2>/dev/null); do
     q=\${q#/proc/} q=\${q%/environ}
-    [[ "\${K[n]}" == *" $q:"* ]] || ! marked "$q" || echo "AWAY $id $q $(name "$q")"
+    [[ "\${K[n]}" == *" $q:"* ]] || ! marked "$q" && continue
+    k=($(table "$q"))
+    # In the job's group it has only started since the last look.
+    if [ -n "$s" ] && [ "\${k[2]}" = "$p" ]; then echo "LEFT $id $q $(name "$q")"
+    elif [ -n "\${k[2]}" ]; then echo "AWAY $id $q $(name "$q")"
+    fi
   done
 }
 set -f

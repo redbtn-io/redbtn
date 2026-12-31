@@ -77,8 +77,8 @@ for (const kind of Object.keys(KINDS)) {
   }
   if (recorded[`ssh_tail in ${kind}`]?.answer.content[0].success) {
     CHANGED[`ssh_tail in ${kind}`] = {
-      why: 'a failed read ends the script; running is more than a process number; a job without an exit code is explained',
-      at: /^(\/sent\/\d+\/2: .*exec bash -c|\/answer\/content\/0\/note: undefined -> "The job is gone and left no exit code)/,
+      why: 'a failed read ends the script; running is more than a process number; a job without an exit code is explained; the record of an ended job has its number where 0.0.358-alpha does not signal it',
+      at: /^(\/sent\/\d+\/2: .*exec bash -c|\/sent\/\d+\/4: .*\\"status\\":\\"exited\\",\\"pid\\":4242,.* -> (?!.*\\"pid\\").*,\\"endedPid\\":4242\}"$|\/answer\/content\/0\/note: undefined -> "The job is gone and left no exit code)/,
     };
   }
   if (recorded[`ssh_run_async in ${kind}`]?.answer.content[0].success) {

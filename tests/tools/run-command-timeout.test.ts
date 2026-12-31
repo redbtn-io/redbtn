@@ -97,6 +97,10 @@ describe('run_command — schema', () => {
     expect(runCommandTool.inputSchema.properties.workingDir).toBeUndefined();
   });
 
+  test('the description says where child processes are not ended', () => {
+    expect(runCommandTool.description).toMatch(/Not covered: .*without \/proc \(macOS\).*PowerShell/);
+  });
+
   test('the timeout description states the default instead of "no timeout"', () => {
     const d = String(runCommandTool.inputSchema.properties.timeout.description);
     expect(d).toContain(String(DEFAULT_TIMEOUT_MS));

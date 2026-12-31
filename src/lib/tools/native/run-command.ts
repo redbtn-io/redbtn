@@ -62,6 +62,9 @@
  * command there carries a mark in its environment, and when it is overdue its
  * processes are found by that and ended (`_job-script.ts`). A newer connector
  * ends the group itself and leaves nothing to find.
+ *
+ * Not covered with such an old connector: a machine without `/proc` (macOS), where
+ * the mark cannot be read, and PowerShell, where the script cannot run.
  */
 
 import { destroys } from '../tool-annotations';
@@ -145,7 +148,8 @@ const runCommandTool: NativeToolDefinition = {
   description:
     'Execute a shell command on the configured coding environment. SSH and connection details are handled automatically — just provide the command. ' +
     'Returns stdout, stderr, exit code, and duration. Use `cwd` to set working directory. ' +
-    'For long-running processes (builds, tests, watchers) use ssh_run_async instead.',
+    'For long-running processes (builds, tests, watchers) use ssh_run_async instead. ' +
+    'A timeout or a cancel ends the command with its child processes. Not covered: a computer without /proc (macOS) or with PowerShell, where child processes may go on running after that.',
   server: 'system',
 
   inputSchema: {

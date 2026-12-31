@@ -215,3 +215,8 @@ export function olderStart(jobId: string, command: string): string {
   const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
   return `bash -c ${q(`(nohup bash -c ${q(command)} > /tmp/${jobId}_out 2> /tmp/${jobId}_err; echo $? > /tmp/${jobId}_exit) > /dev/null 2>&1 & echo $!`)}`;
 }
+
+/** What ssh_kill of 0.0.358-alpha, the version that is live, sends for a record it finds. */
+export function liveKill(record: { pid?: unknown }, signal = 'TERM'): string {
+  return `kill -${signal} ${record.pid} 2>&1; echo "EXIT:$?"`;
+}

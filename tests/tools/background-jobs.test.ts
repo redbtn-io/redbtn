@@ -3,7 +3,7 @@
  * The four tools run as they are; only Mongo, Redis and the way to the machine
  * are stand-ins (`_job-world.ts`).
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -16,6 +16,8 @@ vi.mock('../../src/lib/environments/EnvironmentManager', async (original) => ({
   ...(await original<typeof import('../../src/lib/environments/EnvironmentManager')>()),
   environmentManager: { acquire: vi.fn() },
 }));
+// Only for `Red.shutdown`: it loads the graph compiler with `require`, which knows no TypeScript here.
+vi.mock('../../src/lib/graphs/GraphRegistry', () => ({ GraphRegistry: class {} }));
 
 import sshRunAsync, { __setRedisClientForTests, jobsHashKey, type AsyncJobMetadata } from '../../src/lib/tools/native/ssh-run-async';
 import sshTail from '../../src/lib/tools/native/ssh-tail';
@@ -30,7 +32,7 @@ import { EnvironmentSession } from '../../src/lib/environments/EnvironmentSessio
 import { loadAndResolveEnvironment } from '../../src/lib/environments/loadAndResolveEnvironment';
 import { environmentManager } from '../../src/lib/environments/EnvironmentManager';
 import {
-  alive, Cleanup, context, ENV, HAS_PROC, LocalSession, makeRedis, olderStart, pidsIn, processState, sshServer, until, wait,
+  alive, Cleanup, context, ENV, HAS_PROC, liveKill, LocalSession, makeRedis, olderStart, pidsIn, processState, sshServer, until, wait,
 } from './_job-world';
 
 const environmentId = ENV.environmentId;
@@ -63,6 +65,8 @@ function newRun(runId: string) {
   endJobsOnCancel(run);
   return run;
 }
+/** A program that goes on after USR1. The shell around it does not. */
+const catchesUsr1 = (file: string) => `bash -c 'trap "echo got it" USR1; echo $$ > ${file}; while :; do sleep 0.1; done'`;
 /** Shell that notes its processes in a file: itself, a child, a grandchild and its child. */
 const family = (file: string) =>
   `echo $$ >> ${file}; sleep 801 & echo $! >> ${file}; bash -c 'echo $$ >> ${file}; sleep 802 & echo $! >> ${file}; wait' & wait`;
@@ -151,6 +155,52 @@ describe.each([
     expect([job.pid, pid].filter(alive)).toEqual([]);
     expect(await call(sshTail, { jobId: job.jobId })).toMatchObject({ isRunning: false, exitCode: 137 });
   });
+
+  test('USR1 ends its shell but not the program: it runs on, and the cancel of the run ends it', async () => {
+    const runId = `run-usr1-${kind}`;
+    const job = await start(`${catchesUsr1(`${dir}/pids`)}; echo after`, {}, runId); // started by another worker
+    const [program] = await pidsIn(`${dir}/pids`, 1);
+    cleanup.pids.add(program);
+    const shell = HAS_PROC ? Number(readFileSync(`/proc/${program}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ')[1]) : 0;
+    expect(await call(sshKill, { jobId: job.jobId, signal: 'USR1' })).toMatchObject({ ok: true, gone: false });
+    await until(() => readFileSync(`/tmp/${job.jobId}_out`, 'utf8').includes('got it'));
+    if (shell) await until(() => !alive(shell));
+    await wait(300);
+    expect(await call(sshTail, { jobId: job.jobId })).toMatchObject({ isRunning: true, status: 'running' });
+    expect((await call(sshJobs, {})).jobs[0]).toMatchObject({ isRunning: true, status: 'running' });
+    expect(await record(job.jobId)).toMatchObject({ status: 'running' });
+    newRun(runId);
+    runControlRegistry.cancel(runId, 'stop');
+    await until(() => !alive(program) && !alive(job.pid), 8_000);
+    await until(() => redis.data.get(jobsHashKey(environmentId))!.get(job.jobId)!.includes('"killed"'));
+  });
+});
+
+describe('the version that is live reads and signals by the same records', () => {
+  const live = new LocalSession('own'); // a group of its own: `kill 0` there ends what stands for the connector
+
+  test('after a lost answer there is no number, so nothing is hit', async () => {
+    session.after = (command) => { if (command.includes('redbtn-start')) throw new Error('connection lost'); };
+    const { jobId } = await start('sleep 818');
+    const saved = await record(jobId);
+    expect((await live.exec(liveKill(saved))).stdout).toMatch(/EXIT:[1-9]/); // it lives to say so
+    expect(saved).not.toHaveProperty('pid');
+    expect(await call(sshKill, { jobId })).toMatchObject({ gone: true, processWasRunning: true });
+  });
+
+  test.each([['ssh_tail', sshTail], ['ssh_jobs', sshJobs], ['ssh_kill', sshKill]])(
+    'once %s has recorded the end, the number may be somebody else\'s and is not hit', async (_name, tool) => {
+      const other = await cleanup.stranger();
+      const jobId = 'job_liveend1';
+      await put({ jobId, pid: other.pid, startTime: '1' });
+      await call(tool, { jobId });
+      expect(await record(jobId)).toMatchObject({ status: 'exited' });
+      for (const signal of ['TERM', 'KILL']) await live.exec(liveKill(await record(jobId), signal));
+      await wait(100);
+      expect([other.pid, other.child].map(alive)).toEqual([true, true]);
+      // This version still knows which one it was.
+      expect(await call(sshKill, { jobId })).toMatchObject({ gone: true, pid: other.pid, ended: [] });
+    });
 });
 
 describe('whose process it is', () => {
@@ -218,14 +268,19 @@ describe('ending a job', () => {
     expect(await record(jobId)).toEqual(before);
   });
 
-  test.runIf(HAS_PROC)('what a finished job left in its group ends too', async () => {
+  test.runIf(HAS_PROC)('one that left something in its group runs until that has ended, and keeps its exit code', async () => {
     const { jobId, pid } = await start(`sleep 803 & echo $! > ${dir}/pids`);
     const [child] = await pidsIn(`${dir}/pids`, 1);
     cleanup.pids.add(child);
-    await until(() => !alive(pid));
-    expect(await call(sshTail, { jobId })).toMatchObject({ isRunning: false, exitCode: 0 });
-    expect(await call(sshKill, { jobId })).toMatchObject({ gone: true, processWasRunning: false, ended: [child], exitCode: 0 });
-    expect(alive(child)).toBe(false);
+    await wait(300);
+    expect(alive(pid)).toBe(true);
+    expect(await call(sshTail, { jobId })).toMatchObject({ isRunning: true, status: 'running' });
+    expect(await call(sshKill, { jobId })).toMatchObject({ gone: true, processWasRunning: true, ended: expect.arrayContaining([child]), exitCode: 0 });
+    expect([pid, child].filter(alive)).toEqual([]);
+
+    const other = await start(`echo started; sleep 0.8 & exit 5`);
+    await until(() => !alive(other.pid));
+    expect(await call(sshTail, { jobId: other.jobId })).toMatchObject({ isRunning: false, exitCode: 5, stdout: 'started\n' });
   });
 
   test.runIf(HAS_PROC)('a child in another group ends with its parent; one that broke away is named and left alone', async () => {
@@ -248,6 +303,64 @@ describe('ending a job', () => {
     expect(await record(jobId)).toMatchObject({ status: 'running' });
     // INT is not ignored, as it would be without job control.
     expect(await call(sshKill, { jobId, signal: 'INT' })).toMatchObject({ ok: true, gone: true, exitCode: 130 });
+  });
+
+  test('two signals at once: the exit code is written all the same', async () => {
+    // Writing it takes a moment, and the second signal comes in that moment.
+    mkdirSync(`${dir}/bin`);
+    writeFileSync(`${dir}/bin/mv`, '#!/bin/bash\nsleep 0.4\nexec /bin/mv "$@"\n', { mode: 0o755 });
+    session.env = { PATH: `${dir}/bin:${process.env.PATH}` };
+    for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT', 'SIGUSR1', 'SIGUSR2'] as const) {
+      const { jobId, pid } = await start('sleep 819');
+      process.kill(-pid, 'SIGTERM');
+      await until(() => existsSync(`/tmp/${jobId}_exit.new`));
+      process.kill(-pid, signal);
+      await until(() => !alive(pid));
+      expect(await call(sshTail, { jobId })).toMatchObject({ isRunning: false, exitCode: 143 });
+    }
+  });
+
+  test('an empty exit code file is none: of a running job, and of one that is gone', async () => {
+    const { jobId, pid } = await start('trap "" TERM; while :; do sleep 0.1; done');
+    writeFileSync(`/tmp/${jobId}_exit`, '');
+    const empty = statSync(`/tmp/${jobId}_exit`).ino;
+    expect(await call(sshTail, { jobId })).toMatchObject({ isRunning: true, status: 'running' });
+    const [job] = (await call(sshJobs, {})).jobs;
+    expect(job).toMatchObject({ isRunning: true });
+    expect(job.verified).toBeUndefined();
+    expect(await call(sshKill, { jobId })).toMatchObject({ gone: true, processWasRunning: true, exitCode: 137 });
+    expect(alive(pid)).toBe(false);
+    expect(statSync(`/tmp/${jobId}_exit`).ino).not.toBe(empty); // renamed into place, never seen half written
+
+    await put({ jobId: 'job_emptyend', pid: 2 ** 22 + 1, startTime: '1' });
+    writeFileSync('/tmp/job_emptyend_exit', '');
+    const gone = await call(sshTail, { jobId: 'job_emptyend' });
+    expect(gone).toMatchObject({ isRunning: false, note: expect.stringContaining('no exit code') });
+    expect(gone.exitCode).toBeUndefined();
+  });
+
+  test.runIf(HAS_PROC)('a process that starts after the last look is the job\'s own', async () => {
+    const { jobId } = await start(`trap : USR1; while :; do sleep 0.2; done`);
+    // Time for the `sleep` that was seen to end and the next one to start.
+    session.edit = (c) => c.replace('\neach tell\n', '\nsleep 0.3\neach tell\n');
+    const answer = await call(sshKill, { jobId, signal: 'USR1' });
+    expect(session.edit(session.commands.at(-1)!)).toContain('sleep 0.3');
+    expect(answer).toMatchObject({ ok: true, gone: false });
+    expect(answer.leftAlone).toBeUndefined();
+    expect(await call(sshKill, { jobId })).toMatchObject({ gone: true });
+  });
+
+  test.runIf(HAS_PROC)('one whose leader was killed is not over while its processes live', async () => {
+    const { jobId, pid } = await start(family(`${dir}/pids`));
+    const pids = await pidsIn(`${dir}/pids`, 4);
+    pids.forEach((p) => cleanup.pids.add(p));
+    process.kill(pid, 'SIGKILL'); // all that ssh_kill of the live version does with KILL
+    await until(() => !alive(pid));
+    expect(await call(sshTail, { jobId })).toMatchObject({ isRunning: true, status: 'running' });
+    expect((await call(sshJobs, {})).jobs[0]).toMatchObject({ isRunning: true });
+    expect(await record(jobId)).toMatchObject({ status: 'running' });
+    expect(await call(sshKill, { jobId })).toMatchObject({ gone: true, ended: expect.arrayContaining(pids) });
+    expect(pids.filter(alive)).toEqual([]);
   });
 
   test('what cannot be ended is an error that names it', async () => {
@@ -297,7 +410,7 @@ describe('a job of an older version', () => {
     await until(() => !alive(pid));
     expect(pids.every(alive)).toBe(true); // the fault
     const killed = await call(sshKill, { jobId: 'job_older002' });
-    expect(killed).toMatchObject({ gone: true, processWasRunning: false });
+    expect(killed).toMatchObject({ gone: true, processWasRunning: true });
     expect(killed.ended).toEqual(expect.arrayContaining(pids));
     expect(pids.filter(alive)).toEqual([]);
   });
@@ -388,6 +501,33 @@ describe('cancelling the run', () => {
     const job = await start('sleep 816', {}, 'run-again'); // no context here: another process started it
     newRun('run-again');
     runControlRegistry.cancel('run-again', 'stop');
+    await until(() => !alive(job.pid));
+  });
+
+  test('also ends a job that is recorded as over but is not', async () => {
+    for (const status of ['exited', 'killed'] as const) {
+      const job = await start('sleep 820', {}, `run-${status}`); // by another worker
+      await put({ ...(await record(job.jobId)), status, exitCode: null }); // the live version does this
+      newRun(`run-${status}`);
+      runControlRegistry.cancel(`run-${status}`, 'stop');
+      await until(() => !alive(job.pid));
+    }
+  });
+
+  test('a shutdown of the worker leaves the jobs; the cancel of the run that goes on ends them', async () => {
+    const { Red } = await import('../../src/index');
+    const run = newRun('run-restart');
+    const job = await start('sleep 821', {}, 'run-restart');
+    await Red.prototype.shutdown.call({
+      nodeId: 'n', stopThinking() {}, redis: { del: async () => 1, quit: async () => 'OK', disconnect() {} },
+      mcpRegistry: { disconnectAll: async () => {} }, orphanReaper: { stop() {}, markShutdownInFlight: async () => 1 },
+    } as unknown as InstanceType<typeof Red>);
+    expect(run.controller.signal.aborted).toBe(true);
+    await wait(500);
+    expect(alive(job.pid)).toBe(true);
+    runControlRegistry.unregister('run-restart');
+    newRun('run-restart'); // taken up after the restart
+    runControlRegistry.cancel('run-restart', 'stop');
     await until(() => !alive(job.pid));
   });
 

@@ -173,6 +173,9 @@ const FAKE_ENV = {
 };
 
 describe('ssh_run_async — schema', () => {
+  test('description says when a job is over, and that PowerShell is not covered', () => {
+    expect(sshRunAsyncTool.description).toMatch(/until the last process in its group has ended.*not covered is one whose shell is PowerShell/);
+  });
   test('description references the long-running pattern', () => {
     expect(sshRunAsyncTool.description.toLowerCase()).toContain('long-running');
     expect(sshRunAsyncTool.description.toLowerCase()).toContain('jobid');
