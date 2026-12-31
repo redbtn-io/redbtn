@@ -206,8 +206,8 @@ describe('run progress watchdog', () => {
     expect(values.has(RunKeys.lock('conv-long'))).toBe(false);
   });
 
-  it.each(['stuck', 'cancelled', 'failed', 'limit reached', 'done', 'secret', 'offline'])(
-    'rescues through run settlement and checkout release when %s', async reason => {
+  it.each(['stuck', 'cancelled', 'failed', 'limit reached', 'secret', 'offline', 'done'])(
+    'rescues only a lane that did not end normally: %s', async reason => {
       const { run } = await import('../../src/functions/run');
       const { laneFor } = await import('../../src/lib/run/lane');
       const { describeRescue } = await import('../../src/lib/workspaces/rescue');
@@ -215,22 +215,27 @@ describe('run progress watchdog', () => {
       const { redis, values } = makeRedis();
       const fixture = rescueFixture(reason);
       const { runId, session } = fixture;
+      const normal = reason === 'done';
       const graph = {
         config: { name: 'Lane', config: { lane: true }, nodes: [{ id: 'agent' }] },
         graph: {
           async *streamEvents(state: any) {
             const lane = laneFor(runId)!;
+            let completed = false;
+            // As in neuronExecutor: the release rescues only after an abnormal end.
             const release = lane.onExit(async () => {
-              await session.release();
-              lane.reports.push(...session.rescue.map(describeRescue));
+              await session.release({ rescue: !completed });
+              lane.rescue.push(...session.rescue);
+              lane.reports.push(...session.rescue.map(describeRescue).filter(Boolean));
             });
             try {
               if (reason === 'cancelled' || reason === 'stuck') {
                 await lane.agent(state._abortController.signal, signal =>
                   new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })));
               }
-              if (reason === 'failed') throw new Error('model failed');
+              if (['failed', 'secret', 'offline'].includes(reason)) throw new Error('model failed');
               if (reason === 'limit reached') throw Object.assign(new Error('Recursion limit reached'), { name: 'GraphRecursionError' });
+              completed = !state._abortController.signal.aborted;
             } finally {
               await release();
             }
@@ -246,21 +251,39 @@ describe('run progress watchdog', () => {
         if (reason === 'stuck') await vi.advanceTimersByTimeAsync(50 * 60_000);
         const final = await result.completion;
         const message = final.interruptedReason || final.error || final.content;
-        expect(final.status).toBe(reason === 'cancelled' ? 'interrupted' :
-          ['done', 'secret', 'offline'].includes(reason) ? 'completed' : 'error');
+        expect(final.status).toBe(reason === 'cancelled' ? 'interrupted' : normal ? 'completed' : 'error');
+        expect(values.has(RunKeys.lock('conv-rescue'))).toBe(false);
+        if (normal) {
+          // A lane that ended normally never pushes anything by itself.
+          expect(fixture.jobs).toEqual(['snapshot']);
+          expect(fixture.removeVolume()).toBe(true);
+          expect(fixture.branchExists()).toBe(false);
+          expect(message).not.toMatch(/rescue|kept volume|being checked/);
+          return;
+        }
+        if (reason === 'cancelled' || reason === 'stuck') {
+          // The run answered before the rescue finished; the result follows on the run.
+          expect(message).toContain('being checked');
+          if (reason === 'cancelled') expect(readState(values, runId).rescue).toBeUndefined();
+        }
+        await vi.waitFor(() => expect(readState(values, runId).rescue).toBeDefined(), { timeout: 30_000, interval: 50 });
+        const recorded = readState(values, runId).rescue[0];
         expect(fixture.jobs).toEqual(['rescue', 'snapshot']);
         expect(fixture.released).toHaveBeenCalledTimes(1);
         expect(fixture.removeVolume()).toBe(!['secret', 'offline'].includes(reason));
         if (reason === 'secret') {
-          expect(message).toMatch(/skipped.*secret/);
+          expect(recorded.status).toBe('secret');
+          expect(message).toMatch(/contains a secret.*kept volume/);
           expect(fixture.branchExists()).toBe(false);
+        } else if (reason === 'offline') {
+          expect(recorded.status).toBe('pending');
+          expect(message).toContain('unconfirmed');
+          expect(fixture.branchExists()).toBe(false);
+          await fixture.reconnect();
+          expect(fixture.read()).toBe(reason);
         } else {
-          expect(message).toContain('red/rescue-' + runId);
-          if (reason === 'offline') {
-            expect(message).toContain('unconfirmed');
-            expect(fixture.branchExists()).toBe(false);
-            await fixture.reconnect();
-          }
+          expect(recorded.status).toBe('saved');
+          if (reason === 'failed' || reason === 'limit reached') expect(message).toContain('pushed to red/rescue-' + runId);
           expect(fixture.read()).toBe(reason);
         }
         expect(readState(values, runId).status).toBe(final.status);
