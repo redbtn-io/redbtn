@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm, copyFile, writeFile, lstat } from 'node:fs/promises';
+import { mkdtemp, rm, copyFile, writeFile, lstat, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -79,8 +79,12 @@ export async function rescueGit(
     const copy = async (path: string) => {
       try {
         const from = join(cwd, '.git', path);
-        if (!(await lstat(from)).isFile()) throw new Error('Invalid Git metadata');
+        const stat = await lstat(from);
+        if (!stat.isFile()) throw new Error('Invalid Git metadata');
         await copyFile(from, join(temp, '.git', path));
+        // Keep the index's own time: Git rechecks files changed in the same
+        // second as the index was written only when it can see that time.
+        await utimes(join(temp, '.git', path), stat.atime, stat.mtime);
       }
       catch (error: any) { if (error.code !== 'ENOENT') throw error; }
     };
