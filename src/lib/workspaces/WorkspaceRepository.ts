@@ -565,6 +565,9 @@ export class WorkspaceRepository {
       durationMs: Math.max(0, releasedAt.getTime() - acquiredAt.getTime()),
       outcome: options.outcome === 'error' ? 'error' : 'released',
       ...(options.rescue?.length ? { rescue: options.rescue } : {}),
+      // A rescue queued for an offline node runs after this release. The node
+      // verifies it against this entry, including the base commit it cloned.
+      ...(options.rescue?.some(r => r.status === 'pending') && checkout.repos?.length ? { repos: checkout.repos } : {}),
       ...(options.volumeRemoved === true ? { volumeRemoved: true } : {}),
       ...(options.parked === true ? { parked: true } : {}),
       ...(snapshotId ? { snapshotId } : {}),

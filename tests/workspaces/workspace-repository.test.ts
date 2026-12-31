@@ -298,6 +298,8 @@ describe('WorkspaceRepository (real MongoDB CAS engine)', () => {
     const ws = await repo.getWorkspace(workspaceId);
     expect(ws!.activeCheckouts).toHaveLength(0);
     expect(ws!.checkoutHistory![0].rescue).toEqual(archived!.rescue);
+    // The node verifies the queued job against this entry when it returns.
+    expect(ws!.checkoutHistory![0].repos).toEqual([{ ...target, commit: '' }]);
   });
 
   it.skipIf(!available).each([
