@@ -75,7 +75,7 @@ export function extractTokenBreakdown(response: unknown, { besideTotals = false 
       raw?.input_tokens_details?.cached_tokens, gemini?.cachedContentTokenCount,
     ]),
     cacheWriteInputTokens: pick([input?.cache_creation, unified?.cacheCreationInputTokens], [
-      withBeside && raw?.cache_creation_input_tokens,
+      withBeside && raw?.cache_creation_input_tokens, raw?.prompt_tokens_details?.cache_write_tokens,
     ]),
     reasoningTokens: pick([
       unified?.output_token_details?.reasoning, unified?.thinking_tokens, unified?.reasoning_tokens,

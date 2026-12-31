@@ -10,7 +10,9 @@ import { parseUsageEventEntry } from '@redbtn/redtoken';
 import { getOrCreateMeteringClient } from '../../src/lib/run/meteringClient';
 import { mapAgyUsage } from '../../src/lib/nodes/universal/executors/agyCliExecutor';
 import { mapModelUsageEntry, mapResultUsage } from '../../src/lib/nodes/universal/executors/claudeCodeExecutor';
-import { executeNeuron } from '../../src/lib/nodes/universal/executors/neuronExecutor';
+import {
+  addStreamUsage, collectToolTurn, executeNeuron,
+} from '../../src/lib/nodes/universal/executors/neuronExecutor';
 import { mapCodexUsage, parseCodexJsonl } from '../../src/lib/nodes/universal/executors/codexCliExecutor';
 import {
   createOpencodeStreamState, handleOpencodeLine, mapOpencodeUsage,
@@ -60,14 +62,30 @@ const claudeStream = ({ output_tokens, ...input }: Any) => sse([
   { type: 'message_stop' },
 ]);
 
+/** Both ways the executor reads a stream: a plain answer and a turn of the tool loop. */
+const readers: Array<[string, (model: Any) => Promise<unknown>]> = [
+  ['a plain answer', async (model) => {
+    let total: Any = null;
+    for await (const chunk of await model.stream('x')) total = addStreamUsage(total, chunk);
+    return total;
+  }],
+  ['a tool turn', async (model) => (await collectToolTurn(await model.stream('x'), async () => {})).message],
+];
+
 const gpt = (reply: Response) => new ChatOpenAI({
   model: 'gpt-x', apiKey: 'test', maxRetries: 0, streamUsage: true,
   configuration: { fetch: async () => reply } as Any,
 });
-const gptReply = (usage: Any) => json({
-  id: 'c', object: 'chat.completion', model: 'gpt-x', usage,
+const gptReply = (usage: Any, system_fingerprint?: string) => json({
+  id: 'c', object: 'chat.completion', model: 'gpt-x', usage, system_fingerprint,
   choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
 });
+
+const gptStream = (usage: Any) => sse([
+  { choices: [{ index: 0, delta: { role: 'assistant', content: 'hi' } }] },
+  { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+  { choices: [], usage },
+].map((event) => ({ id: 'c', object: 'chat.completion.chunk', model: 'gpt-x', ...event })));
 
 describe('a count the provider did not report stays missing', () => {
   const totals = { input_tokens: 100, output_tokens: 20 };
@@ -175,5 +193,33 @@ describe('parts are never larger than their total', () => {
     } as Any);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(sample).toMatchObject({ inputTokens: 12, cacheReadInputTokens: 3146, uncachedInputTokens: 12 });
+  });
+});
+
+describe.each(readers)('streams keep the counts: %s', (_name, read) => {
+  it('LangChain Claude: missing, reported as 0, and used', async () => {
+    const totals = { input_tokens: 100, output_tokens: 20 };
+    const stream = (usage: Any) => read(claude(claudeStream(usage))).then(published);
+    expect(await stream(totals)).toEqual({ inputTokens: 100, outputTokens: 20 });
+    expect(await stream({ ...totals, cache_read_input_tokens: 0 }))
+      .toEqual({ inputTokens: 100, outputTokens: 20, cachedInputTokens: 0 });
+    expect(await stream({ ...totals, cache_read_input_tokens: 700, cache_creation_input_tokens: 0 }))
+      .toEqual({ inputTokens: 800, outputTokens: 20, cachedInputTokens: 700, cacheWriteInputTokens: 0 });
+  });
+
+  it('LangChain OpenAI, with cache writes only in the raw usage', async () => {
+    const usage = {
+      prompt_tokens: 900, completion_tokens: 40, total_tokens: 940,
+      prompt_tokens_details: { cached_tokens: 700, cache_write_tokens: 50 }, completion_tokens_details: { reasoning_tokens: 12 },
+    };
+    const expected = {
+      inputTokens: 900, outputTokens: 40, cachedInputTokens: 700, cacheWriteInputTokens: 50, reasoningTokens: 12,
+    };
+    expect(published(await read(gpt(gptStream(usage))))).toEqual(expected);
+    // The same call without streaming. The adapter keeps the raw usage only next to a
+    // fingerprint; without one it never shows the cache writes, so they stay missing.
+    expect(published(await gpt(gptReply(usage, 'fp')).invoke('x'))).toEqual(expected);
+    const { cacheWriteInputTokens: _lost, ...rest } = expected;
+    expect(published(await gpt(gptReply(usage)).invoke('x'))).toEqual(rest);
   });
 });
