@@ -215,7 +215,7 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
     });
   });
 
-  it('keeps injected secrets and inline picture bytes out of stored run state and replay', async () => {
+  it('keeps injected secrets out of the stored run, and picture bytes out of the replay too', async () => {
     const seen = watch();
     const input = { message: 'one', _secrets: { KEY: 'sk-private' }, attachments: [
       { kind: 'image', attachmentId: 'att_cat', url: 'data:image/png;base64,AAAA' },
@@ -223,10 +223,20 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
     const first = await engine.run([graph('top', [[tool('look')]])], { runId: 'photo', conversationId: 'c' }, input);
     await engine.run([graph('next', [[tool('look')]])], { runId: 'again', conversationId: 'c', resumeFromRunId: 'photo' }, input);
     expect(seen[0].state.data.input).toMatchObject(input);
-    for (const stored of [first.redis.kv.get('run:photo'), JSON.stringify(first.events), JSON.stringify(seen[1].state.data.previousRun)]) {
+    const replay = JSON.stringify(seen[1].state.data.previousRun);
+    for (const stored of [first.redis.kv.get('run:photo'), JSON.stringify(first.events), replay]) {
       expect(stored).toContain('att_cat');
-      expect(stored).not.toMatch(/sk-private|base64|AAAA/);
+      expect(stored).not.toContain('sk-private');
     }
+    expect(replay).not.toMatch(/base64|AAAA/);
+  });
+
+  it('hands a picture a graph returns to whoever reads the run', async () => {
+    const image = 'data:image/png;base64,BBBB';
+    const run = await engine.run([graph('draw', [[set('data.picture', image), set('data.file', { type: 'image', data: 'CCCC' })]])], { runId: 'drawn' }, { message: 'draw' });
+    const stored = JSON.parse(run.redis.kv.get('run:drawn') as string);
+    expect(JSON.stringify(stored.output)).toContain(image);
+    expect(JSON.stringify(stored.output)).toContain('CCCC');
   });
 
   it('carries the last checkpoint once, without recursively copying the older ones', async () => {
