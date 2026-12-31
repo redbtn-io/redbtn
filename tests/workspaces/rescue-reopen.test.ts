@@ -3,13 +3,18 @@
  * volume, opened again as an ordinary workspace on the same machine once the
  * lane's runner is gone. Real engine, real Git with bare remotes, a real
  * MongoDB (WORKSPACE_TEST_MONGODB_URI); redRun's jobs are played by
- * rescue-fleet.ts. Skipped without a database.
+ * rescue-fleet.ts. Skipped without a database. With a Redis
+ * (WORKSPACE_TEST_REDIS_URL) the repeated tries run through the engine's own
+ * BullMQ queue; without one the same tests call the fleet directly.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { Worker } from 'bullmq';
+import Redis from 'ioredis';
 import { MongoClient, type Db } from 'mongodb';
 import { WorkspaceRepository } from '../../src/lib/workspaces/WorkspaceRepository';
-import { acquireWorkspace, type AcquireOptions } from '../../src/lib/workspaces/WorkspaceLifecycle';
+import { acquireWorkspace, bullLifecycleQueue, workspaceNodeQueue, type AcquireOptions, type LifecycleQueue } from '../../src/lib/workspaces/WorkspaceLifecycle';
 import { describeRescue, recoverLanes, retryRescue } from '../../src/lib/workspaces/rescue';
 import { Lane } from '../../src/lib/run/lane';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
@@ -20,7 +25,7 @@ vi.mock('../../src/lib/workspaces/github-installations', () => ({
   isMissingInstallation: () => false,
 }));
 
-const URI = process.env.WORKSPACE_TEST_MONGODB_URI || 'mongodb://127.0.0.1:27017';
+const URI = process.env.WORKSPACE_TEST_MONGODB_URI || process.env.MONGODB_TEST_URI || 'mongodb://127.0.0.1:27017';
 let client: MongoClient | null = null;
 let db: Db | null = null;
 try {
@@ -33,6 +38,18 @@ try {
   db = null;
 }
 const available = !!db;
+const REDIS_URL = process.env.WORKSPACE_TEST_REDIS_URL || 'redis://127.0.0.1:6379';
+const PREFIX = `rescue-test-${Date.now()}`;
+const redis = await (async () => {
+  const connection = new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: null, retryStrategy: () => null });
+  connection.on('error', () => {});
+  return connection.connect().then(() => connection, () => null);
+})();
+afterAll(async () => {
+  const keys = await redis?.keys(PREFIX + ':*') ?? [];
+  if (keys.length) await redis!.del(...keys);
+  redis?.disconnect();
+});
 afterAll(async () => {
   await db?.dropDatabase().catch(() => {});
   await client?.close().catch(() => {});
@@ -206,7 +223,7 @@ describe.skipIf(!available)('lane rescue by reopening the kept volume', () => {
     fleet.online.delete('n1');
     await session.release({ rescue: true });
     expect(session.rescue).toEqual([{ repository: '', branch, status: 'waiting', node: 'n1' }]);
-    expect(describeRescue(session.rescue[0])).toBe('Waiting for n1.');
+    expect(describeRescue(session.rescue[0])).toBe('Waiting: n1 is away, next try when it is back.');
     expect(await archived('run_away')).toEqual(session.rescue);
     expect(existsSync(folder)).toBe(true);
     // The workspace is free meanwhile.
@@ -295,9 +312,256 @@ describe.skipIf(!available)('lane rescue by reopening the kept volume', () => {
     (session as any).connect = async () => { throw new Error('no answer'); };
     await session.release({ rescue: true });
     const [report] = session.rescue;
-    expect(report).toMatchObject({ status: 'failed', reason: 'the workspace did not answer' });
+    expect(report).toMatchObject({ status: 'waiting', reason: 'the workspace did not answer', attempts: 1 });
     expect((await repo.getWorkspace(workspaceId))!.activeCheckouts).toHaveLength(0);
-    // The volume was kept for that failed rescue.
+    // The volume was kept for the next try.
     expect(fleet.jobs.at(-1)!.data.removeVolume).toBe(false);
+  });
+
+  const MINUTE = 60_000;
+  const HOUR = 60 * MINUTE;
+  const said = (reason: string, at: number) => `Waiting: ${reason}, next try ${new Date(at).toISOString().slice(0, 16).replace('T', ' ')} UTC.`;
+  const pushes = () => fleet.jobs.filter(j => j.name === 'push').length;
+
+  describe(`a rescue that failed for a passing reason, through ${redis ? 'BullMQ on Redis' : 'a direct queue (no Redis)'}`, () => {
+    const before = { url: process.env.REDIS_URL, prefix: process.env.REDRUN_BULLMQ_PREFIX };
+    let worker: Worker | undefined;
+    let queue: LifecycleQueue;
+    beforeEach(async () => {
+      queue = fleet.queue;
+      if (!redis) return;
+      process.env.REDIS_URL = REDIS_URL;
+      process.env.REDRUN_BULLMQ_PREFIX = PREFIX;
+      queue = bullLifecycleQueue;
+      // The lane starts on the shared queue; everything after goes to its machine.
+      const serve = (name: string) => new Worker(name, job => fleet.queue.runJob(name, job.name, job.data, 0),
+        { connection: { ...redis.options, lazyConnect: false, maxRetriesPerRequest: null }, prefix: PREFIX });
+      worker = serve(workspaceNodeQueue('n1'));
+      await worker.waitUntilReady();
+    });
+    afterEach(async () => {
+      await worker?.close();
+      worker = undefined;
+      for (const [name, value] of [['REDIS_URL', before.url], ['REDRUN_BULLMQ_PREFIX', before.prefix]] as const) {
+        if (value === undefined) delete process.env[name]; else process.env[name] = value;
+      }
+    });
+
+    it('GitHub is away for an hour: tried after 5, 10, 20 and 40 minutes, then saved to one branch', async () => {
+      const { session, folder, branch } = await lane('run_outage', { nodeId: 'n1' });
+      (session as any).queue = queue;
+      fleet.github.away = true;
+      fleet.jobs.length = 0;
+      await session.release({ rescue: true });
+      const start = Date.now();
+      const [first] = session.rescue;
+      expect(first).toMatchObject({ status: 'waiting', reason: 'the push did not complete', attempts: 1, node: 'n1' });
+      expect(describeRescue(first)).toBe(said('the push did not complete', first.nextTryAt!.getTime()));
+      expect(first.nextTryAt!.getTime()).toBeLessThanOrEqual(start + 5 * MINUTE);
+      expect(await archived('run_outage')).toEqual(session.rescue);
+      expect((await history('run_outage')).rescue).toEqual(session.rescue);
+      expect(pushes()).toBe(1);
+
+      // The sweep of every minute; two engines sweep at once when GitHub is back.
+      const tried: number[] = [];
+      let minute = 1;
+      const sweep = async (engines = 1) => {
+        const count = pushes();
+        const now = () => start + minute * MINUTE;
+        await Promise.all(Array.from({ length: engines }, () => recoverLanes(db!, { queue, connect: fleet.connect, now })));
+        if (pushes() > count) tried.push(minute);
+      };
+      for (; minute <= 60; minute++) await sweep();
+      expect(tried).toEqual([5, 15, 35]);
+      expect(fleet.branches(url)).toEqual(['main']);
+      expect(existsSync(folder)).toBe(true);
+      expect((await history('run_outage')).rescue).toEqual([{
+        repository: '', branch, node: 'n1', status: 'waiting', reason: 'the push did not complete',
+        attempts: 4, nextTryAt: new Date(start + 75 * MINUTE),
+      }]);
+      expect((await repo.getWorkspace(workspaceId))!.activeCheckouts).toHaveLength(0);
+
+      fleet.github.away = false;
+      for (; minute <= 90; minute++) await sweep(2);
+      expect(tried).toEqual([5, 15, 35, 75]);
+      expect((await history('run_outage')).rescue).toEqual([{ repository: '', branch, node: 'n1', status: 'saved' }]);
+      expect(await archived('run_outage')).toEqual([{ repository: '', branch, node: 'n1', status: 'saved' }]);
+      expect(fleet.branches(url)).toEqual(['main', branch]);
+      expect(fleet.show(url, branch, 'b.txt')).toBe('working');
+      expect(fleet.show(url, branch + '~1', 'b.txt')).toBe('staged');
+      expect(fleet.pulls).toEqual([]);
+    }, 180_000);
+
+    it('the runner does not answer twice, then the work is saved to one branch', async () => {
+      const { session, folder, branch } = await lane('run_mute', { nodeId: 'n1' });
+      let asked = 0;
+      // First it never connects, then it dies in the middle of the rescue.
+      const connect = async (environmentId: string) => {
+        asked++;
+        if (asked === 1) throw new Error('Environment is offline');
+        const runner = await fleet.connect(environmentId);
+        if (asked === 2) setTimeout(() => fleet.kill(environmentId), 20);
+        return asked === 2 ? { ...runner, exec: (_: string, options: any) => runner.exec('sleep 30', options) } : runner;
+      };
+      Object.assign(session as any, { queue, connect });
+      fleet.jobs.length = 0;
+      await session.release({ rescue: true });
+      const start = Date.now();
+      expect(session.rescue[0]).toMatchObject({ status: 'waiting', reason: 'the workspace did not answer', attempts: 1 });
+      const at = (minutes: number) => recoverLanes(db!, { queue, connect, now: () => start + minutes * MINUTE });
+      await at(4);
+      expect(asked).toBe(1);
+      await at(5);
+      expect(asked).toBe(2);
+      expect((await history('run_mute')).rescue).toMatchObject([
+        { status: 'waiting', reason: 'the workspace did not answer', attempts: 2, nextTryAt: new Date(start + 15 * MINUTE) }]);
+      expect(fleet.branches(url)).toEqual(['main']);
+      await at(14);
+      expect(asked).toBe(2);
+      await at(15);
+      expect(asked).toBe(3);
+      expect((await history('run_mute')).rescue).toEqual([{ repository: '', branch, node: 'n1', status: 'saved' }]);
+      expect(fleet.branches(url)).toEqual(['main', branch]);
+      expect(fleet.show(url, branch, 'b.txt')).toBe('working');
+      // Never asked to remove the volume while the work was not saved.
+      const pushed = names().indexOf('push');
+      expect(fleet.jobs.slice(0, pushed).filter(j => j.data.removeVolume)).toEqual([]);
+      expect(git(folder, 'show', 'HEAD:a.txt')).toBe('committed');
+    }, 120_000);
+  });
+
+  it('pauses from 5 minutes to 6 hours, gives up within 7 days and leaves the history alone', async () => {
+    const { session, folder } = await lane('run_week');
+    fleet.github.away = true;
+    await session.release({ rescue: true });
+    const { releasedAt } = await history('run_week');
+    const limit = releasedAt.getTime() + 7 * 24 * HOUR;
+    let clock = Date.now();
+    const pauses: number[] = [];
+    for (;;) {
+      const [report] = (await history('run_week')).rescue!;
+      if (report.status !== 'waiting') break;
+      pauses.push(Math.round((report.nextTryAt!.getTime() - clock) / MINUTE));
+      clock = report.nextTryAt!.getTime();
+      expect(clock).toBeLessThan(limit);
+      const count = pushes();
+      await recoverLanes(db!, { ...deps(), now: () => clock });
+      expect(pushes()).toBe(count + 1);
+    }
+    expect(pauses.slice(0, 9)).toEqual([5, 10, 20, 40, 80, 160, 320, 360, 360]);
+    expect(Math.max(...pauses)).toBe(360);
+    expect(limit - clock).toBeLessThan(HOUR);
+    const [report] = (await history('run_week')).rescue!;
+    expect(report.status).toBe('expired');
+    expect(describeRescue(report)).toBe('Not saved: the push did not complete, tried for 7 days.');
+    // More than 30 tries: no history entry and no counted run of their own.
+    const ws = (await repo.getWorkspace(workspaceId))!;
+    expect(ws.checkoutHistory!.map(h => h.runId)).toEqual(['run_week']);
+    expect(ws.stats!.totalRunCount).toBe(1);
+    expect(existsSync(folder)).toBe(true);
+    fleet.jobs.length = 0;
+    await recoverLanes(db!, { ...deps(), now: () => clock + HOUR });
+    expect(fleet.jobs).toEqual([]);
+  }, 120_000);
+
+  it.each([
+    ['exists', 'already holds other work'], ['secret', 'it looks like it contains a secret'], ['too-large', 'it is too large to push automatically'],
+  ])('never tries again what another try cannot change: %s', async (status, reason) => {
+    const runId = 'run_final_' + status;
+    const { session, sh, branch } = await lane(runId);
+    if (status === 'exists') {
+      const other = join(fleet.root, 'other');
+      git(fleet.root, 'clone', '-q', fleet.bare(url), other);
+      git(other, 'commit', '-q', '--allow-empty', '-m', 'someone else');
+      git(other, 'push', '-q', 'origin', 'HEAD:refs/heads/' + branch);
+    }
+    if (status === 'secret') await sh(`printf 'ghp_%s' ${'A'.repeat(36)} > token`);
+    if (status === 'too-large') process.env.WORKSPACE_RESCUE_MAX_FILES = '1';
+    try {
+      await session.release({ rescue: true });
+    } finally {
+      delete process.env.WORKSPACE_RESCUE_MAX_FILES;
+    }
+    expect(session.rescue).toEqual([{ repository: '', branch, node: 'n1', status }]);
+    expect(describeRescue(session.rescue[0])).toMatch(new RegExp(`^Not saved: .*${reason}`));
+    fleet.jobs.length = 0;
+    await recoverLanes(db!, { ...deps(), now: () => Date.now() + 24 * HOUR });
+    expect(fleet.jobs).toEqual([]);
+  });
+
+  it('says saved when the push went through but its answer was lost', async () => {
+    const { session, sh, branch } = await lane('run_unheard');
+    // Only a commit: with nothing else to save, the folder looks clean once the branch is recorded.
+    await sh('git reset -q --hard && git clean -fdq');
+    (session as any).queue = { ...fleet.queue, async runJob(queue: string, name: string, data: any, ms: number) {
+      const result = await fleet.queue.runJob(queue, name, data, ms);
+      if (name === 'push') throw new Error('push did not complete within 300000ms (state: active)');
+      return result;
+    } };
+    await session.release({ rescue: true });
+    expect(session.rescue[0]).toMatchObject({ status: 'waiting', reason: 'the push did not complete' });
+    const pushed = fleet.branch(url, branch);
+    expect(pushed).toMatch(/^[0-9a-f]{40}$/);
+    await recoverLanes(db!, { ...deps(), now: () => Date.now() + 5 * MINUTE });
+    expect((await history('run_unheard')).rescue).toMatchObject([{ status: 'saved', branch }]);
+    expect(fleet.branch(url, branch)).toBe(pushed);
+    expect(fleet.branches(url)).toEqual(['main', branch]);
+  });
+
+  /** A lane whose first push failed, with GitHub back afterwards. */
+  async function failedOnce(runId: string) {
+    const failed = await lane(runId);
+    fleet.github.away = true;
+    await failed.session.release({ rescue: true });
+    fleet.github.away = false;
+    fleet.jobs.length = 0;
+    return failed;
+  }
+  const later = () => recoverLanes(db!, { ...deps(), now: () => Date.now() + 5 * MINUTE });
+  const use = (checkoutKey: string) => acquireWorkspace(db!, {
+    workspaceId, runId: 'run_newer', workerId: 'engine-1', userId: 'user-1', mode: 'branch', checkoutKey, nodeId: 'n1',
+  }, { ...deps(), sleep: () => pause(5) });
+
+  it('waits for a machine that leaves between two tries', async () => {
+    const { branch } = await failedOnce('run_leaves');
+    fleet.online.delete('n1');
+    await later();
+    expect(fleet.jobs).toEqual([]);
+    const [report] = (await history('run_leaves')).rescue!;
+    expect(report).toEqual({ repository: '', branch, node: 'n1', status: 'waiting', attempts: 1 });
+    expect(describeRescue(report)).toBe('Waiting: n1 is away, next try when it is back.');
+    fleet.online.add('n1');
+    await later();
+    expect((await history('run_leaves')).rescue).toMatchObject([{ status: 'saved' }]);
+    expect(fleet.branches(url)).toEqual(['main', branch]);
+  });
+
+  it('tries nothing while a newer run uses the volume', async () => {
+    await failedOnce('run_taken');
+    const newer = await use('card-run_taken');
+    fleet.jobs.length = 0;
+    await later();
+    expect(fleet.jobs).toEqual([]);
+    expect((await history('run_taken')).rescue).toMatchObject([{ status: 'reused' }]);
+    expect(fleet.branches(url)).toEqual(['main']);
+    await newer.release({ skipSnapshot: true });
+  });
+
+  it('waits for a free slot when other work fills the workspace', async () => {
+    const { branch } = await failedOnce('run_full');
+    await db!.collection('agentWorkspaces').updateOne({ workspaceId }, { $set: { maxConcurrentCheckouts: 1 } });
+    const other = await use('card-other');
+    await later();
+    const [report] = (await history('run_full')).rescue!;
+    expect(describeRescue(report)).toBe('Waiting: the workspace is in use, next try when it is free.');
+    expect(pushes()).toBe(0);
+    await recoverLanes(db!, { ...deps(), now: () => Date.now() + 8 * 24 * HOUR });
+    const [expired] = (await history('run_full')).rescue!;
+    expect(describeRescue(expired)).toBe('Not saved: the workspace is in use, tried for 7 days.');
+    await db!.collection('agentWorkspaces').updateOne(
+      { workspaceId, 'checkoutHistory.runId': 'run_full' }, { $set: { 'checkoutHistory.$.rescue': [report] } });
+    await other.release({ skipSnapshot: true });
+    await later();
+    expect((await history('run_full')).rescue).toEqual([{ repository: '', branch, node: 'n1', status: 'saved' }]);
   });
 });

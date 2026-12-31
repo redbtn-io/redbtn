@@ -286,7 +286,7 @@ describe('run progress watchdog', () => {
         expect(recorded.rescue[0].status).toBe(reason === 'secret' ? 'secret' : reason === 'offline' ? 'waiting' : 'saved');
         expect(recorded.rescueMessage).toBe(reason === 'secret'
           ? 'Not saved: it looks like it contains a secret; it stays on the kept volume.'
-          : reason === 'offline' ? 'Waiting for n1.' : 'Work saved to ' + branch + '.');
+          : reason === 'offline' ? 'Waiting: n1 is away, next try when it is back.' : 'Work saved to ' + branch + '.');
         if (reason === 'failed' || reason === 'limit reached') expect(message).toContain('Work saved to ' + branch);
         expect(readState(values, runId).status).toBe(final.status);
       } finally {

@@ -340,6 +340,11 @@ export interface ICheckoutOptions {
 
 export interface IReleaseOptions {
   rescue?: import('./rescue').RescueReport[];
+  /**
+   * A volume opened again only for a rescue. It is no run and leaves no
+   * history entry, or repeated tries would push the lane's own entry out.
+   */
+  reopened?: boolean;
   workspaceId: string;
   checkoutId: string;
   runId: string;

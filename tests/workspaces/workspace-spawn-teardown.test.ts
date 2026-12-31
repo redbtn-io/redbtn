@@ -104,8 +104,8 @@ const impatient = () => {
   return { now: () => (t += 60_000), sleep: async () => {} };
 };
 
-const acquire = (deps: Record<string, unknown>) =>
-  acquireWorkspace({} as Db, { workspaceId: WS, runId: 'R1', workerId: 'w1' }, deps as never);
+const acquire = (deps: Record<string, unknown>, options: { reopen?: boolean } = {}) =>
+  acquireWorkspace({} as Db, { workspaceId: WS, runId: 'R1', workerId: 'w1', ...options }, deps as never);
 
 describe('acquireWorkspace — a container that came up but was never handed over', () => {
   beforeEach(() => {
@@ -170,6 +170,18 @@ describe('acquireWorkspace — a container that came up but was never handed ove
     const teardown = jobs.find((j) => j.jobName === 'snapshot')!;
     expect(teardown.data).toMatchObject({ mode: 'exclusive', removeVolume: false, skipSnapshot: true });
     expect(repo.releaseWorkspace).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'error' }));
+  });
+
+  it('keeps the volume of a lane opened again for its rescue: the next try needs it', async () => {
+    const { queue, jobs } = fakeQueue({ spawn: SPAWN_OK });
+
+    await expect(
+      acquire({ queue, environments: { findByInstallId: async () => null }, ...impatient() }, { reopen: true })
+    ).rejects.toThrow(/never registered an environment/);
+
+    const teardown = jobs.find((j) => j.jobName === 'snapshot')!;
+    expect(teardown.data).toMatchObject({ mode: 'branch', removeVolume: false, skipSnapshot: true });
+    expect(repo.releaseWorkspace).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'error', reopened: true }));
   });
 
   it('enqueues nothing when the SPAWN itself failed — the worker already destroyed it', async () => {

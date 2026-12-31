@@ -39,7 +39,11 @@ describe('rescue reports', () => {
     const base = { repository: '', branch: 'red/rescue-run_1', node: '10.100.0.4' };
     expect(describeRescue({ ...base, status: 'clean' })).toBe('');
     expect(describeRescue({ ...base, status: 'saved' })).toBe('Work saved to red/rescue-run_1.');
-    expect(describeRescue({ ...base, status: 'waiting' })).toBe('Waiting for 10.100.0.4.');
+    expect(describeRescue({ ...base, status: 'waiting' })).toBe('Waiting: 10.100.0.4 is away, next try when it is back.');
+    expect(describeRescue({ ...base, status: 'waiting', reason: 'the push did not complete', nextTryAt: new Date('2026-12-31T14:05:30Z') }))
+      .toBe('Waiting: the push did not complete, next try 2026-12-31 14:05 UTC.');
+    expect(describeRescue({ ...base, status: 'waiting', reason: 'the workspace is in use' })).toBe('Waiting: the workspace is in use, next try when it is free.');
+    expect(describeRescue({ ...base, status: 'expired', reason: 'the push did not complete' })).toBe('Not saved: the push did not complete, tried for 7 days.');
     expect(describeRescue({ ...base, status: 'denied' })).toBe('Not saved: this lane may not push; it stays on the kept volume.');
     expect(describeRescue({ ...base, status: 'expired' })).toBe('Not saved: 10.100.0.4 did not come back within 7 days.');
     expect(describeRescue({ ...base, status: 'reused' })).toBe('Not saved: a newer run used the folder after this lane ended.');

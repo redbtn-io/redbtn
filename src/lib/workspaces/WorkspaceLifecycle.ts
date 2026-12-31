@@ -339,6 +339,8 @@ interface SpawnedContainer {
   checkoutId: string;
   mode: CheckoutMode;
   checkoutKey: string;
+  /** A lane's kept volume, opened again for its rescue: it outlives this container. */
+  reopened?: boolean;
 }
 
 /**
@@ -369,15 +371,18 @@ async function teardownOrphanedSpawn(
     await queue.runJob(
       workspaceNodeQueue(spawned.nodeId),
       'snapshot',
-      buildReleaseJobData({
-        repos: spawned.repos,
-        workspaceId: spawned.workspaceId,
-        checkoutId: spawned.checkoutId,
-        mode: spawned.mode,
-        checkoutKey: spawned.checkoutKey,
-        skipSnapshot: true,
-        ...(delegatedFromUserId ? { delegatedFromUserId } : {}),
-      }),
+      {
+        ...buildReleaseJobData({
+          repos: spawned.repos,
+          workspaceId: spawned.workspaceId,
+          checkoutId: spawned.checkoutId,
+          mode: spawned.mode,
+          checkoutKey: spawned.checkoutKey,
+          skipSnapshot: true,
+          ...(delegatedFromUserId ? { delegatedFromUserId } : {}),
+        }),
+        ...(spawned.reopened ? { removeVolume: false } : {}),
+      },
       ORPHAN_TEARDOWN_TIMEOUT_MS
     );
   } catch (err) {
@@ -657,6 +662,7 @@ export class WorkspaceSession {
       outcome,
       volumeRemoved,
       parked: parked && !volumeRemoved,
+      ...(this.acquired.reopened ? { reopened: true } : {}),
       ...(retention ? { retention } : {}),
     });
   }
@@ -884,6 +890,7 @@ export async function acquireWorkspace(
       checkoutId: checkout.checkoutId,
       mode: checkout.mode,
       checkoutKey: checkout.checkoutKey,
+      ...(options.reopen ? { reopened: true } : {}),
     };
 
     // An adopted container was never restarted, so it is still registered under
@@ -998,6 +1005,7 @@ export async function acquireWorkspace(
         // died before it started is exactly what a person looking at the
         // activity list needs to see.
         outcome: 'error',
+        ...(options.reopen ? { reopened: true } : {}),
       })
       .catch(() => {});
     throw err;
