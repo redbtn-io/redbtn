@@ -362,6 +362,9 @@ export function parseStates(stdout: string): Map<string, JobState> | null {
  * session of its shell is that of all commands of an older connector, so also of this
  * script (H). A newer one gives every command a session. While the command runs, its
  * shell is the first of the marked session leaders whose parent is the connector (C).
+ * Without a session for every command (H does not lead this script) there is no such shell
+ * and no C: a daemon would pass for one where the connector is a service, since the
+ * parent of both is then process 1.
  * Later ones can be daemons, where the connector gets all orphans. Once the connector
  * has killed the shell's group, N still has the shell. Where nobody looked in time, its
  * session is one without its leader's group; a daemon lives in its own.
@@ -377,7 +380,8 @@ G=$1 S=$2
 shift 2
 A=("$@") K=() B=() O=() W=() X=() Z=() L=() J=()
 f=($(table $$)) H=\${f[5]:-none}
-f=($(table "$H")) C=\${f[1]}
+C=
+grep -aqs redbtn-jobs "/proc/$H/cmdline" && f=($(table "$H")) C=\${f[1]}
 snap() {
   local f a i
   T=($(table | while read -r a b c d e f; do

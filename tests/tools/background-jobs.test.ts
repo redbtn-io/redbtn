@@ -810,21 +810,39 @@ describe.runIf(HAS_PROC)('run_command on a connector that kills only the shell',
 describe.runIf(HAS_PROC)('a daemon whose session has no leader any more', () => {
   const end = (descendants?: number[]) => {
     const jobId = 'cmd_Daemon123456';
-    // Forks, leaves the session, forks again: nothing leads the session of what is left.
-    const pid = Number(execFileSync('setsid', ['bash', '-c', 'sleep 60 >/dev/null 2>&1 & echo $!'], { env: { ...process.env, [JOB_MARK]: jobId } }).toString());
-    try {
-      const stdout = spawnSync('sh', ['-c', endCommand([{ jobId, descendants }], 'TERM', 2)]).stdout.toString();
-      return { end: parseEnd(stdout)!.get(jobId)!, alive: existsSync(`/proc/${pid}`) && !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, 'utf8')), pid };
-    } finally {
-      try { process.kill(pid, 'SIGKILL'); } catch { /* ended */ }
-    }
+    // In a group of its own (`set -m`), so nothing of the leader's group is left in its session either.
+    const pid = Number(execFileSync('setsid', ['bash', '-c', 'set -m; sleep 60 >/dev/null 2>&1 & echo $!'], { env: { ...process.env, [JOB_MARK]: jobId } }).toString());
+    cleanup.pids.add(pid);
+    expect(alive(pid)).toBe(true);
+    expect(parseEnd(spawnSync('sh', ['-c', endCommand([{ jobId, descendants }], 'TERM', 2)]).stdout.toString())).not.toBeNull();
+    return alive(pid);
   };
 
   test('goes on when the machine was asked and found no descendants', () => {
-    expect(end([]).alive).toBe(true);
+    expect(end([])).toBe(true);
   });
 
-  test('is taken for the command\'s when nobody could ask', () => {
-    expect(end().alive).toBe(false);
+  test("is taken for the command's when nobody could ask", () => {
+    expect(end()).toBe(false);
   });
+});
+
+test.runIf(HAS_PROC)('an older connector that is a service: a daemon with the same parent as the connector is not the command', async () => {
+  const jobId = 'cmd_Service12345';
+  // `setsid -f`: it leads its session, and its parent is the process that gets all orphans, as for a service.
+  writeFileSync(`${dir}/connector`, `
+    ${JOB_MARK}=${jobId} sh -c '(setsid sleep 60 > /dev/null 2>&1 & echo $! > ${dir}/daemon); echo $$ > ${dir}/shell; exec sleep 60' &
+    while [ ! -s ${dir}/shell ]; do sleep 0.1; done
+    sh -c "$(cat ${dir}/ask)" > ${dir}/look.new; mv ${dir}/look.new ${dir}/look
+    wait
+  `);
+  writeFileSync(`${dir}/ask`, endCommand([{ jobId }], '0', null)); // not in its arguments: a connector has none of it
+  spawnSync('setsid', ['-f', 'bash', `${dir}/connector`], { stdio: 'ignore' });
+  const [daemon] = await pidsIn(`${dir}/daemon`, 1);
+  const [shell] = await pidsIn(`${dir}/shell`, 1);
+  [daemon, shell].forEach((pid) => cleanup.pids.add(pid));
+  await vi.waitFor(() => expect(existsSync(`${dir}/look`)).toBe(true), 10_000);
+  const running = parseEnd(readFileSync(`${dir}/look`, 'utf8'))!.get(jobId)!.remaining.map(({ pid }) => pid);
+  expect(running).toContain(shell);
+  expect(running).not.toContain(daemon);
 });
