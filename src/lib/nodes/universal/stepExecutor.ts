@@ -23,6 +23,7 @@ import { executeConditional } from './executors/conditionalExecutor';
 import { executeLoop } from './executors/loopExecutor';
 import { executeConnection } from './executors/connectionExecutor';
 import { executeGraph } from './executors/graphExecutor';
+import { whileWaiting } from '../../run/waiting';
 
 /**
  * Resolve the run-level AbortSignal — see universalNode.ts for the full
@@ -123,7 +124,8 @@ export async function executeStep(
             // Signal comes from RunControlRegistry (survives checkpoint
             // round-trips, unlike state-stashed controllers).
             const signal: AbortSignal | undefined = getRunSignal(state);
-            await new Promise<void>((resolve, reject) => {
+            // A delay the graph chose (waiting for an answer, say) is not silence.
+            await whileWaiting(state?.runId ?? state?.data?.runId, new Promise<void>((resolve, reject) => {
                 if (signal?.aborted) {
                     reject(new Error('Delay aborted'));
                     return;
@@ -144,7 +146,7 @@ export async function executeStep(
                 if (signal) {
                     signal.addEventListener('abort', onAbort, { once: true });
                 }
-            });
+            }));
             console.log(`[StepExecutor] Delay completed`);
             return {};
         }

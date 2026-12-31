@@ -1717,9 +1717,16 @@ export class RunPublisher {
       .catch((err) => console.warn(`[RunPublisher] could not archive the rescue of ${this.runId}:`, err));
   }
 
-  /** Keep the durable run and automation slot leased independently of lane idleness. */
-  async refreshProgress(): Promise<void> {
+  /**
+   * Keep the durable run and automation slot leased independently of lane
+   * idleness. `at`: progress copied from a run this one waits for; an older
+   * time than this run's own never moves it back.
+   */
+  async refreshProgress(at?: Date): Promise<void> {
+    const own = Date.parse(this.state?.lastProgressAt ?? '');
+    if (at && own >= at.getTime()) return;
     const heartbeat = await touchRunProgress({
+      now: at,
       redis: this.redis,
       runId: this.runId,
       automationRunId: this.automationRunId,
@@ -1735,6 +1742,23 @@ export class RunPublisher {
     // age out of its cap slot; only a crashed/zombie run (which stops emitting
     // progress) does. No-op for non-automation runs.
     await this.heartbeatConcurrencySlot();
+  }
+
+  /**
+   * The runs this run waits for: in its state, so a run given up ends them too
+   * (see orphan-reaper.ts), and on its archive with how each wait ended.
+   */
+  async noteWait(childRunId: string, ended?: string): Promise<void> {
+    const state = this.state as (RunState & { waitingFor?: string[] }) | null;
+    if (state) {
+      const others = (state.waitingFor ?? []).filter(id => id !== childRunId);
+      state.waitingFor = ended ? others : [...others, childRunId];
+      await this.saveState().catch(() => {});
+    }
+    await (ended
+      ? this.runEventsCollection?.updateOne({ runId: this.runId, 'waitedFor.runId': childRunId }, { $set: { 'waitedFor.$.status': ended } })
+      : this.runEventsCollection?.updateOne({ runId: this.runId }, { $push: { waitedFor: { runId: childRunId, status: 'running' } } })
+    )?.catch(() => console.warn(`[RunPublisher] could not record the wait of ${this.runId} for ${childRunId}`));
   }
 
   async publish(event: RunEvent): Promise<void> {
