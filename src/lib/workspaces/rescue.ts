@@ -1,7 +1,7 @@
 import type { Db } from 'mongodb';
 import { isMissingInstallation, resolveGithubInstallation } from './github-installations';
 import { jobRepo, sameRepository, workerRemote, workspaceRepos } from './repositories';
-import { rescueBranch, rescueInRunner, type RescueStatus, type Runner } from './rescue-git';
+import { rescueBranch, rescueDue, rescueInRunner, type RescueStatus, type Runner } from './rescue-git';
 import { acquireWorkspace, bullLifecycleQueue, buildReleaseJobData, workspaceNodeQueue, type LifecycleQueue, type WorkspaceSession } from './WorkspaceLifecycle';
 import { WorkspaceRepository } from './WorkspaceRepository';
 import { WorkspaceLockedError, type ICheckoutHistoryEntry, type IWorkspace, type IWorkspaceCheckout, type WorkspaceRepo } from './types';
@@ -16,22 +16,32 @@ export interface RescueReport {
   /** The machine holding the volume. */
   node?: string;
   reason?: string;
+  /** Only while waiting: the tries that failed so far and the time of the next one. */
+  attempts?: number;
+  nextTryAt?: Date;
 }
 
-/** How long a rescue waits for its machine. Afterwards the volume's normal cleaning applies. */
+/** How long a rescue waits, for its machine or for a try that works. Afterwards the volume's normal cleaning applies. */
 export const RESCUE_WAIT_MS = 7 * 24 * 60 * 60_000;
+/** The pause after a failed try, doubled each time up to the longest one. */
+const FIRST_PAUSE_MS = 5 * 60_000;
+const LONGEST_PAUSE_MS = 6 * 60 * 60_000;
 const PUSH_TIMEOUT_MS = 5 * 60_000;
 const SNAPSHOT_TIMEOUT_MS = 15 * 60_000;
 
-/** What the run shows: "Work saved to <branch>", "Waiting for <machine>" or "Not saved: <reason>". */
-export function describeRescue({ repository, status, branch, node = 'the machine', reason }: RescueReport): string {
+/** What the run shows: "Work saved to <branch>", "Waiting: <reason>, next try <when>" or "Not saved: <reason>". */
+export function describeRescue({ repository, status, branch, node = 'the machine', reason, nextTryAt }: RescueReport): string {
   const why = {
     denied: 'this lane may not push', secret: 'it looks like it contains a secret', exists: branch + ' already holds other work',
     'too-large': 'it is too large to push automatically', missing: 'the folder is gone',
-    reused: 'a newer run used the folder after this lane ended', expired: node + ' did not come back within 7 days',
+    reused: 'a newer run used the folder after this lane ended',
+    expired: reason ? reason + ', tried for 7 days' : node + ' did not come back within 7 days',
   }[status as string] ?? reason?.replace(/[.\s]+$/, '') ?? 'the rescue failed';
   const kept = ['missing', 'reused', 'expired'].includes(status) ? '' : '; it stays on the kept volume';
-  const text = status === 'saved' ? 'Work saved to ' + branch : status === 'waiting' ? 'Waiting for ' + node : 'Not saved: ' + why + kept;
+  // Without a time nothing could be tried yet, and every sweep looks again.
+  const next = nextTryAt ? new Date(nextTryAt).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : reason ? 'when it is free' : 'when it is back';
+  const text = status === 'saved' ? 'Work saved to ' + branch
+    : status === 'waiting' ? 'Waiting: ' + (reason ?? node + ' is away') + ', next try ' + next : 'Not saved: ' + why + kept;
   return status === 'clean' ? '' : (repository ? repository + ': ' : '') + text + '.';
 }
 
@@ -63,6 +73,7 @@ export async function endLane(
   const status: RescueStatus = checkout.rescueOnRelease === true ? 'waiting' : 'denied';
   const reports = (checkout.repos ?? []).map(r => ({
     repository: r.path, branch, status, ...(checkout.nodeId ? { node: checkout.nodeId } : {}),
+    ...(status === 'waiting' ? { reason: 'the lane has just ended', nextTryAt: new Date(deps.now?.() ?? Date.now()) } : {}),
   }));
   const { workspaceId } = workspace;
   const { checkoutId, runId } = checkout;
@@ -77,6 +88,8 @@ export async function endLane(
  * Open the lane's kept volume again as an ordinary workspace on the same
  * machine, save the work from there and close it. Repeatable; one at a time
  * per volume, because the reopened checkout holds the volume's checkout key.
+ * A try that fails for a passing reason stays `waiting` for the next one; any
+ * other result is final.
  */
 export async function retryRescue(
   repo: WorkspaceRepository, deps: RescueDeps, workspaceId: string, checkoutId: string, stopped = false,
@@ -84,21 +97,35 @@ export async function retryRescue(
   const workspace = await repo.getWorkspace(workspaceId);
   const entry = workspace?.checkoutHistory?.find(h => h.checkoutId === checkoutId);
   const reports: RescueReport[] = entry?.rescue ?? [];
-  if (!workspace || !entry || !reports.some(r => r.status === 'waiting')) return reports;
+  const now = () => deps.now?.() ?? Date.now();
+  if (!workspace || !entry || !reports.some(r => rescueDue(r, now()))) return reports;
+  const until = new Date(entry.releasedAt).getTime() + RESCUE_WAIT_MS;
   const finish = async (next: RescueReport[]) => {
     if (await repo.recordRescue(workspaceId, checkoutId, next)) await noteRun(repo.db, entry.runId, workspace.userId, next);
     return next;
   };
-  const all = (status: RescueStatus, reason?: string) =>
-    finish(reports.map(r => r.status === 'waiting' ? { ...r, status, ...(reason ? { reason } : {}) } : r));
+  const all = (change: (report: RescueReport) => RescueReport) => finish(reports.map(r => r.status === 'waiting' ? change(r) : r));
+  const plain = ({ repository, branch, node }: RescueReport) => ({ repository, branch, ...(node ? { node } : {}) });
+  const ended = (status: RescueStatus) => all(r => ({ ...plain(r), status }));
+  // Nothing was tried: every sweep looks again. Recorded once, not at every sweep.
+  const hold = async (reason?: string) => reports.some(r => r.status === 'waiting' && (r.reason !== reason || r.nextTryAt))
+    ? all(r => ({ ...plain(r), status: 'waiting', ...(reason ? { reason } : {}), ...(r.attempts ? { attempts: r.attempts } : {}) })) : reports;
+  // Tried, and it failed for a reason that can pass. The last try falls inside the 7 days.
+  const again = (report: RescueReport, reason = 'the rescue failed'): RescueReport => {
+    const attempts = (report.attempts ?? 0) + 1;
+    const pause = Math.min(FIRST_PAUSE_MS * 2 ** (attempts - 1), LONGEST_PAUSE_MS, until - FIRST_PAUSE_MS - now());
+    if (pause < FIRST_PAUSE_MS) return { ...plain(report), status: 'expired', reason };
+    return { ...plain(report), status: 'waiting', reason, attempts, nextTryAt: new Date(now() + pause) };
+  };
 
-  if ((deps.now?.() ?? Date.now()) - new Date(entry.releasedAt).getTime() > RESCUE_WAIT_MS) return all('expired');
+  // A rescue that was due and never looked at has no reason worth showing.
+  if (now() > until) return all(r => ({ ...plain(r), status: 'expired', ...(r.reason && (r.attempts || !r.nextTryAt) ? { reason: r.reason } : {}) }));
   const since = (c: { acquiredAt?: Date; createdAt?: Date }) => new Date(c.acquiredAt ?? c.createdAt ?? 0).getTime();
   const newer = [...workspace.activeCheckouts ?? [], ...workspace.checkoutHistory ?? []].some(c =>
     c.checkoutKey === entry.checkoutKey && c.mode === entry.mode && c.runId !== entry.runId && since(c) > since(entry));
-  if (newer) return all('reused');
-  if (!entry.nodeId) return all('missing');
-  if (!await reachable(deps.queue, entry.nodeId)) return reports;
+  if (newer) return ended('reused');
+  if (!entry.nodeId) return ended('missing');
+  if (!await reachable(deps.queue, entry.nodeId)) return hold();
 
   let session: WorkspaceSession;
   try {
@@ -110,8 +137,9 @@ export async function retryRescue(
     }, { queue: deps.queue });
   } catch (error) {
     // Held by another rescue or a newer run, or the machine left again: the next sweep decides.
-    if (error instanceof WorkspaceLockedError || !await reachable(deps.queue, entry.nodeId)) return reports;
-    return all('failed', 'the folder could not be opened again');
+    if (error instanceof WorkspaceLockedError) return hold('the workspace is in use');
+    if (!await reachable(deps.queue, entry.nodeId)) return hold();
+    return all(r => again(r, 'the folder could not be opened again'));
   }
 
   let next = reports;
@@ -126,10 +154,10 @@ export async function retryRescue(
         : held && target && sameRepository(held.url, target.url) ? await rescueInRunner(runner, report.repository, entry.runId, held.commit,
           () => push(deps.queue, workspace, session.acquired.checkout, target, report.branch))
         : { status: 'failed' as const, reason: 'the workspace repositories changed' };
-      next.push({ ...report, ...result });
+      next.push(result.status === 'waiting' ? again(report, result.reason) : { ...plain(report), ...result });
     }
   } catch {
-    next = reports.map(r => r.status === 'waiting' ? { ...r, status: 'failed', reason: 'the workspace did not answer' } : r);
+    next = reports.map(r => r.status === 'waiting' ? again(r, 'the workspace did not answer') : r);
   } finally {
     await session.release({ skipSnapshot: true, keep: !next.every(r => ok(r.status)) })
       .catch(error => console.warn('[rescue] could not close the reopened workspace', workspaceId, (error as Error)?.message));
@@ -137,12 +165,12 @@ export async function retryRescue(
   return finish(next);
 }
 
-/** Every engine's orphan sweep: lanes whose engine died, then rescues waiting for a machine. */
+/** Every engine's orphan sweep: lanes whose engine died, then the waiting rescues that are due. */
 export async function recoverLanes(db: Db, deps: Partial<RescueDeps> = {}): Promise<void> {
   const repo = new WorkspaceRepository(db);
   const full = { queue: bullLifecycleQueue, ...deps };
   await repo.reapStaleCheckouts(undefined, { lanesOnly: true, rescue: full });
-  for (const { workspaceId, checkoutId } of await repo.waitingRescues()) {
+  for (const { workspaceId, checkoutId } of await repo.waitingRescues(full.now?.())) {
     await retryRescue(repo, full, workspaceId, checkoutId)
       .catch(error => console.warn('[rescue] retry failed', workspaceId, checkoutId, (error as Error)?.message));
   }

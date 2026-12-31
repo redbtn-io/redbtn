@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { rescueInRunner, rescueBranch } from '../../src/lib/workspaces/rescue-git';
@@ -100,7 +100,7 @@ describe('lane rescue through the runner, on a real bare remote', () => {
     git('commit', '-qam', 'local');
     expect(await rescue()).toBe('saved');
     expect(read('file')).toBe('commit only');
-    expect(await rescue()).not.toMatch(/exists|failed/);
+    expect(await rescue()).toBe('saved');
     write('file', 'more');
     const first = git('--git-dir=' + remote, 'rev-parse', branch);
     expect(await rescue()).toBe('saved');
@@ -117,6 +117,27 @@ describe('lane rescue through the runner, on a real bare remote', () => {
     write('file', 'new');
     expect(await rescue()).toBe('exists');
     expect(read('other')).toBe('someone else');
+  });
+
+  it('waits when GitHub has trouble with the branch, and ends when its rules refuse it', async () => {
+    write('file', 'new');
+    const lock = join(remote, branch + '.lock');
+    mkdirSync(join(remote, 'refs/heads/red'), { recursive: true });
+    writeFileSync(lock, '');
+    expect(await rescue()).toBe('waiting');
+    rmSync(lock);
+    writeFileSync(join(remote, 'hooks/pre-receive'), '#!/bin/sh\necho "GH013: Repository rule violations found"\nexit 1\n', { mode: 0o755 });
+    expect(await rescue()).toBe('failed');
+    rmSync(join(remote, 'hooks/pre-receive'));
+    expect(git('ls-remote', remote, branch)).toBe('');
+    expect(await rescue()).toBe('saved');
+  });
+
+  it('ends for a folder that has no commit to save from', async () => {
+    cwd = join(root, 'empty');
+    execFileSync('git', ['init', '-q', cwd]);
+    write('file', 'new');
+    expect(await rescue()).toBe('failed');
   });
 
   it('saves the folder as it is when a merge stopped on a conflict', async () => {

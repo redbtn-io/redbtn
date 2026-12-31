@@ -223,7 +223,9 @@ describe('get_recent_runs — recent activity', () => {
     expect(db.find).toHaveBeenCalledWith({ userId: 'me' }, expect.objectContaining({
       projection: expect.objectContaining({ rescue: 1 }),
     }));
-    expect(JSON.parse(result.content[0].text).runs[0]).toMatchObject({ runId: 'r', rescue });
+    expect(JSON.parse(result.content[0].text).runs[0]).toMatchObject({
+      runId: 'r', rescue, rescueMessage: 'ws_1: Work saved to red/rescue-r.',
+    });
   });
 
   test('reads one run by id with the runs it waited for, for a run that continues it', async () => {

@@ -82,6 +82,7 @@ export function rescueFleet(db: Db) {
   const online = new Set(['n1', 'n2']);
   const jobs: Array<{ node: string; name: string; data: Record<string, any> }> = [];
   const pulls: string[] = [];
+  const github = { away: false };
 
   const volume = (node: string, data: Record<string, any>) => join(root, node, data.mode === 'branch'
     ? `ws_${data.workspaceId}_${String(data.checkoutKey).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 48)}_data`
@@ -122,7 +123,9 @@ export function rescueFleet(db: Db) {
     if (name === 'push') {
       const repo = (data.repos as any[]).find(r => r.path === (data.repoPath ?? '')) ?? data.repos[0];
       try {
-        const headSha = pushHead(join(volume(node, data), repo.path), remotes.get(repo.url)!, data.branch);
+        // Away: the real push meets a port nobody listens on.
+        const remote = github.away ? 'http://127.0.0.1:9/away.git' : remotes.get(repo.url)!;
+        const headSha = pushHead(join(volume(node, data), repo.path), remote, data.branch);
         if (data.pullRequest !== false) pulls.push(data.branch);
         return { ok: true, branch: data.branch, headSha, prUrl: '', nodeId: node };
       } catch (error) {
@@ -139,7 +142,7 @@ export function rescueFleet(db: Db) {
   };
 
   return {
-    root, queue, jobs, pulls, online,
+    root, queue, jobs, pulls, online, github,
     /** A GitHub repository with one commit on main. */
     remote(url: string, files: Record<string, string> = { 'README.md': 'base\n' }) {
       const bare = join(root, 'remotes', url.split('/').slice(-2).join('_') + '.git');
@@ -165,6 +168,8 @@ export function rescueFleet(db: Db) {
     branch: (url: string, branch: string) => {
       try { return git(remotes.get(url)!, 'rev-parse', '--verify', '-q', 'refs/heads/' + branch); } catch { return ''; }
     },
+    bare: (url: string) => remotes.get(url)!,
+    branches: (url: string) => git(remotes.get(url)!, 'for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads').split('\n'),
     show: (url: string, branch: string, path: string) => git(remotes.get(url)!, 'show', branch + ':' + path),
     cleanup() {
       for (const container of containers.values()) kill(container);

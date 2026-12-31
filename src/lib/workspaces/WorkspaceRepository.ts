@@ -1,5 +1,6 @@
 import { normalizeRepos, repositoryFields, workspaceRepos } from './repositories';
 import type { RescueDeps, RescueReport } from './rescue';
+import { rescueDue } from './rescue-git';
 import type { WorkspaceRepo, WorkspaceRepoStatus } from './types';
 import { decideRepositoryChange, normalizePullRequestUrl } from '../permissions/workspace-grants';
 import type { CapabilityProfile } from '../permissions/types';
@@ -590,7 +591,7 @@ export class WorkspaceRepository {
     // Best effort, and deliberately so: a history that cannot be written must
     // never be the reason a checkout stays held. The release below is the part
     // that matters.
-    const historyEntry = await this.buildHistoryEntry(
+    const historyEntry = options.reopened ? null : await this.buildHistoryEntry(
       workspaceId,
       checkoutId,
       runId,
@@ -606,7 +607,7 @@ export class WorkspaceRepository {
       $pull: { activeCheckouts: { checkoutId, runId } },
       $inc: {
         version: 1,
-        'stats.totalRunCount': 1,
+        'stats.totalRunCount': options.reopened ? 0 : 1,
         ...(snapshotMeta?.computeSeconds
           ? { 'stats.totalComputeSeconds': snapshotMeta.computeSeconds }
           : {}),
@@ -674,12 +675,15 @@ export class WorkspaceRepository {
     return res.modifiedCount === 1;
   }
 
-  async waitingRescues(): Promise<Array<{ workspaceId: string; checkoutId: string }>> {
+  /** Only what is due: rescues waiting for a later try never fill the page. */
+  async waitingRescues(now = Date.now()): Promise<Array<{ workspaceId: string; checkoutId: string }>> {
     const docs = await this.collection
-      .find({ 'checkoutHistory.rescue.status': 'waiting' } as Filter<IWorkspace>, { projection: { workspaceId: 1, checkoutHistory: 1 } })
+      .find({
+        'checkoutHistory.rescue': { $elemMatch: { status: 'waiting', nextTryAt: { $not: { $gt: new Date(now) } } } },
+      } as Filter<IWorkspace>, { projection: { workspaceId: 1, checkoutHistory: 1 } })
       .limit(200).maxTimeMS(5000).toArray();
     return docs.flatMap(ws => (ws.checkoutHistory ?? [])
-      .filter(h => h.rescue?.some(r => r.status === 'waiting'))
+      .filter(h => h.rescue?.some(r => rescueDue(r, now)))
       .map(h => ({ workspaceId: ws.workspaceId, checkoutId: h.checkoutId })));
   }
 

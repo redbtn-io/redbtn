@@ -39,6 +39,7 @@ import type { Db } from 'mongodb';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { isSystemResource } from '../../system-resource';
 import { redactSensitive } from '../../utils/redact-sensitive';
+import { describeRescue } from '../../workspaces/rescue';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -221,7 +222,7 @@ async function recentActivity(
     const output = data?.output ?? null;
     const run: AnyObject = {
       runId: doc.runId,
-      ...(doc.rescue ? { rescue: doc.rescue } : {}),
+      ...(doc.rescue ? { rescue: doc.rescue, rescueMessage: doc.rescue.map(describeRescue).filter(Boolean).join('\n') } : {}),
       ...(doc.waitedFor ? { waitedFor: doc.waitedFor } : {}),
       graphId: doc.graphId ?? null,
       graphName: doc.graphName ?? null,

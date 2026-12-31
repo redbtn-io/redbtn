@@ -11,6 +11,10 @@ export function rescueBranch(runId: string): string {
 export type RescueStatus = 'saved' | 'clean' | 'secret' | 'exists' | 'too-large' | 'missing' | 'failed'
   | 'waiting' | 'denied' | 'reused' | 'expired';
 
+/** Waiting, and not for a later time. */
+export const rescueDue = (report: { status: RescueStatus; nextTryAt?: Date }, now: number) =>
+  report.status === 'waiting' && !(report.nextTryAt && new Date(report.nextTryAt).getTime() > now);
+
 export function rescueLimits(env: NodeJS.ProcessEnv = process.env) {
   const read = (name: string, fallback: number) => {
     const value = Number(env[name]);
@@ -53,8 +57,9 @@ R="$PWD/${DIR}"
 # An attempt that stopped half way left HEAD on its commit.
 if [ -f "$R/HEAD" ]; then cp "$R/HEAD" .git/HEAD || say failed; fi
 rm -rf "$R" && mkdir "$R" || say failed
-head=$(G rev-parse --verify -q 'HEAD^{commit}') || say failed
-refs=$(G for-each-ref --format='%(objectname)' refs/remotes) || say failed
+head=$(G rev-parse --verify -q 'HEAD^{commit}') || say unusable
+# Without the rescue's own branch: a push whose answer was lost is made again and reported.
+refs=$(G for-each-ref --format="%(if:notequals=origin/$BRANCH)%(refname:lstrip=2)%(then)%(objectname)%(end)" refs/remotes) || say failed
 G init -q --template= "$R/t" >/dev/null || say failed
 export GIT_DIR="$R/t/.git" GIT_WORK_TREE="$PWD" GIT_OBJECT_DIRECTORY="$PWD/.git/objects" GIT_INDEX_FILE="$R/index" \
   GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_LITERAL_PATHSPECS=1 GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1 \
@@ -69,7 +74,7 @@ known=
 for sha in $refs $BASE; do
   if G cat-file -e "$sha^{commit}" 2>/dev/null; then known="$known $sha"; fi
 done
-[ -n "$known" ] || say failed
+[ -n "$known" ] || say unusable
 if [ -n "$BASE" ] && G cat-file -e "$BASE^{commit}" 2>/dev/null; then echo "$BASE" >> "$GIT_DIR/shallow"; fi
 tip=$head
 commit() {
@@ -128,13 +133,14 @@ async function hasSecret(runner: Runner, path: string, size: number): Promise<bo
 /**
  * Save the staged, working and unpushed work of the repository in `folder`
  * (under /workspace, empty for the root) to `rescueBranch(runId)`. `push`
- * hands the folder's HEAD to the same push the lane itself uses.
+ * hands the folder's HEAD to the same push the lane itself uses. `waiting`:
+ * it failed for a reason that can pass. Every other status is final.
  */
 export async function rescueInRunner(
   runner: Runner, folder: string, runId: string, base: string | undefined, push: () => Promise<unknown>,
 ): Promise<{ status: RescueStatus; reason?: string }> {
   const limits = rescueLimits();
-  const vars = `RUN=${quote(runId)} BASE=${base && SHA.test(base) ? base : ''} MAXF=${limits.maxFiles} ` +
+  const vars = `RUN=${quote(runId)} BRANCH=${rescueBranch(runId)} BASE=${base && SHA.test(base) ? base : ''} MAXF=${limits.maxFiles} ` +
     `MAXB=${limits.maxBytes} MAXFILE=${limits.maxFileBytes} MAXPATCH=${limits.maxPatchBytes}`;
   const run = (script: string) => runner.exec(`cd -- ${quote(folder || '.')} 2>/dev/null || { echo missing; exit 0; }\n` + script,
     { cwd: '/workspace', timeout: STEP_MS });
@@ -143,19 +149,26 @@ export async function rescueInRunner(
     const [word, tip, size] = reply.stdout.trim().split('\n').pop()!.split(' ');
     if (word === 'clean' || word === 'missing' || word === 'too-large') return { status: word };
     if (word === 'ignored') return { status: 'failed', reason: 'a local commit contains ignored files' };
-    if (word !== 'ready' || !SHA.test(tip)) return { status: 'failed' };
+    if (word === 'unusable') return { status: 'failed', reason: 'the folder has no commit to save from' };
+    if (word !== 'ready' || !SHA.test(tip)) return { status: 'waiting', reason: 'Git did not finish in the folder' };
     if (await hasSecret(runner, ['/workspace', folder, DIR, 'patch'].filter(Boolean).join('/'), Number(size))) return { status: 'secret' };
-    if ((await run(`TIP=${tip}\n` + POINT)).exitCode !== 0) return { status: 'failed' };
+    if ((await run(`TIP=${tip}\n` + POINT)).exitCode !== 0) return { status: 'waiting', reason: 'Git did not finish in the folder' };
     try {
       await push();
       return { status: 'saved' };
     } catch (error) {
-      // The push only creates or repeats the branch; other work there is never replaced.
-      return /rejected|non-fast-forward|fetch first/i.test(String((error as Error)?.message))
-        ? { status: 'exists' } : { status: 'failed', reason: 'the push did not complete' };
+      const message = String((error as Error)?.message);
+      if (/remote rejected/i.test(message)) {
+        // Its rules are final; its own trouble (an internal error, a locked ref) passes.
+        if (/declined|refusing|violation/i.test(message)) return { status: 'failed', reason: 'GitHub does not accept this branch' };
+      } else if (/rejected|non-fast-forward|fetch first/i.test(message)) {
+        // The push only creates or repeats the branch; other work there is never replaced.
+        return { status: 'exists' };
+      }
+      return { status: 'waiting', reason: 'the push did not complete' };
     }
   } catch {
-    return { status: 'failed', reason: 'the workspace did not answer' };
+    return { status: 'waiting', reason: 'the workspace did not answer' };
   } finally {
     await run(RESTORE).catch(() => {});
   }
