@@ -138,7 +138,8 @@
  * @module lib/nodes/universal/executors/agyCliExecutor
  */
 
-import { StepResumeTracker, noticeFor, packFile, unpackFile, pickTranscriptFiles } from '../../../run/step-resume';
+import { laneFor, waitInLane } from '../../../run/lane';
+import { StepResumeTracker, packFile, unpackFile, pickTranscriptFiles } from '../../../run/step-resume';
 import { spawn, execFileSync, type ChildProcessByStdio } from 'child_process';
 import type { Readable, Writable } from 'stream';
 import * as fs from 'fs';
@@ -964,7 +965,7 @@ export function buildAgySpawnArgs(input: AgySpawnArgsInput): string[] {
     '--disable-slash-commands',
     '--sandbox',
     '--print-timeout',
-    `${Math.max(1, Math.floor(input.printTimeoutMs / 1000))}s`,
+    Number.isFinite(input.printTimeoutMs) ? `${Math.max(1, Math.floor(input.printTimeoutMs / 1000))}s` : '0s',
   );
   if (input.conversationId) args.push('--conversation', input.conversationId);
   if (input.jsonSchema) args.push('--json-schema', input.jsonSchema);
@@ -1301,7 +1302,8 @@ export async function runAgyCliStep(
   const model = resolveAgyModel(neuronCfg?.model);
   const effort = resolveAgyEffort(state, neuronCfg);
   const mount = resolveWorkspaceMount(state);
-  const timeoutMs = resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
+  const lane = laneFor(runId);
+  const timeoutMs = lane ? Infinity : resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
 
   const dir = path.join(
     runDirRoot(),
@@ -1386,7 +1388,7 @@ export async function runAgyCliStep(
   };
 
   try {
-    const queueBudgetMs = Math.min(timeoutMs, queueWaitMs(timeoutMs));
+    const queueBudgetMs = lane ? Infinity : Math.min(timeoutMs, queueWaitMs(timeoutMs));
     const queueStartedAt = Date.now();
     // A QUEUED step is not a STALLED run. The run-level watchdog only knows
     // `lastProgressAt`, and a step waiting for a slot writes nothing until its
@@ -1394,7 +1396,7 @@ export async function runAgyCliStep(
     // run interrupted before it had spawned anything at all. `nodeProgress` is
     // the channel every other step event already uses, and publishing one
     // refreshes the heartbeat in `RunPublisher.publish`.
-    await acquireSlot(
+    await waitInLane(lane, acquireSlot(
       abortSignal,
       queueBudgetMs,
       slotWaitReporter({
@@ -1404,7 +1406,7 @@ export async function runAgyCliStep(
         runId,
         logPrefix: 'AgyCli',
       }),
-    );
+    ));
     slotHeld = true;
     const queuedMs = Date.now() - queueStartedAt;
 
@@ -1521,9 +1523,7 @@ export async function runAgyCliStep(
         : mount.tree;
     const preamble = BRIDGE_PREAMBLE.replace('%TREE%', preambleTree);
     const systemPrompt = buildSystemPrompt(config, state, preamble);
-    const userPrompt = resumeTracker.resumed
-      ? noticeFor(buildUserPrompt(config, state))
-      : buildUserPrompt(config, state);
+    const userPrompt = resumeTracker.userPrompt(buildUserPrompt(config, state));
     const prompt = `=== SYSTEM INSTRUCTIONS ===\n${systemPrompt}\n=== END SYSTEM INSTRUCTIONS ===\n\n${userPrompt}`;
 
     const promptBytes = Buffer.byteLength(prompt, 'utf8');
@@ -1644,11 +1644,11 @@ export async function runAgyCliStep(
         abortSignal.addEventListener('abort', onAbort, { once: true });
       }
     }
-    wallTimer = setTimeout(() => {
+    if (!lane) wallTimer = setTimeout(() => {
       ctl.timedOut = true;
       requestKill(`wall-clock timeout after ${runTimeoutMs} ms`);
     }, runTimeoutMs);
-    wallTimer.unref?.();
+    wallTimer?.unref?.();
     if (publisher?.getState) {
       pollTimer = setInterval(() => {
         void (async () => {
@@ -1691,9 +1691,9 @@ export async function runAgyCliStep(
       }
       const denied = agyDeniedStep(line);
       if (denied && deniedSteps.length < 10) deniedSteps.push(denied);
-      if (!streamToUser) return;
       const delta = agyTextDelta(line);
-      if (!delta) return;
+      if (delta) lane?.activity();
+      if (!streamToUser || !delta) return;
       published += delta;
       publishChain = publishChain.then(async () => {
         try {

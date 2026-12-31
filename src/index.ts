@@ -544,6 +544,10 @@ export class Red {
       this.orphanReaper = new OrphanReaper({
         redis: this.redis,
         getDb: getReaperDb,
+        reapLanes: async db => {
+          const { recoverLanes } = await import('./lib/workspaces/rescue');
+          return recoverLanes(db as unknown as import('mongodb').Db);
+        },
         nodeId: this.nodeId,
       });
       await this.orphanReaper.startupReconcile();

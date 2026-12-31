@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RunKeys } from '../../src/lib/run/types';
 
+vi.mock('../../src/lib/workspaces/github-installations', () => ({
+  resolveGithubInstallation: async () => ({ installationId: 7 }),
+  isMissingInstallation: () => false,
+}));
+
 vi.mock('mongoose', () => ({
+  default: { connection: {} },
   models: {},
   Schema: class Schema {},
   model: () => ({
@@ -151,6 +157,142 @@ describe('run progress watchdog', () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
+
+  it('keeps an opted-in graph alive across wall limits and checks once after genuine silence', async () => {
+    const { run, getRunConfigTimeoutMs } = await import('../../src/functions/run');
+    const { laneFor } = await import('../../src/lib/run/lane');
+    const { redis, values } = makeRedis();
+    const runId = 'run-long';
+    const turns: boolean[] = [];
+    const graph = {
+      config: { name: 'Any graph', config: { lane: true, timeout: 1 }, nodes: [{ id: 'start' }] },
+      graph: {
+        async *streamEvents(state: any) {
+          await laneFor(runId)!.agent(state._abortController.signal, (signal, checkIn) => {
+            turns.push(checkIn);
+            return new Promise<void>(resolve => signal.addEventListener('abort', () => {
+              laneFor(runId)?.activity(); // cancellation noise
+              resolve();
+            }, { once: true }));
+          });
+        },
+      },
+    };
+    expect(getRunConfigTimeoutMs(graph)).toBe(0);
+    expect(getRunConfigTimeoutMs({ config: { config: { timeout: 1 } } })).toBe(1000);
+    const result = await run(makeRed(graph, redis) as any, { message: 'go' }, {
+      userId: 'user-1', graphId: 'arbitrary', runId, conversationId: 'conv-long', stream: true,
+    });
+    if (!('completion' in result)) throw new Error('expected streaming');
+    const advance = (minutes: number) => vi.advanceTimersByTimeAsync(minutes * 60_000);
+    await advance(20);
+    expect(turns).toEqual([false]);
+    for (const event of [
+      { type: 'chunk', content: 'working' }, { type: 'tool_start' },
+      { type: 'tool_output', data: { chunk: 'bytes' } }, { type: 'tool_complete' },
+    ]) {
+      await result.publisher.publish(event as any);
+      await advance(40);
+      expect(turns).toEqual([false]);
+    }
+    await result.publisher.refreshProgress();
+    await advance(5);
+    expect(turns).toEqual([false, true]);
+    await advance(5);
+    expect((await result.completion).error).toContain('made no progress');
+    expect(turns).toEqual([false, true]);
+    expect(laneFor(runId)).toBeUndefined();
+    expect(values.has(RunKeys.lock('conv-long'))).toBe(false);
+  });
+
+  it.each(['stuck', 'cancelled', 'failed', 'limit reached', 'secret', 'offline', 'done'])(
+    'rescues only a lane that did not end normally: %s', async reason => {
+      const { run } = await import('../../src/functions/run');
+      const { laneFor } = await import('../../src/lib/run/lane');
+      const { describeRescue } = await import('../../src/lib/workspaces/rescue');
+      const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
+      const { redis, values } = makeRedis();
+      const runId = 'run_' + reason.replace(/ /g, '_');
+      const branch = 'red/rescue-' + runId;
+      // The real release and rescue are covered with MongoDB and Git in rescue-reopen.test.ts.
+      const releases: boolean[] = [];
+      // A cancel or a stuck lane answers before its rescue ends; the test lets it end.
+      let finishRescue!: () => void;
+      const rescued = new Promise<void>(resolve => { finishRescue = resolve; });
+      if (reason !== 'cancelled' && reason !== 'stuck') finishRescue();
+      const session = {
+        rescue: [] as any[],
+        async release({ rescue }: { rescue?: boolean }) {
+          releases.push(!!rescue);
+          if (!rescue) return;
+          await rescued;
+          const status = reason === 'secret' ? 'secret' : reason === 'offline' ? 'waiting' : 'saved';
+          session.rescue = [{ repository: '', branch, status, node: 'n1' }];
+        },
+      };
+      const normal = reason === 'done';
+      const graph = {
+        config: { name: 'Lane', config: { lane: true }, nodes: [{ id: 'agent' }] },
+        graph: {
+          async *streamEvents(state: any) {
+            const lane = laneFor(runId)!;
+            let completed = false;
+            // As in neuronExecutor: the release rescues only after an abnormal end.
+            const release = lane.onExit(async () => {
+              await session.release({ rescue: !completed });
+              lane.rescue.push(...session.rescue);
+              lane.reports.push(...session.rescue.map(describeRescue).filter(Boolean));
+            });
+            try {
+              if (reason === 'cancelled' || reason === 'stuck') {
+                await lane.agent(state._abortController.signal, signal =>
+                  new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })));
+              }
+              if (['failed', 'secret', 'offline'].includes(reason)) throw new Error('model failed');
+              if (reason === 'limit reached') throw Object.assign(new Error('Recursion limit reached'), { name: 'GraphRecursionError' });
+              completed = !state._abortController.signal.aborted;
+            } finally {
+              await release();
+            }
+          },
+        },
+      };
+      try {
+        const result = await run(makeRed(graph, redis) as any, { message: 'go' }, {
+          userId: 'user-1', graphId: 'arbitrary', runId, conversationId: 'conv-rescue', stream: true,
+        });
+        if (!('completion' in result)) throw new Error('expected streaming');
+        if (reason === 'cancelled') runControlRegistry.cancel(runId, 'user cancelled');
+        if (reason === 'stuck') await vi.advanceTimersByTimeAsync(50 * 60_000);
+        const final = await result.completion;
+        const message = final.interruptedReason || final.error || final.content;
+        expect(final.status).toBe(reason === 'cancelled' ? 'interrupted' : normal ? 'completed' : 'error');
+        expect(values.has(RunKeys.lock('conv-rescue'))).toBe(false);
+        if (normal) {
+          // A lane that ended normally never pushes anything by itself.
+          expect(releases).toEqual([false]);
+          expect(message).not.toMatch(/saved|Waiting|being checked/);
+          return;
+        }
+        if (reason === 'cancelled' || reason === 'stuck') {
+          // The run answered before the rescue finished; the result follows on the run.
+          expect(message).toContain('being checked');
+          expect(readState(values, runId).rescue).toBeUndefined();
+          finishRescue();
+        }
+        await vi.waitFor(() => expect(readState(values, runId).rescue).toBeDefined(), { timeout: 30_000, interval: 50 });
+        const recorded = readState(values, runId);
+        expect(releases).toEqual([true]);
+        expect(recorded.rescue[0].status).toBe(reason === 'secret' ? 'secret' : reason === 'offline' ? 'waiting' : 'saved');
+        expect(recorded.rescueMessage).toBe(reason === 'secret'
+          ? 'Not saved: it looks like it contains a secret; it stays on the kept volume.'
+          : reason === 'offline' ? 'Waiting: n1 is away, next try when it is back.' : 'Work saved to ' + branch + '.');
+        if (reason === 'failed' || reason === 'limit reached') expect(message).toContain('Work saved to ' + branch);
+        expect(readState(values, runId).status).toBe(final.status);
+      } finally {
+        runControlRegistry.unregister(runId);
+      }
+    });
 
   it('fails a wedged streaming iterator, emits terminal events, and releases the lock', async () => {
     const { run } = await import('../../src/functions/run');

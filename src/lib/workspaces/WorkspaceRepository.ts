@@ -1,4 +1,6 @@
 import { normalizeRepos, repositoryFields, workspaceRepos } from './repositories';
+import type { RescueDeps, RescueReport } from './rescue';
+import { rescueDue } from './rescue-git';
 import type { WorkspaceRepo, WorkspaceRepoStatus } from './types';
 import { decideRepositoryChange, normalizePullRequestUrl } from '../permissions/workspace-grants';
 import type { CapabilityProfile } from '../permissions/types';
@@ -100,7 +102,7 @@ export const CHECKOUT_HISTORY_LIMIT = 50;
 export class WorkspaceRepository {
   private collectionName = 'agentWorkspaces';
 
-  constructor(private db: Db) {}
+  constructor(readonly db: Db) {}
 
   private get collection(): Collection<IWorkspace> {
     return this.db.collection<IWorkspace>(this.collectionName);
@@ -112,6 +114,7 @@ export class WorkspaceRepository {
     await this.collection.createIndex({ 'activeCheckouts.checkoutId': 1 });
     await this.collection.createIndex({ 'activeCheckouts.checkoutKey': 1 });
     await this.collection.createIndex({ 'activeCheckouts.environmentId': 1 });
+    await this.collection.createIndex({ 'checkoutHistory.rescue.status': 1 }, { sparse: true });
     await this.collection.createIndex({ 'activeCheckouts.leaseExpiresAt': 1 });
   }
 
@@ -276,6 +279,7 @@ export class WorkspaceRepository {
     const environmentId = generateEnvironmentId();
 
     const newCheckout: IWorkspaceCheckout = {
+      ...(options.rescueOnRelease ? { rescueOnRelease: options.rescueOnRelease } : {}),
       checkoutId,
       checkoutKey,
       mode,
@@ -504,7 +508,7 @@ export class WorkspaceRepository {
       {
         workspaceId,
         activeCheckouts: {
-          $elemMatch: { checkoutId, runId },
+          $elemMatch: { checkoutId, runId, rescueClaimed: { $ne: true } },
         },
       } as Filter<IWorkspace>,
       {
@@ -562,6 +566,9 @@ export class WorkspaceRepository {
       releasedAt,
       durationMs: Math.max(0, releasedAt.getTime() - acquiredAt.getTime()),
       outcome: options.outcome === 'error' ? 'error' : 'released',
+      // A rescue tried later works from this entry: the repositories and
+      // their base commits, and the volume it keeps.
+      ...(options.rescue?.length ? { rescue: options.rescue, repos: checkout.repos ?? [], volumeName: checkout.volumeName } : {}),
       ...(options.volumeRemoved === true ? { volumeRemoved: true } : {}),
       ...(options.parked === true ? { parked: true } : {}),
       ...(snapshotId ? { snapshotId } : {}),
@@ -584,7 +591,7 @@ export class WorkspaceRepository {
     // Best effort, and deliberately so: a history that cannot be written must
     // never be the reason a checkout stays held. The release below is the part
     // that matters.
-    const historyEntry = await this.buildHistoryEntry(
+    const historyEntry = options.reopened ? null : await this.buildHistoryEntry(
       workspaceId,
       checkoutId,
       runId,
@@ -600,7 +607,7 @@ export class WorkspaceRepository {
       $pull: { activeCheckouts: { checkoutId, runId } },
       $inc: {
         version: 1,
-        'stats.totalRunCount': 1,
+        'stats.totalRunCount': options.reopened ? 0 : 1,
         ...(snapshotMeta?.computeSeconds
           ? { 'stats.totalComputeSeconds': snapshotMeta.computeSeconds }
           : {}),
@@ -659,16 +666,39 @@ export class WorkspaceRepository {
     }
   }
 
+  /** Only while the rescue still waits: a later attempt never overwrites an earlier result. */
+  async recordRescue(workspaceId: string, checkoutId: string, rescue: RescueReport[]): Promise<boolean> {
+    const res = await this.collection.updateOne(
+      { workspaceId, checkoutHistory: { $elemMatch: { checkoutId, 'rescue.status': 'waiting' } } } as Filter<IWorkspace>,
+      { $set: { 'checkoutHistory.$.rescue': rescue, updatedAt: new Date() } } as any,
+    );
+    return res.modifiedCount === 1;
+  }
+
+  /** Only what is due: rescues waiting for a later try never fill the page. */
+  async waitingRescues(now = Date.now()): Promise<Array<{ workspaceId: string; checkoutId: string }>> {
+    const docs = await this.collection
+      .find({
+        'checkoutHistory.rescue': { $elemMatch: { status: 'waiting', nextTryAt: { $not: { $gt: new Date(now) } } } },
+      } as Filter<IWorkspace>, { projection: { workspaceId: 1, checkoutHistory: 1 } })
+      .limit(200).maxTimeMS(5000).toArray();
+    return docs.flatMap(ws => (ws.checkoutHistory ?? [])
+      .filter(h => h.rescue?.some(r => rescueDue(r, now)))
+      .map(h => ({ workspaceId: ws.workspaceId, checkoutId: h.checkoutId })));
+  }
+
   async reapStaleCheckouts(
-    workspaceId?: string
+    workspaceId?: string,
+    options: { lanesOnly?: boolean; rescue?: RescueDeps } = {},
   ): Promise<{ reapedCount: number }> {
     const now = new Date();
     const query: Record<string, any> = {
       'activeCheckouts.leaseExpiresAt': { $lt: now },
     };
-    if (workspaceId) {
-      query.workspaceId = workspaceId;
-    }
+    if (workspaceId) query.workspaceId = workspaceId;
+    if (options.lanesOnly) query.activeCheckouts = {
+      $elemMatch: { leaseExpiresAt: { $lt: now }, rescueOnRelease: { $exists: true } },
+    };
 
     const workspacesWithExpired = await this.collection
       .find(query)
@@ -679,16 +709,41 @@ export class WorkspaceRepository {
 
     for (const ws of workspacesWithExpired) {
       const expiredCheckouts = ws.activeCheckouts.filter(
-        (c) => c.leaseExpiresAt < now
+        (c) => c.leaseExpiresAt < now && (!options.lanesOnly || c.rescueOnRelease)
       );
       if (expiredCheckouts.length === 0) continue;
 
-      const expiredIds = expiredCheckouts.map((c) => c.checkoutId);
+      const expiredIds = [];
+      for (const checkout of expiredCheckouts) {
+        if (checkout.rescueOnRelease && checkout.nodeId && checkout.repos?.length) {
+          // Only the owner of the expired lease can initiate rescue.
+          const claimed = await this.collection.updateOne(
+            { workspaceId: ws.workspaceId, activeCheckouts: { $elemMatch: {
+              checkoutId: checkout.checkoutId, runId: checkout.runId, leaseExpiresAt: { $lt: now },
+            } } } as Filter<IWorkspace>,
+            { $set: {
+              'activeCheckouts.$.leaseExpiresAt': new Date(Date.now() + DEFAULT_LEASE_DURATION_MS),
+              'activeCheckouts.$.rescueClaimed': true,
+            } },
+          );
+          if (claimed.modifiedCount !== 1) continue;
+          // One checkout must never stop the sweep. A throw before the release
+          // leaves the claim to expire, and the next sweep takes it again.
+          try {
+            const { endLane } = await import('./rescue');
+            await endLane(this, options.rescue ?? { queue: (await import('./WorkspaceLifecycle')).bullLifecycleQueue }, ws, checkout);
+            reapedCount++;
+          } catch (err) {
+            console.warn('[WorkspaceRepository] expired lane not ended', checkout.runId, (err as Error)?.message);
+          }
+        } else expiredIds.push(checkout.checkoutId);
+      }
+      if (!expiredIds.length) continue;
       const res = await this.collection.updateOne(
         { workspaceId: ws.workspaceId, version: ws.version },
         {
           $pull: {
-            activeCheckouts: { checkoutId: { $in: expiredIds } },
+            activeCheckouts: { checkoutId: { $in: expiredIds }, leaseExpiresAt: { $lt: now } },
           } as any,
           $inc: { version: 1 },
           $set: { updatedAt: now },

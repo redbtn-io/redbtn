@@ -1,5 +1,7 @@
 # Run-length limits (engine 0.0.301)
 
+See [Workspace lanes and recovery](workspace-lanes.md) for graphs with `config.lane` enabled and the current timeout inventory.
+
 Every limit that can end or cap a long run, as of 0.0.301 (2026-10-13). The
 trigger was a Become Ops CLI run (opus-5, graph a4JcJpRij9DV) that stopped
 mid-job at 208 tool calls: the old CLI default of 50 turns gives a bridge

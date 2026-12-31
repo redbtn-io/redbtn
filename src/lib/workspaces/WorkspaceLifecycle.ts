@@ -1,3 +1,4 @@
+import { endLane, type RescueDeps, type RescueReport } from './rescue';
 import { checkoutRepos, jobRepo, REPOSITORY_RENAMED, repositoryFields, stripRepoCredentials, workerRemote, workspaceRepos } from './repositories';
 import type { WorkspaceRepo, WorkspaceRepoStatus } from './types';
 /**
@@ -30,7 +31,7 @@ import type { Db } from 'mongodb';
 import { WorkspaceRepository, warmTtlSeconds, hotIdleSeconds } from './WorkspaceRepository.js';
 import { createWorkspaceRegistrationToken } from './workspace-token.js';
 import { resolveGithubInstallation } from './github-installations.js';
-import { WorkspaceLockedError } from './types.js';
+import { WorkspaceLeaseLostError, WorkspaceLockedError } from './types.js';
 import type {
   IWorkspace,
   IWorkspaceCheckout,
@@ -338,6 +339,8 @@ interface SpawnedContainer {
   checkoutId: string;
   mode: CheckoutMode;
   checkoutKey: string;
+  /** A lane's kept volume, opened again for its rescue: it outlives this container. */
+  reopened?: boolean;
 }
 
 /**
@@ -368,15 +371,18 @@ async function teardownOrphanedSpawn(
     await queue.runJob(
       workspaceNodeQueue(spawned.nodeId),
       'snapshot',
-      buildReleaseJobData({
-        repos: spawned.repos,
-        workspaceId: spawned.workspaceId,
-        checkoutId: spawned.checkoutId,
-        mode: spawned.mode,
-        checkoutKey: spawned.checkoutKey,
-        skipSnapshot: true,
-        ...(delegatedFromUserId ? { delegatedFromUserId } : {}),
-      }),
+      {
+        ...buildReleaseJobData({
+          repos: spawned.repos,
+          workspaceId: spawned.workspaceId,
+          checkoutId: spawned.checkoutId,
+          mode: spawned.mode,
+          checkoutKey: spawned.checkoutKey,
+          skipSnapshot: true,
+          ...(delegatedFromUserId ? { delegatedFromUserId } : {}),
+        }),
+        ...(spawned.reopened ? { removeVolume: false } : {}),
+      },
       ORPHAN_TEARDOWN_TIMEOUT_MS
     );
   } catch (err) {
@@ -407,6 +413,13 @@ export function mongoEnvironmentLookup(db: Db): EnvironmentLookup {
 }
 
 export interface AcquireOptions {
+  rescueOnRelease?: boolean | 'retain';
+  /**
+   * Open a lane's kept volume again for its rescue, on its machine: the spawn
+   * gets no repositories and no branch, so nothing in the folder is fetched,
+   * refreshed or checked out, and the runner is never parked.
+   */
+  reopen?: boolean;
   userId?: string;
   /** Recheck the actual document after waiting for a slot, before spawning. */
   authorize?: (workspace: IWorkspace) => void;
@@ -459,11 +472,17 @@ export interface AcquiredWorkspace {
   nodeId: string;
   containerName: string;
   volumeName: string;
+  reopened?: boolean;
+  /** A reopening found no volume (redRun created or restored one). */
+  volumeMissing?: boolean;
 }
 
 export class WorkspaceSession {
   private renewTimer: ReturnType<typeof setInterval> | null = null;
   private released = false;
+  /** Recovery claimed this checkout (its lease could no longer be renewed). */
+  private leaseLost = false;
+  rescue: RescueReport[] = [];
 
   constructor(
     private readonly repo: WorkspaceRepository,
@@ -471,7 +490,8 @@ export class WorkspaceSession {
     private readonly queue: LifecycleQueue,
     private readonly leaseDurationMs: number,
     /** See `AcquireOptions.delegatedFromUserId`. Audit only; usually absent. */
-    private readonly delegatedFromUserId?: string
+    private readonly delegatedFromUserId?: string,
+    private readonly connect?: RescueDeps['connect'],
   ) {}
 
   get environmentId(): string {
@@ -491,6 +511,7 @@ export class WorkspaceSession {
         .renewWorkspaceLease(workspace.workspaceId, checkout.checkoutId, checkout.runId, this.leaseDurationMs)
         .catch((err: Error) => {
           console.warn('[WorkspaceSession] lease renewal failed:', err.message);
+          if (err instanceof WorkspaceLeaseLostError) this.leaseLost = true;
           onLost?.(err);
         });
     }, LEASE_RENEW_INTERVAL_MS);
@@ -508,21 +529,34 @@ export class WorkspaceSession {
   /**
    * Snapshot and release. Idempotent: a second call is a no-op, so a `finally`
    * and an explicit release cannot double-release.
+   *
+   * `rescue`: the lane did not end normally (failed, cancelled, stuck). Only
+   * then is unpushed work saved, from the volume opened again after this
+   * runner is gone (see rescue.ts); a lane that ended normally never pushes by
+   * itself. A checkout whose lease recovery has claimed is rescued there.
+   * `keep`: the volume stays whatever the mode.
    */
-  async release(options: { skipSnapshot?: boolean; computeSeconds?: number } = {}): Promise<void> {
+  async release(options: { skipSnapshot?: boolean; computeSeconds?: number; rescue?: boolean; keep?: boolean } = {}): Promise<void> {
     if (this.released) return;
     this.released = true;
     this.stopRenewing();
-
     const { workspace, checkout, nodeId } = this.acquired;
-    const skipSnapshot = options.skipSnapshot ?? checkout.mode === 'branch';
+    if (options.rescue && checkout.rescueOnRelease && checkout.repos?.length) {
+      if (this.leaseLost) return;
+      this.rescue = await endLane(this.repo, { queue: this.queue, connect: this.connect }, workspace, checkout);
+      return;
+    }
+
+    // Recovery owns a claimed checkout's volume; never remove it from here.
+    const retain = this.leaseLost || options.keep === true;
+    const skipSnapshot = retain || (options.skipSnapshot ?? checkout.mode === 'branch');
     // Branch checkouts never update trunk snapshots and never park a runner:
     // their per-run volume is removed on release so later runs start clean.
     const allowTrunkSnapshot = !skipSnapshot && checkout.mode !== 'branch';
     // Above zero the node keeps the runner alive instead of destroying it, and
     // the next checkout adopts it. The environment id travels with the request
     // so an operator finding the marker knows what is registered in there.
-    const idleSeconds = checkout.mode === 'branch' ? 0 : hotIdleSeconds(workspace.config);
+    const idleSeconds = retain || this.acquired.reopened || checkout.mode === 'branch' ? 0 : hotIdleSeconds(workspace.config);
     let snapshotMeta:
       | { snapshotId: string; snapshotSizeBytes: number; fileCount: number; computeSeconds: number }
       | undefined;
@@ -542,13 +576,11 @@ export class WorkspaceSession {
     // Whether the release ran clean. The checkout is given back either way, but
     // the history entry says which, so a workspace whose snapshots keep failing
     // is visible on its own page instead of only in a worker log.
-    let outcome: 'released' | 'error' = 'released';
+    let outcome: 'released' | 'error' = retain ? 'error' : 'released';
 
     try {
-      const result = await this.queue.runJob(
-        workspaceNodeQueue(nodeId),
-        'snapshot',
-        buildReleaseJobData({
+      const data = {
+        ...buildReleaseJobData({
           workspaceId: workspace.workspaceId,
           repos: workspaceRepos(workspace.config),
           checkoutId: checkout.checkoutId,
@@ -563,8 +595,9 @@ export class WorkspaceSession {
             : {}),
           ...(this.delegatedFromUserId ? { delegatedFromUserId: this.delegatedFromUserId } : {}),
         }),
-        SNAPSHOT_TIMEOUT_MS
-      );
+        ...(retain ? { removeVolume: false } : {}),
+      };
+      const result = await this.queue.runJob(workspaceNodeQueue(nodeId), 'snapshot', data, SNAPSHOT_TIMEOUT_MS);
       volumeRemoved = result?.volumeRemoved === true;
       parked = checkout.mode !== 'branch' && result?.parked === true;
       parkedUntil = typeof result?.parkedUntil === 'number' ? new Date(result.parkedUntil) : null;
@@ -629,6 +662,7 @@ export class WorkspaceSession {
       outcome,
       volumeRemoved,
       parked: parked && !volumeRemoved,
+      ...(this.acquired.reopened ? { reopened: true } : {}),
       ...(retention ? { retention } : {}),
     });
   }
@@ -736,6 +770,7 @@ export async function acquireWorkspace(
     environments?: EnvironmentLookup;
     now?: () => number;
     sleep?: (ms: number) => Promise<void>;
+    connect?: RescueDeps['connect'];
   } = {}
 ): Promise<WorkspaceSession> {
   const queue = deps.queue ?? bullLifecycleQueue;
@@ -753,6 +788,7 @@ export async function acquireWorkspace(
         userId: options.userId,
         runId: options.runId,
         workerId: options.workerId,
+        rescueOnRelease: options.rescueOnRelease,
         checkoutKey: options.checkoutKey,
         mode: options.mode,
         leaseDurationMs,
@@ -767,6 +803,7 @@ export async function acquireWorkspace(
     installId: checkout.installId,
     userId: workspace.userId,
     ttlSeconds: Math.ceil(leaseDurationMs / 1000) * 4,
+    lane: !!options.rescueOnRelease,
   });
 
   // Set the moment the spawn job RESOLVES, and from then on a container is
@@ -780,7 +817,7 @@ export async function acquireWorkspace(
 
   try {
     options.authorize?.(workspace);
-    const repos = workspaceRepos(workspace.config);
+    const repos = options.reopen ? [] : workspaceRepos(workspace.config);
     // A branch checkout starts from a fresh clone, so the machine that ran this
     // repository last has nothing for it. Following the pin put four lanes of one
     // repository on one machine. The shared queue knows how busy each machine is,
@@ -790,7 +827,7 @@ export async function acquireWorkspace(
       : await resolveSpawnQueue(queue, workspace, options.nodeId, now());
     // A parked runner only counts for exclusive trunk checkouts on the node
     // holding it. Branch checkouts start clean and never adopt a parked runner.
-    const parked = checkout.mode === 'exclusive' ? activeParkedCheckout(workspace, now()) : null;
+    const parked = checkout.mode === 'exclusive' && !options.reopen ? activeParkedCheckout(workspace, now()) : null;
     preferParked = !!parked && spawnQueue === workspaceNodeQueue(parked.nodeId);
     const jobRepos = await Promise.all(repos.map(async repo => {
       const installation = await resolveGithubInstallation(workspace.userId, repo.url);
@@ -805,10 +842,10 @@ export async function acquireWorkspace(
       rregToken,
       mode: checkout.mode,
       checkoutKey: checkout.checkoutKey,
-      branch: checkout.branch,
+      ...(options.reopen ? {} : { branch: checkout.branch }),
       apiUrl: options.apiUrl ?? process.env.WEBAPP_PUBLIC_URL ?? 'https://app.redbtn.io',
       ...repositoryFields(jobRepos),
-      ...(!repos.length ? { gitBranch: workspace.config?.gitBranch || 'main' } : {}),
+      ...(!repos.length && !options.reopen ? { gitBranch: workspace.config?.gitBranch || 'main' } : {}),
       // The workspace's own user: the caller on a delegated run, and the
       // only identity the worker resolves credentials against.
       ownerUserId: workspace.userId,
@@ -853,6 +890,7 @@ export async function acquireWorkspace(
       checkoutId: checkout.checkoutId,
       mode: checkout.mode,
       checkoutKey: checkout.checkoutKey,
+      ...(options.reopen ? { reopened: true } : {}),
     };
 
     // An adopted container was never restarted, so it is still registered under
@@ -925,13 +963,17 @@ export async function acquireWorkspace(
     const acquired: AcquiredWorkspace = {
       workspace,
       repos: statuses,
-      checkout: { ...checkout, environmentId, installId, repos: statuses },
+      checkout: {
+        ...checkout, environmentId, installId, repos: statuses,
+        nodeId: spawn.nodeId, volumeName: spawn.volumeName ?? checkout.volumeName,
+      },
       environmentId,
       nodeId: spawn.nodeId,
       containerName: spawn.containerName,
       volumeName: spawn.volumeName,
+      ...(options.reopen ? { reopened: true, ...(spawn.volumeExisted === false ? { volumeMissing: true } : {}) } : {}),
     };
-    return new WorkspaceSession(repo, acquired, queue, leaseDurationMs, options.delegatedFromUserId);
+    return new WorkspaceSession(repo, acquired, queue, leaseDurationMs, options.delegatedFromUserId, deps.connect);
   } catch (err) {
     // A spawn-side failure leaves nothing running — the worker destroys the
     // container itself — but a failure AFTER the spawn resolved leaves one up
@@ -963,6 +1005,7 @@ export async function acquireWorkspace(
         // died before it started is exactly what a person looking at the
         // activity list needs to see.
         outcome: 'error',
+        ...(options.reopen ? { reopened: true } : {}),
       })
       .catch(() => {});
     throw err;
