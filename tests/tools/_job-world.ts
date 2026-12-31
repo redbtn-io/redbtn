@@ -77,11 +77,13 @@ export class LocalSession {
         else child.kill('SIGKILL');
       };
       const timer = setTimeout(end, Math.min(opts.timeout ?? 60_000, 2 ** 31 - 1), 'command_timeout');
-      if (own) opts.abortSignal?.addEventListener('abort', () => end('command_cancelled'));
+      const cancel = () => end('command_cancelled');
+      if (own) opts.abortSignal?.addEventListener('abort', cancel);
       child.stdout!.on('data', (d) => { stdout += d; });
       child.stderr!.on('data', (d) => { stderr += d; });
       child.on('close', (code) => {
         clearTimeout(timer);
+        opts.abortSignal?.removeEventListener('abort', cancel);
         if (own && why) reject(Object.assign(new Error(why), { code: why }));
         else resolve({ stdout, stderr, exitCode: code ?? 137, durationMs: Date.now() - started, truncated: false });
       });

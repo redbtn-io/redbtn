@@ -1,8 +1,10 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { exec } from 'node:child_process';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { Lane, LANE_IDLE_MS, CHECK_IN_GRACE_MS } from '../../src/lib/run/lane';
 import { laneCommand, observeCommand, laneCommandSilentMs } from '../../src/lib/workspaces/lane-command';
+import { LocalSession, wait } from '../tools/_job-world';
 
 describe('lane activity', () => {
   afterEach(() => vi.useRealTimers());
@@ -129,4 +131,157 @@ describe('lane activity', () => {
       else process.env.LANE_COMMAND_SILENT_MS = before;
     }
   }, 60_000);
+});
+
+const isLaunch = (command: string) => command.includes('nohup setsid');
+const folderOf = (command: string) => /\/tmp\/lane_[0-9a-f]{32}/.exec(command)![0];
+/** A process has this in its arguments. A zombie has none. */
+const alive = async (tag: string) =>
+  Number((await promisify(exec)(`pgrep -f '[${tag[0]}]${tag.slice(1)}' | wc -l`, { shell: '/bin/bash' })).stdout) > 0;
+
+// LocalSession runs commands with /bin/sh, as the connector does.
+describe('a command of a lane while the machine is busy with another one', () => {
+  const lane = new Lane('busy-machine');
+  const folder = (session: LocalSession) => folderOf(session.commands.find(isLaunch)!);
+  const tagged = (tag: string, body: string) => `exec -a ${tag} bash -c '${body}'`;
+  /** Another command of the same session, over after `seconds`. Everything not `alongside` stands behind it. */
+  const occupy = (session: LocalSession, seconds: number) => {
+    const other = { over: false, done: Promise.resolve() };
+    other.done = session.exec(`sleep ${seconds}`).then(() => { other.over = true; });
+    return other;
+  };
+
+  it('is cancelled at once', async () => {
+    const session = new LocalSession('own');
+    const stop = new AbortController();
+    const tag = 'lanecancel' + Date.now();
+    const chunks: string[] = [];
+    const task = laneCommand(lane, session, tagged(tag, 'echo started; while :; do sleep 1; done'), {
+      abortSignal: stop.signal, onChunk: ({ chunk }) => chunks.push(chunk),
+    }).catch((error: Error) => error);
+    await vi.waitFor(() => expect(session.commands.some(isLaunch)).toBe(true));
+    const other = occupy(session, 6);
+    // Its output comes too, not only its end.
+    await vi.waitFor(() => expect(chunks.join('')).toBe('started\n'), 4_000);
+    stop.abort('run cancelled');
+    expect(await task).toBeInstanceOf(Error);
+    expect(other.over).toBe(false);
+    expect(await alive(tag)).toBe(false);
+    expect(existsSync(folder(session))).toBe(false);
+    await other.done;
+  }, 20_000);
+
+  it('gives its result, and is ended for its silence, without waiting', async () => {
+    const session = new LocalSession('own');
+    const before = process.env.LANE_COMMAND_SILENT_MS;
+    process.env.LANE_COMMAND_SILENT_MS = '1500';
+    try {
+      const ended = laneCommand(lane, session, 'sleep 0.5; echo fine', {});
+      const tag = 'lanequiet' + Date.now();
+      const silent = laneCommand(lane, session, tagged(tag, 'echo start; while :; do sleep 1; done'), {});
+      await vi.waitFor(() => expect(session.commands.filter(isLaunch)).toHaveLength(2));
+      const other = occupy(session, 8);
+      expect(await ended).toMatchObject({ exitCode: 0, stdout: 'fine\n' });
+      expect(await silent).toMatchObject({ exitCode: 124, stdout: 'start\n' });
+      expect(await alive(tag)).toBe(false);
+      expect(other.over).toBe(false);
+      await other.done;
+    } finally {
+      if (before === undefined) delete process.env.LANE_COMMAND_SILENT_MS;
+      else process.env.LANE_COMMAND_SILENT_MS = before;
+    }
+  }, 20_000);
+
+  it('is cancelled before its turn has come, and then never starts', async () => {
+    // A connector that knows no cancel runs what it was given, however late.
+    const session = new LocalSession('shared');
+    const stop = new AbortController();
+    const mark = `/tmp/lanelate${Date.now()}`;
+    const other = occupy(session, 2);
+    const task = laneCommand(lane, session, `echo ran > ${mark}`, { abortSignal: stop.signal }).catch((error: Error) => error);
+    await wait(200);
+    stop.abort('run cancelled');
+    expect(await task).toBeInstanceOf(Error);
+    expect(other.over).toBe(false);
+    await session.exec('true'); // the launch had its turn
+    await wait(500);
+    expect(existsSync(mark)).toBe(false);
+    rmSync(folder(session), { recursive: true, force: true });
+  }, 20_000);
+});
+
+describe('a launch whose answer is lost', () => {
+  const lane = new Lane('lost-answer');
+  const lost = Object.assign(new Error('answer lost'), { mayHaveRun: true });
+
+  it('ends the command it started, and passes the error on', async () => {
+    const session = new LocalSession('own');
+    const mark = `/tmp/lanelost${Date.now()}`;
+    let folder = '';
+    session.after = async (command) => {
+      if (!isLaunch(command)) return;
+      folder = folderOf(command);
+      await vi.waitFor(async () => expect(await alive(mark)).toBe(true));
+      throw lost;
+    };
+    // The child is in the command's group: all of it goes.
+    await expect(laneCommand(lane, session, `(sleep 1; echo ran > ${mark}) & wait`, {})).rejects.toBe(lost);
+    expect(await alive(mark)).toBe(false);
+    expect(existsSync(folder)).toBe(false);
+    await wait(1_500);
+    expect(existsSync(mark)).toBe(false);
+  }, 20_000);
+
+  it('does the same when the answer has no process number', async () => {
+    const session = new LocalSession('own');
+    const mark = `/tmp/lanemute${Date.now()}`;
+    const mute = { exec: async (command: string, options?: any) => {
+      const result = await session.exec(command, options);
+      return isLaunch(command) ? { ...result, stdout: '' } : result;
+    } };
+    await expect(laneCommand(lane, mute, `sleep 1; echo ran > ${mark}`, {})).rejects.toThrow('Failed to start lane command');
+    await wait(1_500);
+    expect(existsSync(mark)).toBe(false);
+  }, 20_000);
+
+  it('a launch that comes after its end starts nothing', async () => {
+    const session = new LocalSession('own');
+    const mark = `/tmp/lanelater${Date.now()}`;
+    let launch = '';
+    const late = { exec: async (command: string, options?: any) => {
+      if (!isLaunch(command)) return session.exec(command, options);
+      launch = command;
+      throw lost;
+    } };
+    await expect(laneCommand(lane, late, `echo ran > ${mark}`, {})).rejects.toBe(lost);
+    expect((await session.exec(launch)).exitCode).not.toBe(0);
+    await wait(500);
+    expect(existsSync(mark)).toBe(false);
+    rmSync(folderOf(launch), { recursive: true, force: true });
+  }, 20_000);
+
+  it.each([
+    ['2345678', '-s KILL -- -2345678\n'],
+    ...['', '0', '1', '-1', '007', '12x', '12 34', '*'].map(number => [number, '']),
+  ])('with %j written down signals %j', async (number, signalled) => {
+    const session = new LocalSession('own');
+    const log = `/tmp/lanekill${Date.now()}`;
+    let real = 0;
+    // What would be signalled is only written down.
+    session.edit = (command) => isLaunch(command) ? command : `kill() { echo "$@" >> ${log}; }\n${command}`;
+    session.after = async (command) => {
+      if (!isLaunch(command)) return;
+      const file = folderOf(command) + '/pid';
+      await vi.waitFor(() => expect(real = Number(readFileSync(file, 'utf8'))).toBeGreaterThan(1));
+      writeFileSync(file, number + '\n');
+      throw lost;
+    };
+    try {
+      await expect(laneCommand(lane, session, 'sleep 20', {})).rejects.toBe(lost);
+      expect(existsSync(log) ? readFileSync(log, 'utf8') : '').toBe(signalled);
+    } finally {
+      if (real > 1) process.kill(-real, 'SIGKILL');
+      rmSync(log, { force: true });
+    }
+  }, 20_000);
 });

@@ -66,20 +66,50 @@ function describeDuration(ms: number): string {
   return minutes >= 1 ? `${minutes} minutes` : `${Math.round(ms / 1000)} seconds`;
 }
 
+/** `kill -KILL -- -1234` signals nothing where /bin/sh is dash, as in a workspace container. */
+const killGroup = (pid: number | string) => `kill -s KILL -- -${pid} 2>/dev/null`;
+
+/**
+ * Ends a command whose launch gave no usable answer, by the number the command
+ * wrote down before it began. The folder settles who came first: made here, a
+ * launch that is still on its way finds it and starts nothing.
+ */
+function endLostLaunch(dir: string): string {
+  return `mkdir -m 700 ${dir} 2>/dev/null && exit 0
+    i=0
+    while [ -d ${dir} ] && [ ! -s ${dir}/pid ] && [ $i -lt 20 ]; do i=$((i+1)); sleep 0.1; done
+    pid=$(cat ${dir}/pid 2>/dev/null)
+    case $pid in ''|0*|1|*[!0-9]*) ;; *) ${killGroup('$pid')};; esac
+    rm -rf -- ${dir}`;
+}
+
 /** The desktop transport serializes commands and imposes a finite RPC
  * timeout. Use short RPCs, never submit a second copy of the actual command.
- * Each job gets a private directory and process group for cancellation. */
+ * Each job gets a private directory and process group for cancellation.
+ * Only the launch takes its turn. All else goes `alongside`: a cancel or an end
+ * must not wait until other commands on the machine have finished. */
 export async function laneCommand(lane: Lane, session: Session, command: string, options: ExecOptions): Promise<ExecResult> {
   const start = Date.now();
   const dir = '/tmp/lane_' + randomBytes(16).toString('hex');
   const prefix = dir + '/job';
-  const body = `bash -c ${quote(command)}; echo $? > ${dir}/exit; mv ${dir}/exit ${dir}/job_exit`;
+  // No number, no command: it is written before the command begins.
+  const body = `echo $$ > ${dir}/pid || exit 1; bash -c ${quote(command)}; echo $? > ${dir}/exit; mv ${dir}/exit ${dir}/job_exit`;
   const launch = `mkdir -m 700 ${dir} || exit 1
     nohup setsid bash -c ${quote(body)} </dev/null >${dir}/job_out 2>${dir}/job_err & echo $!`;
   options.abortSignal?.throwIfAborted();
-  const reply = await session.exec(launch, { cwd: options.cwd, env: options.env, timeout: 30_000 });
-  const pid = Number(reply.stdout.trim());
-  if (reply.exitCode !== 0 || !Number.isSafeInteger(pid) || pid <= 1) throw new Error('Failed to start lane command');
+  let pid: number;
+  try {
+    const cancelled = new Promise<never>((_, reject) => options.abortSignal?.addEventListener('abort',
+      () => reject(new Error('Command cancelled while it was started')), { once: true }));
+    const reply = await Promise.race([cancelled,
+      session.exec(launch, { cwd: options.cwd, env: options.env, timeout: 30_000, abortSignal: options.abortSignal })]);
+    pid = Number(reply.stdout.trim());
+    if (reply.exitCode !== 0 || !Number.isSafeInteger(pid) || pid <= 1) throw new Error('Failed to start lane command');
+  } catch (error) {
+    // It may run all the same, and nobody else knows of it.
+    await session.exec(endLostLaunch(dir), { timeout: 15_000, alongside: true }).catch(() => {});
+    throw error;
+  }
   const observe = observeCommand(lane);
   const silentMs = laneCommandSilentMs();
   let lastOutput = Date.now();
@@ -97,7 +127,7 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
       // Retrying a read is safe. Retrying the launch could execute a write twice.
       let sample: ReturnType<typeof observe>;
       try {
-        const status = await session.exec(sampleCommand(pid, prefix), { timeout: 15_000, abortSignal: options.abortSignal });
+        const status = await session.exec(sampleCommand(pid, prefix), { timeout: 15_000, abortSignal: options.abortSignal, alongside: true });
         sample = observe(status.stdout);
       } catch {
         options.abortSignal?.throwIfAborted();
@@ -111,10 +141,10 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
       if (sample.exit === undefined && Date.now() - lastOutput >= silentMs) {
         // Busy without output for the whole window: end this command only.
         finished = true;
-        await session.exec(`kill -KILL -- -${pid} 2>/dev/null || true`, { timeout: 15_000 }).catch(() => {});
+        await session.exec(`${killGroup(pid)} || true`, { timeout: 15_000, alongside: true }).catch(() => {});
         const tails = await session.exec(
           `tail -c ${EXEC_MAX_OUTPUT_BYTES} ${dir}/job_out; tail -c ${EXEC_MAX_OUTPUT_BYTES} ${dir}/job_err >&2`,
-          { timeout: 30_000 },
+          { timeout: 30_000, alongside: true },
         ).catch(() => null);
         const note = `Command ended after ${describeDuration(silentMs)} without any output (LANE_COMMAND_SILENT_MS). The lane goes on.`;
         options.onChunk?.({ stream: 'stderr', chunk: note + '\n', seq: seq++ });
@@ -136,7 +166,7 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
             const file = prefix + (stream === 'stdout' ? '_out' : '_err');
             const chunk = await session.exec(
               `tail -c +${bytes - count + 1} ${file} | head -c ${count}`,
-              { timeout: 15_000, abortSignal: options.abortSignal },
+              { timeout: 15_000, abortSignal: options.abortSignal, alongside: true },
             ).catch(() => null);
             if (chunk?.exitCode === 0 && chunk.stdout) {
               options.onChunk({ stream, chunk: chunk.stdout, seq: seq++ });
@@ -147,7 +177,7 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
         continue;
       }
       finished = true;
-      const result = await session.exec(`tail -c ${EXEC_MAX_OUTPUT_BYTES} ${dir}/job_out; tail -c ${EXEC_MAX_OUTPUT_BYTES} ${dir}/job_err >&2`, { timeout: 30_000 });
+      const result = await session.exec(`tail -c ${EXEC_MAX_OUTPUT_BYTES} ${dir}/job_out; tail -c ${EXEC_MAX_OUTPUT_BYTES} ${dir}/job_err >&2`, { timeout: 30_000, alongside: true });
       if (result.exitCode !== 0) throw new Error('Failed to read lane command output');
       for (const stream of ['stdout', 'stderr'] as const) {
         const remaining = sample[stream] - sent[stream];
@@ -161,7 +191,7 @@ export async function laneCommand(lane: Lane, session: Session, command: string,
         truncated: result.truncated || Math.max(sample.stdout, sample.stderr) > EXEC_MAX_OUTPUT_BYTES };
     }
   } finally {
-    const stop = finished ? '' : `kill -KILL -- -${pid} 2>/dev/null || true; `;
-    await session.exec(stop + 'rm -rf -- ' + dir, { timeout: 15_000 }).catch(() => {});
+    const stop = finished ? '' : `${killGroup(pid)} || true; `;
+    await session.exec(stop + 'rm -rf -- ' + dir, { timeout: 15_000, alongside: true }).catch(() => {});
   }
 }
