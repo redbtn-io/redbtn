@@ -24,7 +24,7 @@
 
 import { HumanMessage } from '@langchain/core/messages';
 import type { NeuronStepConfig } from '../types';
-import { isImageAttachment, type AttachmentRef } from '../../../conversation/attachments';
+import { attachmentLine, isImageAttachment, rememberShownFile, type AttachmentRef } from '../../../conversation/attachments';
 
 export { isImageAttachment, type AttachmentRef };
 
@@ -101,10 +101,9 @@ export function buildMultimodalMessage(
       if (!isImageAttachment(attachment)) continue;
       if (!attachment.url) continue;
 
-      contentParts.push({
-        type: 'image_url',
-        image_url: { url: attachment.url },
-      });
+      const part = { type: 'image_url', image_url: { url: attachment.url } };
+      rememberShownFile(part, attachment, attachmentLine(attachment));
+      contentParts.push(part);
       hasMultimodal = true;
       console.log(
         `[NeuronExecutor] Multimodal: added image content part (${attachment.mimeType ?? 'image/?'}, ${attachment.url.replace(/^(data:[^,]*),[\s\S]*$/, '$1').substring(0, 80)})`,

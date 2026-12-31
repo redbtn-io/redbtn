@@ -404,11 +404,20 @@ export class NeuronRegistry {
       return wrapStreamWithCleanup(inner, cleanup);
     }
 
-    // Non-streaming path: await + cleanup.
+    // Non-streaming path: await + cleanup. Not every client listens to the
+    // signal (Google's only does while streaming), and a run that is stopped
+    // must not wait for an answer that nobody reads any more.
+    const { signal } = call.controller;
+    let onAbort: () => void = () => {};
+    const cancelled = new Promise<never>((_, reject) => {
+      onAbort = () => reject(Object.assign(new Error('The model call was cancelled'), { name: 'AbortError' }));
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    });
     try {
-      const result = await model.invoke(messages as any, invokeOpts);
-      return result as AIMessage;
+      return await Promise.race([model.invoke(messages as any, invokeOpts) as Promise<AIMessage>, cancelled]);
     } finally {
+      signal.removeEventListener('abort', onAbort);
       cleanup();
     }
   }

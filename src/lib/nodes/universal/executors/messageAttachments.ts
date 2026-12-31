@@ -17,7 +17,8 @@
  * next turn comes to the same one without anything being stored. Only pictures
  * that a provider refused are remembered (earlierPictures.ts).
  */
-import { attachmentLine, isImageAttachment, withAttachmentLines, type AttachmentRef } from '../../../conversation/attachments';
+import { createHash } from 'node:crypto';
+import { attachmentLine, isImageAttachment, rememberShownFile, withAttachmentLines, type AttachmentRef } from '../../../conversation/attachments';
 import { isToolRefShape, toolRefKey } from '../../../tools/tool-resolver';
 import type { NeuronStepConfig } from '../types';
 import { DEFAULT_MAX_IMAGE_BYTES } from '../../../media/image-prep';
@@ -33,7 +34,7 @@ export const DEFAULT_HISTORY_IMAGE_BYTES = 8_000_000;
 export interface PlaceAttachmentsOptions {
   /** Files of the message that started the run, as they came in. */
   current: AttachmentRef[];
-  /** The pictures among them, loaded. They are always sent. */
+  /** Loaded pictures: at first those among `current`, which are always sent. What is loaded later is added. */
   loaded: AttachmentRef[];
   /** Limits for all pictures of the messages; 0 = no picture of an earlier message. */
   maxImages: number;
@@ -50,7 +51,7 @@ const filesOf = (m: any): AttachmentRef[] =>
   Array.isArray(m?.attachments) ? m.attachments.filter((a: unknown) => a && typeof a === 'object') : [];
 const fileKey = (a: AttachmentRef): string | undefined => a.attachmentId || hubAttachmentId(a) || a.url;
 // A LangChain message instance has no `role`.
-const isUserMessage = (m: any): boolean => m?.role === 'user' || (!m?.role && m?.type === 'human');
+export const isUserMessage = (m: any): boolean => m?.role === 'user' || (!m?.role && m?.type === 'human');
 
 /** The step's tool that opens a picture by its attachment id, if it has one. */
 export function pictureTool(config: Pick<NeuronStepConfig, 'tools'>): string | undefined {
@@ -142,10 +143,24 @@ export function attachmentsAsText<T>(messages: T, config: NeuronStepConfig, stat
 /** Messages as a chat model gets them: pictures within the limits as pixels, every other file as a line. */
 export async function placeAttachments(messages: any[], options: PlaceAttachmentsOptions): Promise<any[]> {
   const { placed, own } = withCurrent(messages, options.current);
-  const perMessage = placed
-    .filter(isUserMessage)
-    .map((m) => filesOf(m).filter(isImageAttachment))
-    .filter((pictures) => pictures.length);
+  const { shown, lost } = await choosePictures(placed.filter(isUserMessage).map(filesOf), own, options);
+  return render(placed, shown, options.openWith, lost);
+}
+
+/**
+ * The pictures of messages that were saved without their pixels, by the same
+ * rules and within the same limits as those of the history. `files`: those of
+ * each message, oldest message first. The answer has a content part for every
+ * picture that goes along.
+ */
+export async function picturesOf(files: AttachmentRef[][], options: PlaceAttachmentsOptions): Promise<Map<AttachmentRef, unknown>> {
+  return (await choosePictures(files, new Set(options.current.map(fileKey)), options)).shown;
+}
+
+async function choosePictures(
+  files: AttachmentRef[][], own: Set<string | undefined>, options: PlaceAttachmentsOptions,
+): Promise<{ shown: Map<AttachmentRef, unknown>; lost: Set<AttachmentRef> }> {
+  const perMessage = files.map((list) => list.filter(isImageAttachment)).filter((pictures) => pictures.length);
   const all = perMessage.flat();
   const pixels = new Map(options.loaded.filter((a) => isImageAttachment(a) && a.url).map((a) => [fileKey(a), a]));
 
@@ -155,7 +170,7 @@ export async function placeAttachments(messages: any[], options: PlaceAttachment
   const isOwn = (a: AttachmentRef) => own.has(fileKey(a));
   const goes = (a: AttachmentRef) => isOwn(a) || (near.has(a) && !refused.has(a));
   // By id from the hub, never by a foreign url: such a link may have expired and would fail the model call.
-  const tried = new Set(options.current.map(fileKey));
+  const tried = new Set([...options.current.map(fileKey), ...pixels.keys()]);
   const wanted = new Set(
     all
       .filter((a) => goes(a) && !tried.has(fileKey(a)))
@@ -164,7 +179,10 @@ export async function placeAttachments(messages: any[], options: PlaceAttachment
   wanted.delete(null);
   if (wanted.size && options.userId) {
     const refs = [...wanted].map((id) => ({ attachmentId: id as string, kind: 'image' as const }));
-    for (const a of await resolveImageAttachments(refs, { userId: options.userId })) pixels.set(fileKey(a), a);
+    for (const a of await resolveImageAttachments(refs, { userId: options.userId })) {
+      pixels.set(fileKey(a), a);
+      options.loaded.push(a);
+    }
   }
 
   // The size is known only now. Replayed from the first picture that is near,
@@ -177,8 +195,22 @@ export async function placeAttachments(messages: any[], options: PlaceAttachment
     if (!url || !goes(a) || !(light.has(a) || isOwn(a))) continue;
     const part = { type: 'image_url', image_url: { url } };
     shown.set(a, part);
+    rememberShownFile(part, a, attachmentLine(a, canOpen(a) ? options.openWith : undefined));
     if (!isOwn(a)) options.earlier?.add(part, fileKey(a), attachmentLine(a));
   }
   const lost = new Set(all.filter((a) => refused.has(a) || (goes(a) && !pixels.has(fileKey(a)))));
-  return render(placed, shown, options.openWith, lost);
+  return { shown, lost };
+}
+
+/**
+ * Which message of the person this is, the same in every run: its text, or
+ * without one the names of its files. A stored message of a group also begins
+ * with the sender's name, and one that has just come in does not.
+ */
+export function messageKey(message: any): string {
+  const { name, content } = message ?? {};
+  let text = (typeof content === 'string' ? content : JSON.stringify(content ?? '')).trim();
+  if (typeof name === 'string' && name && text.startsWith(`${name}:`)) text = text.slice(name.length + 1).trim();
+  const words = text || filesOf(message).map((a) => a.filename || fileKey(a)).join('\n');
+  return createHash('sha256').update(words).digest('hex').slice(0, 16);
 }

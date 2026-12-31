@@ -54,3 +54,22 @@ export function withAttachmentLines(text: string, files: AttachmentRef[] = [], l
   if (!files.length) return text;
   return [...(text.trim() ? [text] : []), ...files.map(line)].join('\n');
 }
+
+/** Which file a picture in a message's content shows, and the line that can stand for it. */
+export interface ShownFile { file: AttachmentRef; line: string }
+const shownFiles = new WeakMap<object, ShownFile>();
+
+/**
+ * Remember which stored file a picture sent to a model is. Kept beside the
+ * content part, never in it: a provider refuses fields it does not know.
+ * A file without an id cannot be loaded again, so it is not remembered.
+ */
+export function rememberShownFile(part: object, file: AttachmentRef, line: string): void {
+  if (!file.attachmentId) return;
+  const { attachmentId, kind, mimeType, filename, size } = file;
+  shownFiles.set(part, { file: { attachmentId, kind, mimeType, filename, size }, line });
+}
+
+export function shownFile(part: unknown): ShownFile | undefined {
+  return part && typeof part === 'object' ? shownFiles.get(part) : undefined;
+}

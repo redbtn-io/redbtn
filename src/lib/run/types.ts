@@ -655,6 +655,7 @@ export const RunKeys = {
    * step key). Each neuron step writes its in-flight transcript here (API
    * tool-loop messages, or the CLI session + transcript) so that a run started
    * with `resumeFromRunId` can CONTINUE that step instead of starting over.
+   * The field `_continues` names the run that this one continues itself.
    * See lib/run/step-resume.ts. Redis-only, TTL'd.
    */
   stepResume: (runId: string) => `run:step-resume:${runId}`,

@@ -262,6 +262,8 @@ export class RunPublisher {
    * "running" because the UI can't find it in the current segment.
    */
   private toolSegmentIds = new Map<string, string>();
+  /** The person has got a file or a card from this run. */
+  showedMedia = false;
   /** The verdict being published. It stands: interrupt() then only waits for it. */
   private verdict?: Promise<void>;
 
@@ -1334,6 +1336,7 @@ export class RunPublisher {
     caption?: string;
   }): Promise<void> {
     this.ensureInitialized();
+    this.showedMedia = true;
     const event = {
       type: 'attachment' as const,
       ...params,
@@ -1394,6 +1397,7 @@ export class RunPublisher {
       emittedAt,
     };
     const validated = assertChatComponentSpec(assembled);
+    this.showedMedia = true;
 
     const event = {
       type: 'component' as const,

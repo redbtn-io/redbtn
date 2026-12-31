@@ -100,7 +100,7 @@ describe('transcripts', () => {
     expect(JSON.stringify(stored)).not.toContain('AAAA');
     const next = { role: 'user', content: 'What was on the first?\n\nand the second?' };
     const out = buildContinuedMessages([{ role: 'system', content: 'sys' }, ...before, next], stored);
-    expect(out.slice(1, 5)).toEqual(before);
+    expect(out.slice(1, 5).map((m: Any) => ({ role: m._getType() === 'ai' ? 'assistant' : 'user', content: m.content }))).toEqual(before);
     expect(out[5].content).toBe('What was on the first?');
     expect(out.at(-1)!.content).toContain('and the second?');
     // The history window moved on: no other picture is put in the place of the first.

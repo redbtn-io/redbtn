@@ -12,7 +12,8 @@
  * 5. This executor resolves those templates to actual values before using them
  */
 
-import { StepResumeTracker, INTERRUPTED_TOOL_RESULT, appendToLastUser } from '../../../run/step-resume';
+import { StepResumeTracker, INTERRUPTED_TOOL_RESULT, NOT_STARTED_TOOL_RESULT, appendToLastUser, unfinishedText, type PersonMessage } from '../../../run/step-resume';
+import { ASK_AGAIN, answerMissing, hasNoAnswer, noteNoAnswer } from '../../../run/unanswered';
 import { describeToolResultImages } from '../../../media/describe-image';
 import { stripImageDataForRecord } from '../../../media/image-prep';
 import type { NeuronStepConfig, ToolRef } from '../types';
@@ -228,7 +229,8 @@ function resolveConfigValue(value: any, state: any): any {
 import { buildMultimodalMessage, resolveAttachmentSource, isImageAttachment, type AttachmentRef } from './multimodalMessage';
 import { resolveImageAttachments } from './attachmentImages';
 import { EarlierPictures } from './earlierPictures';
-import { DEFAULT_HISTORY_IMAGES, DEFAULT_HISTORY_IMAGE_BYTES, attachmentsAsText, pictureTool, placeAttachments } from './messageAttachments';
+import { DEFAULT_HISTORY_IMAGES, DEFAULT_HISTORY_IMAGE_BYTES, attachmentsAsText, isUserMessage, messageKey, picturesOf, pictureTool, placeAttachments, type PlaceAttachmentsOptions } from './messageAttachments';
+import { attachmentLine, rememberShownFile } from '../../../conversation/attachments';
 export { buildMultimodalMessage };
 export type { AttachmentRef };
 
@@ -601,7 +603,10 @@ export async function executeNeuron(rawConfig: NeuronStepConfig, state: any): Pr
       config.errorHandling,
       {
         type: 'neuron',
-        field: config.outputField
+        field: config.outputField,
+        // Another attempt would begin again from nothing, and save that for the run that goes on from here.
+        stopped: () => getRunSignal(state)?.aborted === true
+          || runControlRegistry.isGracefulStopRequested(state?.runId || state?.data?.runId),
       }
     );
 
@@ -976,7 +981,14 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
       completed = !getRunSignal(state)?.aborted;
       return result;
     }
-    return await executeAgentTurn(config, state, getRunSignal(state));
+    const toolsBefore = toolsRun(state);
+    const result = await executeAgentTurn(config, state, getRunSignal(state));
+    // The tool loop has asked again by itself, with what its tools returned.
+    if (hasNoAnswer(state) || !(await answerMissing(config, state, result[config.outputField]))) return result;
+    // Nothing is begun anew that has already done something: a CLI agent runs its tools itself.
+    const again = toolsRun(state) > toolsBefore ? result : await executeAgentTurn(config, state, getRunSignal(state), ASK_AGAIN);
+    if (await answerMissing(config, state, again[config.outputField])) noteNoAnswer(state);
+    return again;
   } finally {
     await finish();
   }
@@ -1005,6 +1017,8 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
   }
 }
 
+const toolsRun = (state: any): number => getRunPublisher(state)?.getCachedState?.()?.tools?.length ?? 0;
+
 /** CLIs without a resumable transcript get the check-in after their prompt. */
 function withPromptCheckIn(config: NeuronStepConfig): NeuronStepConfig {
   return config.laneCheckIn ? { ...config, userPrompt: `${config.userPrompt}\n\n${CHECK_IN}` } : config;
@@ -1015,7 +1029,8 @@ function hasModelOutput(chunk: any): boolean {
     chunk?.additional_kwargs?.reasoning_content);
 }
 
-async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSignal?: AbortSignal): Promise<Partial<any>> {
+/** `ask`: said after the messages, when the same turn has just ended with nothing. */
+async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSignal?: AbortSignal, ask?: string): Promise<Partial<any>> {
   try {
     // Get neuron registry from run-context registry (with state fallback for tests)
     const neuronRegistry = getNeuronRegistry(state);
@@ -1203,19 +1218,21 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
     };
     const conversationId = runControlRegistry.get(callRunId ?? '')?.identity?.conversationId || state.data?.conversationId || callRunId;
     const earlierPictures = new EarlierPictures(`${conversationId}:${neuronId}`);
+    const loaded = [...promptAttachments];
+    const placement = (tools: NeuronStepConfig['tools']): PlaceAttachmentsOptions => ({
+      current: resolveAttachmentSource(state),
+      loaded,
+      maxImages: sees ? limit(config.historyImages, DEFAULT_HISTORY_IMAGES) : 0,
+      maxBytes: limit(config.historyImageBytes, DEFAULT_HISTORY_IMAGE_BYTES),
+      userId: pictureUserId,
+      // What the tool returns is a picture again: only for a model that gets something out of it.
+      openWith: sees || config.toolImages === 'describe' ? pictureTool({ tools }) : undefined,
+      earlier: earlierPictures,
+    });
     const withFiles = async (list: any[], toolsBound: boolean): Promise<any[]> => {
       const tools = toolsBound ? config.tools : [];
       if (config.multimodal === false) return attachmentsAsText(list, { ...config, tools }, state);
-      return placeAttachments(list, {
-        current: resolveAttachmentSource(state),
-        loaded: promptAttachments,
-        maxImages: sees ? limit(config.historyImages, DEFAULT_HISTORY_IMAGES) : 0,
-        maxBytes: limit(config.historyImageBytes, DEFAULT_HISTORY_IMAGE_BYTES),
-        userId: pictureUserId,
-        // What the tool returns is a picture again: only for a model that gets something out of it.
-        openWith: sees || config.toolImages === 'describe' ? pictureTool({ tools }) : undefined,
-        earlier: earlierPictures,
-      });
+      return placeAttachments(list, placement(tools));
     };
 
     let model: any = await neuronRegistry.getModel(
@@ -1359,11 +1376,14 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
           // never sees a callback for them (providers execute them
           // server-side), so they cannot count toward maxToolIterations.
           const resolved = await resolveTools(clientRefs, state);
+          const opening = await buildBaseMessagesForToolLoop(config, state, promptAttachments, (list) => withFiles(list, true));
           const finalContent = await runNativeToolUseLoop({
             config,
             state,
             model,
-            baseMessages: await buildBaseMessagesForToolLoop(config, state, promptAttachments, (list) => withFiles(list, true)),
+            baseMessages: opening.messages,
+            person: opening.person,
+            picturesOf: config.multimodal === false ? undefined : (files) => picturesOf(files, placement(config.tools)),
             earlierPictures,
             resolvedTools: resolved,
             hostedSpecs,
@@ -1564,6 +1584,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
     // Normalize messages before sending to LLM
     messages = normalizeMessages(messages);
     if (config.laneCheckIn) messages = appendToLastUser(messages, CHECK_IN);
+    if (ask) messages = appendToLastUser(messages, ask);
 
     // Check if this step should stream to user
     const streamToUser = config.stream === true;
@@ -1967,7 +1988,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
 
       // Emit usage for the streaming call (best-effort — only if the provider
       // surfaced usage metadata on a chunk; some streams omit it).
-      if (streamUsage) void emitUsage(streamUsage);
+      if (streamUsage) void emitUsage(streamUsage, undefined, ask ? `${config.outputField}:again` : undefined);
 
       // Flush stream parser outputs (send remaining text to voice, etc.)
       if (neuronParser) {
@@ -2065,14 +2086,18 @@ async function neuronStepError(error: unknown, config: NeuronStepConfig, state: 
  * Reuses the existing template-rendering logic — system prompt, multimodal
  * upgrade, messages-array mode, system prefix injection — but returns a
  * plain message array suitable for repeated calls in the loop instead of
- * mutating the executor's local `messages` variable.
+ * mutating the executor's local `messages` variable. `person`: what the person
+ * said, message by message, before those in a row became one.
  */
 async function buildBaseMessagesForToolLoop(
   config: NeuronStepConfig,
   state: any,
   promptAttachments: AttachmentRef[],
   withFiles: (messages: any[]) => Promise<any[]>,
-): Promise<any[]> {
+): Promise<{ messages: any[]; person: PersonMessage[] }> {
+  const prompt = (text: string, message: any) => ({
+    messages: normalizeMessages(messages), person: [{ key: messageKey({ content: text }), content: message.content }],
+  });
   const messagesFieldMatch = config.userPrompt.match(/^\{\{state\.([\w\.]+)\}\}$/);
   let messages: any[];
 
@@ -2087,11 +2112,16 @@ async function buildBaseMessagesForToolLoop(
       if (state.systemPrefix) systemPrompt = systemPrompt ? `${state.systemPrefix}\n\n${systemPrompt}` : state.systemPrefix;
       messages = [];
       if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-      const mm = buildMultimodalMessage(config, resolvedPrompt, state, promptAttachments);
-      messages.push(mm ?? { role: 'user', content: resolvedPrompt });
-      return normalizeMessages(messages);
+      const message = buildMultimodalMessage(config, resolvedPrompt, state, promptAttachments) ?? { role: 'user', content: resolvedPrompt };
+      messages.push(message);
+      return prompt(resolvedPrompt, message);
     }
     messages = [...await withFiles(messagesArray)];
+    addAudioToLastUserMessage(messages, config, state);
+    const person = messages.flatMap((m, i): PersonMessage[] => {
+      const raw = messagesArray[i] ?? m;
+      return isUserMessage(m) ? [{ key: messageKey(raw), content: m.content, bare: !raw.name && !raw.attachments }] : [];
+    });
 
     if (config.systemPrompt || state.systemPrefix) {
       let systemPrompt = config.systemPrompt
@@ -2108,7 +2138,7 @@ async function buildBaseMessagesForToolLoop(
         messages.unshift({ role: 'system', content: systemPrompt });
       }
     }
-    addAudioToLastUserMessage(messages, config, state);
+    return { messages: normalizeMessages(messages), person };
   } else {
     let systemPrompt: string | undefined = config.systemPrompt
       ? renderTemplate(config.systemPrompt, state)
@@ -2121,11 +2151,10 @@ async function buildBaseMessagesForToolLoop(
     const userPrompt = renderTemplate(config.userPrompt, state);
     messages = [];
     if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-    const mm = buildMultimodalMessage(config, userPrompt, state, promptAttachments);
-    messages.push(mm ?? { role: 'user', content: userPrompt });
+    const message = buildMultimodalMessage(config, userPrompt, state, promptAttachments) ?? { role: 'user', content: userPrompt };
+    messages.push(message);
+    return prompt(userPrompt, message);
   }
-
-  return normalizeMessages(messages);
 }
 
 /**
@@ -2175,6 +2204,10 @@ export interface NativeToolUseLoopArgs {
   promptCacheKeyScope?: string;
   /** Pictures of earlier messages in `baseMessages`: a refused request is made once more without them. */
   earlierPictures?: EarlierPictures;
+  /** The person's messages in `baseMessages`, one by one. A step that continues another adds those it does not have. */
+  person?: PersonMessage[];
+  /** Loads the pictures a saved transcript only names. */
+  picturesOf?: (files: AttachmentRef[][]) => Promise<Map<AttachmentRef, unknown>>;
   neuronId: string;
   userId: string;
   callRunId: string | undefined;
@@ -2346,15 +2379,18 @@ export async function runNativeToolUseLoop(args: NativeToolUseLoopArgs): Promise
   const privateDesktopAgentId = randomUUID();
   const runId = args.state?.runId || args.state?.data?.runId;
   const run = runId ? runControlRegistry.get(runId) : undefined;
+  const onAbort = () => void tracker.snapshot();
+  args.abortSignal?.addEventListener('abort', onAbort, { once: true });
   try {
     const out = await runNativeToolUseLoopCore(args, tracker, privateDesktopAgentId);
     await tracker.complete();
     return out;
   } catch (err) {
-    const aborted = args.abortSignal?.aborted === true || (err as { name?: string })?.name === 'AbortError';
+    const aborted = args.abortSignal?.aborted === true || /^(AbortError|RunInterruptedError)$/.test((err as Error)?.name);
     await tracker.onError(err, aborted);
     throw err;
   } finally {
+    args.abortSignal?.removeEventListener('abort', onAbort);
     await endPrivateDesktopAgents(run, privateDesktopAgentId);
   }
 }
@@ -2410,18 +2446,22 @@ export function addStreamUsage(total: any, chunk: any): any {
   };
 }
 
+const EMPTY_STREAM = 'The model returned an empty stream';
+
 /** A remark shorter than this before a tool call stays hidden, as it does without streaming. */
 const REMARK_CHARS = 120;
 
 /**
  * Collect one streamed turn of the tool loop into a message and show its text
- * on the way. `shown` is how much of the text already went out.
+ * on the way. `shown` is how much of the text already went out. `written` gets
+ * all of it so far: a turn that is cut off has no message.
  */
 export async function collectToolTurn(
   stream: AsyncIterable<any>,
   show: (text: string) => Promise<void>,
   stallMs = DEFAULT_STREAM_INACTIVITY_TIMEOUT,
   activity?: () => void,
+  written?: (text: string) => void,
 ): Promise<{ message: any; shown: number }> {
   const iterator = stream[Symbol.asyncIterator]();
   let turn: any;
@@ -2448,6 +2488,7 @@ export async function collectToolTurn(
       turn = turn ? turn.concat(chunk) : chunk;
       usage = addStreamUsage(usage, chunk);
       text += textOf(chunk?.content ?? '');
+      written?.(text);
       calling ||= !!(chunk?.tool_call_chunks?.length || chunk?.tool_calls?.length);
       if (shown || (!calling && text.length >= REMARK_CHARS)) {
         const piece = text.slice(shown);
@@ -2460,7 +2501,7 @@ export async function collectToolTurn(
     void Promise.resolve(iterator.return?.()).catch(() => {});
     throw err;
   }
-  if (!turn) throw new Error('The model returned an empty stream');
+  if (!turn) throw new Error(EMPTY_STREAM);
   // Later turns and the saved transcript expect a whole message, not a chunk.
   const message = new AIMessage({
     content: turn.content,
@@ -2500,6 +2541,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
   const repeatGuard = new RepeatedCallGuard(resolveMaxRepeatedToolCalls((config as any).maxRepeatedToolCalls));
   const completionCheck = resolveCompletionCheck(config.completion);
   let completionNudges = 0;
+  let askedAgain = false;
   let consecutiveRefusals = 0;
   let stopLoop = false;
   const neuronStepId = config.outputField;
@@ -2568,20 +2610,30 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
   // Working message list — grows as the loop appends assistant + tool messages.
   // APPEND-ONLY: every request must be a byte-for-byte prefix extension of the
   // previous one, or the provider's prompt cache misses. Never insert, rewrite
-  // or trim earlier entries here. (Only pictures the provider refuses go.)
+  // or trim earlier entries here. (Only pictures the provider refuses go, and
+  // the question after an empty answer joins the message it was about.)
   // Seeded with the interrupted run's own history when this step continues it.
-  const messages: any[] = tracker.seed(baseMessages);
+  const lostPictures = tracker.files(args.person);
+  const messages: any[] = tracker.seed(baseMessages, {
+    person: args.person,
+    pictures: lostPictures.length ? await args.picturesOf?.(lostPictures) : undefined,
+  });
 
   // One affinity key for the whole loop — derived from the opening, which the
   // loop never changes.
   const cacheKeyOptions = args.promptCacheKeyScope
-    ? promptCacheKeyInvokeOptions(derivePromptCacheKey(args.promptCacheKeyScope, baseMessages))
+    ? promptCacheKeyInvokeOptions(derivePromptCacheKey(args.promptCacheKeyScope, messages))
     : undefined;
 
   let lastToolResult: unknown = undefined;
   let lastToolName: string | undefined;
   let finalContent = '';
   const lane = laneFor(callRunId);
+  /** The run is cancelled, or steered: then this turn ends here and the next run goes on from it. */
+  const stopped = () => abortSignal?.aborted === true || runControlRegistry.isGracefulStopRequested(callRunId);
+  const stop = (where: string): Error => Object.assign(new Error(`Neuron tool-use loop stopped ${where}`), {
+    name: abortSignal?.aborted ? 'AbortError' : 'RunInterruptedError', reason: runControlRegistry.get(callRunId)?.gracefulStopReason,
+  });
   const live = config.stream === true && config.streamToolTurns === true && !!runPublisher && !completionCheck;
 
   for (let iteration = 0; iteration < maxIterations; iteration++) {
@@ -2590,17 +2642,14 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
     await tracker.checkpoint(messages);
 
     // Cooperative abort check between iterations
-    if (abortSignal?.aborted) {
-      const err: Error & { name: string } = new Error('Neuron tool-use loop aborted');
-      err.name = 'AbortError';
-      throw err;
-    }
+    if (stopped()) throw stop('between two turns');
 
     // Invoke the bound model. A turn is only re-prompted once it is complete,
     // so by default it is not streamed. With `streamToolTurns` its text is
     // shown on the way and the chunks are joined into the same message.
     let response: any;
     let shown = 0;
+    let written = '';
     try {
       const sent = await earlierPictures.send(messages, (list): Promise<any> => {
         // Mark the system block, and (from the second iteration on, once the
@@ -2638,15 +2687,23 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
           } catch (chunkErr: any) {
             console.warn('[NeuronExecutor] Failed to publish streamed text:', chunkErr?.message ?? chunkErr);
           }
-        }, lane ? 0 : undefined, () => lane?.activity()));
+        }, lane ? 0 : undefined, () => lane?.activity(), (text) => { written = text; }));
         if (!live) shown = 0;
       } else {
         response = answer;
       }
     } catch (invokeErr: any) {
-      throw new Error(
-        `LLM invocation failed during tool-use loop (iteration ${iteration + 1}): ${invokeErr instanceof Error ? invokeErr.message : String(invokeErr)}`
-      );
+      if (stopped()) {
+        if (written.trim()) messages.push(new AIMessage({ content: unfinishedText(written) }));
+        throw stop('while the model was answering');
+      }
+      // Not a word is an empty answer, too, where somebody waits for one.
+      if (invokeErr?.message !== EMPTY_STREAM || !(await answerMissing(config, state, ''))) {
+        throw new Error(
+          `LLM invocation failed during tool-use loop (iteration ${iteration + 1}): ${invokeErr instanceof Error ? invokeErr.message : String(invokeErr)}`
+        );
+      }
+      response = new AIMessage({ content: '' });
     }
 
     // Meter each tool-loop iteration as its own LLM call. The stepId override
@@ -2675,6 +2732,13 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
     const toolCalls: any[] = Array.isArray(response?.tool_calls) ? response.tool_calls : [];
     const responseContent = textOf(response?.content);
 
+    // A stream that is cancelled may just end. What it says is not all of it,
+    // and the arguments of a tool call can be cut off as well.
+    if (stopped() && (live || lane || !toolCalls.length)) {
+      if (responseContent.trim()) messages.push(new AIMessage({ content: unfinishedText(responseContent) }));
+      throw stop('while the model was answering');
+    }
+
     // No tool calls -> this is the final assistant message, UNLESS the
     // opt-in completion check is on and the text doesn't match: then the
     // model only narrated progress, so nudge it (as a `user` turn) and keep
@@ -2698,6 +2762,18 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
           `[NeuronExecutor] tool-loop completion nudges exhausted (${completionCheck.maxNudges}); returning last text as-is`,
         );
       }
+      if (await answerMissing(config, state, responseContent)) {
+        if (!askedAgain) {
+          askedAgain = true;
+          // Two messages of the same role in a row are not for every provider.
+          const last = messages[messages.length - 1];
+          if (isUserMessage(last)) messages.splice(-1, 1, ...appendToLastUser([last], ASK_AGAIN));
+          else messages.push({ role: 'user', content: ASK_AGAIN });
+          console.warn(`[NeuronExecutor] tool-loop turn ${iteration + 1} ended with nothing; asking once more`);
+          continue;
+        }
+        noteNoAnswer(state);
+      }
       finalContent = responseContent;
       // Show what the user has not seen yet: all of it, or with
       // `streamToolTurns` an answer too short to have started streaming.
@@ -2719,14 +2795,43 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
     // Images returned by tools this iteration, attached as ONE vision `user`
     // message AFTER all tool results (keeping tool_call/tool_result contiguity
     // intact — providers reject a non-tool message wedged between them).
-    const pendingImages: string[] = [];
+    const pendingImages: any[] = [];
+    // Use a real HumanMessage (not a plain {role,content} object) so LangChain
+    // routes the image_url parts through the provider's multimodal path — the
+    // same construction the known-working attachment path uses
+    // (buildMultimodalMessage). A plain object with array content is not
+    // reliably coerced to a multimodal message, so the image would be dropped.
+    const showImages = () => {
+      if (!pendingImages.length) return;
+      messages.push(
+        new HumanMessage({
+          content: [
+            ...pendingImages,
+            {
+              type: 'text',
+              text: `The image(s) above are the visual result of the preceding tool call(s). Look at them and use them to answer.`,
+            },
+          ] as any,
+        }),
+      );
+    };
 
     // Dispatch each tool call.
-    for (const toolCall of toolCalls) {
+    for (const [index, toolCall] of toolCalls.entries()) {
+      // Cooperative abort check before dispatch. What the calls before this
+      // one returned stays; those from here on have not begun.
+      if (stopped()) {
+        for (const call of toolCalls.slice(index)) {
+          messages.push({ role: 'tool', tool_call_id: call?.id, name: call?.name ?? 'unknown_tool', content: NOT_STARTED_TOOL_RESULT });
+        }
+        showImages();
+        throw stop('before a tool call');
+      }
+
       // Tool call shape: { id, name, args, type? } in LangChain core.
       const toolName: string = toolCall?.name ?? toolCall?.function?.name ?? 'unknown_tool';
       const rawArgs: any = toolCall?.args ?? toolCall?.function?.arguments ?? {};
-      const parsedArgs: Record<string, unknown> = typeof rawArgs === 'string'
+      let parsedArgs: Record<string, unknown> = typeof rawArgs === 'string'
         ? safeParseJson(rawArgs)
         : (rawArgs && typeof rawArgs === 'object' ? rawArgs : {});
       const toolCallId: string | undefined = toolCall?.id;
@@ -2739,10 +2844,12 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       // through the same `resolved.invoke()` below). If present and a
       // non-empty string, publish it to the conversation BEFORE the tool
       // runs, via the same runPublisher.chunk() path used for streamed
-      // assistant text elsewhere in this loop.
+      // assistant text elsewhere in this loop. The call in the transcript keeps
+      // it: the person has read it.
       const rawMessageUser = parsedArgs.message_user;
       if ('message_user' in parsedArgs) {
-        delete parsedArgs.message_user;
+        const { message_user: _said, ...rest } = parsedArgs;
+        parsedArgs = rest;
       }
       const messageUser = typeof rawMessageUser === 'string' ? rawMessageUser : undefined;
       if (messageUser && runPublisher) {
@@ -2798,13 +2905,6 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
             if (value && props?.[key] && !inputs[key]) inputs[key] = value;
           }
         }
-      }
-
-      // Cooperative abort check before dispatch
-      if (abortSignal?.aborted) {
-        const err: Error & { name: string } = new Error('Neuron tool-use loop aborted before tool dispatch');
-        err.name = 'AbortError';
-        throw err;
       }
 
       // Runaway guard: the same call that already returned the same result
@@ -2882,8 +2982,9 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
           await runPublisher.toolError(toolId, errMsg, { triggeredBy: 'neuron', neuronStepId });
         }
         // Honor errorHandling.onError on the neuron step
+        // A stopped run does not fail any more: the next one reads what became of the call.
         const onError = config.errorHandling?.onError ?? 'throw';
-        if (onError === 'throw') {
+        if (onError === 'throw' && !stopped()) {
           if (onCancelHandler && runCtx?.controller?.signal) {
             try { runCtx.controller.signal.removeEventListener('abort', onCancelHandler); } catch { /* ignore */ }
           }
@@ -2931,29 +3032,19 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         name: toolName,
         content: formatted.text,
       });
-      if (formatted.images.length) pendingImages.push(...formatted.images);
+      const parts = formatted.images.map((url) => ({ type: 'image_url', image_url: { url } }));
+      // A stored file the agent opened by its id can be loaded again, like the pictures of a message.
+      const attachmentId = toolName === 'view_image' && parts.length === 1 && dispatchArgs.attachmentId;
+      if (typeof attachmentId === 'string' && attachmentId) {
+        const file = { attachmentId, kind: 'image' as const };
+        rememberShownFile(parts[0], file, attachmentLine(file, toolName));
+      }
+      pendingImages.push(...parts);
     }
 
     // Flush any images returned this iteration as a single vision `user` turn,
     // AFTER every tool message (so tool_call/tool_result pairing stays valid).
-    // Use a real HumanMessage (not a plain {role,content} object) so LangChain
-    // routes the image_url parts through the provider's multimodal path — the
-    // same construction the known-working attachment path uses
-    // (buildMultimodalMessage). A plain object with array content is not
-    // reliably coerced to a multimodal message, so the image would be dropped.
-    if (pendingImages.length) {
-      messages.push(
-        new HumanMessage({
-          content: [
-            ...pendingImages.map((url) => ({ type: 'image_url', image_url: { url } })),
-            {
-              type: 'text',
-              text: `The image(s) above are the visual result of the preceding tool call(s). Look at them and use them to answer.`,
-            },
-          ] as any,
-        }),
-      );
-    }
+    showImages();
     if (stopLoop) {
       console.warn(`[NeuronExecutor] runaway guard ended the tool loop for step ${neuronStepId}`);
       break;

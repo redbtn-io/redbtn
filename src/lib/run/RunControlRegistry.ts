@@ -234,6 +234,8 @@ export interface RunControlContext {
    */
   gracefulStopRequested?: boolean;
   gracefulStopReason?: string;
+  /** The step that speaks to the person had nothing to say, also when asked again (`unanswered.ts`). */
+  noAnswer?: boolean;
 }
 
 /**
