@@ -11,7 +11,7 @@ describe('lane rescue through the runner, on a real bare remote', () => {
   const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
   const write = (path: string, content: string) => writeFileSync(join(cwd, path), content);
   const rescue = async (runId = 'run_1', base?: string) => (await rescueInRunner(
-    localRunner({ node: 'n1', dir: cwd, alive: true, procs: new Set() }, root), '/workspace', runId, base,
+    localRunner({ node: 'n1', dir: cwd, alive: true, procs: new Set() }, root), '', runId, base,
     async () => pushHead(cwd, remote, rescueBranch(runId)),
   )).status;
   const branch = 'refs/heads/red/rescue-run_1';
@@ -143,6 +143,14 @@ describe('lane rescue through the runner, on a real bare remote', () => {
     }
     expect(await rescue()).toBe('secret');
     expect(git('ls-remote', remote, branch)).toBe('');
+  });
+
+  it('says missing for a folder that is gone or is no repository', async () => {
+    const runner = localRunner({ node: 'n1', dir: root, alive: true, procs: new Set() }, root);
+    const never = async () => { throw new Error('no push'); };
+    expect((await rescueInRunner(runner, 'nowhere', 'run_1', undefined, never)).status).toBe('missing');
+    expect((await rescueInRunner(runner, '', 'run_1', undefined, never)).status).toBe('missing');
+    expect((await rescueInRunner(runner, "work", 'run_1', undefined, never)).status).toBe('clean');
   });
 
   it('rejects a credential in a file name and never pushes a forced ignored commit', async () => {

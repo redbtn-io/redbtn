@@ -7,7 +7,6 @@
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import { MongoClient, type Db } from 'mongodb';
 import { WorkspaceRepository } from '../../src/lib/workspaces/WorkspaceRepository';
 import { acquireWorkspace, type AcquireOptions } from '../../src/lib/workspaces/WorkspaceLifecycle';

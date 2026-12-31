@@ -126,23 +126,25 @@ async function hasSecret(runner: Runner, path: string, size: number): Promise<bo
 }
 
 /**
- * Save the folder's staged, working and unpushed work to `rescueBranch(runId)`.
- * `push` hands the folder's HEAD to the same push the lane itself uses.
+ * Save the staged, working and unpushed work of the repository in `folder`
+ * (under /workspace, empty for the root) to `rescueBranch(runId)`. `push`
+ * hands the folder's HEAD to the same push the lane itself uses.
  */
 export async function rescueInRunner(
-  runner: Runner, cwd: string, runId: string, base: string | undefined, push: () => Promise<unknown>,
+  runner: Runner, folder: string, runId: string, base: string | undefined, push: () => Promise<unknown>,
 ): Promise<{ status: RescueStatus; reason?: string }> {
   const limits = rescueLimits();
   const vars = `RUN=${quote(runId)} BASE=${base && SHA.test(base) ? base : ''} MAXF=${limits.maxFiles} ` +
     `MAXB=${limits.maxBytes} MAXFILE=${limits.maxFileBytes} MAXPATCH=${limits.maxPatchBytes}`;
-  const run = (script: string) => runner.exec(script, { cwd, timeout: STEP_MS });
+  const run = (script: string) => runner.exec(`cd -- ${quote(folder || '.')} 2>/dev/null || { echo missing; exit 0; }\n` + script,
+    { cwd: '/workspace', timeout: STEP_MS });
   try {
     const reply = await run(vars + '\n' + PREPARE);
     const [word, tip, size] = reply.stdout.trim().split('\n').pop()!.split(' ');
     if (word === 'clean' || word === 'missing' || word === 'too-large') return { status: word };
     if (word === 'ignored') return { status: 'failed', reason: 'a local commit contains ignored files' };
     if (word !== 'ready' || !SHA.test(tip)) return { status: 'failed' };
-    if (await hasSecret(runner, cwd + '/' + DIR + '/patch', Number(size))) return { status: 'secret' };
+    if (await hasSecret(runner, ['/workspace', folder, DIR, 'patch'].filter(Boolean).join('/'), Number(size))) return { status: 'secret' };
     if ((await run(`TIP=${tip}\n` + POINT)).exitCode !== 0) return { status: 'failed' };
     try {
       await push();

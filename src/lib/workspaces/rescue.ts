@@ -74,7 +74,8 @@ export async function endLane(
   const reports = (checkout.repos ?? []).map(r => ({
     repository: r.path, branch, status, ...(checkout.nodeId ? { node: checkout.nodeId } : {}),
   }));
-  const { workspaceId, checkoutId, runId } = { ...checkout, workspaceId: workspace.workspaceId };
+  const { workspaceId } = workspace;
+  const { checkoutId, runId } = checkout;
   await repo.releaseWorkspace({ workspaceId, checkoutId, runId, outcome: 'error', rescue: reports });
   await noteRun(repo.db, runId, workspace.userId, reports);
   if (status === 'waiting') return retryRescue(repo, deps, workspaceId, checkoutId);
@@ -134,8 +135,8 @@ export async function retryRescue(
       const held = entry.repos?.find(r => r.path === report.repository);
       const target = workspaceRepos(workspace.config).find(r => r.path === report.repository);
       const result = held && target && sameRepository(held.url, target.url)
-        ? await rescueInRunner(runner, report.repository ? '/workspace/' + report.repository : '/workspace',
-          entry.runId, held.commit, () => push(deps.queue, workspace, session.acquired.checkout, target, report.branch))
+        ? await rescueInRunner(runner, report.repository, entry.runId, held.commit,
+          () => push(deps.queue, workspace, session.acquired.checkout, target, report.branch))
         : { status: 'failed' as const, reason: 'the workspace repositories changed' };
       next.push({ ...report, ...result });
     }
