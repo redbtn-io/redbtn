@@ -17,6 +17,7 @@ import { ChatOllama } from '@langchain/ollama';
 import { ChatOpenAI } from '@langchain/openai';
 import { ChatAnthropic } from '@langchain/anthropic';
 import { ChatGoogleGenerativeAI } from '@langchain/google-genai';
+import { resolveVisionCapability } from './vision-matrix';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { AIMessage, BaseMessage } from '@langchain/core/messages';
 import { LRUCache } from 'lru-cache';
@@ -224,6 +225,24 @@ function keyFor(config: NeuronConfig, providerHost: string): string | undefined 
     /* not an address: nothing of ours goes there */
   }
   return NO_KEY;
+}
+
+/**
+ * The SDK decides from a list of model name prefixes whether a model takes
+ * images and rejects them for every name it does not know. The neuron's own
+ * capability decides here; the SDK's list only adds to it.
+ */
+class GoogleChatModel extends ChatGoogleGenerativeAI {
+  constructor(
+    fields: ConstructorParameters<typeof ChatGoogleGenerativeAI>[0],
+    private readonly vision: boolean,
+  ) {
+    super(fields);
+  }
+
+  override get _isMultimodalModel(): boolean {
+    return this.vision || super._isMultimodalModel;
+  }
 }
 
 export class NeuronRegistry {
@@ -548,13 +567,13 @@ export class NeuronRegistry {
           clientOptions: { baseURL: config.endpoint },
         });
       case 'google':
-        return new ChatGoogleGenerativeAI({
+        return new GoogleChatModel({
           model: config.model,
           temperature: config.temperature ?? 0.0,
           maxOutputTokens: config.maxTokens,
           topP: config.topP,
           apiKey: config.apiKey,
-        });
+        }, resolveVisionCapability(config.provider, config.model, config.capabilities?.vision));
       case 'custom':
         return new ChatOpenAI({
           modelName: config.model,

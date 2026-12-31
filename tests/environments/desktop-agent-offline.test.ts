@@ -1,5 +1,5 @@
 /**
- * Push sessions fail fast on an offline connector — the 2026-09-15 regression.
+ * Push sessions bound the wait for an offline connector — the 2026-09-15 regression.
  *
  * The hub was redeployed under a workspace runner; the runner's `redbtn connect`
  * WebSocket hung mid-handshake and never re-registered. The engine kept
@@ -14,7 +14,8 @@
  * ("blocked, stop" vs "slow, maybe retry").
  *
  * The mid-flight case is the one the pre-flight check alone cannot cover: the
- * connector was live when the op started and died while it waited.
+ * connector was live when the op started and died while it waited. There a short
+ * absence is no verdict yet (hub-restart.test.ts), a long one is.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
@@ -24,7 +25,8 @@ vi.mock('../../src/lib/tools/native/desktop-request', () => ({
 }));
 
 const probe = vi.fn();
-vi.mock('../../src/lib/environments/desktop-presence', () => ({
+vi.mock('../../src/lib/environments/desktop-presence', async (original) => ({
+  ...(await original<object>()),
   probeDesktopPresence: (...a: unknown[]) => probe(...a),
 }));
 
@@ -34,6 +36,7 @@ import {
   LIVENESS_POLL_MS,
   offlineMessage,
 } from '../../src/lib/environments/DesktopAgentSession';
+import { PRESENCE_GAP_MS } from '../../src/lib/environments/desktop-presence';
 import type { IEnvironment } from '../../src/lib/environments/types';
 import { buildEnv } from './_helpers';
 
@@ -73,30 +76,47 @@ describe('DesktopAgentSession — offline environments', () => {
     probe.mockResolvedValue(offline);
     raw.mockImplementation(() => new Promise(() => { /* would hang for 630 s */ }));
 
-    await expect(session().exec('ls')).rejects.toMatchObject({
+    vi.useFakeTimers();
+    const rejected = expect(session().exec('ls')).rejects.toMatchObject({
       name: 'DesktopAgentError',
       code: ENV_OFFLINE,
     });
+    await vi.advanceTimersByTimeAsync(PRESENCE_GAP_MS);
+    await rejected;
     // The whole point: nothing was published, so nothing can wait on a reply.
     expect(raw).not.toHaveBeenCalled();
   });
 
   it('names the environment and how long it has been gone', async () => {
     probe.mockResolvedValue(offline);
-    await expect(session().exec('ls')).rejects.toThrow(
-      'Environment env_runner is offline (no presence for 132 s); the runner may have lost its hub session',
+    vi.useFakeTimers();
+    const rejected = expect(session().exec('ls')).rejects.toThrow(
+      `Environment env_runner is offline (no presence for ${PRESENCE_GAP_MS / 1000} s); the runner may have lost its hub session`,
     );
+    await vi.advanceTimersByTimeAsync(PRESENCE_GAP_MS);
+    await rejected;
     expect(offlineMessage('env_runner', 132)).toContain('env_runner');
   });
 
   it('probes with the userId + installId the gateway keys presence on, and the doc lastSeenAt', async () => {
-    probe.mockResolvedValue(offline);
-    await expect(session().exec('ls')).rejects.toThrow();
+    raw.mockResolvedValue({ ok: true });
+    await session().exec('ls');
     expect(probe).toHaveBeenCalledWith({
       userId: 'user_1',
       installId: 'cli-abc',
       lastSeenAt: LAST_SEEN,
+      checkCommandChannel: true,
     });
+  });
+
+  it('waits on the first call even if the environment snapshot is stale', async () => {
+    vi.useFakeTimers();
+    probe.mockResolvedValueOnce(offline);
+    raw.mockResolvedValue({ ok: true, result: { stdout: 'back' } });
+    const result = session().exec('ls');
+    await vi.advanceTimersByTimeAsync(PRESENCE_GAP_MS);
+    await expect(result).resolves.toMatchObject({ stdout: 'back' });
+    expect(raw).toHaveBeenCalledTimes(1);
   });
 
   it('an online environment proceeds exactly as before', async () => {
@@ -125,19 +145,19 @@ describe('DesktopAgentSession — offline environments', () => {
     expect(raw).not.toHaveBeenCalled();
   });
 
-  it('a connector that dies MID-op is caught within one poll interval, not at the relay timeout', async () => {
+  it('a connector that dies MID-op is caught once the gap is a verdict, not at the relay timeout', async () => {
     vi.useFakeTimers();
-    // Live at dispatch, gone by the first in-flight poll — the redeploy case.
+    // Live at dispatch, gone by the first in-flight poll, and it stays gone.
     probe.mockResolvedValueOnce(online).mockResolvedValue(offline);
     raw.mockImplementation(() => new Promise(() => { /* the 630 s wait */ }));
 
     const pending = session().exec('sleep 600');
     const assertion = expect(pending).rejects.toMatchObject({ code: ENV_OFFLINE });
 
-    await vi.advanceTimersByTimeAsync(LIVENESS_POLL_MS + 10);
+    await vi.advanceTimersByTimeAsync(LIVENESS_POLL_MS + PRESENCE_GAP_MS + 10);
     await assertion;
     // It never reached the relay's own timeout.
-    expect(LIVENESS_POLL_MS).toBeLessThan(630_000);
+    expect(LIVENESS_POLL_MS + PRESENCE_GAP_MS).toBeLessThan(630_000);
   });
 
   it('an op that finishes before the first poll settles normally, poller cleaned up', async () => {
@@ -153,7 +173,10 @@ describe('DesktopAgentSession — offline environments', () => {
 
   it('guards sftp too, not just exec', async () => {
     probe.mockResolvedValue(offline);
-    await expect(session().sftpRead('/etc/hostname')).rejects.toMatchObject({ code: ENV_OFFLINE });
+    vi.useFakeTimers();
+    const rejected = expect(session().sftpRead('/etc/hostname')).rejects.toMatchObject({ code: ENV_OFFLINE });
+    await vi.advanceTimersByTimeAsync(PRESENCE_GAP_MS);
+    await rejected;
     expect(raw).not.toHaveBeenCalled();
   });
 

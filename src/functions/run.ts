@@ -17,7 +17,7 @@ import type { Red } from '../index';
 import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
 import { endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/private-desktops';
-import { runControlRegistry, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
+import { runControlRegistry, waitAtMost, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
 import { getOrCreateMeteringClient, withOrgStamp } from '../lib/run/meteringClient';
 import { resolveCapabilityProfile } from '../lib/permissions/resolve';
@@ -776,20 +776,19 @@ async function interruptRunFromWatchdog(
   const reason = error.reason;
   if (!isRunSettled(publisher)) {
     try {
-      await publisher.interrupt(reason);
+      await waitAtMost(publisher.interrupt(reason), 1_000);
     } catch (publishErr) {
       console.error('[run:watchdog] publisher.interrupt() failed:', publishErr);
     }
   }
-  const state = await publisher.getState();
-  const cached = publisher.getCachedState?.();
+  const state = publisher.getCachedState();
   return {
     runId: publisher.id,
     graphId: state?.graphId || '',
     graphName: state?.graphName || '',
     status: 'interrupted',
-    content: cached?.output?.content || '',
-    thinking: cached?.output?.thinking || '',
+    content: state?.output?.content || '',
+    thinking: state?.output?.thinking || '',
     data: {},
     interruptedReason: reason,
     metadata: {
@@ -1830,6 +1829,10 @@ export async function run(
   // _subscribeAndRouteOutput) have no terminal event to latch onto and hang
   // until their 60s timeout.
   const redisForFallback = red.redis;
+  // ioredis gives a command up after 20 reconnects, about 10 s. 50 take a minute.
+  // Set by the first run and not on the client: the hub executes no run, and
+  // what it asks Redis for must not take longer to fail.
+  if (redisForFallback?.options?.maxRetriesPerRequest) redisForFallback.options.maxRetriesPerRequest = 50;
   const publishFallbackError = async (err: unknown, where: string) => {
     if (!redisForFallback) return;
     const message = err instanceof Error ? err.message : String(err);
@@ -2132,12 +2135,15 @@ export async function run(
   }
 
   const cleanup = async () => {
+    // A stopped run does not wait for a Redis that is down; both go on without it.
+    const stopped = abortController.signal.aborted;
+    const brief = <T>(work: Promise<T>) => (stopped ? waitAtMost(work, 50) : work);
     // Stop renewing the lock first: nothing below may be allowed to keep an
     // abandoned run's lock alive. release() below still deletes it only if
     // we hold the token.
     try { lock.stopRenewal(); } catch { /* ignore */ }
     if (interruptSub) {
-      try { await interruptSub.quit(); } catch { /* ignore */ }
+      try { await brief(interruptSub.quit()); } catch { /* ignore */ }
     }
     // Fire the run-level AbortController BEFORE unregistering. Indicator
     // loops + other long-running Promises spawned in parallel branches
@@ -2158,7 +2164,7 @@ export async function run(
     // would find no context and ack:false even though the run was healthy.
     await endPrivateDesktopAgents(runCtx);
     runControlRegistry.unregister(runId);
-    await lock.release();
+    await brief(lock.release());
     console.log(`[run] Released lock for conversation ${lockKey}`);
   };
 

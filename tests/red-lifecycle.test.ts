@@ -4,6 +4,7 @@
 
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { Red } from '../src/index';
+import { runControlRegistry } from '../src/lib/run/RunControlRegistry';
 
 const {
   startHeartbeatMock,
@@ -172,4 +173,31 @@ describe('Red lifecycle baseline', () => {
     expect(orphanReaperCtorMock).toHaveBeenCalledTimes(1);
     expect(orphanStartMock).toHaveBeenCalledTimes(1);
   });
+});
+
+it('shutdown marks the runs before Redis answers, then those that were still starting, and never rejects', async () => {
+  const answered = Promise.withResolvers<undefined>();
+  stopHeartbeatMock.mockReturnValueOnce(answered.promise);
+  const marked: string[][] = [];
+  const red: any = new Red(buildConfig());
+  red.redis = { quit: async () => { throw new Error('Connection is closed.'); }, disconnect: vi.fn() };
+  red.mcpRegistry = { disconnectAll: async () => {} };
+  red.orphanReaper = {
+    stop: vi.fn(),
+    markShutdownInFlight: async (entries: Array<{ runId: string }>) => {
+      marked.push(entries.map((e) => e.runId));
+      for (const { runId } of entries) runControlRegistry.unregister(runId);
+      return entries.length;
+    },
+  };
+  const running = runControlRegistry.register('running', 'w');
+  const down = red.shutdown();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(marked).toEqual([['running']]);
+  expect(running.controller.signal.aborted).toBe(true);
+  runControlRegistry.register('starting', 'w');
+  answered.resolve(undefined);
+  await down;
+  expect(marked).toEqual([['running'], ['starting']]);
+  expect(red.redis.disconnect).toHaveBeenCalled();
 });

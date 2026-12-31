@@ -42,6 +42,7 @@
 
 import { destroys } from '../tool-annotations';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
+import { calledBy } from '../calling-agent';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { bindConnector, lookupError, pinnedInstall } from './_environment-target';
 import { resolveRunUserId } from './_run-identity';
@@ -289,7 +290,7 @@ const alertDesktopTool: NativeToolDefinition = {
         publisher?.emit?.('log', `alert_desktop presence check failed (continuing): ${m}`);
       }
 
-      const delivered = await redis.publish(channel, JSON.stringify(alert));
+      const delivered = await redis.publish(channel, JSON.stringify({ ...alert, ...calledBy() }));
 
       const note =
         delivered === 0

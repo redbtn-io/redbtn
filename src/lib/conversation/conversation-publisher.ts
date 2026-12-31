@@ -17,6 +17,7 @@
  *   archived.
  */
 
+import { guardedUpdate } from '../run/guarded-update';
 import { storedMessageKind, type ResponseKind } from './response-kind';
 import type Redis from 'ioredis';
 import { ConversationKeys, ConversationConfig, type ConversationEvent } from './types';
@@ -712,7 +713,9 @@ export class ConversationPublisher {
       // Import dynamically to avoid circular deps and work in both webapp and worker
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const mongoose = require('mongoose');
-      if (mongoose.connection.readyState !== 1) return; // Skip if not connected
+      // Skip if not connected. Not the answer of a finished run: the driver finds
+      // the server again after a restart, whatever mongoose says meanwhile.
+      if (mongoose.connection.readyState !== 1 && !params.graphRun) return;
 
       const db = mongoose.connection.db;
       if (!db) return;
@@ -739,7 +742,8 @@ export class ConversationPublisher {
         ? { ...(params.metadata ?? {}), agentId: params.agentId }
         : params.metadata;
 
-      await db.collection('user_conversations').updateOne(
+      await guardedUpdate(
+        db.collection('user_conversations'),
         { ...filter, 'messages.id': { $ne: params.messageId } },
         {
           $push: {
@@ -760,7 +764,8 @@ export class ConversationPublisher {
             lastMessageAt: new Date(),
             updatedAt: new Date(),
           },
-        }
+        },
+        !!params.graphRun,
       );
 
       // Always bump lastMessageAt/updatedAt on the conversation doc, even if

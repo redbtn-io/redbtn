@@ -815,6 +815,7 @@ async function executeViaEnvironment(args: ExecuteViaEnvironmentArgs): Promise<N
         content: [{ type: 'text', text: JSON.stringify({
           success: false,
           error: `Failed to write ${targetPath}: ${msg}`,
+          mayHaveRun: (writeErr as { mayHaveRun?: boolean })?.mayHaveRun,
           environmentId,
           filesTransferredBeforeFailure: transferred.length,
           durationMs: duration,

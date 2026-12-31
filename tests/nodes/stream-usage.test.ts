@@ -32,6 +32,25 @@ describe('token usage of a stream', () => {
     expect([{ content: 'a' }].reduce(addStreamUsage, null)).toBeNull();
   });
 
+  it('keeps counts that only the raw usage has, before, in or after the chunk with the totals', () => {
+    const raw = { response_metadata: { usage: {
+      input_tokens_details: { cached_tokens: 768 }, output_tokens_details: { reasoning_tokens: 12 },
+    } } };
+    const usage_metadata = { input_tokens: 900, output_tokens: 40, total_tokens: 940 };
+    const expected = {
+      ...usage_metadata, input_token_details: { cache_read: 768 }, output_token_details: { reasoning: 12 },
+    };
+    expect(add([{ usage_metadata, ...raw }])).toEqual(expected);
+    expect(add([raw, { usage_metadata }])).toEqual(expected);
+    expect(add([{ usage_metadata }, raw])).toEqual(expected);
+  });
+
+  it('ignores invalid counts instead of turning them into 0 or losing valid ones', () => {
+    const details = (cache_read: unknown, cache_creation: unknown) => ({ input_token_details: { cache_read, cache_creation } });
+    expect(add([part(900, 0, details(500, -1)), part(0, 40, details(NaN, undefined))]).input_token_details)
+      .toEqual({ cache_read: 500 });
+  });
+
   it('counts a turn with tools the same way', async () => {
     const cached = { input_token_details: { cache_read: 300 } };
     async function* turn() { yield part(500, 10, cached); yield part(0, 15, cached); }

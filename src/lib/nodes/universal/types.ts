@@ -26,7 +26,11 @@ export type StepType = 'neuron' | 'tool' | 'transform' | 'conditional' | 'loop' 
  * for individual steps in universal nodes.
  */
 export interface ErrorHandlingConfig {
-    /** Number of retry attempts after initial failure. Default: 0 (no retries) */
+    /**
+     * Number of retry attempts after initial failure. Default: 0 (no retries).
+     * A tool step whose command may have run already is not retried, unless the
+     * step sets `safeToRepeat`.
+     */
     retry?: number;
     /** Delay in milliseconds between retry attempts. Default: 1000ms */
     retryDelay?: number;
@@ -432,6 +436,11 @@ export interface ToolStepConfig {
     retryOnError?: boolean;
     /** @deprecated Use errorHandling.retry instead */
     maxRetries?: number;
+    /**
+     * Repeating this step does no harm, so a retry may repeat it even when the
+     * answer was lost and its command may have run already. Default: false.
+     */
+    safeToRepeat?: boolean;
     /**
      * Tool idle watchdog window in milliseconds. This is not a total runtime
      * cap; output/progress resets the timer. 0 disables the watchdog.

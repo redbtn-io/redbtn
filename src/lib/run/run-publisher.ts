@@ -19,6 +19,7 @@
  *
  * @module lib/run/run-publisher
  */
+import { guardedUpdate } from './guarded-update';
 import { resolveResponseKind } from '../conversation/response-kind';
 import type { Redis } from 'ioredis';
 import {
@@ -139,7 +140,10 @@ function getBullMQConnection(): ReturnType<typeof parseBullMQConnectionFromEnv> 
 function getArchiveQueue(name: string, _redis: unknown, prefix: string): InstanceType<typeof _BullQueue> {
   const key = `${prefix}:${name}`;
   if (!_archiveQueues.has(key)) {
-    _archiveQueues.set(key, new _BullQueue(name, { connection: getBullMQConnection(), prefix }));
+    // A run waits for this queue. BullMQ's own pauses between reconnects grow to
+    // 20 s, all of them after Redis is back; the 4 minutes in total stay.
+    const connection = { ...getBullMQConnection(), retryStrategy: () => 1_000, maxRetriesPerRequest: 240 };
+    _archiveQueues.set(key, new _BullQueue(name, { connection, prefix }));
   }
   return _archiveQueues.get(key)!;
 }
@@ -257,6 +261,8 @@ export class RunPublisher {
    * "running" because the UI can't find it in the current segment.
    */
   private toolSegmentIds = new Map<string, string>();
+  /** The verdict being published. It stands: interrupt() then only waits for it. */
+  private verdict?: Promise<void>;
 
   constructor(options: RunPublisherOptions) {
     this.redis = options.redis;
@@ -345,7 +351,8 @@ export class RunPublisher {
       if (!collection || !runId) return;
       writes.push((async () => {
         try {
-          await collection.updateOne(
+          await guardedUpdate(
+            collection,
             { runId, status: nonTerminalFilter },
             {
               $set: {
@@ -355,6 +362,7 @@ export class RunPublisher {
                 ...(includeError && error ? { error } : {}),
               },
             },
+            status !== 'interrupted',
           );
         } catch (err) {
           // Do not turn a successfully-executed graph into run_error because a
@@ -615,7 +623,11 @@ export class RunPublisher {
    *   layered on top of the emitted `output` so existing consumers keep working
    *   even when `finalState` is not supplied.
    */
-  async complete(
+  complete(output?: Partial<RunOutput>, finalState?: Record<string, unknown>): Promise<void> {
+    return (this.verdict = this.publishCompleted(output, finalState));
+  }
+
+  private async publishCompleted(
     output?: Partial<RunOutput>,
     finalState?: Record<string, unknown>,
   ): Promise<void> {
@@ -641,7 +653,7 @@ export class RunPublisher {
     this.state!.status = 'completed';
     this.state!.completedAt = Date.now();
     await this.saveState();
-    await this.persistDurableTerminalStatus('completed');
+    const durable = this.persistDurableTerminalStatus('completed'); // see publishInterrupted()
     if (this.state!.conversationId) {
       // Compare-and-delete: only clear the pointer while it still names THIS run,
       // so a run that already superseded us in this conversation keeps its pointer.
@@ -655,6 +667,7 @@ export class RunPublisher {
     // Free this run's automation concurrency slot immediately (best-effort;
     // the stale-window prune is the backstop if the process dies first).
     await this.releaseConcurrencySlot();
+    await durable;
     // Presence: run done → clear the Working indicator.
     if (this.convPublisher) {
       await this.convPublisher.publishPresence(this.runId, 'idle', {
@@ -822,13 +835,17 @@ export class RunPublisher {
    * @param error - Human-readable error message (required)
    * @param errorStack - Optional error stack trace for debugging
    */
-  async fail(error: string, errorStack?: string): Promise<void> {
+  fail(error: string, errorStack?: string): Promise<void> {
+    return (this.verdict = this.publishFailed(error, errorStack));
+  }
+
+  private async publishFailed(error: string, errorStack?: string): Promise<void> {
     this.ensureInitialized();
     this.state!.status = 'error';
     this.state!.error = error;
     this.state!.completedAt = Date.now();
     await this.saveState();
-    await this.persistDurableTerminalStatus('error', error);
+    const durable = this.persistDurableTerminalStatus('error', error); // see publishInterrupted()
     if (this.state!.conversationId) {
       // Compare-and-delete: spare a superseding run's pointer (see complete()).
       await releaseConversationPointerIfOwner(this.redis, this.state!.conversationId, this.runId);
@@ -838,6 +855,7 @@ export class RunPublisher {
     // Free this run's automation concurrency slot immediately (best-effort;
     // the stale-window prune is the backstop if the process dies first).
     await this.releaseConcurrencySlot();
+    await durable;
     // Presence: run errored → clear the Working indicator.
     if (this.convPublisher) {
       await this.convPublisher.publishPresence(this.runId, 'idle', {
@@ -913,13 +931,18 @@ export class RunPublisher {
    *
    * @param reason - Optional free-form reason supplied by the interrupter
    */
-  async interrupt(reason?: string): Promise<void> {
+  interrupt(reason?: string): Promise<void> {
+    return (this.verdict ??= this.publishInterrupted(reason));
+  }
+
+  private async publishInterrupted(reason?: string): Promise<void> {
     this.ensureInitialized();
     this.state!.status = 'interrupted';
     this.state!.completedAt = Date.now();
     if (reason) this.state!.error = `interrupted: ${reason}`;
+    // Side by side: one database being down must not hold up the other.
+    const durable = this.persistDurableTerminalStatus('interrupted', this.state!.error);
     await this.saveState();
-    await this.persistDurableTerminalStatus('interrupted', this.state!.error);
     if (this.state!.conversationId) {
       // Compare-and-delete: spare a superseding run's pointer (see complete()).
       // Critical on the interrupt path — interrupts are how one run supersedes
@@ -931,6 +954,7 @@ export class RunPublisher {
     // Free this run's automation concurrency slot immediately (best-effort;
     // the stale-window prune is the backstop if the process dies first).
     await this.releaseConcurrencySlot();
+    await durable;
     // Presence: run interrupted → clear the Working indicator.
     if (this.convPublisher) {
       await this.convPublisher.publishPresence(this.runId, 'idle', {

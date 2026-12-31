@@ -23,6 +23,20 @@ export interface RecoveredStepFailure {
 }
 
 /**
+ * True when the failed operation was sent and nobody can say whether it ran, so
+ * that repeating it could do its work twice. The mark sits on the error or on
+ * what it wraps (`cause`).
+ */
+export function mayHaveRun(error: unknown): boolean {
+    let current = error as { mayHaveRun?: unknown; cause?: unknown } | null | undefined;
+    for (let i = 0; i < 5 && current && typeof current === 'object'; i++) {
+        if (current.mayHaveRun === true) return true;
+        current = current.cause as typeof current;
+    }
+    return false;
+}
+
+/**
  * Execute an async operation with error handling (retry, fallback, skip)
  *
  * @param operation - Async function to execute
@@ -77,8 +91,8 @@ export async function executeWithErrorHandlingDetailed<T>(
             attempt++;
             console.warn(`[ErrorHandler] ${stepInfo?.type || 'Step'} failed (attempt ${attempt}/${retry + 1}):`, lastError.message);
 
-            // If we have retries left, wait and try again
-            if (attempt <= retry) {
+            // If we have retries left, wait and try again. Never repeat what may have run.
+            if (attempt <= retry && !mayHaveRun(lastError)) {
                 if (DEBUG)
                     console.log(`[ErrorHandler] Retrying in ${retryDelay}ms...`);
                 await new Promise(resolve => setTimeout(resolve, retryDelay));

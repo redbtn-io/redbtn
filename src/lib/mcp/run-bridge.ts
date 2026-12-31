@@ -773,6 +773,53 @@ export function scrubResultForPublish(result: unknown): unknown {
   };
 }
 
+/** Tools that print what a command printed. The rest is one call with a filter away. */
+const LONG_OUTPUT_TOOLS = new Set(['run_command', 'ssh_tail', 'grep_files']);
+const LONG_OUTPUT_CHARS = 30_000;
+
+/** First 40 % and last 60 % of `room`, at line breaks. Without line breaks near there it stays whole. */
+function beginningAndEnd(text: string, room: number): string {
+  if (text.length <= room) return text;
+  const from = text.lastIndexOf('\n', room * 0.4) + 1;
+  const to = text.indexOf('\n', text.length - room * 0.6) + 1;
+  if (!from || !to || from + text.length - to < room / 2) return text;
+  return `${text.slice(0, from)}[... ${to - from} characters left out, ask again with a filter ...]\n${text.slice(to)}`;
+}
+
+/**
+ * What the agent gets of a very long command output or search. Everything short
+ * (exit code, status) stays, and the answer stays JSON. Call it only after the
+ * whole result was published: masking has to see it uncut. A text with a
+ * private key is never cut, because half of one is not recognised any more.
+ */
+export function shortenLongOutput(name: string, result: CallToolResult): CallToolResult {
+  const text = result?.content?.[0]?.text;
+  if (!LONG_OUTPUT_TOOLS.has(name) || typeof text !== 'string' || text.length <= LONG_OUTPUT_CHARS || text.includes('PRIVATE KEY')) return result;
+  let answer: AnyObject;
+  try { answer = JSON.parse(text); } catch { return result; }
+  if (!isPlainObject(answer)) return result;
+
+  const changed: AnyObject = {};
+  const [out, err] = [answer.stdout, answer.stderr].map((value) => (typeof value === 'string' ? value : ''));
+  const half = LONG_OUTPUT_CHARS / 2;
+  const stdout = beginningAndEnd(out, Math.max(half, LONG_OUTPUT_CHARS - err.length));
+  const stderr = beginningAndEnd(err, Math.max(half, LONG_OUTPUT_CHARS - out.length));
+  if (stdout !== out) changed.stdout = stdout;
+  if (stderr !== err) changed.stderr = stderr;
+  if (Array.isArray(answer.matches)) {
+    let room = LONG_OUTPUT_CHARS;
+    const fit = answer.matches.findIndex((match) => (room -= JSON.stringify(match).length + 1) < 0);
+    const kept = fit < 0 ? answer.matches.length : Math.max(fit, 1);
+    if (kept < answer.matches.length) {
+      changed.matches = answer.matches.slice(0, kept);
+      changed.note = `[... ${answer.matches.length - kept} matches left out, ask again with a filter ...]`;
+    }
+  }
+  if (!Object.keys(changed).length) return result;
+  if (typeof answer.truncated === 'boolean') changed.truncated = true;
+  return { ...result, content: [{ ...result.content[0], text: JSON.stringify({ ...answer, ...changed }) }, ...result.content.slice(1)] };
+}
+
 /**
  * Assert that the context this bridge is about to dispatch with really reads as
  * untrusted under the merged caller-trust contract.
@@ -1506,7 +1553,7 @@ export async function startRunToolBridge(
           ...(result && typeof result === 'object' && (result as any).isError ? { isError: true } : {}),
         };
       }
-      return result as CallToolResult;
+      return shortenLongOutput(name, result as CallToolResult);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (publisher && typeof publisher.toolError === 'function') {

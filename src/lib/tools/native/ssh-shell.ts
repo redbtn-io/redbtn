@@ -967,6 +967,7 @@ async function executeViaEnvironment(args: ExecuteViaEnvironmentArgs): Promise<N
           success: false,
           error: msg,
           ...(code ? { code } : {}),
+          mayHaveRun: (err as { mayHaveRun?: boolean })?.mayHaveRun,
           environmentId,
           durationMs: duration,
         }),
