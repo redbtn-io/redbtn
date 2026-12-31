@@ -461,6 +461,11 @@ export interface AcquireOptions {
   waitForSlotMs?: number;
   /** Stops the wait. */
   signal?: AbortSignal;
+  /**
+   * The run that started this one and waits for it (`waitedForBy` in
+   * run/waiting.ts). Asked right before the spawn: the wait can end earlier.
+   */
+  waitedForBy?: () => Promise<string | null>;
 }
 
 export interface AcquiredWorkspace {
@@ -834,6 +839,14 @@ export async function acquireWorkspace(
       if (installation.code === 'repository_renamed') throw new WorkspaceSpawnError(REPOSITORY_RENAMED);
       return jobRepo(workerRemote(workspace.config, repo), installation.installationId);
     }));
+    // Only a hint for redRun: without it the spawn is an ordinary one.
+    const startedBy = await (async () => {
+      const waiting = await options.waitedForBy?.();
+      return waiting ? repo.checkoutHeldBy(waiting) : null;
+    })().catch((err: unknown) => {
+      console.warn(`[acquireWorkspace] ${workspace.workspaceId}: could not look up who waits for run ${options.runId}:`, err);
+      return null;
+    });
     const spawnData = {
       action: 'spawn',
       workspaceId: workspace.workspaceId,
@@ -853,6 +866,9 @@ export async function acquireWorkspace(
       // Audit only (see AcquireOptions.delegatedFromUserId).
       ...(options.delegatedFromUserId ? { delegatedFromUserId: options.delegatedFromUserId } : {}),
       ...(preferParked ? { preferParked: true } : {}),
+      // redRun may give this lane one place more than its machine has: the lane
+      // in this checkout waits for it and keeps its own place meanwhile.
+      ...(startedBy ? { startedBy } : {}),
       dockerImage: workspace.config?.dockerImage,
       cpuLimit: workspace.config?.cpuLimit,
       memLimit: workspace.config?.memLimit,

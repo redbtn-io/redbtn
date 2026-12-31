@@ -79,6 +79,7 @@ import { WorkspaceNotFoundError, type IWorkspace, type IWorkspaceCheckout } from
 import { WorkspaceRepository } from '../../../workspaces/WorkspaceRepository';
 import { describeRescue } from '../../../workspaces/rescue';
 import { CHECK_IN, laneFor } from '../../../run/lane';
+import { waitedForBy } from '../../../run/waiting';
 import { acquireWorkspace, WorkspaceSession } from '../../../workspaces/WorkspaceLifecycle';
 import {
   snapshotWorkspaceBinding,
@@ -447,6 +448,7 @@ export async function acquireWorkspaceForStep(state: any): Promise<WorkspaceSess
     rescueOnRelease: lane ? (rescue ? true : 'retain') : undefined,
     waitForSlotMs: lane ? Infinity : workspaceWaitMs(state),
     signal: getRunSignal(state),
+    waitedForBy: () => waitedForBy(runId),
   });
   // A lane queued for a busy workspace is waiting, not stuck.
   const session = lane ? await lane.waiting(acquiring) : await acquiring;

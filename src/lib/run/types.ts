@@ -604,6 +604,8 @@ export const RunKeys = {
    * Lives only for the run's lifetime (TTL matches run state TTL).
    */
   shared: (runId: string) => `run:shared:${runId}`,
+  /** The run that waits for this one, while it does: `run:waited-for-by:{runId}`. See `run/waiting.ts`. */
+  waitedForBy: (runId: string) => `run:waited-for-by:${runId}`,
   /**
    * Auto-mirrored state hash: `run:autostate:{runId}`. Implicit
    * cross-branch overlay for parallel-context nodes — the engine
