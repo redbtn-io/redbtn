@@ -51,7 +51,7 @@ import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { endJobs, JOB_KILL_AFTER_SECONDS } from '../../run/background-jobs';
 import { isJobId } from './_job-script';
-import { jobsHashKey, getRedisClient, type AsyncJobMetadata } from './_job-store';
+import { fromRecord, jobsHashKey, getRedisClient, type AsyncJobMetadata } from './_job-store';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -157,7 +157,7 @@ const sshKill: NativeToolDefinition = {
       const redis: any = await getRedisClient();
       const raw = await redis.hget(jobsHashKey(environmentId), jobId);
       if (raw && isJobId(jobId)) {
-        meta = { ...(JSON.parse(raw) as AsyncJobMetadata), jobId };
+        meta = fromRecord(raw, jobId);
       }
     } catch (redisErr: unknown) {
       const msg = redisErr instanceof Error ? redisErr.message : String(redisErr);
@@ -251,7 +251,7 @@ const sshKill: NativeToolDefinition = {
     const ok = gone || !ending;
     const notes = [
       !end.started && 'The job had not started on the machine.' + (ending ? ' It will not start any more.' : ''),
-      end.started && !meta.startTime && meta.pid > 0 &&
+      end.started && !meta.startTime && meta.pid &&
         'Started by an older version, without a process group of its own: ended through its child processes, as far as they could be found.',
       end.leftAlone.length > 0 && 'The processes in leftAlone were not signalled and are still running.',
     ].filter(Boolean);

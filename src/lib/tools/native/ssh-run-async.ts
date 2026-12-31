@@ -19,8 +19,9 @@
  * File-backed instead of in-memory streaming (ENVIRONMENT-HANDOFF.md §2 Phase D
  * and §4.2). A small bash, the leader, gets a session and process group of its
  * own, runs the command under `nohup` with its output in `/tmp/<jobId>_out` and
- * `_err`, and writes the exit code to `/tmp/<jobId>_exit`. The scripts and the
- * reasons behind them are in `_job-script.ts`.
+ * `_err`, and once nothing is left in that group writes the exit code to
+ * `/tmp/<jobId>_exit`. The scripts and the reasons behind them are in
+ * `_job-script.ts`.
  *
  * The call returns once the leader has said its process number and start time,
  * so `success` means the job is there, and `ssh_kill` can end the whole group
@@ -38,7 +39,8 @@
  * # Cancelling the run
  *
  * A cancelled run takes its jobs with it (`lib/run/background-jobs.ts`), except
- * those started with `outliveRun: true`. A run that ends by itself leaves them.
+ * those started with `outliveRun: true`. A run that ends by itself leaves them,
+ * and so do a steer and a restart of the worker: the run that goes on has them.
  * Cancelled while the job is being started: the command is not sent any more, or
  * the job is ended as soon as the start has answered.
  *
@@ -154,7 +156,7 @@ function jobBody(command: string, cwd: string | undefined, env: Record<string, s
 const sshRunAsync: NativeToolDefinition = {
   annotations: destroys(),
   description:
-    'Start a long-running shell command on a managed Environment without waiting for it to finish. Returns { jobId, startedAt } immediately. Use ssh_tail to inspect output, ssh_kill to terminate, ssh_jobs to enumerate. The command runs under nohup in a process group of its own, with stdout/stderr captured to /tmp/<jobId>_out and /tmp/<jobId>_err on the remote — survives SSH drops. Cancelling the run ends the job, unless outliveRun is set.',
+    'Start a long-running shell command on a managed Environment without waiting for it to finish. Returns { jobId, startedAt } immediately. Use ssh_tail to inspect output, ssh_kill to terminate, ssh_jobs to enumerate. The command runs under nohup in a process group of its own, with stdout/stderr captured to /tmp/<jobId>_out and /tmp/<jobId>_err on the remote — survives SSH drops. Cancelling the run ends the job, unless outliveRun is set. The job counts as running until the last process in its group has ended. Needs bash on the machine: not covered is one whose shell is PowerShell.',
   server: 'system',
 
   inputSchema: {
@@ -286,7 +288,6 @@ const sshRunAsync: NativeToolDefinition = {
       env,
       startedAt,
       status: 'running',
-      pid: 0,
       userId,
       ...(outliveRun ? { outliveRun } : {}),
     };

@@ -7,8 +7,9 @@
  * worker takes up again after a restart, in Redis.
  *
  * A STEERED run is not cancelled: a new message replaces it, and the run that
- * continues the work still wants its build. `cancel(…, { keepJobs: true })`
- * leaves its jobs, and `adoptRunJobs` hands them to the next run.
+ * continues the work still wants its build. Nor is one whose worker shuts down.
+ * `cancel(…, { keepJobs: true })` leaves the jobs, and `adoptRunJobs` hands them
+ * to the next run. A run that ended by itself has none to hand on (`forgetRunJobs`).
  *
  * @module lib/run/background-jobs
  */
@@ -51,8 +52,8 @@ export async function endJobs(
   if (!ends || !jobs.every((job) => ends.has(job.jobId))) return null;
   await Promise.all(jobs.map((job) => {
     const end = ends.get(job.jobId)!;
-    // Still there, or known to be over already: the record is right as it is.
-    if (end.isRunning || (!end.started && killAfterSeconds === null)) return undefined;
+    // Something is still there, or it is known to be over: the record is right as it is.
+    if (end.isRunning || end.remaining.length > 0 || (!end.started && killAfterSeconds === null)) return undefined;
     if (job.status !== 'running' && job.exitCode === end.exitCode) return undefined;
     return updateJob(environmentId, {
       ...job,
@@ -81,7 +82,8 @@ export async function endRunJobs(run: RunControlContext, redis?: unknown): Promi
   }
   const byEnvironment = new Map<string, AsyncJobMetadata[]>();
   for (const { environmentId, meta } of jobs.values()) {
-    if (meta.outliveRun || meta.status !== 'running') continue;
+    // Whatever its record says: something of a job that is over may still run.
+    if (meta.outliveRun) continue;
     byEnvironment.set(environmentId, [...(byEnvironment.get(environmentId) ?? []), meta]);
   }
   await Promise.all([...byEnvironment].map(async ([environmentId, metas]) => {

@@ -19,8 +19,10 @@
  * process is no zombie AND it is the job's: same start time, so not a later
  * process with the same number (`_job-script.ts`). `kill -0` says none of this.
  *
- * The leader writes the exit code before it ends, so a job that is gone without
- * one was killed from outside, or its machine was restarted.
+ * The leader writes the exit code once nothing is left in the job's group, and
+ * before it ends itself. So a job that leaves a server behind runs as long as
+ * that server, and one that is gone without a code was killed from outside, or
+ * its machine was restarted.
  *
  * # Why a single composite SSH exec
  *
@@ -30,7 +32,7 @@
  *   tail -n N /tmp/jobId_out; printf '\0\0STDERR\0\0'
  *   tail -n N /tmp/jobId_err; printf '\0\0ALIVE\0\0'
  *   1 when its process lives, or 0; printf '\0\0EXIT\0\0'
- *   cat /tmp/jobId_exit, or echo NONE when there is none
+ *   cat /tmp/jobId_exit, or echo NONE when there is none or it is empty
  *
  * The `\0\0<TAG>\0\0` separators are pairs of NUL bytes around an ASCII tag
  * — extremely unlikely to appear in legitimate command output. We split on
@@ -68,7 +70,7 @@ import type {
 import { environmentManager } from '../../environments/EnvironmentManager';
 import { loadAndResolveEnvironment } from '../../environments/loadAndResolveEnvironment';
 import { isJobId, jobCommand, JOB_LIVES } from './_job-script';
-import { jobsHashKey, getRedisClient, updateJob, type AsyncJobMetadata } from './_job-store';
+import { fromRecord, jobsHashKey, getRedisClient, updateJob, type AsyncJobMetadata } from './_job-store';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -138,7 +140,7 @@ function buildReadScript(job: AsyncJobMetadata, lines: number): string {
     sep('ALIVE'),
     JOB_LIVES,
     sep('EXIT'),
-    `{ [ ! -e ${exitFile} ] && echo NONE || cat ${exitFile} 2>/dev/null; }`,
+    `{ [ ! -s ${exitFile} ] && echo NONE || cat ${exitFile} 2>/dev/null; }`,
   ].join(' && '));
 }
 
@@ -161,7 +163,7 @@ function splitLast(text: string, tag: string): [string, string | null] {
 const sshTail: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'Read the most recent stdout/stderr lines and run/exit status of a job started by ssh_run_async. Running means: no exit code yet and the process is alive. Default lines=50. Returns { stdout, stderr, exitCode?, isRunning, status }. Updates the per-environment job index in Redis when a freshly-detected exit is observed.',
+    'Read the most recent stdout/stderr lines and run/exit status of a job started by ssh_run_async. Running means: a process of the job is alive. A job that leaves something running in the background counts as running until that has ended, and shows its exit code then. Default lines=50. Returns { stdout, stderr, exitCode?, isRunning, status }. Updates the per-environment job index in Redis when a freshly-detected exit is observed.',
   server: 'system',
 
   inputSchema: {
@@ -236,7 +238,7 @@ const sshTail: NativeToolDefinition = {
       const redis: any = await getRedisClient();
       const raw = await redis.hget(jobsHashKey(environmentId), jobId);
       if (raw && isJobId(jobId)) {
-        meta = { ...(JSON.parse(raw) as AsyncJobMetadata), jobId };
+        meta = fromRecord(raw, jobId);
       }
     } catch (redisErr: unknown) {
       const msg = redisErr instanceof Error ? redisErr.message : String(redisErr);

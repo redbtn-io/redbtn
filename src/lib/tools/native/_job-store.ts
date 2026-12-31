@@ -30,8 +30,8 @@ export interface AsyncJobMetadata {
   env?: Record<string, string>;
   startedAt: string;     // ISO 8601
   status: 'running' | 'exited' | 'killed';
-  /** 0 when the answer to the start was lost. The job's own file on the machine has it. */
-  pid: number;
+  /** Missing when the answer to the start was lost: the job's own file on the machine has it. */
+  pid?: number;
   /** Start time of `pid` as its machine words it. Jobs of an older version have none. */
   startTime?: string;
   /** Whose environment access started it. */
@@ -44,6 +44,22 @@ export interface AsyncJobMetadata {
   exitedAt?: string;
 }
 
+/**
+ * A record as it is saved. 0.0.358-alpha, live beside this version during a
+ * rollout, sends `kill` with whatever `pid` it finds there, also for a job that
+ * is over: 0 would be the connector's own group, and the number of an ended job
+ * may be somebody else's by now. So `pid` is only there while the job runs.
+ */
+function toRecord(meta: AsyncJobMetadata): string {
+  const pid = meta.pid && meta.pid > 1 ? meta.pid : undefined;
+  return JSON.stringify(meta.status === 'running' ? { ...meta, pid } : { ...meta, pid: undefined, endedPid: pid });
+}
+
+export function fromRecord(json: string, jobId: string): AsyncJobMetadata {
+  const { endedPid, ...meta } = JSON.parse(json) as AsyncJobMetadata & { endedPid?: number };
+  return { ...meta, ...(endedPid ? { pid: endedPid } : {}), jobId };
+}
+
 /** Remember a new job; with `runId` it also ends when that run is cancelled. */
 export async function saveNewJob(environmentId: string, meta: AsyncJobMetadata, runId?: string | null): Promise<void> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -53,7 +69,7 @@ export async function saveNewJob(environmentId: string, meta: AsyncJobMetadata, 
     pipeline.hset(key, meta.jobId, value);
     pipeline.expire(key, JOBS_HASH_TTL_SECONDS);
   };
-  put(jobsHashKey(environmentId), JSON.stringify(meta));
+  put(jobsHashKey(environmentId), toRecord(meta));
   if (runId) put(runJobsKey(runId), environmentId);
   await pipeline.exec();
 }
@@ -63,7 +79,7 @@ export async function updateJob(environmentId: string, meta: AsyncJobMetadata): 
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const redis: any = await getRedisClient();
-    await redis.hset(jobsHashKey(environmentId), meta.jobId, JSON.stringify(meta));
+    await redis.hset(jobsHashKey(environmentId), meta.jobId, toRecord(meta));
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn(`[jobs] Redis update failed for env=${environmentId} job=${meta.jobId}: ${msg}`);
@@ -81,7 +97,7 @@ export async function loadRunJobs(runId: string, redis?: any): Promise<Array<{ e
   const jobs = await Promise.all(index.map(async ([jobId, environmentId]) => {
     const raw = await redis.hget(jobsHashKey(environmentId), jobId);
     try {
-      return raw ? [{ environmentId, meta: JSON.parse(raw) as AsyncJobMetadata }] : [];
+      return raw ? [{ environmentId, meta: fromRecord(raw, jobId) }] : [];
     } catch {
       return [];
     }
@@ -99,6 +115,12 @@ export async function adoptRunJobs(fromRunId: string, runId: string, redis?: any
   for (const [jobId, environmentId] of index) pipeline.hset(runJobsKey(runId), jobId, environmentId);
   pipeline.expire(runJobsKey(runId), JOBS_HASH_TTL_SECONDS);
   await pipeline.exec();
+}
+
+/** The run ended by itself: what it left running was left on purpose, and no later run takes it over. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export async function forgetRunJobs(runId: string, redis: any): Promise<void> {
+  await redis.del(runJobsKey(runId));
 }
 
 // ---------------------------------------------------------------------------
