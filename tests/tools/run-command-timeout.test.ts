@@ -36,6 +36,7 @@ vi.mock('../../src/lib/environments/EnvironmentManager', async () => {
   return { ...actual, environmentManager: { acquire: vi.fn() } };
 });
 
+import { Lane } from '../../src/lib/run/lane';
 import runCommandTool from '../../src/lib/tools/native/run-command';
 import { loadAndResolveEnvironment } from '../../src/lib/environments/loadAndResolveEnvironment';
 import { environmentManager } from '../../src/lib/environments/EnvironmentManager';
@@ -97,6 +98,10 @@ describe('run_command — schema', () => {
     expect(runCommandTool.inputSchema.properties.workingDir).toBeUndefined();
   });
 
+  test('the description says where child processes are not ended', () => {
+    expect(runCommandTool.description).toMatch(/Not covered: .*without \/proc \(macOS\).*PowerShell/);
+  });
+
   test('the timeout description states the default instead of "no timeout"', () => {
     const d = String(runCommandTool.inputSchema.properties.timeout.description);
     expect(d).toContain(String(DEFAULT_TIMEOUT_MS));
@@ -120,6 +125,56 @@ describe('run_command — timeout default', () => {
     expect(execOpts(exec).timeout).toBe(DEFAULT_TIMEOUT_MS);
     // undefined here is what made the exec unbounded.
     expect(execOpts(exec).timeout).not.toBeUndefined();
+  });
+
+  test('a lane polls a silent 20-minute command past the normal ten-minute default', async () => {
+    const lane = new Lane('test-run');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(lane.lastActivity);
+    let samples = 0;
+    let launches = 0;
+    const exec = async (command: string) => {
+      let stdout = '';
+      if (command.includes('nohup setsid')) {
+        launches++;
+        stdout = '4242';
+      } else if (command.startsWith('awk')) {
+        clock.mockReturnValue(lane.lastActivity + 20 * 60_000);
+        stdout = ++samples === 1 ? '0 0 0' : '-1 0 0 0';
+      }
+      return { stdout, stderr: '', exitCode: 0, durationMs: 1, truncated: false };
+    };
+    vi.mocked(environmentManager.acquire).mockResolvedValue({ exec } as any);
+    try {
+      const reply = await runCommandTool.handler({ command: 'sleep 1200' }, makeMockContext());
+      expect(reply.isError).toBeUndefined();
+      expect(launches).toBe(1);
+      expect(samples).toBe(2);
+      expect(lane.expired()).toBe(false);
+    } finally {
+      clock.mockRestore();
+      lane.close();
+    }
+  });
+
+  test('on a push connector a lane ends its own command: no mark, and nothing looks for leftovers', async () => {
+    const lane = new Lane('test-run');
+    vi.mocked(loadAndResolveEnvironment).mockResolvedValue({ env: { ...FAKE_ENV, kind: 'desktop-agent' }, sshKey: '' } as any);
+    const sent: Array<{ command: string; env?: Record<string, string> }> = [];
+    const exec = async (command: string, opts: any) => {
+      sent.push({ command, env: opts?.env });
+      opts?.onSent?.();
+      const stdout = command.includes('nohup setsid') ? '4242' : command.startsWith('awk') ? '-1 0 0 0' : '';
+      return { stdout, stderr: '', exitCode: 0, durationMs: 1, truncated: false };
+    };
+    vi.mocked(environmentManager.acquire).mockResolvedValue({ exec } as any);
+    try {
+      const reply = await runCommandTool.handler({ command: 'npm test' }, makeMockContext());
+      expect(reply.isError).toBeUndefined();
+      expect(sent[0].env).toEqual({ REDBTN_NO_SESSION: '1' });
+      expect(sent.some(({ command }) => command.includes('RDBTN_JOB'))).toBe(false);
+    } finally {
+      lane.close();
+    }
   });
 
   test('an explicit null timeout is a validation error, not the default', async () => {

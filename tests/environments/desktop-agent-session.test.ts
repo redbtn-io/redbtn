@@ -40,6 +40,28 @@ describe('DesktopAgentSession — exec', () => {
     raw.mockResolvedValue({ ok: false, error: { code: 'capability_disabled', message: 'exec is not enabled' } });
     await expect(session().exec('ls')).rejects.toMatchObject({ name: 'DesktopAgentError', code: 'capability_disabled' });
   });
+  it('runs one op after the other, except what is to run alongside', async () => {
+    const order: string[] = [];
+    let finish = () => {};
+    raw.mockImplementation(async ({ payload, onSent }: any = { payload: {} }) => {
+      order.push(payload.command);
+      onSent?.();
+      if (payload.command === 'long') await new Promise<void>((r) => { finish = r; });
+      return { ok: true, result: { stdout: payload.command, exitCode: 0 } };
+    });
+    const s = session();
+    const onSent = vi.fn();
+    const long = s.exec('long');
+    const queued = s.exec('queued', { onSent });
+    await vi.waitFor(() => expect(order).toEqual(['long']));
+    expect((await s.exec('end it', { alongside: true })).stdout).toBe('end it');
+    expect(order).toEqual(['long', 'end it']);
+    expect(onSent).not.toHaveBeenCalled();
+    finish();
+    await Promise.all([long, queued]);
+    expect(order).toEqual(['long', 'end it', 'queued']);
+    expect(onSent).toHaveBeenCalledTimes(1);
+  });
   it('propagates a non-zero exitCode', async () => {
     raw.mockResolvedValue({ ok: true, result: { stdout: '', stderr: 'boom', exitCode: 127, durationMs: 1, truncated: false } });
     const r = await session().exec('nope');

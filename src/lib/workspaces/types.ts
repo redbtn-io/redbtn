@@ -18,6 +18,10 @@ export type WorkspaceStatus =
   | 'error';
 
 export interface IWorkspaceCheckout {
+  /** The orphan reaper has taken ownership after lease expiry. */
+  rescueClaimed?: boolean;
+  /** A lane without a write grant must retain the volume instead of pushing. */
+  rescueOnRelease?: boolean | 'retain';
   repos?: WorkspaceRepoStatus[];
   /** Unique checkout identifier, e.g. "chk_a1b2c3d4e5". */
   checkoutId: string;
@@ -92,6 +96,11 @@ export interface ICheckoutPullRequest {
  * CHECKOUT_HISTORY_LIMIT, oldest first.
  */
 export interface ICheckoutHistoryEntry {
+  rescue?: import('./rescue').RescueReport[];
+  /** Only with a rescue: the repositories and base commits it saves from. */
+  repos?: WorkspaceRepoStatus[];
+  /** Only with a rescue: the kept volume on `nodeId`. Not deleted while the rescue waits. */
+  volumeName?: string;
   checkoutId: string;
   runId: string;
   mode: CheckoutMode;
@@ -312,6 +321,8 @@ export interface IWorkspace {
 }
 
 export interface ICheckoutOptions {
+  /** A lane without a write grant must retain the volume instead of pushing. */
+  rescueOnRelease?: boolean | 'retain';
   /** When a run opens a workspace, also pin its verified principal in the atomic checkout. */
   userId?: string;
   workspaceId: string;
@@ -328,6 +339,12 @@ export interface ICheckoutOptions {
 }
 
 export interface IReleaseOptions {
+  rescue?: import('./rescue').RescueReport[];
+  /**
+   * A volume opened again only for a rescue. It is no run and leaves no
+   * history entry, or repeated tries would push the lane's own entry out.
+   */
+  reopened?: boolean;
   workspaceId: string;
   checkoutId: string;
   runId: string;

@@ -459,6 +459,8 @@ export interface RequestDesktopRawArgs {
    */
   deliveryWaitMs?: number;
   onOpen?: (link: RelayLink) => void;
+  /** The request goes out now; called again when no hub had taken it. */
+  onSent?: () => void;
   onStatus?: (status: ExecStatus) => void;
   /** Asked when the timeout has passed; true keeps the answer channel open a little longer. */
   keepWaiting?: () => boolean | Promise<boolean>;
@@ -642,6 +644,7 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
         const request = { kind: args.kind, id, ...(args.payload || {}), ...calledBy() };
         if (!args.deliveryWaitMs) {
           deliveredAt = Date.now();
+          args.onSent?.();
           return send(request).then((heard) => {
             if (!heard) deliveredAt = null;
           });
@@ -654,6 +657,7 @@ export async function requestDesktopRaw(args: RequestDesktopRawArgs): Promise<An
           if (timer) clearTimeout(timer);
           timer = setTimeout(giveUp, timeoutMs);
           deliveredAt = Date.now(); // uncertain until Redis answers
+          args.onSent?.();
           // Nobody listened, so nobody has it: the only case in which it may be
           // published again. Several may listen (two connectors on one machine, a
           // hub that hangs): the claim of the hub decides which one runs it.

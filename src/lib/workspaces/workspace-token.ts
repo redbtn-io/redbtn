@@ -9,6 +9,7 @@
  * `'redbtn-workspace-gateway-secret'` default meant that in any deployment
  * missing both env vars, anyone could forge a token for any userId (48a P1-2).
  */
+import type { Db } from 'mongodb';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
 export interface IWorkspaceTokenPayload {
@@ -20,6 +21,8 @@ export interface IWorkspaceTokenPayload {
   scope: 'workspace:connect';
   iat: number;
   exp: number;
+  /** Only lane connectors may reconnect against a continuously renewed lease. */
+  lane?: true;
 }
 
 export type VerifiedWorkspaceToken = IWorkspaceTokenPayload & {
@@ -51,6 +54,7 @@ export function createWorkspaceRegistrationToken(params: {
   installId: string;
   userId: string;
   ttlSeconds?: number;
+  lane?: boolean;
 }): string {
   const now = Math.floor(Date.now() / 1000);
   // Default TTL tracks the lease, not an arbitrary hour: the token is checked at
@@ -66,6 +70,7 @@ export function createWorkspaceRegistrationToken(params: {
     scope: 'workspace:connect',
     iat: now,
     exp: now + ttl,
+    ...(params.lane ? { lane: true as const } : {}),
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const signature = createHmac('sha256', getSecret()).update(payloadB64).digest('base64url');
@@ -74,7 +79,7 @@ export function createWorkspaceRegistrationToken(params: {
 
 export const DEFAULT_TOKEN_TTL_SECONDS = 4 * 60 * 60;
 
-export function verifyWorkspaceRegistrationToken(token: string): VerifiedWorkspaceToken | null {
+function signedRegistration(token: string): VerifiedWorkspaceToken | null {
   if (!isWorkspaceRegistrationToken(token)) return null;
 
   const raw = token.slice(5);
@@ -92,11 +97,36 @@ export function verifyWorkspaceRegistrationToken(token: string): VerifiedWorkspa
   try {
     const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as IWorkspaceTokenPayload;
     if (payload.sub !== 'workspace-connector' || payload.scope !== 'workspace:connect') return null;
-    const now = Math.floor(Date.now() / 1000);
-    if (typeof payload.exp !== 'number' || payload.exp < now) return null;
+    if (!Number.isSafeInteger(payload.exp)) return null;
     if (!payload.workspaceId || !payload.checkoutId || !payload.installId || !payload.userId) return null;
     return { ...payload, bearerType: 'workspace-registration' };
   } catch {
     return null;
   }
+}
+
+/** The original, synchronous verification contract always enforces expiry. */
+export function verifyWorkspaceRegistrationToken(token: string): VerifiedWorkspaceToken | null {
+  const claims = signedRegistration(token);
+  return claims && claims.exp >= Math.floor(Date.now() / 1000) ? claims : null;
+}
+
+/**
+ * Gateway handshake for renewable lanes. Once the initial registration
+ * window closes, require a live matching lease on every reconnect. Never
+ * extend the signed token or grant access based on the token alone.
+ */
+export async function verifyWorkspaceReconnect(token: string, db: Db): Promise<VerifiedWorkspaceToken | null> {
+  const claims = signedRegistration(token);
+  if (!claims) return null;
+  if (claims.exp >= Math.floor(Date.now() / 1000)) return claims;
+  if (!claims.lane) return null;
+  const active = await db.collection('agentWorkspaces').findOne({
+    workspaceId: claims.workspaceId, userId: claims.userId,
+    activeCheckouts: { $elemMatch: {
+      checkoutId: claims.checkoutId, installId: claims.installId,
+      rescueClaimed: { $ne: true }, leaseExpiresAt: { $gt: new Date() },
+    } },
+  }, { projection: { _id: 1 }, maxTimeMS: 5000 });
+  return active ? claims : null;
 }

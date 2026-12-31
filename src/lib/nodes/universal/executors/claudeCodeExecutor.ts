@@ -58,6 +58,7 @@
  * @module lib/nodes/universal/executors/claudeCodeExecutor
  */
 
+import { laneFor, waitInLane } from '../../../run/lane';
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -95,7 +96,6 @@ type AnyObject = Record<string, any>;
 
 import {
   StepResumeTracker,
-  noticeFor,
   packFile,
   unpackFile,
   claudeProjectSlug,
@@ -1262,7 +1262,8 @@ export async function runClaudeCodeStep(
   const mount = resolveWorkspaceMount(state);
   // null = unlimited (no --max-turns, no bridge call budget). lib/neurons/run-limits.
   const maxTurns = resolveToolIterationLimit(config.maxToolIterations, DEFAULT_MAX_TURNS);
-  const timeoutMs = resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
+  const lane = laneFor(runId);
+  const timeoutMs = lane ? Infinity : resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
 
   // The CLI is the whole node's turn: stream whenever the node asked for it.
   //
@@ -1383,7 +1384,7 @@ export async function runClaudeCodeStep(
     // time the caller has already granted. `CLAUDE_CODE_QUEUE_WAIT_MS` can cap
     // it tighter (fail fast and let the graph retry elsewhere) but never
     // looser.
-    const queueBudgetMs = Math.min(timeoutMs, queueWaitMs(timeoutMs));
+    const queueBudgetMs = lane ? Infinity : Math.min(timeoutMs, queueWaitMs(timeoutMs));
     const queueStartedAt = Date.now();
     // A QUEUED step is not a STALLED run. The run-level watchdog only knows
     // `lastProgressAt`, and a step waiting for a slot writes nothing until its
@@ -1392,7 +1393,7 @@ export async function runClaudeCodeStep(
     // (run_1789454327425_zvof94, 2026-09-15). `nodeProgress` is the channel
     // every other step event already uses, and publishing one refreshes the
     // heartbeat in `RunPublisher.publish`; there is no second channel here.
-    await acquireSlot(
+    await waitInLane(lane, acquireSlot(
       abortSignal,
       queueBudgetMs,
       slotWaitReporter({
@@ -1402,7 +1403,7 @@ export async function runClaudeCodeStep(
         runId,
         logPrefix: 'ClaudeCode',
       }),
-    );
+    ));
     slotHeld = true;
     const queuedMs = Date.now() - queueStartedAt;
 
@@ -1502,9 +1503,7 @@ export async function runClaudeCodeStep(
     const systemPrompt = buildSystemPrompt(config, state, preamble);
     // A continued step gets the new prompt behind the interrupt notice; its
     // earlier work is in the resumed session itself.
-    const userPrompt = resumeTracker.resumed
-      ? noticeFor(buildUserPrompt(config, state))
-      : buildUserPrompt(config, state);
+    const userPrompt = resumeTracker.userPrompt(buildUserPrompt(config, state));
 
     const systemFitsInArgv =
       Buffer.byteLength(systemPrompt, 'utf8') <= MAX_SYSTEM_PROMPT_ARG_BYTES;
@@ -1614,11 +1613,11 @@ export async function runClaudeCodeStep(
         abortSignal.addEventListener('abort', onAbort, { once: true });
       }
     }
-    wallTimer = setTimeout(() => {
+    if (!lane) wallTimer = setTimeout(() => {
       ctl.timedOut = true;
       requestKill(`wall-clock timeout after ${runTimeoutMs} ms`);
     }, runTimeoutMs);
-    wallTimer.unref?.();
+    wallTimer?.unref?.();
     if (publisher?.getState) {
       pollTimer = setInterval(() => {
         void (async () => {
@@ -1676,10 +1675,10 @@ export async function runClaudeCodeStep(
     const handler = createStreamHandler({
       onText: streamToUser && publisher?.chunk
         ? (text) => enqueuePublish(() => publisher.chunk(text), 'chunk')
-        : undefined,
+        : lane ? text => { if (text) lane.activity(); } : undefined,
       onThinking: streamToUser && publisher?.thinkingChunk
         ? (text) => enqueuePublish(() => publisher.thinkingChunk(text), 'thinkingChunk')
-        : undefined,
+        : lane ? text => { if (text) lane.activity(); } : undefined,
       onInit: (init) => {
         const failure = assertInitEvent(init, expectedTools);
         if (failure) {

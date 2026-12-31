@@ -15,6 +15,8 @@ import {
   WORKSPACE_QUEUE,
   workspaceNodeQueue,
   verifyWorkspaceRegistrationToken,
+  createWorkspaceRegistrationToken,
+  verifyWorkspaceReconnect,
   type LifecycleQueue,
 } from '../../src/lib/workspaces';
 
@@ -80,6 +82,26 @@ describe('acquireWorkspace (producer)', () => {
   });
 
   const mk = () => repo.createWorkspace({ userId: 'user-1', name: `p-${Math.random().toString(36).slice(2)}` } as any);
+
+  it.skipIf(!available)('allows an expired lane registration only for the same still-leased checkout', async () => {
+    const ws = await mk();
+    const { checkout } = await repo.checkoutWorkspace({
+      workspaceId: ws.workspaceId, workerId: 'worker', runId: 'run_1', rescueOnRelease: true,
+    });
+    const params = {
+      workspaceId: ws.workspaceId, userId: ws.userId, checkoutId: checkout.checkoutId,
+      installId: checkout.installId, ttlSeconds: -10,
+    };
+    const token = createWorkspaceRegistrationToken({ ...params, lane: true });
+    expect(verifyWorkspaceRegistrationToken(token)).toBeNull();
+    expect(await verifyWorkspaceReconnect(token, db!)).toMatchObject({ checkoutId: checkout.checkoutId });
+    expect(await verifyWorkspaceReconnect(createWorkspaceRegistrationToken(params), db!)).toBeNull();
+    expect(await verifyWorkspaceReconnect(token + 'x', db!)).toBeNull();
+    const wrong = createWorkspaceRegistrationToken({ ...params, lane: true, installId: 'different' });
+    expect(await verifyWorkspaceReconnect(wrong, db!)).toBeNull();
+    await repo.releaseWorkspace({ workspaceId: ws.workspaceId, checkoutId: checkout.checkoutId, runId: 'run_1' });
+    expect(await verifyWorkspaceReconnect(token, db!)).toBeNull();
+  });
 
   it.skipIf(!available)('checks both the held and current repositories on a real retry', async () => {
     const { acquireWorkspaceForStep } = await import('../../src/lib/nodes/universal/executors/neuronExecutor');

@@ -315,6 +315,14 @@ describe('recursionLimit helper', () => {
       expect(getRunConfigTimeoutMs({})).toBe(1_800_000);
     });
 
+    it('exempts only explicitly configured lanes even with both engine caps', () => {
+      process.env.ENGINE_DEFAULT_RUN_TIMEOUT_S = '1';
+      process.env.ENGINE_MAX_RUN_TIMEOUT_S = '2';
+      expect(getRunConfigTimeoutMs({ config: { config: { lane: true, timeout: 7200 } } })).toBe(0);
+      expect(getRunConfigTimeoutMs({ config: { graphId: 'run-agent', config: { timeout: 0 } } })).toBe(2000);
+      expect(getRunConfigTimeoutMs({ config: { config: { lane: 'true' } } })).toBe(1000);
+    });
+
     it('verifies RunConfigTimeoutError error message format and guidance', () => {
       const err = new RunConfigTimeoutError('run-proof-123', 5000);
       expect(err.name).toBe('RunConfigTimeoutError');

@@ -123,6 +123,7 @@
  * @module lib/nodes/universal/executors/codexCliExecutor
  */
 
+import { laneFor, waitInLane } from '../../../run/lane';
 import { spawn, type ChildProcessByStdio } from 'child_process';
 import type { Readable, Writable } from 'stream';
 import * as fs from 'fs';
@@ -153,7 +154,6 @@ import { DEFAULT_CLI_STEP_TIMEOUT_MS, resolveStepTimeoutMs } from '../../../neur
 import { addReported, reported } from '../../../neurons/token-breakdown';
 import {
   StepResumeTracker,
-  noticeFor,
   packFile,
   unpackFile,
   pickTranscriptFiles,
@@ -1091,7 +1091,8 @@ export async function runCodexCliStep(
   const model = resolveCodexModel(neuronCfg?.model);
   const effort = resolveCodexEffort(state, neuronCfg);
   const mount = resolveWorkspaceMount(state);
-  const timeoutMs = resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
+  const lane = laneFor(runId);
+  const timeoutMs = lane ? Infinity : resolveStepTimeoutMs((config as AnyObject).timeoutMs, DEFAULT_TIMEOUT_MS);
 
   const dir = path.join(
     runDirRoot(),
@@ -1164,9 +1165,7 @@ export async function runCodexCliStep(
         : mount.tree;
     const preamble = BRIDGE_PREAMBLE.replace('%TREE%', preambleTree);
     const systemPrompt = buildSystemPrompt(config, state, preamble);
-    const userPrompt = resumeTracker.resumed
-      ? noticeFor(buildUserPrompt(config, state))
-      : buildUserPrompt(config, state);
+    const userPrompt = resumeTracker.userPrompt(buildUserPrompt(config, state));
 
     const promptBytes =
       Buffer.byteLength(systemPrompt, 'utf8') + Buffer.byteLength(userPrompt, 'utf8');
@@ -1178,9 +1177,9 @@ export async function runCodexCliStep(
     }
 
     // ── Worker slot queue ──────────────────────────────────────────────────
-    const queueBudgetMs = Math.min(timeoutMs, queueWaitMs(timeoutMs));
+    const queueBudgetMs = lane ? Infinity : Math.min(timeoutMs, queueWaitMs(timeoutMs));
     const queueStartedAt = Date.now();
-    await acquireSlot(
+    await waitInLane(lane, acquireSlot(
       abortSignal,
       queueBudgetMs,
       slotWaitReporter({
@@ -1190,7 +1189,7 @@ export async function runCodexCliStep(
         runId,
         logPrefix: 'CodexCli',
       }),
-    );
+    ));
     slotHeld = true;
     const queuedMs = Date.now() - queueStartedAt;
 
@@ -1406,11 +1405,11 @@ export async function runCodexCliStep(
         abortSignal.addEventListener('abort', onAbort, { once: true });
       }
     }
-    wallTimer = setTimeout(() => {
+    if (!lane) wallTimer = setTimeout(() => {
       ctl.timedOut = true;
       requestKill(`wall-clock timeout after ${runTimeoutMs} ms`);
     }, runTimeoutMs);
-    wallTimer.unref?.();
+    wallTimer?.unref?.();
 
     if (publisher?.getState) {
       pollTimer = setInterval(() => {
@@ -1454,6 +1453,7 @@ export async function runCodexCliStep(
         return;
       }
       if (ev.type === 'item.started' || ev.type === 'item.updated' || ev.type === 'item.completed') {
+        if (ev.item?.text) lane?.activity();
         const forbidden = checkForbiddenCodexItem(ev.item);
         if (forbidden) {
           if (liveForbidden.length < 20 && !liveForbidden.includes(forbidden)) {

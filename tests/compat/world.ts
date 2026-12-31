@@ -6,6 +6,7 @@
  */
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
+import path from 'node:path';
 import { loadEngine, memoryRedis, replacePackage } from '../run/_real-run';
 
 const nodeRequire = createRequire(import.meta.url);
@@ -134,7 +135,8 @@ export function openWorld(dist: string) {
       note('ssh', 'exec', command);
       const stream: any = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), stdin: { write() {}, end() {} }, write() {}, end() {}, signal() {}, close() {}, setWindow() {}, resume() {}, pause() {}, destroy() {} });
       rest.at(-1)(undefined, stream);
-      const out = command.includes('echo $!') || command.includes('nohup') ? '4242\n' : command.includes('realpath') ? '/workspace\0/workspace/a.txt\0file' : command.includes('ALIVE') ? 'line one\n\0\0STDERR\0\0\0\0ALIVE\0\0' + '0\n\0\0EXIT\0\0NONE\n' : 'line one\n';
+      const ended = /redbtn-jobs\W+5\W+TERM\W+(job_[\w-]+):/.exec(command)?.[1];
+      const out = ended ? `JOB ${ended} 0 143 1 4242\nGONE ${ended} 4242\nEND\n` : command.includes('echo $!') || command.includes('nohup') ? '4242\n' : command.includes('realpath') ? '/workspace\0/workspace/a.txt\0file' : command.includes('ALIVE') ? 'line one\n\0\0STDERR\0\0\0\0ALIVE\0\0' + '0\n\0\0EXIT\0\0NONE\n' : 'line one\n';
       setImmediate(() => { stream.emit('data', Buffer.from(out)); stream.emit('exit', 0); stream.emit('close', 0); });
       return true;
     }
@@ -194,15 +196,21 @@ export function openWorld(dist: string) {
 
   Object.assign(process.env, { WEBAPP_URL: 'http://hub.test', INTERNAL_SERVICE_KEY: 'service-key', REDIS_URL: 'redis://nowhere', REDRUN_API_URL: 'http://redrun.test', REDRUN_API_KEY: 'rk', REDRUN_URL: 'http://redrun.test',
     TTS_URL: 'http://tts.test', STT_URL: 'http://stt.test', GOOGLE_API_KEY: 'gk', EMAIL_HOST: 'smtp.test', EMAIL_USER: 'm', EMAIL_PASS: 'p', EMAIL_FROM: 'm@example.com' });
-  const engine = loadEngine(dist);
-  engine.load('lib/net/ssrf-guard.js').__setSsrfLookupForTests(async () => [{ address: '203.0.113.10', family: 4 }]);
+  /** The engine, read from disk again, so it has no checkpoints, throttles or caches of earlier runs. */
+  const load = () => {
+    for (const file of Object.keys(nodeRequire.cache)) if (file.startsWith(path.join(dist, path.sep))) delete nodeRequire.cache[file];
+    const engine = loadEngine(dist);
+    engine.load('lib/net/ssrf-guard.js').__setSsrfLookupForTests(async () => [{ address: '203.0.113.10', family: 4 }]);
+    return engine;
+  };
 
   // The run's own Redis. Usage events go to the first one a process sees, so there is one.
   const redis = memoryRedis();
   redis.xadd = async (...entry: any[]) => { note('usage', entry[0], JSON.parse(entry.at(-1))); return '1-0'; };
 
   return {
-    engine, PNG, note, redis,
+    engine: load(), PNG, note, redis,
+    restart() { this.engine = load(); },
     /** Run `act` as `acts`, and hand back its answer with everything it sent. */
     async watch(acts: string, act: () => Promise<unknown>, hurry = false): Promise<{ answer: any; sent: any[] }> {
       docs = documents(acts);
@@ -211,7 +219,7 @@ export function openWorld(dist: string) {
       redis.published.length = 0;
       startOver();
       sent = [];
-      const { environmentManager } = engine.load('lib/environments/EnvironmentManager.js');
+      const { environmentManager } = this.engine.load('lib/environments/EnvironmentManager.js');
       let answer: any;
       const { setTimeout: wait } = globalThis;
       // Pauses between two looks at a slow job.

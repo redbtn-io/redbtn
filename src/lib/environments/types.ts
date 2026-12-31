@@ -215,6 +215,17 @@ export interface ExecOptions {
   abortSignal?: AbortSignal;
   /** Callback invoked as live output chunks arrive from the execution. */
   onChunk?: (chunk: ExecChunk) => void;
+  /**
+   * Run now, next to whatever this session is busy with, instead of after it.
+   * For ending things: what is to be ended may be what the session waits for.
+   * Must be safe to run twice.
+   */
+  alongside?: boolean;
+  /**
+   * Push connectors only: the command goes out now. Until then it waited for its
+   * turn or for the machine. Called again when nobody had taken it.
+   */
+  onSent?: () => void;
 }
 
 /**

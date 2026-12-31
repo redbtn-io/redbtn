@@ -117,6 +117,18 @@ describe('a command that runs across a restart of the hub', () => {
     });
   }
 
+  it('that waited for the hub says when it really went out', async () => {
+    const session = start({ build: { ms: 1_000 } });
+    replaceHub(15_000);
+    const from = Date.now();
+    const sent: number[] = [];
+    const op = watch(session.exec('build', { onSent: () => sent.push(Date.now() - from) }));
+    await pass(MIN);
+    expect(op.value?.exitCode).toBe(0);
+    expect(sent.at(-1)).toBeGreaterThanOrEqual(15_000);
+    expect(op.at! - from - sent.at(-1)!).toBeLessThan(2_000);
+  });
+
   it('that ends while the hub is away delivers its result after the runner is back', async () => {
     const session = start({ test: { ms: 60_000, parts: ['ok'], exitCode: 3 } });
     const seen = watch(session.exec('test'));

@@ -69,6 +69,12 @@ export interface ErrorHandlingConfig {
  * - Supports nested paths: {{state.user.name}}
  */
 export interface NeuronStepConfig {
+    /**
+     * Engine-internal, never read from graph config: this attempt is a lane
+     * check-in after a silent attempt. The check-in is sent as its own message
+     * after that attempt's transcript (lib/run/step-resume.ts).
+     */
+    laneCheckIn?: boolean;
     /** Which neuron (model) to use. If not specified, uses defaultNeuronId from state */
     neuronId?: string;
     /**

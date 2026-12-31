@@ -42,6 +42,7 @@ const graphConfigSchema = new Schema({
   maxReplans: { type: Number, default: 3 },
   maxSearchIterations: { type: Number, default: 5 },
   timeout: { type: Number },
+  lane: { type: Boolean },
   recursionLimit: {
     type: Number,
     min: [1, 'recursionLimit must be at least 1'],

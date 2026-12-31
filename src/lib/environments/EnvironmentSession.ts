@@ -406,10 +406,20 @@ export class EnvironmentSession extends EventEmitter implements IEnvironmentSess
    *   - `opening`: serialized after the open completes.
    *   - `closed` / `closing`: rejects with `EnvironmentClosedError`.
    *
+   * With `opts.alongside` an open session does not wait for prior ops.
+   *
    * Resets the idle timer on any state where the call is dispatched.
    */
   async exec(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
     const cwd = opts.cwd ?? this.env.workingDir ?? '.';
+    if (opts.alongside && this.state === 'open') {
+      try {
+        return await this.execRawTracked(command, opts, cwd);
+      } catch (err) {
+        // The connection dropped: once more below, when it is back.
+        if ((this.state as EnvironmentLifecycleState) !== 'degraded' || isDefinitiveTimeoutOrIdleError(err)) throw err;
+      }
+    }
     return this.dispatchDropTolerant(
       'exec',
       command,

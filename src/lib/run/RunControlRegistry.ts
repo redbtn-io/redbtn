@@ -57,6 +57,8 @@
  * @module lib/run/RunControlRegistry
  */
 
+import type { RunJob } from './background-jobs';
+
 /**
  * A single in-flight LLM call — registered by `NeuronRegistry.callNeuron()`
  * and unregistered when the call completes (or is cancelled).
@@ -145,6 +147,10 @@ export interface RunControlContext {
    * completion).
    */
   onCancelCallbacks: Set<() => void | Promise<void>>;
+  /** Background jobs this process started for the run, by job id (`background-jobs.ts`). */
+  backgroundJobs?: Map<string, RunJob>;
+  /** The last `cancel()` left the background jobs to the run that continues this one. */
+  keepJobs?: boolean;
   /**
    * Last-known graph location — populated by universalNode. Used in the
    * ACK payload so the interrupt endpoint can report what was running.
@@ -477,12 +483,16 @@ export class RunControlRegistry {
    *   2. Calls `.cancel()` on every registered NeuronCall. This both aborts
    *      each call's own controller (cooperative) AND schedules a force-close
    *      after the grace period (best-effort).
+   *
+   * `keepJobs`: the run is replaced by one that continues its work, so its
+   * background jobs go on.
    */
-  cancel(runId: string, reason?: string): CancelResult {
+  cancel(runId: string, reason?: string, opts?: { keepJobs?: boolean }): CancelResult {
     const ctx = this.contexts.get(runId);
     if (!ctx) {
       return { ack: false, runId, reason };
     }
+    ctx.keepJobs = opts?.keepJobs === true;
 
     // 1. Fire tool-supplied cancel callbacks BEFORE aborting the controller.
     //    Tools (ssh_shell, etc) need a chance to start killing remote

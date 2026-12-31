@@ -65,6 +65,8 @@ import type {
 import { isSystemResource } from '../../system-resource';
 import { getGraphRegistry, getNeuronRegistry, getMemory, getMcpClient, getRunPublisher, getOverrideCeiling } from '../../run/contextLookup';
 import { MODEL_DRIVEN_STATE_KEY, isModelDrivenState } from '../caller-trust';
+import { followChild } from '../../run/waiting';
+import { laneFor } from '../../run/lane';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -78,7 +80,6 @@ interface InvokeGraphArgs {
 
 const MAX_INVOKE_DEPTH = 5;
 const DEFAULT_TIMEOUT_MS = 600_000; // 10 minutes
-const MAX_TIMEOUT_MS = 3_600_000; // 1 hour hard cap
 
 /**
  * Resolve the caller's role on a graph using the same precedence
@@ -181,9 +182,8 @@ const invokeGraphTool: NativeToolDefinition = {
       },
       timeoutMs: {
         type: 'integer',
-        description: `Maximum time to wait for completion when wait=true (default ${DEFAULT_TIMEOUT_MS}ms = 10min, max ${MAX_TIMEOUT_MS}ms = 1hr). On timeout, returns status='timeout' without cancelling the child run.`,
+        description: `Maximum time to wait for completion when wait=true (default ${DEFAULT_TIMEOUT_MS}ms = 10min; a lane waits without limit). The wait counts the child's progress as this run's own. On timeout, returns status='timeout' without cancelling the child run.`,
         minimum: 1000,
-        maximum: MAX_TIMEOUT_MS,
       },
     },
     required: ['graphId', 'input'],
@@ -217,10 +217,12 @@ const invokeGraphTool: NativeToolDefinition = {
     }
 
     const wait = args.wait !== false; // default true
+    // The wait follows the child's progress (run/waiting.ts), so the
+    // caller's own deadline is honoured as given, and a lane has none unless set.
     const timeoutMs =
       args.timeoutMs !== undefined && Number.isFinite(Number(args.timeoutMs))
-        ? Math.min(MAX_TIMEOUT_MS, Math.max(1000, Math.floor(Number(args.timeoutMs))))
-        : DEFAULT_TIMEOUT_MS;
+        ? Math.max(1000, Math.floor(Number(args.timeoutMs)))
+        : laneFor(context?.runId ?? context?.state?.runId) ? Infinity : DEFAULT_TIMEOUT_MS;
 
     // ── 2. Resolve caller userId from trusted run context ────────────────
     // Resolve the run-level publisher ONCE, up front, so the trusted identity
@@ -539,11 +541,14 @@ const invokeGraphTool: NativeToolDefinition = {
     let timedOut = false;
 
     const timeoutPromise = new Promise<'timeout'>((resolve) => {
+      if (timeoutMs === Infinity) return;
       timeoutHandle = setTimeout(() => {
         timedOut = true;
         resolve('timeout');
       }, timeoutMs);
     });
+    const follow = followChild({ runId: parentRunId, publisher: runPublisher, signal: context?.abortSignal }, childRunId);
+    let ended = 'error';
 
     try {
       const runResultPromise = (async () => {
@@ -568,6 +573,7 @@ const invokeGraphTool: NativeToolDefinition = {
       const winner = await Promise.race([runResultPromise, timeoutPromise]);
 
       if (timedOut || winner === 'timeout') {
+        ended = 'timeout';
         // Timeout — return status:'timeout' without cancelling the child run.
         // Caller may use cancel_run separately. We DO NOT abandon the
         // run-result promise: detach it so its outcome is captured but the
@@ -616,6 +622,7 @@ const invokeGraphTool: NativeToolDefinition = {
       }
 
       const isError = status === 'error';
+      ended = status;
 
       return {
         content: [
@@ -654,6 +661,7 @@ const invokeGraphTool: NativeToolDefinition = {
       };
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
+      await follow.stop(ended);
     }
   },
 };

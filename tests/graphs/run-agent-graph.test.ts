@@ -255,7 +255,8 @@ describe('run-agent.graph.json — schema, parameters & validation', () => {
     const wsTaskNeuronStep = WORKSPACE_TASK_GRAPH.nodes[0].config.steps.find((s: Any) => s.type === 'neuron');
     expect(wsTaskNeuronStep.config.neuronId).toContain(GRAPH.parameters.defaultNeuronId);
     expect(GRAPH.parameters.defaultLibraryName).toBe('Agent reports');
-    expect(GRAPH.parameters.timeoutMs).toBeGreaterThan(0);
+    expect(GRAPH.parameters.timeoutMs).toBe(0);
+    expect(GRAPH.config?.lane).toBe(true);
 
     // No model name or neuron id may be written into step code.
     const stepJson = JSON.stringify(GRAPH.nodes);
