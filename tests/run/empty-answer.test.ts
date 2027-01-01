@@ -138,6 +138,16 @@ describe('the end of a run', () => {
     expect(unanswered(state, {}, '')).toBeNull();
     expect(unanswered({ ...state, data: { ...state.data, input: { _automation: {} } } }, failed, '')).toBeNull();
   });
+
+  it.each<[string, () => unknown]>([
+    ['the person stopped', () => runControlRegistry.cancel('run_end', 'cancelled')],
+    ['a newer message replaced', () => runControlRegistry.requestGracefulStop('run_end', 'steered')],
+  ])('a run that %s says nothing, and that is no error', (_name, stop) => {
+    runControlRegistry.get('run_end')!.noAnswer = true;
+    expect(unanswered(state, failed, '')).toBe(NO_ANSWER);
+    stop();
+    expect(unanswered(state, failed, '')).toBeNull();
+  });
 });
 
 describe.skipIf(!existsSync(path.join(DIST, 'functions/run.js')))('a whole run', () => {

@@ -13,7 +13,8 @@
  *   - no conversation, or a trigger of type `cron` or `subgraph`: nobody reads it;
  *   - an automation: `input._automation` (enrich-input.ts) or `automationRunId`;
  *   - a group, in which an agent may decide that a message is not for it: its
- *     conversation has more than one person or more than one agent.
+ *     conversation has more than one person or more than one agent;
+ *   - a run that was stopped: whoever stopped it knows, or the next run answers.
  * And whatever the text: a card, a file or a pushed message is an answer.
  */
 import { isUsableConversationId } from '../conversation/conversation-id';
@@ -35,6 +36,12 @@ export const ASK_AGAIN =
 export const NO_ANSWER = 'The agent gave an empty answer, twice in a row. Please send your message again.';
 
 const contextOf = (state: AnyObject) => runControlRegistry.get(state?.runId || state?.data?.runId);
+
+/** Stopped by the person, or replaced by a newer message: the next run answers. */
+function isStopped(state: AnyObject): boolean {
+  const context = contextOf(state);
+  return !!context && (!!context.gracefulStopRequested || context.controller.signal.aborted);
+}
 
 /** What is left for a person to read. */
 function readable(text: unknown): string {
@@ -77,9 +84,7 @@ async function isGroup(conversationId: string): Promise<boolean> {
 /** Does this step owe the person an answer that `text` is not, and has the run given them nothing else? */
 export async function answerMissing(config: { outputField: string; stream?: boolean }, state: AnyObject, text: unknown): Promise<boolean> {
   if (typeof text !== 'string' || readable(text)) return false;
-  // A run that is being stopped has no answer yet; the next one gives it.
-  const context = contextOf(state);
-  if (context?.gracefulStopRequested || context?.controller.signal.aborted) return false;
+  if (isStopped(state)) return false;
   const speaks = config.stream === true || (!state?.data?._subgraph && ANSWER_FIELDS.includes(config.outputField));
   if (!speaks || !startedByPerson(state) || showedSomething(state)) return false;
   return !(await isGroup(conversationOf(state) as string).catch(() => false));
@@ -99,7 +104,7 @@ export const hasNoAnswer = (state: AnyObject): boolean => contextOf(state)?.noAn
  * run go on without a word.
  */
 export function unanswered(state: AnyObject, data: AnyObject | undefined, answer: string): string | null {
-  if (readable(answer) || !startedByPerson(state) || showedSomething(state)) return null;
+  if (readable(answer) || isStopped(state) || !startedByPerson(state) || showedSomething(state)) return null;
   if (hasNoAnswer(state)) return NO_ANSWER;
   return ANSWER_FIELDS.map((field) => data?._stepErrors?.[field]?.message).find((message) => typeof message === 'string' && message) ?? null;
 }

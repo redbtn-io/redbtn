@@ -5,6 +5,7 @@
  */
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { AIMessageChunk } from '@langchain/core/messages';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('ioredis', () => {
@@ -20,6 +21,7 @@ import {
   allText, count, hub, hubFetch, image, looked, openChat, picturesIn, picture, pixels, textOf, useChatWorld, whileLooking, type Any, type Chat, type Turn,
 } from './_chat-world';
 import { INTERRUPT_NOTICE_TAG, INTERRUPTED_TOOL_RESULT, loadStepResume, NOT_STARTED_TOOL_RESULT, noticeFor } from '../../src/lib/run/step-resume';
+import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import { NeuronRegistry } from '../../src/lib/neurons/NeuronRegistry';
 import { DIST, graph, loadEngine, memoryRedis } from './_real-run';
 
@@ -646,4 +648,29 @@ it('a failing second tool on the resumed turn cannot repeat the first through a 
   const done = await chat.run([{ calls }, { calls }], { config, previous: 'run_1' });
   expect(looked).toEqual(['first']);
   expect(done.error?.message).toContain('offline');
+});
+
+it.each<[string, Any]>([['without tools', {}], ['with tools', TOOLS]])('a stalled stream %s: what was written is saved, and what it used is counted', async (_name, config) => {
+  const chat = openChat();
+  chat.say('Tell me about cats');
+  const counted: Any[] = [];
+  const client: Any = {
+    bindTools: () => client,
+    async stream() {
+      const run = runControlRegistry.get('run_1') as Any;
+      run.meteringClient = { neuron: { recordNeuronCall: (call: Any) => { counted.push(call.providerResponse.usage_metadata); } } };
+      return (async function* () {
+        if (!config.tools) await run.runPublisher.chunk('Cats sleep a lot.');
+        yield new AIMessageChunk({ content: 'Cats sleep a lot.', usage_metadata: { input_tokens: 50, output_tokens: 5, total_tokens: 55 } });
+        chat.steer('run_1');
+        await new Promise(() => {}); // it never ends, whatever the signal says
+      })();
+    },
+  };
+  const first = await chat.run([], { config, client });
+  await new Promise((done) => setTimeout(done, 20)); // counting does not hold up the run
+  expect(first.stopped).toBe(true);
+  expect(counted).toEqual([expect.objectContaining({ input_tokens: 50, output_tokens: 5 })]);
+  const kept = await chat.redis.hgetall('run:step-resume:run_1');
+  expect(JSON.stringify([first.output, first.stored, kept])).toContain('Cats sleep a lot.');
 });

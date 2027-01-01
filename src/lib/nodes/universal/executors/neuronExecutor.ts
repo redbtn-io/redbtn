@@ -1972,14 +1972,16 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
           clearTimeout(inactivityTimerId);
           inactivityTimerId = null;
         }
-        if (asyncIter.return) {
-          try { await asyncIter.return(); } catch (_) { /* ignore close errors */ }
-        }
+        // Do not wait: closing a stalled stream can hang as well.
+        void Promise.resolve(asyncIter.return?.()).catch(() => {});
         // Cancel the TTS pipeline immediately on stream error/abort — avoids
         // waiting up to N×15s for in-flight Kokoro fetches to time out.
         if (audioPipeline) {
           audioPipeline.cancel();
         }
+        // What was used up to the cut is paid for as well. Its own step id: a
+        // second try of this step is a call of its own.
+        if (streamUsage) void emitUsage(streamUsage, undefined, `${config.outputField}:cut`);
         throw streamErr;
       }
 
@@ -2455,14 +2457,14 @@ const REMARK_CHARS = 120;
 /**
  * Collect one streamed turn of the tool loop into a message and show its text
  * on the way. `shown` is how much of the text already went out. `written` gets
- * all of it so far: a turn that is cut off has no message.
+ * all of it so far, and the usage: a turn that is cut off has no message.
  */
 export async function collectToolTurn(
   stream: AsyncIterable<any>,
   show: (text: string) => Promise<void>,
   stallMs = DEFAULT_STREAM_INACTIVITY_TIMEOUT,
   activity?: () => void,
-  written?: (text: string) => void,
+  written?: (text: string, usage?: any) => void,
 ): Promise<{ message: any; shown: number }> {
   const iterator = stream[Symbol.asyncIterator]();
   let turn: any;
@@ -2489,7 +2491,7 @@ export async function collectToolTurn(
       turn = turn ? turn.concat(chunk) : chunk;
       usage = addStreamUsage(usage, chunk);
       text += textOf(chunk?.content ?? '');
-      written?.(text);
+      written?.(text, usage);
       calling ||= !!(chunk?.tool_call_chunks?.length || chunk?.tool_calls?.length);
       if (shown || (!calling && text.length >= REMARK_CHARS)) {
         const piece = text.slice(shown);
@@ -2652,6 +2654,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
     let response: any;
     let shown = 0;
     let written = '';
+    let used: any;
     try {
       const sent = await earlierPictures.send(messages, (list): Promise<any> => {
         // Mark the system block, and (from the second iteration on, once the
@@ -2689,12 +2692,20 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
           } catch (chunkErr: any) {
             console.warn('[NeuronExecutor] Failed to publish streamed text:', chunkErr?.message ?? chunkErr);
           }
-        }, lane ? 0 : undefined, () => lane?.activity(), (text) => { written = text; }));
+        }, lane ? 0 : undefined, () => lane?.activity(), (text, usage) => { written = text; used = usage; }));
         if (!live) shown = 0;
       } else {
         response = answer;
       }
     } catch (invokeErr: any) {
+      // Paid for up to the cut, and a call of its own next to a second try.
+      if (used) {
+        emitNeuronUsage({
+          state, neuronRegistry, config, neuronId, userId, callRunId,
+          providerResponse: used,
+          stepIdOverride: `${neuronStepId}:tool${iteration}:cut${modelRetries}`,
+        });
+      }
       if (stopped()) {
         if (written.trim()) messages.push(new AIMessage({ content: unfinishedText(written) }));
         throw stop('while the model was answering');
