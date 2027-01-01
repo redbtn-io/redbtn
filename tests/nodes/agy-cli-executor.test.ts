@@ -962,7 +962,7 @@ describe('runAgyCliStep', () => {
     process.env.MONGODB_URI = 'mongodb://prod/should-not-leak';
     process.env.GEMINI_API_KEY = 'AIza-SHOULD-NOT-LEAK';
     try {
-      await runStep();
+      await runStep({}, { workspaceId: 'dedicated' });
     } finally {
       delete process.env.MONGODB_URI;
       delete process.env.GEMINI_API_KEY;
@@ -989,6 +989,8 @@ describe('runAgyCliStep', () => {
     // The cwd is empty: this CLI auto-discovers GEMINI.md / AGENTS.md /
     // .agents/rules from it, so anything in there becomes instructions.
     expect(seen.cwdEntries).toEqual([]);
+    expect(seen.cwd.startsWith(seen.env.TMPDIR + '/')).toBe(true);
+    expect(fs.existsSync(seen.cwd)).toBe(false);
 
     // The credential reaches the child as a FILE inside its private HOME, and
     // the only permission grant it finds there is the bridge.
