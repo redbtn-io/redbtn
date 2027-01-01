@@ -6,7 +6,7 @@
  */
 import type { ConditionalStepConfig } from '../types';
 import { renderTemplate } from '../templateRenderer';
-import { evaluateBoolean, evaluateExpression } from '../safeExpression';
+import { evaluateBoolean, evaluateExpression, getByPath } from '../safeExpression';
 
 // Debug logging - set to true to enable verbose logs
 const DEBUG = false;
@@ -86,11 +86,7 @@ export function executeConditional(config: ConditionalStepConfig, state: any): P
                 if (matchedPath) {
                     // Extract path after "state."
                     const path = matchedPath.substring(6); // Remove "state."
-                    const parts = path.split('.');
-                    let value: any = state;
-                    for (const part of parts) {
-                        value = value?.[part];
-                    }
+                    const value = getByPath(state, path);
                     result = value !== undefined && value !== null;
                     conditionStr = trimmedCondition;
                     if (DEBUG)

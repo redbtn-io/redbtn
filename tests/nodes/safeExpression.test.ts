@@ -1,20 +1,4 @@
-/**
- * Security + behaviour tests for the sandboxed expression evaluator.
- *
- * Context: graph/node steps let any signed-in author write a JS expression the
- * worker evaluates. The old `new Function(...)` path ran it with the worker's
- * full global scope, so `{{ process.env.JWT_SECRET }}` and
- * `{{ ({}).constructor.constructor("return process.env")() }}` read the worker's
- * secrets. `evaluateExpression` runs inside a `node:vm` context that cannot
- * reach `process`, `require`, or any host global.
- *
- * The escape matrix runs directly against the vm boundary (the module has no
- * static pre-check), proving the vm blocks every escape on its own. A sentinel
- * env var is set in the test process; no escape may ever return it.
- *
- * Lives under tests/ (not next to the source) because vitest.config.ts only
- * discovers test files beneath the tests/ directory.
- */
+/** Regression coverage for isolated expression evaluation and the data-only path walkers. */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
     evaluateExpression,
@@ -312,5 +296,18 @@ describe('safeExpression: benign free identifiers as ordinary names (no false po
     it('the same forms through resolveValue (the real `{{ ... }}` path)', () => {
         expect(resolveValue('{{ (() => { const module = state.a; return module + 1 })() }}', { a: 41 })).toBe(42);
         expect(resolveValue('{{ state.data.process }}', { data: { process: 'ok' } })).toBe('ok');
+    });
+});
+
+describe('plain expression values', () => {
+    it('only returns data with local prototypes', () => {
+        const value = evaluateExpression('({ numbers: [1, 2] })', {}) as any;
+        expect(Object.getPrototypeOf(value) === Object.prototype).toBe(true);
+        expect(Object.getPrototypeOf(value.numbers) === Array.prototype).toBe(true);
+        expect(() => evaluateExpression('() => 1', {})).toThrow(SafeExpressionError);
+    });
+    it('walks own data properties only', () => {
+        expect(getByPath({}, 'constructor')).toBeUndefined();
+        expect(resolveValue('{{state.constructor}}', {})).not.toBe(Object);
     });
 });

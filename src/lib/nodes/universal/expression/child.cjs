@@ -1,0 +1,90 @@
+/* global process, module, Buffer, setImmediate */
+'use strict';
+// The worker passes this fixed program to node -e. No request data enters argv.
+const vm = process.getBuiltinModule('node:vm');
+const fs = process.getBuiltinModule('node:fs');
+const { isPromise } = process.getBuiltinModule('node:util').types;
+const fd = 3;
+const limit = 64 * 1024 * 1024;
+process.dlopen(module, process.argv[1]);
+process.permission.drop?.('addons');
+process.on('unhandledRejection', () => {});
+
+function transfer(buffer, operation) {
+    for (let offset = 0; offset < buffer.length;) {
+        const count = operation(fd, buffer, offset, buffer.length - offset);
+        if (!count) process.exit(0);
+        offset += count;
+    }
+}
+
+function evaluate({ code, json, timeout }) {
+    const context = vm.createContext(Object.assign(Object.create(null), { __scope_json__: json }), {
+        codeGeneration: { strings: false, wasm: false },
+        microtaskMode: 'afterEvaluate',
+    });
+    vm.runInContext(
+        '"use strict";globalThis.__s=JSON.parse(globalThis.__scope_json__);globalThis.__scope_json__=undefined;',
+        context, { timeout: 250 + Math.ceil(json.length / 1e6) * 100 },
+    );
+    const result = vm.runInContext(code, context, { timeout });
+    if (typeof result === 'function' || typeof result === 'symbol' || isPromise(result)) {
+        throw Error('Expected a data value');
+    }
+    // Preserve undefined fields and non-finite numbers, even inside arrays.
+    // Escape the prefix on ordinary strings so no data can impersonate a tag.
+    let encoded = false;
+    const payload = JSON.stringify(result, (_, v) => {
+        if (v === undefined) {
+            encoded = true;
+            return '\0u';
+        }
+        if (typeof v === 'number' && (!Number.isFinite(v) || Object.is(v, -0))) {
+            encoded = true;
+            return '\0' + (Object.is(v, -0) ? '-0' : String(v));
+        }
+        if (typeof v === 'string' && v.startsWith('\0')) {
+            encoded = true;
+            return '\0' + v;
+        }
+        return v;
+    });
+    if (payload === undefined) throw Error('Expected a data value');
+    return '{"encoded":' + encoded + ',"value":' + payload + '}';
+}
+
+function run(input) {
+    const before = process.threadCpuUsage();
+    try {
+        return evaluate(input);
+    } catch (error) {
+        // Keep the original one retry for a starved timeout.
+        const used = process.threadCpuUsage(before);
+        if (error?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' &&
+            (used.user + used.system) / 1000 < input.timeout / 2) {
+            return evaluate({ ...input, timeout: Math.max(input.timeout, 2000) });
+        }
+        throw error;
+    }
+}
+
+function next() {
+    const header = Buffer.alloc(4);
+    transfer(header, fs.readSync);
+    const size = header.readUInt32BE();
+    if (size > limit) process.exit(1);
+    const frame = Buffer.alloc(size);
+    transfer(frame, fs.readSync);
+    let output;
+    try {
+        output = Buffer.from(run(JSON.parse(frame.toString())));
+        if (output.length > limit) throw Error('Expression output exceeds limit');
+    } catch (error) {
+        output = Buffer.from(JSON.stringify({ error: String(error?.message ?? error).slice(0, 1024) }));
+    }
+    header.writeUInt32BE(output.length);
+    transfer(header, fs.writeSync);
+    transfer(output, fs.writeSync);
+    setImmediate(next);
+}
+next();

@@ -4,7 +4,7 @@
  * Executes data transformations on arrays and objects.
  * Supports map, filter, and select operations with template rendering.
  */
-import { renderTemplate, resolveValue } from '../templateRenderer';
+import { getNestedProperty, renderTemplate, resolveValue } from '../templateRenderer';
 import { extractJSON } from '../../../utils/json-extractor';
 // `../../../globalState` is a plain re-export of the GlobalStateClient class —
 // no module-level side effects, so a static import is safe. It used to be a
@@ -348,17 +348,6 @@ function executeSelectOperation(config: TransformStepConfig, inputData: any): an
     }
     // Otherwise extract property from input object
     return getNestedProperty(inputData, propertyPath);
-}
-
-/**
- * Extract nested property using dot notation
- *
- * @param obj - Object to extract from
- * @param path - Dot-separated path (e.g., "user.profile.name")
- * @returns Property value or undefined if not found
- */
-function getNestedProperty(obj: any, path: string): any {
-    return path.split('.').reduce((current: any, key: string) => current?.[key], obj);
 }
 
 /**
