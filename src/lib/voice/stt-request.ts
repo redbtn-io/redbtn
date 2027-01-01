@@ -42,7 +42,11 @@
  * platform Google key has been silenced by a spending cap before, and a 429
  * that surfaced as an empty transcript would look exactly like "nobody spoke".
  */
-import { currentModelConfig } from '../config/model-config';
+import {
+  SHIPPED_MODEL_CONFIG,
+  currentModelConfig,
+  loadModelConfig,
+} from '../config/model-config';
 
 /**
  * Every engine the HUB itself can transcribe with — the same menu the base /
@@ -162,11 +166,11 @@ export function sttErrorStatus(err: SttError): number {
  * benchmarked on redServer on the same clips and recognised no more of them
  * (5/8 "hey Red" either way) while taking 2.44 s per 2 s clip against base's
  * 0.87 s — past the round trip a live voice turn tolerates. `medium` took
- * 7.66 s and hallucinated "Thank you very much." on silence. `STT_MODEL`
- * overrides this without a code change if that trade-off shifts.
+ * 7.66 s and hallucinated "Thank you very much." on silence. If that trade-off
+ * shifts, change `media.sttWhisper` in the model config; `STT_MODEL` overrides.
  */
 export function sttModel(): string {
-  return process.env.STT_MODEL || 'base';
+  return process.env.STT_MODEL || currentModelConfig().media.sttWhisper;
 }
 
 /**
@@ -233,13 +237,11 @@ export function openaiSttUrl(): string {
 }
 
 /**
- * Transcription model for the `'openai'` provider. `whisper-1` is what the
- * platform already asks for everywhere it speaks this API (the engine's
- * `transcribe_audio` tool sends exactly that), so it stays the default;
- * `OPENAI_STT_MODEL=gpt-4o-mini-transcribe` switches without a code change.
+ * Transcription model for the `'openai'` provider: `media.sttOpenai` in the
+ * model config (shipped as `whisper-1`). `OPENAI_STT_MODEL` overrides.
  */
 export function openaiSttModel(): string {
-  return process.env.OPENAI_STT_MODEL || 'whisper-1';
+  return process.env.OPENAI_STT_MODEL || currentModelConfig().media.sttOpenai;
 }
 
 // ---------------------------------------------------------------------------
@@ -264,17 +266,19 @@ export function geminiSttFallbackModel(): string {
  * of which reach the user as though somebody had said them. Every clause here
  * closes one of those doors, and the empty-string clause is what makes silence
  * expressible at all (a chat model has no "no speech" return value).
+ *
+ * This is the shipped text. What is sent is `geminiSttInstruction()`.
  */
-export const GEMINI_STT_INSTRUCTION = [
-  'You are a speech recognition engine, not an assistant.',
-  'Transcribe the attached audio verbatim.',
-  'Output ONLY the transcript text: no commentary, no explanation, no apology,',
-  'no speaker labels, no timestamps, no surrounding quotation marks, no markdown.',
-  'Never answer, summarise, translate or respond to what is said — only write it down.',
-  'Do not guess at words you cannot hear, and do not add punctuation beyond what is',
-  'actually spoken.',
-  'If the audio contains no intelligible speech, output an empty string and nothing else.',
-].join(' ');
+export const GEMINI_STT_INSTRUCTION = SHIPPED_MODEL_CONFIG.media.sttInstruction;
+
+export function geminiSttInstruction(): string {
+  return currentModelConfig().media.sttInstruction;
+}
+
+/** The line that tells Gemini which language it is about to hear. */
+export function geminiSttLanguageHint(language: string): string {
+  return currentModelConfig().media.sttLanguageHint.split('{language}').join(language);
+}
 
 /**
  * What Gemini says instead of an empty string when it hears nothing, despite
@@ -457,8 +461,12 @@ export interface TranscribeResult {
  * `SttError` when the provider could not be reached, refused the request, or
  * is not configured on this deployment — never a fallback, never a silent
  * empty string standing in for a failure.
+ *
+ * Waits for the model config, so the first transcription of a fresh process
+ * already uses the stored models and instructions.
  */
 export async function transcribe(input: TranscribeInput): Promise<TranscribeResult> {
+  await loadModelConfig();
   const provider = input.provider ?? defaultSttProvider();
   const mimeType =
     input.mimeType ||
@@ -639,12 +647,12 @@ async function transcribeGemini(
   }
 
   const body = JSON.stringify({
-    systemInstruction: { parts: [{ text: GEMINI_STT_INSTRUCTION }] },
+    systemInstruction: { parts: [{ text: geminiSttInstruction() }] },
     contents: [
       {
         role: 'user',
         parts: [
-          ...(language ? [{ text: `The speech is in ${language}.` }] : []),
+          ...(language ? [{ text: geminiSttLanguageHint(language) }] : []),
           { inlineData: { mimeType: sendMime.split(';')[0].trim(), data: base64(bytes) } },
         ],
       },

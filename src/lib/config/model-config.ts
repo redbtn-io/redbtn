@@ -28,6 +28,16 @@ export interface MediaModels {
   tts: string;
   /** Live speech recognition. `GEMINI_STT_MODEL` overrides. */
   stt: string;
+  /** System instruction sent to Gemini speech recognition. */
+  sttInstruction: string;
+  /** Sent to Gemini beside the audio when the caller names a language; `{language}` becomes its code. */
+  sttLanguageHint: string;
+  /** Model for the `whisper` recogniser. `STT_MODEL` overrides. */
+  sttWhisper: string;
+  /** Model for the `openai` recogniser. `OPENAI_STT_MODEL` overrides. */
+  sttOpenai: string;
+  /** Model name sent by the Whisper client in `tts/transcriber.ts`. */
+  sttTranscriber: string;
   /** Tried once when the first recognition model refuses audio. `GEMINI_STT_FALLBACK_MODEL` overrides. */
   sttFallback: string;
   /** Describes an image for a model that cannot see. `VIEW_IMAGE_DESCRIBE_MODEL` overrides. */
@@ -70,6 +80,20 @@ export const SHIPPED_MODEL_CONFIG: ModelConfig = Object.freeze({
   media: Object.freeze({
     tts: 'gemini-3.8-flash-tts',
     stt: 'gemini-2.5-flash-lite',
+    sttInstruction: [
+      'You are a speech recognition engine, not an assistant.',
+      'Transcribe the attached audio verbatim.',
+      'Output ONLY the transcript text: no commentary, no explanation, no apology,',
+      'no speaker labels, no timestamps, no surrounding quotation marks, no markdown.',
+      'Never answer, summarise, translate or respond to what is said — only write it down.',
+      'Do not guess at words you cannot hear, and do not add punctuation beyond what is',
+      'actually spoken.',
+      'If the audio contains no intelligible speech, output an empty string and nothing else.',
+    ].join(' '),
+    sttLanguageHint: 'The speech is in {language}.',
+    sttWhisper: 'base',
+    sttOpenai: 'whisper-1',
+    sttTranscriber: 'whisper-1',
     sttFallback: 'gemini-2.5-flash',
     describeImage: 'gemini-2.5-flash',
   }),
