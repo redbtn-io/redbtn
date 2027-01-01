@@ -22,7 +22,7 @@ import {
   historyCacheInvokeOptions,
   extractCacheUsage,
 } from '../../src/lib/neurons/prompt-cache';
-import { getNodeSystemPrefix } from '../../src/lib/utils/node-helpers';
+import { getNodeSystemPrefix as prefixFor } from '../../src/lib/utils/node-helpers';
 import { renderTemplate } from '../../src/lib/nodes/universal/templateRenderer';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -322,3 +322,7 @@ describe('prompt_cache_key helpers', () => {
     expect(promptCacheKeyInvokeOptions(undefined)).toBeUndefined();
   });
 });
+
+function getNodeSystemPrefix(n: number, name: string) {
+  return prefixFor(n, name, '{{nodeName}} {{ordinal}} node {{date}}');
+}

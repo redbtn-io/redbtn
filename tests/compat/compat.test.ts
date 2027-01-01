@@ -157,7 +157,11 @@ describe.skipIf(!existsSync(dist) && !process.env.CI)('compared with 0.0.354-alp
     if (!process.env.COMPAT_LOUD) for (const m of ['log', 'warn', 'error', 'info', 'debug'] as const) console[m] = () => {};
     world = openWorld(dist);
   });
-  beforeEach(() => world.restart()); // also before a test is repeated: runs of the first attempt would be resumed
+  beforeEach(async () => {
+    world.restart();
+    // Warm the system record outside the measured calls. Cold reads are covered separately.
+    if (!RECORD) await world.engine.load('lib/config/prompts.js').loadPrompts();
+  });
 
   it('every tool, in every kind of context', { timeout: 240_000 }, async () => {
     const tools = world.engine.native.listTools().filter((t: any) => t.server !== 'test');

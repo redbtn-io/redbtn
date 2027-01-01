@@ -75,6 +75,9 @@ export async function executeStep(
     }
     console.log(`[StepExecutor] Dispatching to ${step.type} executor...`);
     const startTime = Date.now();
+    // Native tools see only the current step's overrides, never another branch's.
+    const prompts = (step.config as NeuronStepConfig)?.prompts;
+    if (prompts) state = { ...state, promptStep: { prompts } };
     switch (step.type) {
         case 'neuron': {
             const result = await executeNeuron(step.config as NeuronStepConfig, state);

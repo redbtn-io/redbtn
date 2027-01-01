@@ -76,6 +76,14 @@ async function llmMessages(args: Record<string, unknown>) {
 describe('get_context_history error turns', () => {
   beforeEach(() => mm.getContextForConversation.mockClear());
 
+  it('uses configured memory text without interpreting substitutions in the summary', async () => {
+    const context = ctx();
+    context.state.graphConfig = { prompts: { memory: { context: 'Earlier: {{text}}' } } };
+    mm.getTrailingSummary.mockResolvedValueOnce('hello {{text}} $&' as never);
+    const result = await getContextTool.handler({ conversationId: CONV }, context);
+    expect(JSON.parse(result.content[0].text as string).messages[0]).toEqual({ role: 'user', content: 'Earlier: hello {{text}} $&' });
+  });
+
   it('omits them by default', async () => {
     const msgs = await llmMessages({});
     expect(mm.getContextForConversation).toHaveBeenCalledWith(CONV, { includeErrorTurns: false });

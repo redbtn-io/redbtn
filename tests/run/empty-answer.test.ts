@@ -52,6 +52,15 @@ for (const [name, config] of [['without tools', {}], ['with tools', TOOLS], ['wi
       expect(sent[1].map((m) => m.role)).toEqual(['system', 'user']);
     });
 
+    it('honours the step wording, retry budget and opt-out', async () => {
+      const prompts = { empty: { retries: 2, prompt: 'Please continue.' } };
+      const { asked, answer, sent } = await run([EMPTY, EMPTY, { text: 'Hi' }], { ...config, prompts });
+      expect([asked, answer]).toEqual([3, 'Hi']);
+      expect(textOf(sent[1].at(-1))).toContain('Please continue.');
+      const off = await run([EMPTY], { ...config, prompts: { empty: { enabled: false } } });
+      expect([off.asked, off.noted]).toEqual([1, false]);
+    });
+
     it('has one more try, not two', async () => {
       const { asked, answer, noted } = await run([EMPTY, EMPTY, { text: 'too late' }], config);
       expect([asked, answer, noted]).toEqual([2, '', true]);

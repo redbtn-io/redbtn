@@ -11,19 +11,11 @@
  * Backed by Gemini on the platform GOOGLE_API_KEY.
  * Model: VIEW_IMAGE_DESCRIBE_MODEL (default: media.describeImage in the model config).
  */
+import { loadPrompts } from '../config/prompts';
+import { fillSlots } from '../utils/node-helpers';
 import { loadModelConfig } from '../config/model-config';
 
 const DESCRIBE_TIMEOUT_MS = 60_000;
-
-export const DESCRIBE_PROMPT = [
-  'You are the eyes of a software engineer who cannot see this image.',
-  'Describe it so they can act on it without ever looking at it:',
-  '1. What it is (screenshot of which kind of screen/app, photo, diagram, error, ...).',
-  '2. ALL visible text, transcribed verbatim and in reading order (titles, labels, buttons, numbers, error messages, code).',
-  '3. Layout and visual details: positions, colours (name them), sizes, icons, overlapping or cut-off elements, empty or broken areas.',
-  '4. Anything that looks wrong, inconsistent or unexpected.',
-  'Be precise and complete. No preamble.',
-].join('\n');
 
 export type DescribeImageFn = (image: { data: string; mimeType: string }, hint?: string) => Promise<string>;
 
@@ -39,13 +31,14 @@ export const describeImageWithGemini: DescribeImageFn = async (image, hint) => {
   const { GoogleGenAI } = require('@google/genai');
   const ai = new GoogleGenAI({ apiKey });
   const model = process.env.VIEW_IMAGE_DESCRIBE_MODEL || (await loadModelConfig()).media.describeImage;
+  const { image: { prompt, context } } = await loadPrompts();
   const call = ai.models.generateContent({
     model,
     contents: [{
       role: 'user',
       parts: [
         { inlineData: { mimeType: image.mimeType, data: image.data } },
-        { text: hint ? `${DESCRIBE_PROMPT}\nContext: ${hint}` : DESCRIBE_PROMPT },
+        { text: hint ? fillSlots(context, { prompt, hint }) : prompt },
       ],
     }],
   });
@@ -103,7 +96,7 @@ export async function describeToolResultImages<T>(
       const d = await describe({ data: b.data, mimeType: typeof b.mimeType === 'string' ? b.mimeType : 'image/png' });
       text = `<image_description index="${n}">\n${d}\n</image_description>`;
     } catch (err) {
-      text = `[image ${n}: a vision model could not describe it (${err instanceof Error ? err.message : String(err)}). You cannot see this image; say so in your report.]`;
+      text = fillSlots((await loadPrompts()).image.failure, { index: n, error: err instanceof Error ? err.message : String(err) });
     }
     out.push({ type: 'text', text });
   }

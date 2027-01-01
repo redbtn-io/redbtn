@@ -12,8 +12,8 @@
  * 5. This executor resolves those templates to actual values before using them
  */
 
-import { StepResumeTracker, INTERRUPTED_TOOL_RESULT, NOT_STARTED_TOOL_RESULT, appendToLastUser, unfinishedText, type PersonMessage } from '../../../run/step-resume';
-import { ASK_AGAIN, answerMissing, hasNoAnswer, noteNoAnswer } from '../../../run/unanswered';
+import { StepResumeTracker, appendToLastUser, unfinishedText, type PersonMessage } from '../../../run/step-resume';
+import { answerMissing, hasNoAnswer, noteNoAnswer } from '../../../run/unanswered';
 import { describeToolResultImages } from '../../../media/describe-image';
 import { stripImageDataForRecord } from '../../../media/image-prep';
 import type { NeuronStepConfig, ToolRef } from '../types';
@@ -80,7 +80,8 @@ import { resolveRunUserId } from '../../../tools/native/_run-identity';
 import { WorkspaceNotFoundError, type IWorkspace, type IWorkspaceCheckout } from '../../../workspaces/types';
 import { WorkspaceRepository } from '../../../workspaces/WorkspaceRepository';
 import { describeRescue } from '../../../workspaces/rescue';
-import { CHECK_IN, laneFor } from '../../../run/lane';
+import { SHIPPED_PROMPTS, checkInText, promptsFor } from '../../../config/prompts';
+import { laneFor } from '../../../run/lane';
 import { endLaneJobs } from '../../../run/background-jobs';
 import { waitedForBy } from '../../../run/waiting';
 import { acquireWorkspace, WorkspaceSession } from '../../../workspaces/WorkspaceLifecycle';
@@ -972,24 +973,28 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
       config = { ...config, systemPrompt: [config.systemPrompt, '{{state.data.ws.repositoryPrompt}}'].filter(Boolean).join('\n\n') };
     }
 
+    const prompts = promptsFor(state, config);
     if (lane) {
       // The check-in is its own message after the silent attempt's transcript
       // (see step-resume.ts), never text glued onto a prompt template.
       const result = await lane.agent(getRunSignal(state), (signal, checkIn) => executeAgentTurn(
         checkIn ? { ...config, laneCheckIn: true } : config,
         state, signal,
-      ));
+      ), prompts.lane);
       completed = !getRunSignal(state)?.aborted;
       return result;
     }
     const toolsBefore = toolsRun(state);
-    const result = await executeAgentTurn(config, state, getRunSignal(state));
-    // The tool loop has asked again by itself, with what its tools returned.
-    if (hasNoAnswer(state) || !(await answerMissing(config, state, result[config.outputField]))) return result;
-    // Nothing is begun anew that has already done something: a CLI agent runs its tools itself.
-    const again = toolsRun(state) > toolsBefore ? result : await executeAgentTurn(config, state, getRunSignal(state), ASK_AGAIN);
-    if (await answerMissing(config, state, again[config.outputField])) noteNoAnswer(state);
-    return again;
+    let result = await executeAgentTurn(config, state, getRunSignal(state));
+    // The native loop retries with its own transcript. Never restart a CLI after a side effect.
+    for (let retries = 0; !hasNoAnswer(state) && await answerMissing(config, state, result[config.outputField]); retries++) {
+      if (retries >= prompts.empty.retries || toolsRun(state) > toolsBefore) {
+        noteNoAnswer(state, prompts.empty.error);
+        break;
+      }
+      result = await executeAgentTurn(config, state, getRunSignal(state), prompts.empty.prompt);
+    }
+    return result;
   } finally {
     await finish();
   }
@@ -1021,8 +1026,8 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
 const toolsRun = (state: any): number => getRunPublisher(state)?.getCachedState?.()?.tools?.length ?? 0;
 
 /** CLIs without a resumable transcript get the check-in after their prompt. */
-function withPromptCheckIn(config: NeuronStepConfig): NeuronStepConfig {
-  return config.laneCheckIn ? { ...config, userPrompt: `${config.userPrompt}\n\n${CHECK_IN}` } : config;
+function withPromptCheckIn(config: NeuronStepConfig, state: any): NeuronStepConfig {
+  return config.laneCheckIn ? { ...config, userPrompt: `${config.userPrompt}\n\n${checkInText(promptsFor(state, config).lane)}` } : config;
 }
 
 function hasModelOutput(chunk: any): boolean {
@@ -1137,7 +1142,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
     // fall through to an API model implementation.
     if (early?.provider === 'copilot-sdk') {
       return await runCopilotSdkStep({
-        config: withPromptCheckIn(cliConfig), state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
+        config: withPromptCheckIn(cliConfig, state), state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
       });
     }
 
@@ -1169,7 +1174,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
         !process.env.ZEN_API_KEY)
     ) {
       return await runOpencodeStep({
-        config: withPromptCheckIn(cliConfig), state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
+        config: withPromptCheckIn(cliConfig, state), state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
       });
     }
 
@@ -1584,7 +1589,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
 
     // Normalize messages before sending to LLM
     messages = normalizeMessages(messages);
-    if (config.laneCheckIn) messages = appendToLastUser(messages, CHECK_IN);
+    if (config.laneCheckIn) messages = appendToLastUser(messages, checkInText(promptsFor(state, config).lane));
     if (ask) messages = appendToLastUser(messages, ask);
 
     // Check if this step should stream to user
@@ -2325,13 +2330,8 @@ function generateToolId(toolName: string, iteration: number): string {
  * opt-in completion check (`config.completion`) sees a no-tool-call turn
  * whose text does not match `requireMatch`.
  */
-export const DEFAULT_COMPLETION_NUDGE =
-  'You ended your turn without calling a tool and without your final report, so the task is not finished. ' +
-  'Do not narrate what you will do next: do it now with your tools. ' +
-  'When everything is done, finish with the required final report.';
-
-/** Default nudges per run before the loop gives up and returns the last text as-is. */
-export const DEFAULT_COMPLETION_MAX_NUDGES = 3;
+export const DEFAULT_COMPLETION_NUDGE = SHIPPED_PROMPTS.completion.prompt;
+export const DEFAULT_COMPLETION_MAX_NUDGES = SHIPPED_PROMPTS.completion.retries;
 
 export interface CompletionCheck {
   regex: RegExp;
@@ -2348,10 +2348,10 @@ const warnedBadCompletionPatterns = new Set<string>();
  * `requireMatch`, `maxNudges: 0`, or an invalid regex) — callers then keep
  * today's behaviour (any no-tool-call turn is final). Never throws.
  */
-export function resolveCompletionCheck(completion: NeuronStepConfig['completion']): CompletionCheck | null {
+export function resolveCompletionCheck(completion: NeuronStepConfig['completion'], defaults = SHIPPED_PROMPTS.completion): CompletionCheck | null {
   const source = completion?.requireMatch;
   if (typeof source !== 'string' || !source) return null;
-  let maxNudges = DEFAULT_COMPLETION_MAX_NUDGES;
+  let maxNudges = defaults.retries;
   if (completion.maxNudges !== undefined) {
     const n = typeof completion.maxNudges === 'number' ? Math.floor(completion.maxNudges) : NaN;
     if (Number.isNaN(n)) return null;
@@ -2361,7 +2361,7 @@ export function resolveCompletionCheck(completion: NeuronStepConfig['completion'
   try {
     return {
       regex: new RegExp(source, completion.flags ?? 'i'),
-      nudge: completion.nudge ?? DEFAULT_COMPLETION_NUDGE,
+      nudge: completion.nudge ?? defaults.prompt,
       maxNudges,
     };
   } catch (err) {
@@ -2542,9 +2542,10 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
   const iterationLimit = resolveToolIterationLimit(config.maxToolIterations, DEFAULT_API_MAX_TOOL_ITERATIONS);
   const maxIterations = iterationLimit === null ? Infinity : iterationLimit;
   const repeatGuard = new RepeatedCallGuard(resolveMaxRepeatedToolCalls((config as any).maxRepeatedToolCalls));
-  const completionCheck = resolveCompletionCheck(config.completion);
+  const { resume, empty, completion } = promptsFor(state, config);
+  const completionCheck = resolveCompletionCheck(config.completion, completion);
   let completionNudges = 0;
-  let askedAgain = false;
+  let emptyRetries = 0;
   let modelRetries = 0;
   let consecutiveRefusals = 0;
   let stopLoop = false;
@@ -2707,7 +2708,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         });
       }
       if (stopped()) {
-        if (written.trim()) messages.push(new AIMessage({ content: unfinishedText(written) }));
+        if (written.trim()) messages.push(new AIMessage({ content: unfinishedText(written, resume) }));
         throw stop('while the model was answering');
       }
       // Not a word is an empty answer, too, where somebody waits for one.
@@ -2759,7 +2760,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
     // A stream that is cancelled may just end. What it says is not all of it,
     // and the arguments of a tool call can be cut off as well.
     if (stopped() && (live || lane || !toolCalls.length)) {
-      if (responseContent.trim()) messages.push(new AIMessage({ content: unfinishedText(responseContent) }));
+      if (responseContent.trim()) messages.push(new AIMessage({ content: unfinishedText(responseContent, resume) }));
       throw stop('while the model was answering');
     }
 
@@ -2787,16 +2788,16 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         );
       }
       if (await answerMissing(config, state, responseContent)) {
-        if (!askedAgain) {
-          askedAgain = true;
+        if (emptyRetries < empty.retries) {
+          emptyRetries++;
           // Two messages of the same role in a row are not for every provider.
           const last = messages[messages.length - 1];
-          if (isUserMessage(last)) messages.splice(-1, 1, ...appendToLastUser([last], ASK_AGAIN));
-          else messages.push({ role: 'user', content: ASK_AGAIN });
+          if (isUserMessage(last)) messages.splice(-1, 1, ...appendToLastUser([last], empty.prompt));
+          else messages.push({ role: 'user', content: empty.prompt });
           console.warn(`[NeuronExecutor] tool-loop turn ${iteration + 1} ended with nothing; asking once more`);
           continue;
         }
-        noteNoAnswer(state);
+        noteNoAnswer(state, empty.error);
       }
       finalContent = responseContent;
       // Show what the user has not seen yet: all of it, or with
@@ -2842,7 +2843,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
 
     const stopBeforeCall = (index: number): never => {
       for (const call of toolCalls.slice(index)) {
-        messages.push({ role: 'tool', tool_call_id: call?.id, name: call?.name ?? 'unknown_tool', content: NOT_STARTED_TOOL_RESULT });
+        messages.push({ role: 'tool', tool_call_id: call?.id, name: call?.name ?? 'unknown_tool', content: resume.notStarted });
       }
       showImages();
       throw stop('before a tool call');
@@ -2979,7 +2980,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       // Narration and tool_start both await I/O. Recheck immediately before dispatch.
       if (stopped()) {
         if (onCancelHandler) runCtx?.controller.signal.removeEventListener('abort', onCancelHandler);
-        await runPublisher?.toolError(toolId, NOT_STARTED_TOOL_RESULT, { triggeredBy: 'neuron', neuronStepId });
+        await runPublisher?.toolError(toolId, resume.notStarted, { triggeredBy: 'neuron', neuronStepId });
         stopBeforeCall(index);
       }
       let result: unknown;
@@ -3028,7 +3029,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         // SOMETHING in the message thread for the assistant's tool_call.
         // An interrupt killed this call: say so plainly, so the run that
         // continues this transcript knows the result is unknown, not an error.
-        result = abortSignal?.aborted ? INTERRUPTED_TOOL_RESULT : { error: errMsg, _toolError: true };
+        result = abortSignal?.aborted ? resume.interrupted : { error: errMsg, _toolError: true };
       } finally {
         if (!abortSignal?.aborted) lane?.activity();
         if (onCancelHandler && runCtx?.controller?.signal) {

@@ -25,7 +25,7 @@ if (!uri || DBS.length === 0) {
   process.exit(2);
 }
 
-const managed = ['name', 'description', 'graphType', 'tier', 'isPublic', 'isSystem', 'tags', 'capabilities', 'nodes', 'edges'];
+const managed = ['name', 'description', 'graphType', 'tier', 'isPublic', 'isSystem', 'tags', 'capabilities', 'config', 'nodes', 'edges'];
 const client = new MongoClient(uri);
 await client.connect();
 try {
@@ -34,6 +34,8 @@ try {
     const existing = await col.findOne({ graphId: graph.graphId });
     const desired = Object.fromEntries(managed.map((k) => [k, graph[k]]));
     if (existing) {
+      // Earlier installs did not manage config. Preserve their timeout, lane and owner overrides.
+      desired.config = { nodeSystemPrefix: graph.config.nodeSystemPrefix, ...existing.config };
       const same = managed.every((k) => JSON.stringify(existing[k]) === JSON.stringify(desired[k]));
       if (same) { console.log(`${dbn}: ${graph.graphId} up to date`); continue; }
       console.log(`${dbn}: ${graph.graphId} differs -> ${APPLY ? 'updating' : 'would update'}`);

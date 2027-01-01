@@ -10,6 +10,7 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 const publishRunError = vi.fn(async () => undefined);
 
 vi.mock('mongoose', () => ({
+  default: { connection: {} },
   models: {},
   Schema: class Schema {},
   model: () => ({ findById: () => ({ lean: async () => null }) }),

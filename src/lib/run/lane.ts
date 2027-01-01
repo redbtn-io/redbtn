@@ -1,7 +1,9 @@
-/** Run-local state, never taken from model input, checkpoint data or a graph id. */
-export const LANE_IDLE_MS = 45 * 60_000;
-export const CHECK_IN_GRACE_MS = 5 * 60_000;
-export const CHECK_IN = 'Are you still working? No activity was seen for 45 minutes. Check the current workspace and report progress or continue from there. Do not repeat completed actions.';
+import { SHIPPED_PROMPTS, checkInText, type Prompts } from '../config/prompts';
+
+// Compatibility exports. Each run uses its own resolved settings.
+export const LANE_IDLE_MS = SHIPPED_PROMPTS.lane.idleMs;
+export const CHECK_IN_GRACE_MS = SHIPPED_PROMPTS.lane.graceMs;
+export const CHECK_IN = checkInText(SHIPPED_PROMPTS.lane);
 
 /** A command of a lane that is alive, as far as the lane knows (`LaneCommand` in `lane-command.ts`). */
 export interface AliveCommand {
@@ -37,6 +39,9 @@ export function waitInLane<T>(lane: Lane | undefined, work: Promise<T>): Promise
 export class Lane {
   lastActivity = Date.now();
   private askedAt?: number;
+  private attempts = 0;
+  private activePolicy?: Prompts['lane'];
+  get policy() { return this.activePolicy ?? this.defaults; }
   private ask?: () => void;
   private unwinding = false;
   private waits = 0;
@@ -50,7 +55,7 @@ export class Lane {
   /** By job id: commands a tool call waits for, and those it has handed back to the agent alive. */
   readonly commands = new Map<string, AliveCommand>();
 
-  constructor(private readonly runId: string) {
+  constructor(private readonly runId: string, private readonly defaults = SHIPPED_PROMPTS.lane) {
     lanes.set(runId, this);
   }
 
@@ -64,6 +69,7 @@ export class Lane {
     if (this.unwinding || at < this.lastActivity) return;
     this.lastActivity = at;
     this.askedAt = undefined;
+    this.attempts = 0;
   }
 
   /** A lane queued for a workspace or CLI slot is waiting, not stuck. */
@@ -94,7 +100,7 @@ export class Lane {
   private waitsForCommand(now: number): boolean {
     let waits = false;
     for (const command of this.commands.values()) {
-      if (command.waited) waits ||= this.hasAgent || now - command.lastSeen < LANE_IDLE_MS;
+      if (command.waited) waits ||= this.hasAgent || now - command.lastSeen < this.policy.idleMs;
       else void command.look().catch(() => {}); // it leaves the list when it is over
     }
     return waits;
@@ -111,15 +117,20 @@ export class Lane {
     // The agent is asked about a quiet command by the call that waits for it, never by ending its turn.
     if (this.waitsForCommand(now)) {
       this.askedAt = undefined;
+      this.attempts = 0;
       return false;
     }
     if (this.waits > 0) {
       this.lastActivity = now;
       this.askedAt = undefined;
+      this.attempts = 0;
       return false;
     }
-    if (now - this.lastActivity < LANE_IDLE_MS) return false;
-    if (this.askedAt !== undefined) return now - this.askedAt >= CHECK_IN_GRACE_MS;
+    const { idleMs, graceMs, enabled, retries } = this.policy;
+    if (now - this.lastActivity < idleMs) return false;
+    if (this.askedAt !== undefined && now - this.askedAt < graceMs) return false;
+    if (!enabled || this.attempts >= retries) return true;
+    this.attempts++;
     this.askedAt = now;
     this.ask?.();
     return false;
@@ -128,14 +139,15 @@ export class Lane {
   /** A print-mode CLI closes stdin. Give the same agent a follow-up turn on
    * the SAME checkout after unwinding the silent attempt. Never run two
    * writers concurrently. The run-level signal still wins during check-in. */
-  async agent<T>(signal: AbortSignal | undefined, turn: (signal: AbortSignal, checkIn: boolean) => Promise<T>): Promise<T> {
+  async agent<T>(signal: AbortSignal | undefined, turn: (signal: AbortSignal, checkIn: boolean) => Promise<T>, policy = this.defaults): Promise<T> {
     let checkIn = this.askedAt !== undefined;
     for (;;) {
       const attempt = new AbortController();
       const combined = signal ? AbortSignal.any([signal, attempt.signal]) : attempt.signal;
+      this.activePolicy = policy;
       this.ask = () => {
         this.unwinding = true;
-        attempt.abort(CHECK_IN);
+        attempt.abort(checkInText(policy));
       };
       this.agents++;
       try {
@@ -145,6 +157,7 @@ export class Lane {
         if (!attempt.signal.aborted || signal?.aborted) throw error;
       } finally {
         this.agents--;
+        this.activePolicy = undefined;
         this.ask = undefined;
         this.unwinding = false;
       }

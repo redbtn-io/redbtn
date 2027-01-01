@@ -69,6 +69,7 @@ export interface ErrorHandlingConfig {
  * - Supports nested paths: {{state.user.name}}
  */
 export interface NeuronStepConfig {
+    prompts?: import('../../config/prompts').PromptOverrides;
     /**
      * Engine-internal, never read from graph config: this attempt is a lane
      * check-in after a silent attempt. The check-in is sent as its own message
@@ -439,6 +440,7 @@ export type ToolRef =
  * - get_conversation: Load conversation history
  */
 export interface ToolStepConfig {
+    prompts?: import('../../config/prompts').PromptOverrides;
     /** Name of the MCP tool to call (e.g., 'web_search', 'scrape_url') */
     toolName: string;
     /** Parameters to pass to the tool. Supports template variables in values */

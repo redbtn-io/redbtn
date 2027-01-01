@@ -8,22 +8,6 @@
  */
 
 /**
- * System default graph IDs (Phase 2: Dynamic Graph System)
- * Default graphs are stored with userId: 'system' and isDefault: true in MongoDB
- * These constants provide convenient access to system default graph IDs
- */
-export const SYSTEM_TEMPLATES = {
-  SIMPLE: 'red-chat',
-  DEFAULT: 'red-assistant',
-  // Future system graphs:
-  // RESEARCH: 'research-assistant',
-  // AUTOMATION: 'automation-agent',
-  // ENTERPRISE: 'enterprise-workflow'
-} as const;
-
-export type SystemTemplateId = typeof SYSTEM_TEMPLATES[keyof typeof SYSTEM_TEMPLATES];
-
-/**
  * Node definition in graph configuration
  */
 export interface GraphNodeConfig {
@@ -79,6 +63,11 @@ export interface GraphEdgeConfig {
  * Graph-level configuration options
  */
 export interface GraphGlobalConfig {
+  /** Optional per-node template. Empty by default, including in subgraphs. */
+  nodeSystemPrefix?: string;
+  /** Optional initial data.systemMessage template for graph steps to consume. */
+  initialSystemMessage?: string;
+  prompts?: import('../config/prompts').PromptOverrides;
   /** Managed agent checkout. Only actual inactivity can time out the run. */
   lane?: boolean;
   /** Maximum number of planner replans allowed (default: 3) */
@@ -295,11 +284,4 @@ export interface CompiledGraph {
   graph: any;
   /** Timestamp when graph was compiled */
   compiledAt: Date;
-}
-
-/**
- * Type guard to check if a string is a valid system template ID
- */
-export function isSystemTemplate(value: string): value is SystemTemplateId {
-  return Object.values(SYSTEM_TEMPLATES).includes(value as SystemTemplateId);
 }

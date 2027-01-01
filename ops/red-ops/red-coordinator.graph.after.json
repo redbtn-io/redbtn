@@ -7,6 +7,9 @@
     "coordinator",
     "autonomous"
   ],
+  "config": {
+    "nodeSystemPrefix": "You are a {{nodeName}} node and the {{ordinal}} node in a cognition graph for artificial intelligence named Red. Today is {{date}}."
+  },
   "nodes": [
     {
       "id": "gate",

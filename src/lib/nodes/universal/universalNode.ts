@@ -18,6 +18,7 @@
  */
 
 import { executeStep } from './stepExecutor';
+import { loadPrompts } from '../../config/prompts';
 import { getNodeSystemPrefix } from '../../utils/node-helpers';
 import { runControlRegistry } from '../../run/RunControlRegistry';
 import { getRunPublisher, getMeteringClient } from '../../run/contextLookup';
@@ -272,10 +273,12 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
             console.log(`[UniversalNode] Loaded config for ${nodeId} (${nodeConfig.steps?.length || 0} steps)`);
     }
 
+    // Compiled graphs may also run outside functions/run.ts.
+    await loadPrompts();
     // Generate system prefix for this node execution
     const currentNodeCount = state.nodeCounter || 1;
     const nodeName = nodeConfig.name || nodeConfig.nodeId || 'Universal Node';
-    const systemPrefix = getNodeSystemPrefix(currentNodeCount, nodeName);
+    const systemPrefix = getNodeSystemPrefix(currentNodeCount, nodeName, state.graphConfig?.nodeSystemPrefix);
 
     // Inject into state for steps to use (e.g. in neuronExecutor)
     state.systemPrefix = systemPrefix;
