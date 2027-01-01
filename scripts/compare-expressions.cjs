@@ -1,4 +1,4 @@
-// Only use with a trusted offline checkout. The baseline runs expressions in the benchmark process.
+// Only use with a trusted offline checkout. Older baselines can run expressions in the benchmark process.
 // Run after building, passing a baseline dist tree as argv[2].
 // Load only checked-in graph JSON and static strings in tests, never execute test files.
 const fs = require('node:fs');
@@ -9,15 +9,25 @@ const { isDeepStrictEqual, types } = require('node:util');
 const before = require(path.resolve(process.argv[2], 'lib/nodes/universal/safeExpression.js'));
 const after = require('../dist/lib/nodes/universal/safeExpression.js');
 const { withPrivateDesktopRun } = require('../dist/lib/run/private-desktops.js');
+// Each build has its own AsyncLocalStorage. Enter both so an isolated
+// baseline also measures warm reuse, instead of spawning for every sample.
+const oldRun = path.resolve(process.argv[2], 'lib/run/private-desktops.js');
+const withOldRun = (fs.existsSync(oldRun) && require(oldRun).withPrivateDesktopRun) || ((_, fn) => fn());
 const { findTemplateExpressions } = require('../dist/lib/nodes/universal/templateRenderer.js');
 const oldRenderer = require(path.resolve(process.argv[2], 'lib/nodes/universal/templateRenderer.js'));
 const newRenderer = require('../dist/lib/nodes/universal/templateRenderer.js');
 const corpus = new Set();
+const seeds = new Set();
+let seedFile = false;
+function record(source) {
+  corpus.add(source);
+  if (seedFile) seeds.add(source);
+}
 const names = new Set(['condition', 'expression', 'exitCondition', 'filterCondition', 'transform']);
 
 function add(s, direct) {
-  if (direct && !s.includes('{{') && s.length) corpus.add(s);
-  for (const match of findTemplateExpressions(s)) corpus.add(match.expression);
+  if (direct && !s.includes('{{') && s.length) record(s);
+  for (const match of findTemplateExpressions(s)) record(match.expression);
 }
 
 function walk(value, key) {
@@ -52,6 +62,7 @@ for (const root of ['data', 'ops', 'tests', 'scripts', 'src'].filter(r => fs.exi
   for (const file of fs.readdirSync(root, { recursive: true })) {
     const full = path.join(root, file);
     if ((root === 'scripts' || root === 'src') && !/seed/i.test(file)) continue;
+    seedFile = root === 'data' || (root !== 'tests' && /seed/i.test(file));
     if (/\.json$/.test(file)) {
       try { walk(JSON.parse(fs.readFileSync(full, 'utf8'))); } catch { console.warn('Skipping non-JSON', file); }
     } else if (/\.[cm]?[tj]s$/.test(file)) {
@@ -89,7 +100,7 @@ function bench(api, expr, batch = 500) {
   }
   return times.sort((a, b) => a - b)[2].toFixed(1);
 }
-withPrivateDesktopRun({ runId: 'bench' }, () => {
+withOldRun({ runId: 'bench' }, () => withPrivateDesktopRun({ runId: 'bench' }, () => {
   const render = api => ({ evaluateExpression: expr => api.resolveValue(expr, scope.state) });
   for (const expr of ['{{state.data.x}}', '{{state.data.x + 1}}']) {
     const batch = expr.includes('+') ? 500 : 50000;
@@ -99,12 +110,22 @@ withPrivateDesktopRun({ runId: 'bench' }, () => {
     console.log(expr, 'microseconds before/after', bench(before, expr), bench(after, expr));
   }
   let changed = 0, rejected = 0;
-  let errors = 0;
+  let errors = 0, localSeeds = 0, seedErrors = 0;
+  // Count calls at the IPC boundary, including failed evaluations.
+  const pool = require('../dist/lib/nodes/universal/expression/pool.js');
+  const run = pool.runExpression;
+  let calls = 0;
+  pool.runExpression = (...args) => { calls++; return run(...args); };
   for (const source of corpus) {
     // Pin only the wall clock reads, preserving real Date values and formatting.
     const expr = source.replace(/\bnew Date\(\)/g, 'new Date(1700000000000)').replace(/\bDate.now\(\)/g, '1700000000000');
     const a = outcome(before, expr);
+    const prior = calls;
     const b = outcome(after, expr);
+    if (seeds.has(source)) {
+      if (b[0] === 'error') seedErrors++;
+      else if (calls === prior) localSeeds++;
+    }
     if (a[0] === 'unsupported' && b[0] === 'error' && b[2].endsWith('Expected a data value')) {
       rejected++;
       console.log('Rejected non-data', expr.slice(0, 96));
@@ -113,18 +134,22 @@ withPrivateDesktopRun({ runId: 'bench' }, () => {
       console.log('Difference', expr.slice(0, 96), a[0], b[0], a[0] === 'error' ? a[2].slice(0,120) : '', b[0] === 'error' ? b[2].slice(0,120) : '');
     } else if (a[0] === 'error') errors++;
   }
+  pool.runExpression = run;
+  console.log({ seeds: seeds.size, localSeeds, seedErrors });
   console.log({ total: corpus.size, errors, rejected, changed });
   if (changed) process.exitCode = 1;
-});
+}));
 
 // Synchronous evaluation on a single worker thread. Give every call a
 // separate run owner so this includes cold starts and pool eviction.
-for (const expr of ['state.data.x', 'state.data.x + 1']) {
-  for (const [name, api] of [['before', before], ['after', after]]) {
+for (const [expr, expected] of [
+  ['state.data.x', 2], ['state.data.x + 1', 3], ['state.items.map(i => i.id)', [1, 2]],
+]) {
+  for (const [name, api, enter] of [['before', before, withOldRun], ['after', after, withPrivateDesktopRun]]) {
     const started = performance.now();
     for (let i = 0; i < 50; i++) {
-      const actual = withPrivateDesktopRun({ runId: 'cold-' + i }, () => api.evaluateExpression(expr, scope));
-      if (actual !== (expr.includes('+') ? 3 : 2)) throw Error('Unexpected result');
+      const actual = enter({ runId: 'cold-' + i }, () => api.evaluateExpression(expr, scope));
+      if (!isDeepStrictEqual(canonical(actual), canonical(expected))) throw Error('Unexpected result');
     }
     console.log(name, expr, '50 owners, mean us', ((performance.now() - started) * 20).toFixed(1));
   }

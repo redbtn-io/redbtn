@@ -1,5 +1,6 @@
 /** Serialize the minimal scope here. Only the child evaluates source text. */
 import { randomUUID } from 'node:crypto';
+import { NEEDS_CHILD, tryDataExpression } from './expression/dataExpression';
 import { runExpression } from './expression/pool';
 import { isPlainObject, planScope, scopePruningEnabled, type Keep } from './scopePruning';
 
@@ -161,6 +162,14 @@ export function evaluateExpression(
             const resolved = getByPath(JSON.parse(scopeJson), expression);
             if (resolved !== undefined) return resolved;
         }
+        const timeout = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+        if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2000) {
+            throw new SafeExpressionError('Invalid expression timeout');
+        }
+        if (!simple) {
+            const local = tryDataExpression(expression, scopeJson, keys);
+            if (local !== NEEDS_CHILD) return local;
+        }
         const bindings = bound
             .map((key) => `const ${key}=__s[${JSON.stringify(key)}];`)
             .join('');
@@ -181,10 +190,6 @@ export function evaluateExpression(
             expression +
             ');})((function(){const s=globalThis.__s;globalThis.__s=undefined;return s;})())';
 
-        const timeout = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-        if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2000) {
-            throw new SafeExpressionError('Invalid expression timeout');
-        }
         const result = runExpression(code, scopeJson, timeout);
         return typeof result === 'string' ? references.get(result) ?? result : result;
     } catch (err) {
