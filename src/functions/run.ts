@@ -12,6 +12,7 @@
  *
  * @module functions/run
  */
+import { accountTimeZone, sentTime } from '../lib/conversation/message-times';
 import { loadAccountDoc } from '../lib/accounts/account-doc';
 import type { Red } from '../index';
 import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
@@ -341,17 +342,21 @@ function generateRunId(): string {
   return `run_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
 }
 
-async function loadUserSettings(userId: string) {
+async function loadUserSettings(userId: string, callerId?: string) {
   const defaults = {
     accountTier: 4,
     defaultNeuronId: 'zTijXiWPXbtQ',
     defaultWorkerNeuronId: '9cBDomqQIsZ7',
     defaultGraphId: undefined as string | undefined,
+    timeZone: undefined as string | undefined,
   };
   try {
     const user = await loadAccountDoc(userId);
+    const person = callerId && callerId !== userId ? await loadAccountDoc(callerId).catch(() => null) : user;
+    defaults.timeZone = accountTimeZone(person);
     if (user) {
       return {
+        timeZone: defaults.timeZone,
         accountTier: user.accountLevel ?? defaults.accountTier,
         defaultNeuronId: user.defaultNeuronId || defaults.defaultNeuronId,
         defaultWorkerNeuronId: user.defaultWorkerNeuronId || defaults.defaultWorkerNeuronId,
@@ -1066,8 +1071,9 @@ export function extractTaskOrMessage(input: Record<string, unknown>): string {
  */
 export function sanitizeInputMessages(
   messages: unknown,
-  fallbackMessage?: string
-): Array<{ role: 'user' | 'assistant'; content: string }> {
+  fallbackMessage?: string,
+  messageTimestamp?: unknown,
+): Array<{ role: 'user' | 'assistant'; content: string; sentAtMs?: number }> {
   const filtered = Array.isArray(messages)
     ? messages
         .filter(
@@ -1077,13 +1083,14 @@ export function sanitizeInputMessages(
             (m.role === 'user' || m.role === 'assistant') &&
             typeof m.content === 'string'
         )
-        .map((m: any) => ({ role: m.role as 'user' | 'assistant', content: m.content }))
+        .map((m: any) => ({ role: m.role as 'user' | 'assistant', content: m.content, ...sentTime(m.sentAtMs ?? m.timestamp) }))
     : [];
-  return filtered.length > 0
-    ? filtered
-    : fallbackMessage
-      ? [{ role: 'user', content: fallbackMessage }]
-      : [];
+  if (filtered.length) return filtered;
+  const time = sentTime(messageTimestamp);
+  // A picture or recording may be the entire message.
+  return fallbackMessage || (fallbackMessage === '' && time.sentAtMs !== undefined)
+    ? [{ role: 'user', content: fallbackMessage, ...time }]
+    : [];
 }
 
 function buildInitialState(
@@ -1147,7 +1154,8 @@ function buildInitialState(
       runId,
       conversationId: options.conversationId,
       task,
-      messages: sanitizeInputMessages(input.messages, message),
+      messages: sanitizeInputMessages(input.messages, message, input.messageTimestamp),
+      ...(userSettings.timeZone ? { timeZone: userSettings.timeZone } : {}),
       userId: options.userId,
       // Mirror of the top-level callerUserId (same rationale as userId/runId).
       ...(options.connectionIdentityUserId
@@ -1905,7 +1913,7 @@ export async function run(
   let graphName: string;
   let compiledGraph: any;
   try {
-    [userSettings] = await Promise.all([loadUserSettings(userId), loadPrompts()]);
+    [userSettings] = await Promise.all([loadUserSettings(userId, options.connectionIdentityUserId), loadPrompts()]);
     const graphId = options.graphId || userSettings.defaultGraphId;
     if (!graphId) throw new Error('No graph was requested and this account has no default graph.');
     const fallbackGraphId = options.fallbackGraphId === undefined ? userSettings.defaultGraphId : options.fallbackGraphId;

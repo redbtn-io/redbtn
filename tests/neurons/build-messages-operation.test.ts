@@ -34,6 +34,22 @@ describe('executeBuildMessagesOperation — text path', () => {
     expect(renderTemplate).toHaveBeenCalledTimes(2);
   });
 
+  it('forwards a time template as metadata without formatting the text or parts', () => {
+    const parts = [{ type: 'text', text: 'hi' }];
+    const out = executeBuildMessagesOperation(
+      { operation: 'build-messages', messages: [
+        { role: 'user', content: parts, timestamp: '{{sent}}' },
+        { role: 'assistant', content: 'ok', timestamp: 123456789 },
+      ] } as any,
+      {},
+      { renderTemplate: tpl => tpl.replace('{{sent}}', '2027-01-01T14:20:00Z'), getNestedProperty: noopGet },
+    );
+    expect(out).toEqual([
+      { role: 'user', content: parts, sentAtMs: Date.parse('2027-01-01T14:20:00Z') },
+      { role: 'assistant', content: 'ok', sentAtMs: 123456789 },
+    ]);
+  });
+
   it('throws when neither useExistingField nor messages is supplied', () => {
     expect(() =>
       executeBuildMessagesOperation(

@@ -155,6 +155,26 @@ describe('API tool loop: interrupt, then continue', () => {
     }
   });
 
+  it('stores raw text and re-renders the original and new message once after an interrupt', async () => {
+    const redis = fakeRedis();
+    const sentAtMs = Date.parse('2027-01-01T19:20:00Z');
+    const config = { userPrompt: '{{state.data.messages}}', outputField: 'data.r', messageTimes: { enabled: true } };
+    const first = { role: 'user', content: 'one', sentAtMs };
+    const tracker = await StepResumeTracker.create(runState(redis, 'runA'), config, 'api', 'n', { redis });
+    await tracker.checkpoint(tracker.seed([first]));
+    const saved = await loadStepResume(redis, 'runA', 'operator#2');
+    expect(saved?.messages).toEqual([first]);
+    let seen: Any[] = [];
+    await runNativeToolUseLoop({
+      config, state: runState(redis, 'runB', { previousRun: { runId: 'runA' } }),
+      model: { bindTools: () => ({}) }, resolvedTools: tools([]), neuronId: 'n', userId: 'u', callRunId: 'runB',
+      baseMessages: [first, { role: 'user', content: 'two', sentAtMs: sentAtMs + 60000 }],
+      person: [{ key: 'one', content: 'one', sentAtMs }, { key: 'two', content: 'two', sentAtMs: sentAtMs + 60000 }],
+      neuronRegistry: { callNeuron: async (_n: string, _u: string, list: Any[]) => { seen = list; return { content: 'ok' }; } },
+    } as Any);
+    expect(seen[1].content).toBe('[Fri, Jan 1, 7:20 PM] one\n\n[Fri, Jan 1, 7:21 PM] two');
+  });
+
   it('unwrapped screenshot bytes go to the model only', async () => {
     const redis = fakeRedis();
     const state = runState(redis, 'runA');

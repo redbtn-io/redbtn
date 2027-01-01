@@ -6,7 +6,7 @@
  */
 
 export interface ParameterDef {
-  type: 'string' | 'number' | 'boolean' | 'select';
+  type: 'string' | 'number' | 'boolean' | 'select' | 'json';
   default?: any;
   min?: number;
   max?: number;

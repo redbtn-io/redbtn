@@ -142,6 +142,25 @@ describe('conversation-memory tools — access control', () => {
       expect(memoryManagerMocks.addMessage).not.toHaveBeenCalled();
     });
 
+    test('stores and returns the same receipt time even if the access check takes time', async () => {
+      const received = Date.parse('2027-01-01T14:20:59Z');
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(received);
+      mocks.userConversationsCollection.mockReturnValueOnce({
+        findOne: async () => {
+          clock.mockReturnValue(received + 5000);
+          return mockState.conversation;
+        },
+      });
+      const r = await storeMessageTool.handler(
+        { conversationId: OWNED_CONVERSATION_ID, role: 'user', content: 'hi' },
+        makeMockContext({ state: { userId: 'convo-owner' } }),
+      );
+      expect(JSON.parse(r.content[0].text).timestamp).toBe(received);
+      expect(memoryManagerMocks.addMessage).toHaveBeenCalledWith(
+        OWNED_CONVERSATION_ID, expect.objectContaining({ timestamp: received, content: 'hi' }),
+      );
+    });
+
     test('allows the conversation owner to store a message', async () => {
       const r = await storeMessageTool.handler(
         { conversationId: OWNED_CONVERSATION_ID, role: 'user', content: 'hi' },

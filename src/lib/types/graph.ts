@@ -65,6 +65,7 @@ export interface GraphEdgeConfig {
 export interface GraphGlobalConfig {
   /** Optional per-node template. Empty by default, including in subgraphs. */
   nodeSystemPrefix?: string;
+  messageTimes?: import('../conversation/message-times').MessageTimes;
   /** Optional initial data.systemMessage template for graph steps to consume. */
   initialSystemMessage?: string;
   prompts?: import('../config/prompts').PromptOverrides;

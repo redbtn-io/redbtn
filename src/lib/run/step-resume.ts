@@ -32,6 +32,7 @@
  * Not checkpoint-based on purpose: LangGraph only checkpoints at node
  * boundaries, and an interrupted node never reaches one.
  */
+import { sentTime } from '../conversation/message-times';
 import * as zlib from 'zlib';
 import { createHash } from 'node:crypto';
 import { forStoredRun } from './stored-state';
@@ -58,6 +59,7 @@ export interface StepResumeRedis {
 
 /** Serialisable message, provider-neutral (LangChain message fields). */
 export interface StoredMessage {
+  sentAtMs?: number;
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: unknown;
   tool_calls?: Array<{ id?: string; name: string; args: AnyObject; type?: string }>;
@@ -70,6 +72,7 @@ export interface StoredMessage {
 
 /** One message of the person, before several in a row were joined. */
 export interface PersonMessage {
+  sentAtMs?: number;
   /** The same for this message in every run (`messageKey`). */
   key: string;
   content: unknown;
@@ -287,6 +290,7 @@ export function toStoredMessage(m: AnyObject, resume = defaults): StoredMessage 
     : null;
   if (!role) return null;
   const out: StoredMessage = { role, content: slimContent(m.content, role === 'tool', resume) };
+  if (typeof m.sentAtMs === 'number') out.sentAtMs = m.sentAtMs;
   // Some providers get the name, so without it the same message would be another one.
   if (typeof m.name === 'string' && m.name) out.name = m.name;
   const pictures = (Array.isArray(m.content) ? m.content : []).flatMap((part: unknown, i: number) => {
@@ -442,14 +446,14 @@ export function fromStoredMessage(m: StoredMessage): AnyObject {
     case 'system':
       return new lc.SystemMessage({ content: m.content as never });
     case 'user':
-      return new lc.HumanMessage({ content: m.content as never, ...name });
+      return Object.assign(new lc.HumanMessage({ content: m.content as never, ...name }), sentTime(m.sentAtMs));
     case 'assistant':
-      return new lc.AIMessage({
+      return Object.assign(new lc.AIMessage({
         ...name,
         content: (m.content ?? '') as never,
         tool_calls: (m.tool_calls ?? []).map((c) => ({ id: c.id, name: c.name, args: c.args ?? {}, type: 'tool_call' })),
         additional_kwargs: m.additional_kwargs ?? {},
-      });
+      }), sentTime(m.sentAtMs));
     case 'tool':
     default:
       return new lc.ToolMessage({
@@ -472,9 +476,9 @@ export function appendToLastUser(baseMessages: AnyObject[], text: string): AnyOb
     const t = messageType(out[i]);
     if (t !== 'human' && t !== 'user') continue;
     const content = out[i].content;
-    out[i] = new lc.HumanMessage({
+    out[i] = Object.assign(new lc.HumanMessage({
       content: Array.isArray(content) ? [...content, { type: 'text', text }] as never : `${contentText(content ?? '')}\n\n${text}`,
-    });
+    }), sentTime(out[i].sentAtMs));
     return out;
   }
   return [...out, new lc.HumanMessage({ content: text })];
@@ -484,7 +488,9 @@ export function appendToLastUser(baseMessages: AnyObject[], text: string): AnyOb
 function personMessages(messages: AnyObject[]): PersonMessage[] {
   return messages
     .filter((m) => /^(human|user)$/.test(messageType(m)))
-    .map((m) => ({ key: contentText(toStoredMessage(m)?.content).trim(), content: m.content }));
+    .map((m) => ({
+      key: contentText(toStoredMessage(m)?.content).trim(), content: m.content, ...sentTime(m.sentAtMs),
+    }));
 }
 
 /**
@@ -543,6 +549,13 @@ export function buildContinuedMessages(
   if (notice) return [...freshSystem, ...messages, new lc.HumanMessage({ content: notice })];
 
   const fresh = newMessages(options.person ?? personMessages(baseMessages), options.said, options.idle);
+  // Keep timed messages separate until the request is rendered. A notice
+  // has no send time of its own.
+  if (fresh.some(m => m.sentAtMs !== undefined) || (messages[messages.length - 1]?.sentAtMs !== undefined && fresh.length)) {
+    const heading = options.idle ? '' : noticeFor('', previousRunId, resume);
+    return [...freshSystem, ...messages, ...(heading ? [new lc.HumanMessage({ content: heading })] : []),
+      ...fresh.map(m => Object.assign(new lc.HumanMessage({ content: m.content as never }), sentTime(m.sentAtMs)))];
+  }
   let content = fresh.length ? fresh.map((m) => m.content).reduce((all, next) => mergeMessageContent(all, next)) : undefined;
   if (options.idle) {
     if (content === undefined) return [...freshSystem, ...messages];

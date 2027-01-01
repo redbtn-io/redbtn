@@ -100,8 +100,8 @@ import * as crypto from 'crypto';
 import * as net from 'net';
 
 import type { NeuronStepConfig } from '../types';
-import { renderTemplate, getNestedProperty } from '../templateRenderer';
-import { attachmentsAsText } from './messageAttachments';
+import { renderTemplate } from '../templateRenderer';
+import { cliPrompt, cliSystem } from './cliPrompt';
 import { resolveTools, partitionToolRefs } from '../../../tools/tool-resolver';
 import {
   startRunToolBridge,
@@ -834,19 +834,6 @@ export function redactSecret(text: string, secret: string | undefined): string {
 // Prompts
 // =============================================================================
 
-function flattenContent(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((part: AnyObject) =>
-        typeof part === 'string' ? part : part?.type === 'text' ? (part.text ?? '') : '',
-      )
-      .filter(Boolean)
-      .join('\n');
-  }
-  return content == null ? '' : String(content);
-}
-
 function buildSystemPrompt(config: NeuronStepConfig, state: AnyObject, preamble: string): string {
   const parts: string[] = [];
   if (typeof state?.systemPrefix === 'string' && state.systemPrefix) parts.push(state.systemPrefix);
@@ -863,25 +850,7 @@ function buildSystemPrompt(config: NeuronStepConfig, state: AnyObject, preamble:
         `JSON schema:\n${JSON.stringify(config.structuredOutput.schema)}`,
     );
   }
-  return parts.join('\n\n');
-}
-
-function buildUserPrompt(config: NeuronStepConfig, state: AnyObject): string {
-  const raw = config.userPrompt || (config as AnyObject).prompt || '';
-  const match = typeof raw === 'string' ? raw.match(/^\{\{state\.([\w.]+)\}\}$/) : null;
-  if (match) {
-    const value = attachmentsAsText(getNestedProperty(state, match[1]), config, state);
-    if (Array.isArray(value)) {
-      return value
-        .map((msg: AnyObject) => {
-          const role = msg?.role || msg?._getType?.() || 'user';
-          return `${role}: ${flattenContent(msg?.content)}`;
-        })
-        .filter((line) => line.trim().length > 2)
-        .join('\n\n');
-    }
-  }
-  return renderTemplate(raw, state);
+  return cliSystem(parts, config, state);
 }
 
 function parseStructured(text: string): unknown {
@@ -1055,7 +1024,7 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
 
     // ── prompt ─────────────────────────────────────────────────────────────
     const systemPrompt = buildSystemPrompt(config, state, BRIDGE_PREAMBLE.replace('%TREE%', tree));
-    const userPrompt = buildUserPrompt(config, state);
+    const userPrompt = cliPrompt(config, state, '\n', config.userPrompt || (config as AnyObject).prompt || '');
     const prompt = `=== SYSTEM INSTRUCTIONS ===\n${systemPrompt}\n=== END SYSTEM INSTRUCTIONS ===\n\n${userPrompt}`;
     const promptBytes = Buffer.byteLength(prompt, 'utf8');
     if (promptBytes > MAX_PROMPT_BYTES) {

@@ -747,6 +747,26 @@ describe('codexCliAuth', () => {
 // =============================================================================
 
 describe('runCodexCliStep (fake codex binary)', () => {
+  it('sends the stored message time through stdin once', async () => {
+    const dump = path.join(tmpRoot, 'time.txt');
+    process.env.CODEX_CLI_BIN = writeFakeCodex(`
+      whenStdin((prompt) => {
+        fs.writeFileSync(${JSON.stringify(dump)}, prompt);
+        fs.writeSync(1, ${JSON.stringify(SUCCESS_JSONL)});
+      });
+    `);
+    const { store } = makeInMemoryAuthStore(FRESH_AUTH_JSON);
+    const messages = [{ role: 'user', content: 'hi', timestamp: '2027-01-01T14:20:00Z' }];
+    const result = await runCodexCliStep({
+      config: { outputField: 'data.out', userPrompt: '{{state.data.messages}}', messageTimes: { enabled: true }, tools: [] } as Any,
+      state: { runId: 'times', userId: 'user_test', runPublisher: makePublisher(), data: { messages } },
+      neuronCfg: baseNeuronCfg(), neuronId: 'codex-gpt-6-sol', userId: 'user_test', callRunId: 'times',
+      emitUsage: vi.fn(), dependencies: { authStore: store },
+    });
+    expect(fs.readFileSync(dump, 'utf8')).toBe('user: [Fri, Jan 1, 2:20 PM] hi');
+    expect(result['data.out']).toBe('PONG');
+  });
+
   it('spawns with strict env allowlist, private CODEX_HOME, stdin prompt, and leaves nothing on disk', async () => {
     const dump = path.join(tmpRoot, 'spawn-dump.json');
     process.env.CODEX_CLI_BIN = writeFakeCodex(`

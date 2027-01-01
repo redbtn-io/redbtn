@@ -954,6 +954,17 @@ describe('runAgyCliStep', () => {
     expect(__agyLiveChildCount()).toBe(0);
   });
 
+  it('sends the stored message time through stdin once', async () => {
+    const dump = path.join(tmpRoot, 'time.json');
+    process.env.AGY_CLI_BIN = writeFakeAgy(dumpLine(dump) + ' out(' + JSON.stringify(SUCCESS_ENVELOPE) + ');');
+    await runStep({ userPrompt: '{{state.data.messages}}', messageTimes: { enabled: true } }, {
+      messages: [{ role: 'user', content: 'hi', timestamp: '2027-01-01T14:20:00Z' }],
+    });
+    const { prompt } = JSON.parse(fs.readFileSync(dump, 'utf8'));
+    expect(prompt).toContain('Do not copy');
+    expect(prompt.split('=== END SYSTEM INSTRUCTIONS ===\n\n')[1]).toBe('user: [Fri, Jan 1, 2:20 PM] hi');
+  });
+
   it('hands the child an allowlisted env, an empty cwd and both prompts', async () => {
     const dump = path.join(tmpRoot, 'dump.json');
     process.env.AGY_CLI_BIN = writeFakeAgy(

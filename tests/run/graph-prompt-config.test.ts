@@ -19,6 +19,37 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('compiled graphs', () => {
     expect(seen).toEqual([['Prefix 1st', 'Parent'], ['', '']]);
   });
 
+  it('uses the caller zone for the receipt time and keeps labels out of state and run events', async () => {
+    const engine = loadEngine();
+    const accounts = engine.load('lib/accounts/account-doc.js');
+    const lookup = vi.spyOn(accounts, 'loadAccountDoc').mockImplementation(async id => ({
+      settings: { timeZone: id === 'caller' ? 'America/New_York' : 'Asia/Tokyo' },
+    }));
+    const sent: any[][] = [];
+    const neuronRegistry = {
+      getConfig: async () => ({ provider: 'custom', model: 'example' }),
+      getModel: async () => ({}),
+      callNeuron: async (_id: string, _owner: string, messages: any[]) => {
+        sent.push(messages);
+        return [{ content: 'ok' }];
+      },
+    };
+    const chat = graph('chat', [[{
+      type: 'neuron', config: { neuronId: 'n', userPrompt: '{{state.data.messages}}', outputField: 'data.answer' },
+    }]], { config: { messageTimes: { enabled: true } } });
+    try {
+      const input = { message: 'hi', messageTimestamp: '2027-01-01T19:20:00Z' };
+      const result = await engine.run([chat], { connectionIdentityUserId: 'caller' }, input, { neuronRegistry });
+      expect(result.status).toBe('completed');
+      expect(sent[0][1].content).toBe('[Fri, Jan 1, 2:20 PM] hi');
+      expect(JSON.stringify([result.events, result.state, input])).not.toContain('[Fri,');
+      await engine.run([chat], {}, input, { neuronRegistry });
+      expect(sent[1][1].content).toBe('[Sat, Jan 2, 4:20 AM] hi');
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
   it('uses the account choice unless the caller overrides it and never substitutes for an automation', async () => {
     const engine = loadEngine();
     const accounts = engine.load('lib/accounts/account-doc.js');

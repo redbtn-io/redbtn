@@ -375,6 +375,19 @@ describe('Copilot SDK isolation and authorization', () => {
 });
 
 describe('Copilot SDK typed events, usage, and lifecycle', () => {
+  it('sends the stored message time to the SDK once', async () => {
+    runRoot();
+    const harness = makeHarness();
+    const messages = [{ role: 'user', content: 'hi', timestamp: '2027-01-01T14:20:00Z' }];
+    await runCopilotSdkStep({
+      config: { outputField: 'data.answer', userPrompt: '{{state.data.messages}}', messageTimes: { enabled: true }, tools: [], timeoutMs: 5000 } as never,
+      state: { runId: 'times', data: { messages } },
+      neuronCfg: { model: 'gpt-5', apiKey: 'placeholder-token', secretName: 'COPILOT_GITHUB_TOKEN' },
+      neuronId: 'copilot-test', callRunId: 'times', emitUsage: vi.fn(), dependencies: harness.dependencies,
+    });
+    expect(harness.session.sendAndWait).toHaveBeenCalledWith({ prompt: 'user: [Fri, Jan 1, 2:20 PM] hi' }, expect.any(Number));
+  });
+
   it('a picture of an earlier message is a line of text and does not fail the step', async () => {
     runRoot();
     const harness = makeHarness();

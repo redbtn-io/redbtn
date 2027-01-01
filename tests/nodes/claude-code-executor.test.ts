@@ -810,6 +810,14 @@ describe('runClaudeCodeStep', () => {
     return { promise, usage, state, publisher, runId };
   }
 
+  it('sends the stored message time through stdin once', async () => {
+    const dump = path.join(tmpRoot, 'time.json');
+    process.env.CLAUDE_CODE_BIN = writeFakeCli([dumpLine(dump), EMIT_INIT, 'emit(' + JSON.stringify(RESULT_EVENT) + ');', 'process.exit(0);'].join('\n'));
+    const messages = [{ role: 'user', content: 'hi', timestamp: '2027-01-01T14:20:00Z' }];
+    await run({ userPrompt: '{{state.data.messages}}', messageTimes: { enabled: true } }, { data: { messages } }).promise;
+    expect(JSON.parse(fs.readFileSync(dump, 'utf8')).stdin).toBe('user: [Fri, Jan 1, 2:20 PM] hi');
+  });
+
   it('files of the messages are a line in the prompt, never an empty turn', async () => {
     const dump = path.join(tmpRoot, 'dump-files.json');
     process.env.CLAUDE_CODE_BIN = writeFakeCli(`${dumpLine(dump)}\n${EMIT_INIT}\nemit(${JSON.stringify(RESULT_EVENT)});\nprocess.exit(0);`);

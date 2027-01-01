@@ -170,7 +170,14 @@ function renderTemplateExpressions(template: string, state: any, data: (value: s
     return out + renderPaths(template.slice(cursor), state, 0, data);
 }
 
-const asText = (value: any): string => (typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value));
+// Internal send times belong to the message-array path only. A template
+// embedding a conversation as JSON (e.g. a router) keeps its old text.
+function asText(value: any): string {
+    if (typeof value !== 'object' || value === null) return String(value);
+    return JSON.stringify(value, function (key, item) {
+        return key === 'sentAtMs' && this.role && 'content' in this ? undefined : item;
+    });
+}
 
 /** Is this exact text one of the graph's parameters (`{{parameters.prompt || '…'}}`)? */
 function isParameterValue(value: string, parameters: any): boolean {

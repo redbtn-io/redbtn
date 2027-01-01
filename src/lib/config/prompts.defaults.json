@@ -32,6 +32,7 @@
     "prompt": "Are you still working? No activity was seen for {{minutes}} minutes. Check the current workspace and report progress or continue from there. Do not repeat completed actions."
   },
   "memory": {
+    "messageTimeInstruction": "Bracketed times at the start of messages are send times for context only. Do not copy them or prefix your replies with a time.",
     "enabled": true,
     "context": "[Previous conversation context: {{text}}]",
     "trailing": "## Previous Context Summary\n{{text}}\n\n",
