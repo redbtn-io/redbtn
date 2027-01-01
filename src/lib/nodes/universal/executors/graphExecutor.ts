@@ -94,6 +94,7 @@ function resolveStatePath(path: string, state: any): any {
     let current: any = { state };
     for (const part of parts) {
         if (current === undefined || current === null) return undefined;
+        if (!Object.prototype.hasOwnProperty.call(current, part)) return undefined;
         current = current[part];
     }
     return current;
@@ -104,10 +105,13 @@ function resolveStatePath(path: string, state: any): any {
  */
 function setNestedPath(obj: Record<string, any>, path: string, value: any): void {
     const parts = path.split('.');
+    if (parts.some(p => ['__proto__', 'constructor', 'prototype'].includes(p))) {
+        throw new Error('Invalid graph mapping path');
+    }
     let current = obj;
     for (let i = 0; i < parts.length - 1; i++) {
         const key = parts[i];
-        if (typeof current[key] !== 'object' || current[key] === null) {
+        if (!Object.prototype.hasOwnProperty.call(current, key) || typeof current[key] !== 'object' || current[key] === null) {
             current[key] = {};
         }
         current = current[key];
