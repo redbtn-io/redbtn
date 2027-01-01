@@ -53,11 +53,9 @@ describe('EnvironmentManager.status() — push vs SSH sessions', () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       clientFactory: (() => new MockSshClient()) as any,
     });
-    await manager.acquire(buildEnv({ environmentId: 'env_ssh' }), 'k', 'user_ssh');
-
-    // Reach into the pool the same way status() does and plant a buffer, so the
-    // guard is shown to pass real numbers through rather than flattening them.
-    const session = (manager as unknown as { sessions: Map<string, unknown> }).sessions.get('env_ssh') as {
+    // Plant a buffer, so the guard is shown to pass real numbers through
+    // rather than flattening them.
+    const session = (await manager.acquire(buildEnv({ environmentId: 'env_ssh' }), 'k', 'user_ssh')) as unknown as {
       pendingCommands: unknown[];
       pendingBytes: number;
     };

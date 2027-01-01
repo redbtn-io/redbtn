@@ -286,18 +286,28 @@ export class EnvironmentSession extends EventEmitter implements IEnvironmentSess
 
   private openingPromise: Promise<void> | null = null;
 
+  /** Set while opening: ends that open, which may be waiting for the server. */
+  private cancelOpen: ((reason: Error) => void) | null = null;
+
   private async openInternal(): Promise<void> {
+    let cancelled: Error | null = null;
+    const closed = new Promise<never>((_, reject) => {
+      this.cancelOpen = (reason) => { cancelled = reason; reject(reason); };
+    });
+    closed.catch(() => {});
+    const unlessClosed = <T>(step: Promise<T>) => Promise.race([step, closed]);
+
     this.transitionTo('opening', 'open()');
     try {
       this.client = this.clientFactory();
       this.attachClientHandlers(this.client);
 
-      await this.connectClient(this.client);
+      await unlessClosed(this.connectClient(this.client));
 
       // SFTP channel is requested on demand by sftp* methods, but try to
       // open it eagerly so we surface SFTP-disabled servers at open time.
       try {
-        this.sftp = await this.openSftp(this.client);
+        this.sftp = await unlessClosed(this.openSftp(this.client!));
       } catch (sftpErr) {
         // Some servers don't have SFTP — log and continue. exec still works.
         console.warn(
@@ -310,13 +320,15 @@ export class EnvironmentSession extends EventEmitter implements IEnvironmentSess
       // Run openCommand BEFORE flipping to 'open' so failure aborts the open.
       if (this.env.openCommand) {
         try {
-          await this.execRaw(this.env.openCommand, {});
+          await unlessClosed(this.execRaw(this.env.openCommand, {}));
         } catch (cmdErr) {
           throw new Error(
             `openCommand failed: ${cmdErr instanceof Error ? cmdErr.message : String(cmdErr)}`,
           );
         }
       }
+
+      if (cancelled) throw cancelled;
 
       this.openedAt = new Date();
       this.lastUsedAt = new Date();
@@ -357,6 +369,11 @@ export class EnvironmentSession extends EventEmitter implements IEnvironmentSess
   private async closeInternal(reason: string): Promise<void> {
     const previousState = this.state;
     this.transitionTo('closing', reason);
+    this.cancelOpen?.(new EnvironmentClosedError(
+      this.environmentId,
+      `Environment ${this.environmentId} closed while opening: ${reason}`,
+    ));
+    this.cancelOpen = null;
 
     // Cancel any pending reconnect attempt.
     if (this.reconnectTimer) {
@@ -1060,6 +1077,12 @@ export class EnvironmentSession extends EventEmitter implements IEnvironmentSess
         );
         this.sftp = null;
       }
+      if (this.state !== 'degraded') {
+        // Closed while we were connecting: it stays closed.
+        this.sftp = null;
+        client.end();
+        return;
+      }
       // Note: we deliberately do NOT re-run openCommand on reconnect — its
       // typical purpose (e.g. `git fetch`) shouldn't double-fire just because
       // the network blipped. If openCommand is meant to be idempotent setup,
@@ -1374,6 +1397,8 @@ export class EnvironmentSession extends EventEmitter implements IEnvironmentSess
   private tearDownClient(): void {
     if (this.client) {
       try { this.client.removeAllListeners(); } catch { /* ignore */ }
+      // A handshake that is cut off may still report an error.
+      this.client.on('error', () => {});
       try { this.client.end(); } catch { /* ignore */ }
       this.client = null;
     }

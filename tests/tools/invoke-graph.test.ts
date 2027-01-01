@@ -578,7 +578,7 @@ describe('invoke_graph — wait:false', () => {
   });
 });
 
-describe('invoke_graph — a parent run handed a grant keeps it in the child', () => {
+describe('invoke_graph — a child run stays inside its parent', () => {
   const grant = {
     name: 'identity-grant',
     capabilities: [{ resource: 'state', actions: ['read'], selector: 'idc-1*' }],
@@ -607,7 +607,7 @@ describe('invoke_graph — a parent run handed a grant keeps it in the child', (
 
   test('passes the parent grant as the child override (wait:true and wait:false)', async () => {
     const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
-    runControlRegistry.register('parent-override', 'w', { capabilityProfile: grant, capabilityProfileIsOverride: true });
+    runControlRegistry.register('parent-override', 'w', { capabilityProfile: grant });
     try {
       expect((await invokeFrom('parent-override', true)).capabilityProfileOverride).toEqual(grant);
       mockState.runSpy.mockClear();
@@ -617,13 +617,23 @@ describe('invoke_graph — a parent run handed a grant keeps it in the child', (
     }
   });
 
-  test('passes nothing when the parent profile is its own graph declaration', async () => {
+  test('also passes a profile the parent graph declared, so the child gets no more', async () => {
     const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
     runControlRegistry.register('parent-declared', 'w', { capabilityProfile: grant });
     try {
-      expect('capabilityProfileOverride' in (await invokeFrom('parent-declared', true))).toBe(false);
+      expect((await invokeFrom('parent-declared', true)).capabilityProfileOverride).toEqual(grant);
     } finally {
       runControlRegistry.unregister('parent-declared');
+    }
+  });
+
+  test('tells the child of an unprofiled parent that there is no grant to inherit', async () => {
+    const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
+    runControlRegistry.register('parent-unprofiled', 'w', {});
+    try {
+      expect((await invokeFrom('parent-unprofiled', true)).capabilityProfileOverride).toBeNull();
+    } finally {
+      runControlRegistry.unregister('parent-unprofiled');
     }
   });
 });

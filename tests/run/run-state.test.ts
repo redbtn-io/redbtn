@@ -180,6 +180,8 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
   it('a private desktop stays with the run when a step writes data.runId', async () => {
     const capabilities = { name: 'desk', capabilities: [{ resource: 'computer', actions: ['control'], selector: 'private-desktop' }] };
     const start = (outputField: string) => tool('private_desktop', { action: 'start' }, outputField);
+    const accounts = engine.load('lib/accounts/account-doc.js');
+    vi.spyOn(accounts, 'loadAccountDoc').mockResolvedValue({ capabilityProfile: capabilities });
     const result = await engine.run([graph('top', [[start('data.before')], [set('data.runId', 'card-7')], [start('data.after')]], { capabilities })]);
     expect(result.error).toBeUndefined();
     expect([result.data.before.status, result.data.after.status]).toEqual(['ready', 'ready']);

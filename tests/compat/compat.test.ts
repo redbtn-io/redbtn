@@ -53,6 +53,8 @@ const CHANGED: Record<string, { why: string; at?: RegExp; now?: (outcome: any, w
       49: ['db', 'runEvents', 'updateOne', { runId: 'run-job-12', 'waitedFor.runId': 'run_1796083200000_ijepmtij6' }, { $set: { 'waitedFor.$.status': 'completed' } }],
     },
   },
+  'job: subgraphs with and without own rights': { why: 'a graph called with mapped input inside a narrowed subgraph stays narrowed', at: /\/(_capabilityScope|profile|resultLength): / },
+  'job: a subgraph stopped by its rights': { why: 'the same', at: /\/(_capabilityScope|profile): / },
   'job: a list in data.options': { why: 'a subgraph gets the list, not an object made of it', at: /\/(options|resultLength): / },
 };
 

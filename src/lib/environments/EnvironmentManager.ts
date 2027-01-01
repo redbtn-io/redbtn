@@ -3,9 +3,11 @@
  *
  * # What this is
  *
- * A worker-process singleton that owns a `Map<environmentId, EnvironmentSession>`.
- * First-call to `acquire()` for a given environmentId opens a fresh session;
- * subsequent calls return the same live session and reset its idle timer.
+ * A worker-process singleton that owns the live sessions. A worker runs graphs
+ * for many people, so sessions belong to their caller: one per environment,
+ * userId, SSH credential and target (`sessionKey`). The first `acquire()` of a
+ * key opens a fresh session; later calls with the same key return it and reset
+ * its idle timer. `status()`, `ids()` and `forceClose()` go by environmentId.
  * After `idleTimeoutMs` of no activity (or `maxLifetimeMs` of total uptime),
  * the session closes itself and removes itself from the pool.
  *
@@ -42,6 +44,7 @@
  * @module lib/environments/EnvironmentManager
  */
 
+import { createHash } from 'node:crypto';
 import { EnvironmentSession, type SshClientFactory, type OnExecCompleteHandler } from './EnvironmentSession';
 import { DesktopAgentSession } from './DesktopAgentSession';
 import { BrowserSession } from './BrowserSession';
@@ -64,7 +67,7 @@ function emitEnvironmentSessionUsage(session: EnvironmentSession): void {
       runId: session.runIdForMetering || `env-${session.environmentId}`,
       accountId: session.userId, // accountId == redbtn userId
       durationSeconds,
-      sessionId: `env-${session.environmentId}-${session.openedAt.getTime()}`,
+      sessionId: `env-${session.environmentId}-${session.userId}-${session.openedAt.getTime()}`,
       nodeId: session.environmentId,
     });
   } catch (e) {
@@ -136,15 +139,26 @@ export interface EnvironmentManagerOptions {
   onExecComplete?: OnExecCompleteHandler;
 }
 
-export class EnvironmentManager {
-  private readonly sessions = new Map<string, IEnvironmentSession>();
+/**
+ * What a warm or pending session may be shared by. The credential goes in as a
+ * fingerprint, so a rotated key or a moved target opens a new session (the old
+ * one ends by its idle or lifetime timer).
+ */
+function sessionKey(env: IEnvironment, sshKey: string, userId: string): string {
+  const credential = createHash('sha256').update(sshKey ?? '').digest('base64');
+  return JSON.stringify([env.environmentId, userId, credential, env.kind, env.host, env.port, env.user, env.installId]);
+}
 
-  /**
-   * Tracks in-flight `acquire()` calls so concurrent acquires for the same
-   * environmentId share the same opening promise rather than racing two
-   * SSH handshakes.
-   */
-  private readonly opening = new Map<string, Promise<IEnvironmentSession>>();
+interface PooledSession {
+  environmentId: string;
+  session: IEnvironmentSession;
+  /** Set while the session opens: concurrent acquires share it, not two handshakes. */
+  opening?: Promise<IEnvironmentSession>;
+}
+
+export class EnvironmentManager {
+  /** By `sessionKey`, least recently acquired first. */
+  private readonly sessions = new Map<string, PooledSession>();
 
   private clientFactory?: SshClientFactory;
   private onExecComplete?: OnExecCompleteHandler;
@@ -165,16 +179,15 @@ export class EnvironmentManager {
   }
 
   /**
-   * Get-or-open a session for an environment. Cold path opens a new SSH
-   * session; warm path returns the existing session (with its idle timer
-   * reset so the session stays alive).
+   * Get-or-open the caller's session for an environment. Cold path opens a new
+   * SSH session; warm path returns the existing one (with its idle timer reset
+   * so the session stays alive).
    *
    * # Idempotent under concurrency
    *
-   * If two callers race to acquire the same environment from a cold pool,
-   * the second caller awaits the first caller's opening promise — they end
-   * up sharing the same `EnvironmentSession` instance. This is the same
-   * contract `runControlRegistry.register()` provides.
+   * If the same caller races to acquire a cold environment, the later calls
+   * await the first one's opening promise — they end up sharing the same
+   * `EnvironmentSession` instance.
    *
    * # Caller responsibilities (NOT this method's job — see Phase B)
    *
@@ -184,29 +197,19 @@ export class EnvironmentManager {
    *   - Verify the `userId` has access to this environment.
    */
   async acquire(env: IEnvironment, sshKey: string, userId: string): Promise<IEnvironmentSession> {
-    const id = env.environmentId;
+    const key = sessionKey(env, sshKey, userId);
 
-    // 1. Warm path — live session already in the pool.
-    const existing = this.sessions.get(id);
-    if (existing && (existing.state === 'open' || existing.state === 'opening' || existing.state === 'degraded')) {
+    // 1. Warm or pending session of this caller.
+    const pooled = this.sessions.get(key);
+    if (pooled && (pooled.opening || ['open', 'opening', 'degraded'].includes(pooled.session.state))) {
       // Reset idle timer so this caller's use keeps the session alive.
-      existing.touch();
-      // If we're still opening, await it before returning so callers get a
-      // fully-ready session (or a clean rejection).
-      if (existing.state === 'opening') {
-        const inFlight = this.opening.get(id);
-        if (inFlight) {
-          return inFlight;
-        }
-      }
-      return existing;
+      pooled.session.touch();
+      this.sessions.delete(key);
+      this.sessions.set(key, pooled);
+      return pooled.opening ?? pooled.session;
     }
 
-    // 2. Concurrent open — coalesce.
-    const inFlight = this.opening.get(id);
-    if (inFlight) return inFlight;
-
-    // 3. Cold path — construct session (by kind), kick off open(), record in maps.
+    // 2. Cold path — construct session (by kind), kick off open(), record in maps.
     //    Push connectors (desktop-agent/cli) speak the /ws/desktop relay via
     //    DesktopAgentSession; self-hosted uses SSH via EnvironmentSession. Both
     //    implement IEnvironmentSession so the tools don't care which.
@@ -252,6 +255,8 @@ export class EnvironmentManager {
           onExecComplete: this.onExecComplete,
         });
 
+    const entry: PooledSession = { environmentId: env.environmentId, session };
+
     // Forward lifecycle events to the manager so observers can subscribe at
     // the manager level (Phase F dashboard).
     session.on('lifecycle', (evt: EnvironmentLifecycleEvent) => {
@@ -261,28 +266,30 @@ export class EnvironmentManager {
       if (evt.to === 'closed') {
         // SSH-only metering; push sessions have no ssh2 duration to record.
         if (session instanceof EnvironmentSession) emitEnvironmentSessionUsage(session);
-        const current = this.sessions.get(id);
-        if (current === session) {
-          this.sessions.delete(id);
-        }
+        this.drop(key, session);
       }
     });
 
-    this.sessions.set(id, session);
+    this.sessions.delete(key);
+    this.sessions.set(key, entry);
 
-    const openingPromise = session.open()
+    entry.opening = session.open()
       .then(() => session)
       .catch((err) => {
         // Failed to open — clean up the stale entry and propagate.
-        this.sessions.delete(id);
+        this.drop(key, session);
         throw err;
       })
       .finally(() => {
-        this.opening.delete(id);
+        entry.opening = undefined;
       });
 
-    this.opening.set(id, openingPromise);
-    return openingPromise;
+    return entry.opening;
+  }
+
+  /** Remove `session`, unless another one has taken its place. */
+  private drop(key: string, session: IEnvironmentSession): void {
+    if (this.sessions.get(key)?.session === session) this.sessions.delete(key);
   }
 
   /**
@@ -299,7 +306,8 @@ export class EnvironmentManager {
   }
 
   /**
-   * Force-close a session immediately. Used by:
+   * Force-close every caller's session of an environment immediately, also
+   * those still opening (their `acquire()` rejects). Used by:
    *   - Operator action (Studio "force close" button — Phase F).
    *   - Schema deletion (when the environment doc is removed — Phase B).
    *   - Test cleanup.
@@ -307,27 +315,28 @@ export class EnvironmentManager {
    * Idempotent — closing an unknown environmentId resolves silently.
    */
   async forceClose(environmentId: string): Promise<void> {
-    const session = this.sessions.get(environmentId);
-    if (!session) return;
-    try {
-      await session.close('force-close');
-    } finally {
-      // The lifecycle listener should have removed it already, but defensive.
-      const current = this.sessions.get(environmentId);
-      if (current === session) {
-        this.sessions.delete(environmentId);
+    const mine = [...this.sessions].filter(([, pooled]) => pooled.environmentId === environmentId);
+    const results = await Promise.allSettled(mine.map(async ([key, { session }]) => {
+      try {
+        await session.close('force-close');
+      } finally {
+        // The lifecycle listener should have removed it already, but defensive.
+        this.drop(key, session);
       }
-    }
+    }));
+    const failed = results.find((r) => r.status === 'rejected');
+    if (failed) throw failed.reason;
   }
 
   /**
-   * Public-facing snapshot of an environment's runtime state. Returns null
-   * for an unknown environmentId. Used by Phase B's
-   * `GET /api/v1/environments/:id/status` route and by Phase F's UI.
+   * Public-facing snapshot of an environment's runtime state: that of the most
+   * recently acquired session. Returns null for an unknown environmentId. Used
+   * by Phase B's `GET /api/v1/environments/:id/status` route and by Phase F's UI.
    */
   status(environmentId: string): EnvironmentStatus | null {
     // SSH-oriented introspection — read the concrete session's runtime fields.
-    const session = this.sessions.get(environmentId) as EnvironmentSession | undefined;
+    const session = [...this.sessions.values()].filter((p) => p.environmentId === environmentId).pop()
+      ?.session as EnvironmentSession | undefined;
     if (!session) return null;
     // The reconnect buffer belongs to `EnvironmentSession`. A push
     // (DesktopAgentSession) entry has no socket to drop and therefore no buffer
@@ -355,7 +364,7 @@ export class EnvironmentManager {
    * diagnostics / operational metrics. Cheap — just a map keys clone.
    */
   ids(): string[] {
-    return Array.from(this.sessions.keys());
+    return [...new Set(Array.from(this.sessions.values(), (p) => p.environmentId))];
   }
 
   /**
@@ -375,10 +384,9 @@ export class EnvironmentManager {
    * each session's individual close latency — they run in parallel).
    */
   async closeAll(): Promise<void> {
-    const sessions = Array.from(this.sessions.values());
+    const sessions = Array.from(this.sessions.values(), (p) => p.session);
     await Promise.allSettled(sessions.map((s) => s.close('manager-close-all')));
     this.sessions.clear();
-    this.opening.clear();
   }
 
   /**
@@ -392,11 +400,10 @@ export class EnvironmentManager {
    * events from the leftover sessions don't pollute later tests.
    */
   __reset(): void {
-    for (const session of this.sessions.values()) {
+    for (const { session } of this.sessions.values()) {
       try { session.removeAllListeners(); } catch { /* ignore */ }
     }
     this.sessions.clear();
-    this.opening.clear();
     // Also drop the listener set so leftover lifecycle subscribers from
     // previous tests don't fire on the next run.
     this.listeners.clear();

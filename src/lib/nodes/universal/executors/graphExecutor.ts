@@ -18,10 +18,10 @@ import {
     getGraphRegistry,
     setSubgraphProfile,
     clearSubgraphProfile,
-    getOverrideCeiling,
+    getCapabilityCeiling,
 } from '../../../run/contextLookup';
-import { withPrivateDesktopScope } from '../../../run/private-desktops';
-import { intersectProfiles } from '../../../permissions/constrain';
+import { activeCapabilityScope, withPrivateDesktopScope } from '../../../run/private-desktops';
+import { withinCeiling } from '../../../permissions/constrain';
 import { resolveCapabilityProfile } from '../../../permissions/resolve';
 import { MODEL_DRIVEN_STATE_KEY, isModelDrivenState } from '../../../tools/caller-trust';
 import { resolveRecursionLimit, isGraphRecursionError, formatRecursionLimitError } from '../../../graphs/recursionLimit';
@@ -369,39 +369,25 @@ export async function executeGraph(
     // -----------------------------------------------------------------------
     // SUBGRAPH-SCOPED CAPABILITY PROFILE.
     //
-    // By default a subgraph is enforced against the PARENT run's profile
-    // (resolved once at run-start, keyed by the shared runId). That couples a
-    // reusable subgraph's permissions to every caller — the parent must
-    // pre-grant everything the subgraph needs. Instead: when the subgraph
-    // declares its OWN `capabilities` AND is TRUSTED (a system graph, or owned
-    // by the same user as the run), apply ITS profile for the duration of the
-    // invocation, restoring the parent's when it returns.
-    //
-    // Trust gate: an untrusted (third-party / public) subgraph can NEVER
-    // self-widen on a caller's machine — it inherits the parent profile. A
-    // trusted subgraph MAY widen, because its `capabilities` field is itself a
-    // grant authored by the account owner (or the system).
+    // A subgraph runs under the profile in force where it is called. A TRUSTED
+    // one (a system graph, or owned by the run user) that declares its own
+    // `capabilities` runs under what BOTH allow, for the duration of the
+    // invocation: it can narrow its caller's grant, never widen it.
     // -----------------------------------------------------------------------
     let capabilityScopeId: string | undefined;
     try {
-        const declaredSubProfile = resolveCapabilityProfile(subConfig);
-        // A run that was handed its grant (an override) keeps it: a trusted
-        // subgraph's own profile is narrowed to that grant, never wider.
-        const ceiling = getOverrideCeiling(state);
-        const subProfile = declaredSubProfile && ceiling
-            ? intersectProfiles(declaredSubProfile, ceiling)
-            : declaredSubProfile;
-        if (subProfile && subConfig) {
+        const declared = resolveCapabilityProfile(subConfig);
+        if (declared && subConfig) {
             const trusted =
                 subConfig.isSystem === true
                 || (subConfig.userId != null && String(subConfig.userId) === String(userId));
             if (trusted) {
+                const subProfile = withinCeiling(declared, getCapabilityCeiling(state) ?? null);
                 capabilityScopeId = threadId;
                 setSubgraphProfile(capabilityScopeId, subProfile);
-                subInput.data._capabilityScope = capabilityScopeId;
-                console.log(`[GraphExecutor] Subgraph '${graphId}' running under its OWN capability profile (trusted).`);
+                console.log(`[GraphExecutor] Subgraph '${graphId}' narrowed to its own capability profile (trusted).`);
             } else {
-                console.warn(`[GraphExecutor] Subgraph '${graphId}' declares a capability profile but is neither system nor owned by the run user — inheriting parent profile (no self-widen).`);
+                console.warn(`[GraphExecutor] Subgraph '${graphId}' declares a capability profile but is neither system nor owned by the run user, inheriting the parent profile.`);
             }
         }
     } catch (e) {
@@ -409,14 +395,24 @@ export async function executeGraph(
         // to inheriting the parent profile (fail-safe: exec stays fail-closed).
         console.warn(`[GraphExecutor] Subgraph '${graphId}' capability-scope resolution failed (inheriting parent): ${e instanceof Error ? e.message : String(e)}`);
     }
+    // Without a profile of its own it stays in its caller's scope, also when the
+    // input is mapped.
+    const scope = capabilityScopeId ?? activeCapabilityScope() ?? state.data?._capabilityScope;
+    if (scope) subInput.data._capabilityScope = scope;
+    else delete subInput.data._capabilityScope;
 
     let result: any;
     const t0 = Date.now();
-    // Without a profile of its own it keeps the one its data came with; mapped
-    // input carries none.
-    const invoke = () => withPrivateDesktopScope(capabilityScopeId,
-        () => compiledGraph.graph.invoke(subInput, invokeConfig),
-        capabilityScopeId ?? (mapped ? undefined : subInput.data._capabilityScope), graphId);
+    // The scope ends when the subgraph does, not when a timeout stops waiting
+    // for it.
+    const invoke = async () => {
+        try {
+            return await withPrivateDesktopScope(capabilityScopeId,
+                () => compiledGraph.graph.invoke(subInput, invokeConfig), scope, graphId);
+        } finally {
+            if (capabilityScopeId) clearSubgraphProfile(capabilityScopeId);
+        }
+    };
 
     try {
         if (timeout && timeout > 0) {
@@ -438,8 +434,6 @@ export async function executeGraph(
             throw new Error(formatRecursionLimitError(err, subRecursionLimit));
         }
         throw err;
-    } finally {
-        if (capabilityScopeId) clearSubgraphProfile(capabilityScopeId);
     }
 
     const elapsed = Date.now() - t0;

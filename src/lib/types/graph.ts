@@ -228,6 +228,8 @@ export interface GraphConfig {
    * `CapabilityAction`) structurally rather than importing them, to keep the
    * graph types free of a hard dependency on the permissions module; the engine
    * normalizes this value via `resolveCapabilityProfile()` at run start.
+   * A declaration grants nothing by itself: the account's grants are a ceiling
+   * over it (docs/account-grants.md).
    * `lib/permissions/redops-profile.ts` carries a compile-time guard that fails
    * the build if the two definitions drift apart.
    */

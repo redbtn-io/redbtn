@@ -1,14 +1,14 @@
 /**
  * Constrain one capability profile by another (a CEILING).
  *
- * Used when an engine caller hands a run a derived profile
- * (`RunOptions.capabilityProfileOverride`, e.g. `workspace_task`): the run
- * gets the override's grants, but only the parts the run's own graph-declared
- * profile also allows. A graph that declares no profile imposes no ceiling.
+ * A run and every graph it reaches stay inside each ceiling that applies: the
+ * account's grants, an override handed down by the engine, the parent graph.
  *
  * @module lib/permissions/constrain
  */
+import { isFailClosedResource } from './enforce';
 import type { Capability, CapabilityProfile } from './types';
+import { hasLegacyExecWildcard } from './workspace-grants';
 
 /**
  * Whether every address `inner` can match is also matched by `outer`, for the
@@ -48,8 +48,10 @@ export function constrainProfile(override: CapabilityProfile, ceiling: Capabilit
   if (!ceiling) return override;
   const kept: Capability[] = [];
   for (const g of override.capabilities ?? []) {
+    // `exec:execute@*` passes every workspace action (workspace-grants.ts).
+    const everyWorkspace = g.resource === 'workspace' && hasLegacyExecWildcard(ceiling);
     const actions = (g.actions ?? []).filter((a) =>
-      (ceiling.capabilities ?? []).some(
+      everyWorkspace || (ceiling.capabilities ?? []).some(
         (c) =>
           c.resource === g.resource &&
           Array.isArray(c.actions) &&
@@ -78,4 +80,14 @@ export function intersectProfiles(a: CapabilityProfile, b: CapabilityProfile): C
     else for (const x of g.actions) if (!prev.actions.includes(x)) prev.actions.push(x);
   }
   return { name: a.name, description: a.description, capabilities: [...merged.values()] };
+}
+
+/** The profile without exec, computer and the other fail-closed resources. */
+export function withoutFailClosed(profile: CapabilityProfile): CapabilityProfile {
+  return { ...profile, capabilities: profile.capabilities.filter((g) => !isFailClosedResource(g.resource)) };
+}
+
+/** `profile` inside `ceiling`. Without a ceiling nothing granted the fail-closed resources. */
+export function withinCeiling(profile: CapabilityProfile, ceiling: CapabilityProfile | null): CapabilityProfile {
+  return ceiling ? intersectProfiles(profile, ceiling) : withoutFailClosed(profile);
 }

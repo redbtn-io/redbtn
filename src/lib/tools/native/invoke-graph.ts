@@ -63,7 +63,7 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { isSystemResource } from '../../system-resource';
-import { getGraphRegistry, getNeuronRegistry, getMemory, getMcpClient, getRunPublisher, getOverrideCeiling } from '../../run/contextLookup';
+import { getGraphRegistry, getNeuronRegistry, getMemory, getMcpClient, getRunPublisher, getCapabilityCeiling } from '../../run/contextLookup';
 import { MODEL_DRIVEN_STATE_KEY, isModelDrivenState } from '../caller-trust';
 import { followChild } from '../../run/waiting';
 import { laneFor } from '../../run/lane';
@@ -417,12 +417,11 @@ const invokeGraphTool: NativeToolDefinition = {
       },
     };
 
-    // A parent running under a handed-in grant (an override) passes it on, so
-    // the child run stays inside it. The child's own declared profile is
-    // still its ceiling (run()). A parent without an override passes nothing
-    // and the child runs on its own graph's profile, as before.
-    const inheritedProfile = getOverrideCeiling(context?.state);
-    const inheritedOverride = inheritedProfile ? { capabilityProfileOverride: inheritedProfile } : {};
+    // The child run never gets more than its parent holds here (null: the
+    // parent has no profile). run() narrows it to the child's declaration and
+    // the account's grants. Outside a run there is no parent to inherit from.
+    const ceiling = getCapabilityCeiling(context?.state);
+    const inheritedOverride = ceiling === undefined ? {} : { capabilityProfileOverride: ceiling };
 
     // Generate child runId up front so we can return it immediately for
     // wait:false. `run()` accepts the runId in its options.
