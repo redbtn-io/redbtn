@@ -18,6 +18,8 @@
  */
 import { runControlRegistry } from './RunControlRegistry';
 import { withDerivedGrants, RUN_SCOPE } from '../permissions/workspace-grants';
+import { enclosingGrantScope } from './private-desktops';
+import { intersectProfiles } from '../permissions/constrain';
 import type { CapabilityProfile } from '../permissions/types';
 
 function resolveRunId(state: any): string | undefined {
@@ -147,13 +149,29 @@ export function getCapabilityScopeKey(state: any): string {
  * subgraph steps never clobber each other's profile.
  */
 const subgraphProfiles = new Map<string, any>();
+const auditScopes = new Map<string, CapabilityProfile>();
+
+/** Undefined outside an audit, null for an audited unprofiled run. */
+export function getAuditProfile(state: any, derived = true): CapabilityProfile | null | undefined {
+  const runId = resolveRunId(state);
+  const audit = runControlRegistry.get(runId)?.callerGrantAudit;
+  if (!audit) return undefined;
+  const scope = enclosingGrantScope() ?? getCapabilityScopeKey(state);
+  const profile = auditScopes.get(scope) ?? audit.profile;
+  return derived ? withDerivedGrants(profile, runId, scope) : profile;
+}
 
 /** Register a trusted subgraph's own capability profile for its invocation scope. */
-export function setSubgraphProfile(scopeId: string, profile: any): void {
+export function setSubgraphProfile(scopeId: string, profile: any, parent?: any): void {
+  const audit = getAuditProfile(parent, false);
+  if (audit !== undefined) {
+    auditScopes.set(scopeId, intersectProfiles(profile, audit ?? { name: 'override', capabilities: [] }));
+  }
   if (scopeId) subgraphProfiles.set(scopeId, profile);
 }
 
 /** Clear a subgraph-scoped profile once its invocation returns. */
 export function clearSubgraphProfile(scopeId: string): void {
+  auditScopes.delete(scopeId);
   if (scopeId) subgraphProfiles.delete(scopeId);
 }

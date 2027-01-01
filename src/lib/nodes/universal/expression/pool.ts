@@ -27,9 +27,18 @@ function close(owner: object, slot: Slot): void {
     if (slot.cwd) fs.rmdir(slot.cwd, () => {});
 }
 
+let reported = false;
+function unavailable(): never {
+    const message = 'Expression isolation unavailable. Check Linux seccomp TSYNC and the packaged filter for ' + process.arch;
+    if (!reported) console.error(message);
+    reported = true;
+    throw Error(message);
+}
+
 function launchOptions() {
+    const filter = path.resolve(__dirname, '../../../../..', 'dist/lib/nodes/universal/expression', 'filter-' + process.arch + '.node');
+    if (process.platform !== 'linux' || !fs.existsSync(filter)) unavailable();
     program ??= fs.readFileSync(path.join(__dirname, 'child.cjs'), 'utf8');
-    const filter = path.resolve(__dirname, '../../../../..', 'dist/lib/nodes/universal/expression/filter.node');
     const args = [
         '--permission', '--allow-addons', '--allow-fs-read=' + filter,
         '--jitless', '--max-old-space-size=160', '--max-semi-space-size=4',
@@ -52,6 +61,8 @@ function standalone(header: Buffer, frame: Buffer, timeout: number): unknown {
             ...options, input: Buffer.concat([header, frame]), timeout,
             maxBuffer: MAX_BYTES + 4, killSignal: 'SIGKILL',
         });
+        if ((result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') throw Error('Expression process timed out');
+        if (result.status === 125) unavailable();
         if (result.error) throw result.error;
         const data = result.stdout;
         if (result.status !== 0 || data.length < 4 || data.readUInt32BE() !== data.length - 4) {
@@ -141,6 +152,13 @@ export function runExpression(code: string, json: string, timeout: number): unkn
     const slot = acquire(owner);
     let value: unknown;
     try {
+        // No request bytes leave the parent until the filter is active.
+        if (slot.cwd) {
+            const ready = Buffer.alloc(1);
+            try { transfer(slot.fd, ready, false, deadline); }
+            catch { unavailable(); }
+            if (ready[0] !== 1) unavailable();
+        }
         transfer(slot.fd, header, true, deadline);
         transfer(slot.fd, frame, true, deadline);
         transfer(slot.fd, header, false, deadline);
@@ -170,6 +188,8 @@ function decode(value: unknown): unknown {
     if (typeof value === 'string' && value.startsWith('\0')) {
         if (value[1] === '\0') return value.slice(1);
         if (value === '\0u') return undefined;
+        if (value[1] === 'd') return new Date(Number(value.slice(2)));
+        if (value[1] === 'b') return BigInt(value.slice(2));
         return Number(value.slice(1));
     }
     if (value && typeof value === 'object') {

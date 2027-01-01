@@ -189,7 +189,8 @@ export class EnvironmentManager {
     // Keep credentials out of identifiers and diagnostics. Both the warm pool
     // and pending handshakes must agree on the entire connection identity.
     const id = JSON.stringify([
-      env.environmentId, userId, env.kind, env.installId, env.host, env.port, env.user,
+      env.environmentId, userId, env.userId, env.ownerKind, env.orgId, env.checkoutId,
+      env.kind, env.installId, env.host, env.port, env.user,
       env.workingDir, env.secretRef, createHash('sha256').update(sshKey).digest('hex'),
     ]);
 

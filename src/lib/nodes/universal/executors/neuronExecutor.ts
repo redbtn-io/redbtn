@@ -17,16 +17,17 @@ import { ASK_AGAIN, answerMissing, hasNoAnswer, noteNoAnswer } from '../../../ru
 import { describeToolResultImages } from '../../../media/describe-image';
 import { stripImageDataForRecord } from '../../../media/image-prep';
 import type { NeuronStepConfig, ToolRef } from '../types';
-import { renderTemplate, getNestedProperty } from '../templateRenderer';
+import { renderTemplate, getStateProperty } from '../templateRenderer';
 import { executeWithErrorHandlingDetailed, recordStepError, clearStepError, buildContinueValue, mayHaveRun } from './errorHandler';
 import { AudioStreamPipeline } from '../../../tts/audio-stream';
 import { ParserExecutor, type ParserToolExecutor } from './parserExecutor';
 import { getParserRegistry } from './parserRegistry';
 import { getNativeRegistry } from '../../../tools/native-registry';
 import { randomUUID } from 'node:crypto';
-import { endPrivateDesktopAgents } from '../../../run/private-desktops';
+import { activeRunContext, endPrivateDesktopAgents } from '../../../run/private-desktops';
 import { runControlRegistry } from '../../../run/RunControlRegistry';
-import { getRunPublisher, getNeuronRegistry, getMcpClient, getGraphRegistry, getMeteringClient, getCapabilityProfile, getCapabilityScopeKey } from '../../../run/contextLookup';
+import { recordGrantDifference } from '../../../permissions/resolve';
+import { getAuditProfile, getRunPublisher, getNeuronRegistry, getMcpClient, getGraphRegistry, getMeteringClient, getCapabilityProfile, getCapabilityScopeKey } from '../../../run/contextLookup';
 import { decideWorkspace, workspaceGroups, addDerivedGrant, recordWorkspaceCheckout, revokeCheckoutGrants, repoSlug, listShippedPullRequests } from '../../../permissions/workspace-grants';
 import { listSavedLibraryFiles } from '../../../tools/native/library-upload';
 import { CapabilityDeniedError } from '../../../permissions/types';
@@ -180,7 +181,7 @@ function resolveConfigValue(value: any, state: any): any {
     // state.someField (e.g. state.data.environmentId)
     const stateMatch = e.match(/^state\.(.+)$/);
     if (stateMatch) {
-      return getNestedProperty(state, stateMatch[1]);
+      return getStateProperty(state, stateMatch[1]);
     }
     return undefined;
   }
@@ -250,9 +251,19 @@ function authorizeCheckout(state: any, workspaceId: string, workspace: IWorkspac
   const userId = resolveRunUserId({ state });
   if (!userId || workspace.userId !== userId || workspace.workspaceId !== workspaceId) throw new WorkspaceNotFoundError(workspaceId);
   const profile = getCapabilityProfile(state);
-  if (!profile) return;
   const groups = workspaceGroups(workspaceId, workspaceRepos(workspace.config), held?.repos);
-  const decision = decideWorkspace(profile, 'execute', groups);
+  const decision = profile ? decideWorkspace(profile, 'execute', groups) : { allowed: true };
+  const audit = getAuditProfile(state);
+  if (decision.allowed && audit !== undefined && (!audit || !decideWorkspace(audit, 'execute', groups).allowed)) {
+    recordGrantDifference('workspace_checkout', 'workspace', 'execute');
+  }
+  if (!profile) {
+    if (!activeRunContext()?.callerGrantsEnforced) return;
+    throw new CapabilityDeniedError({
+      resource: 'workspace', action: 'execute', address: workspaceId,
+      profileName: 'unprofiled', message: 'Workspace access denied',
+    });
+  }
   if (!decision.allowed) {
     throw new CapabilityDeniedError({
       resource: 'workspace', action: 'execute', address: decision.address ?? workspaceId,
@@ -687,7 +698,7 @@ export async function prepareElements(config: NeuronStepConfig, raw: NeuronStepC
   let prompt = config.systemPrompt ?? '';
   const path = config.userPrompt?.match(/^\{\{state\.([\w.]+)\}\}$/)?.[1];
   if (path && !prompt && !state.systemPrefix) {
-    const first = getNestedProperty(state, path)?.[0];
+    const first = getStateProperty(state, path)?.[0];
     // Carried text must not become executable template syntax.
     if (first?.role === 'system' && typeof first.content === 'string') prompt = first.content.replace(/\{(?=\{)/g, '{ ');
   }
@@ -966,7 +977,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     if (block) {
       // Insert as a template value so a worker note cannot introduce template expressions.
       const field = !config.systemPrompt && config.userPrompt.match(/^\{\{state\.([\w.]+)\}\}$/)?.[1];
-      const first = field ? getNestedProperty(state, field)?.[0] : undefined;
+      const first = field ? getStateProperty(state, field)?.[0] : undefined;
       const carried = first?.role === 'system' ? flattenSystemContent(first.content) : '';
       state.data.ws.repositoryPrompt = [carried, block].filter(Boolean).join('\n\n');
       config = { ...config, systemPrompt: [config.systemPrompt, '{{state.data.ws.repositoryPrompt}}'].filter(Boolean).join('\n\n') };
@@ -1458,7 +1469,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
       console.log('[NeuronExecutor] ====== MESSAGES FIELD MODE ======');
       console.log('[NeuronExecutor] Field name:', fieldName);
 
-      const messagesArray = getNestedProperty(state, fieldName);
+      const messagesArray = getStateProperty(state, fieldName);
 
       // Debug: log what we got
       console.log('[NeuronExecutor] Looking for messages at field:', fieldName);
@@ -2106,7 +2117,7 @@ async function buildBaseMessagesForToolLoop(
 
   if (messagesFieldMatch) {
     const fieldName = messagesFieldMatch[1];
-    const messagesArray = getNestedProperty(state, fieldName);
+    const messagesArray = getStateProperty(state, fieldName);
     if (!Array.isArray(messagesArray)) {
       // Non-array: fall through to string rendering (same fix as main executor)
       console.log('[NeuronExecutor] buildBaseMessages: field not array, treating as string prompt', fieldName);

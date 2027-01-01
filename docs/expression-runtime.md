@@ -1,15 +1,28 @@
 # Running graph expressions
 
-Build with Node 24 on the target Linux architecture (x86-64 or arm64), a C compiler, Linux UAPI headers and Node headers. Run `npm run build` before testing or packaging. Deploy the complete `dist` tree including `expression/child.cjs` and `expression/filter.node`. Rebuild for each target architecture. Run the worker under an unprivileged account. A root worker starts children as uid and gid 65534, which must be able to traverse the install path and load the filter.
+## Build and deployment
 
-The host must permit unprivileged seccomp with thread synchronization. An unsupported host, missing filter or failed installation stops complex evaluation. There is no fallback to evaluating JavaScript in the worker. Check deployment with `npx vitest run tests/security/expression-process.test.ts` in the build workspace. These tests exercise socket and file denial outside the VM.
+Use Node 24 on Linux. For development, `npm run build` uses the host C compiler, Node headers and Linux UAPI headers. On Alpine install build-base and linux-headers in the build stage and supply matching Node headers. The release workflow supplies Zig for `npm pack` and `npm publish`. To reproduce locally set ZIG to a Zig executable or put zig on PATH. The prepack step cross-compiles both Linux filters against musl headers. They use Node-API and resolve libc functions in the loading process, with no dependency on a glibc loader. A failed compilation stops packaging.
 
-## What a call does
+Deploy the entire dist tree including child.cjs, filter-x64.node and filter-arm64.node. The runtime needs no compiler or extra capabilities. Run as an ordinary user with access to a temporary directory. A root worker drops child uid and gid to 65534, which must be able to traverse the install path.
 
-Plain template paths read own data properties in the worker. Complex expressions use a fresh VM context inside a child process. Only the fixed program and filter path enter the command line. A dedicated pipe carries the expression, pruned JSON data and the result. The child receives an empty environment. Reserved runtime objects and the `_secrets` map are omitted from expression scope. Use direct placeholders for authorized secret references. An expression selecting a named secret with `||` sees an opaque reference that the worker resolves only when returned intact. String operations on secret contents are unsupported. Values already copied into ordinary graph fields are graph data.
+Run `node scripts/check-expression.cjs /path/to/dist` under the actual worker user and container policy on each architecture before rollout. It exercises a standalone evaluation, reuse, a large input, file and socket denial outside the VM and a simulated missing filter. Expect one diagnostic about missing isolation during this check. The host must permit unprivileged seccomp with thread synchronization. A missing, incompatible or rejected filter logs an operator error once per worker thread and fails complex calls. No graph code runs in the worker as a fallback. Display templates can still keep unresolved source text. Plain paths remain available.
 
-Each worker thread retains at most two idle children. Each belongs to a single run context and expires after 15 seconds of inactivity. Calls without a run context use a fresh child each time. The synchronous renderer waits for its result, including process startup on a cold call.
+## Execution and limits
 
-The default expression budget is 250 ms. A CPU-starved call may retry once with 2 seconds. The parent has a separate deadline covering startup, I/O, scope loading and result serialization. A failed exchange discards its child. Limits include a 160 MiB V8 old generation, a 1.5 GiB virtual address space per child, a 64 MiB frame in either direction, one million copied values and 256 Ki UTF-16 code units of source. Use normal worker concurrency and container memory limits as well.
+Plain template paths read own data properties locally. The general evaluator also handles simple data lookups locally. Missing intermediate fields and inherited members need JavaScript semantics. Complex expressions use a fresh VM context in a child with an empty environment and private working directory. Only fixed code and the filter path enter the command line. The child installs the filter before reading request data.
 
-The child returns data. Function and promise results are unsupported. Code that requires live references, accessors or custom prototypes must first convert those values to data.
+Reserved runtime objects and the _secrets map are omitted from expression scope. A named secret used with || is an opaque reference, resolved only when returned intact. Use direct placeholders for authorized secrets. Values already copied into ordinary graph fields are graph data. Results are data, including dates, undefined, bigints and special numbers. Functions and promises are rejected.
+
+Each worker thread keeps two idle processes, each tied to one live run object. A third owner evicts the least recently used process. Idle processes expire after 15 seconds. Calls outside a run use one fresh process each. Evaluation blocks the worker thread. The default budget is 250 ms with one 2 s retry on CPU starvation. A separate monotonic deadline covers startup, I/O and serialization. A failed exchange discards the child and fails the call without replay. A later call starts clean. Limits include 160 MiB of V8 old generation, 1.5 GiB virtual address space per child, a 64 MiB frame in each direction, one million copied values and 256 Ki UTF-16 code units of source. Keep container and worker concurrency limits in place.
+
+## Reproduce measurements
+
+Build first. Unpack the trusted baseline under node_modules/.baseline so dependencies resolve. Run the following offline with checked-in fixtures only. The baseline evaluates source in the benchmark process.
+
+```sh
+node scripts/compare-expressions.cjs node_modules/.baseline/dist
+node scripts/bench-expression-chat.mjs node_modules/.baseline/dist
+```
+
+The comparison uses a fixed sample scope, pins current-time reads and compares values and exception names and messages. It excludes the two probes that deliberately exhaust memory or hang serialization. Static extraction cannot cover generated source or every branch. The chat harness invokes run(), compilation, two transforms and a neuron. The model, account lookup, queue, checkpoints and Redis are in memory. Fifty independent chats start together on one event loop. Under this load alternating owners repeatedly pay startup costs. Measure on target hardware before setting concurrency.

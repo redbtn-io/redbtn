@@ -4,7 +4,7 @@
  * Executes data transformations on arrays and objects.
  * Supports map, filter, and select operations with template rendering.
  */
-import { getNestedProperty, renderTemplate, resolveValue } from '../templateRenderer';
+import { getNestedProperty, getStateProperty, renderTemplate, resolveValue } from '../templateRenderer';
 import { extractJSON } from '../../../utils/json-extractor';
 // `../../../globalState` is a plain re-export of the GlobalStateClient class —
 // no module-level side effects, so a static import is safe. It used to be a
@@ -95,11 +95,11 @@ export async function executeTransform(config: TransformStepConfig, state: any):
                 inputData = await client.getValue(namespace, key);
             } else {
                 // Get input data from state (handles nested paths)
-                inputData = getNestedProperty(state, config.inputField);
+                inputData = getStateProperty(state, config.inputField);
                 // Fallback: try data. prefix if not found (migration support)
                 if (inputData === undefined && !config.inputField.startsWith('data.') && !config.inputField.startsWith('state.')) {
                     const dataPath = `data.${config.inputField}`;
-                    const dataValue = getNestedProperty(state, dataPath);
+                    const dataValue = getStateProperty(state, dataPath);
                     if (dataValue !== undefined) {
                         if (DEBUG)
                             console.log(`[TransformExecutor] Using data. prefix for '${config.inputField}'`);
@@ -715,11 +715,11 @@ function executeConcatOperation(config: TransformStepConfig, rawInputData: any, 
         throw new Error('Concat operation requires value or concatWith (second array field name)');
     }
     // Get second array from state (handles nested paths)
-    let rawSecond = getNestedProperty(state, secondArrayField);
+    let rawSecond = getStateProperty(state, secondArrayField);
     // Fallback: try data. prefix if not found (migration support)
     if (rawSecond === undefined && !secondArrayField.startsWith('data.') && !secondArrayField.startsWith('state.')) {
         const dataPath = `data.${secondArrayField}`;
-        const dataValue = getNestedProperty(state, dataPath);
+        const dataValue = getStateProperty(state, dataPath);
         if (Array.isArray(dataValue) || unwrapMessageEnvelope(dataValue).unwrapped) {
             if (DEBUG)
                 console.log(`[ConcatOperation] Using data. prefix for '${secondArrayField}'`);
@@ -816,7 +816,7 @@ function executeConcatOperation(config: TransformStepConfig, rawInputData: any, 
  * @returns Array of message objects with role and content
  */
 function executeBuildMessagesOperation(config: TransformStepConfig, state: any): Array<{ role: string; content: string | unknown[] }> {
-    return buildMessagesOpExternal(config, state, { renderTemplate, getNestedProperty });
+    return buildMessagesOpExternal(config, state, { renderTemplate, getNestedProperty: getStateProperty });
 }
 
 /**

@@ -77,6 +77,21 @@ describe('EnvironmentManager — acquire()', () => {
     expect(manager.ids()).toEqual(['env_a']);
   });
 
+  it('separates pending and warm sessions by caller, target, checkout and key', async () => {
+    const env = buildEnv({ environmentId: 'shared' });
+    const sessions = await Promise.all([
+      manager.acquire(env, 'key', 'alice'),
+      manager.acquire(env, 'key', 'bob'),
+      manager.acquire(env, 'rotated', 'alice'),
+      manager.acquire({ ...env, host: 'new-host' }, 'key', 'alice'),
+      manager.acquire({ ...env, checkoutId: 'other' }, 'key', 'alice'),
+    ]);
+    expect(new Set(sessions).size).toBe(5);
+    expect(await manager.acquire(env, 'key', 'bob')).toBe(sessions[1]);
+    await manager.forceClose('shared');
+    expect(manager.size()).toBe(0);
+  });
+
   it('warm acquire returns the same session instance', async () => {
     const env = buildEnv({ environmentId: 'env_warm' });
     const a = await manager.acquire(env, 'key', 'user_a');

@@ -51,6 +51,11 @@ export function activeCapabilityScope(): string | undefined {
   return activeRun.getStore()?.profile;
 }
 
+/** Trusted enclosing scope even when an input mapping starts with empty data. */
+export function enclosingGrantScope(): string | undefined {
+  return activeRun.getStore()?.scope;
+}
+
 /** The subgraphs this code runs inside, outermost first. Empty in the run's own graph. */
 export function activeSubgraphs(): readonly string[] {
   return activeRun.getStore()?.subgraphs ?? [];

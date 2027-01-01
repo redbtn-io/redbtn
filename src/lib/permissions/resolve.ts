@@ -1,6 +1,6 @@
 import { isFailClosedResource, normalizeProfile } from './enforce';
 import { loadAccountDoc } from '../accounts/account-doc';
-import { intersectProfiles } from './constrain';
+import { constrainProfile, intersectProfiles } from './constrain';
 import type { CapabilityProfile } from './types';
 
 /**
@@ -39,7 +39,7 @@ export async function resolveRunProfile(
   const graph = resolveCapabilityProfile(config);
   if (!graph && (config as { capabilities?: unknown } | null)?.capabilities != null) return denied;
   const supplied = override === undefined ? null : normalizeProfile(override) ?? denied;
-  const request = graph && supplied ? intersectProfiles(supplied, graph) : graph ?? supplied;
+  const request = graph && supplied ? constrainProfile(supplied, graph) : graph ?? supplied;
   try {
     const account = await loadAccountDoc(caller);
     if (!account) return denied;
@@ -53,4 +53,30 @@ export async function resolveRunProfile(
   } catch {
     return denied;
   }
+}
+
+// During rollout keep the previous decision (including its exact override
+// semantics) and compare at the point of use. Neither profile enters state.
+export async function resolveRunGrants(
+  config: unknown, caller: string, override?: CapabilityProfile, auditParent?: CapabilityProfile | null,
+) {
+  const enforce = process.env.REDBTN_CALLER_GRANTS === 'enforce';
+  const candidate = enforce || auditParent === undefined
+    ? override : auditParent ?? { name: 'override', capabilities: [] };
+  const proposed = await resolveRunProfile(config, caller, candidate);
+  const declared = resolveCapabilityProfile(config);
+  const legacy = override
+    ? constrainProfile(normalizeProfile(override) ?? { name: 'override', capabilities: [] }, declared)
+    : declared;
+  return {
+    capabilityProfile: (enforce ? proposed : legacy) ?? undefined,
+    capabilityProfileIsOverride: enforce || !!override,
+    callerGrantAudit: enforce ? undefined : { profile: proposed },
+    callerGrantsEnforced: enforce,
+  };
+}
+
+export function recordGrantDifference(tool: string, resource: string, action: string): void {
+  // Low cardinality. No arguments, selectors, credentials or principal IDs.
+  console.warn(JSON.stringify({ event: 'caller_grant_would_deny', tool, resource, action }));
 }

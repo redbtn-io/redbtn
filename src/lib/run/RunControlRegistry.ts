@@ -212,6 +212,8 @@ export interface RunControlContext {
    * Set for every run resolved against the caller's account.
    */
   capabilityProfileIsOverride?: boolean;
+  callerGrantsEnforced?: boolean;
+  callerGrantAudit?: { profile: import('../permissions/types').CapabilityProfile | null };
   /** Who the run acts for, from its options. What state says is checked against it (`pin-identity.ts`). */
   identity?: Readonly<{ userId: string; callerUserId?: string; secretsIdentity?: string; accountTier?: number; previousRunId?: string; conversationId?: string }>;
   /** Server-supplied owner and actual graph. Never read either from a tool's arguments. */
@@ -320,6 +322,8 @@ export class RunControlRegistry {
       | 'meteringClient'
       | 'capabilityProfile'
       | 'capabilityProfileIsOverride'
+      | 'callerGrantAudit'
+      | 'callerGrantsEnforced'
       | 'privateDesktop'
       | 'identity'
       | 'elements'
@@ -369,6 +373,8 @@ export class RunControlRegistry {
       | 'meteringClient'
       | 'capabilityProfile'
       | 'capabilityProfileIsOverride'
+      | 'callerGrantAudit'
+      | 'callerGrantsEnforced'
     >>,
   ): void {
     const ctx = this.contexts.get(runId);

@@ -58,6 +58,12 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
       expect(reads()).toBe(0);
     });
 
+    it('retains the caller ceiling when mapping input into a nested graph', async () => {
+      vi.stubEnv('REDBTN_CALLER_GRANTS', 'enforce');
+      await jailed([[subgraph('inner', { inputMapping: { q: 'state.data.query' } })]], graph('inner', [[read]]));
+      expect(reads()).toBe(0);
+    });
+
     it('is not the one of another run', async () => {
       let scope: unknown;
       let finish = () => {};

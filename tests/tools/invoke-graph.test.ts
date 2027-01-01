@@ -617,6 +617,21 @@ describe('invoke_graph — a parent run handed a grant keeps it in the child', (
     }
   });
 
+  test.each([true, false])('forwards the verified connection caller (wait=%s)', async wait => {
+    const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
+    const { withPrivateDesktopRun } = await import('../../src/lib/run/private-desktops');
+    const run = runControlRegistry.register('parent-linked', 'w', {
+      identity: { userId: 'user-1', callerUserId: 'linked' },
+    });
+    try {
+      expect(await withPrivateDesktopRun(run, () => invokeFrom('parent-linked', wait))).toMatchObject({
+        userId: 'user-1', connectionIdentityUserId: 'linked',
+      });
+    } finally {
+      runControlRegistry.unregister('parent-linked');
+    }
+  });
+
   test('passes nothing when the parent profile is its own graph declaration', async () => {
     const { runControlRegistry } = await import('../../src/lib/run/RunControlRegistry');
     runControlRegistry.register('parent-declared', 'w', { capabilityProfile: grant });

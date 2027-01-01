@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const ts = require('typescript');
 const path = require('node:path');
 const { performance } = require('node:perf_hooks');
-const { isDeepStrictEqual } = require('node:util');
+const { isDeepStrictEqual, types } = require('node:util');
 const before = require(path.resolve(process.argv[2], 'lib/nodes/universal/safeExpression.js'));
 const after = require('../dist/lib/nodes/universal/safeExpression.js');
 const { withPrivateDesktopRun } = require('../dist/lib/run/private-desktops.js');
@@ -28,7 +28,17 @@ function walk(value, key) {
 }
 
 function visit(node) {
+  if (ts.isTaggedTemplateExpression(node) && node.tag.getText() === 'String.raw' &&
+      ts.isNoSubstitutionTemplateLiteral(node.template) && ts.isCallExpression(node.parent) &&
+      node.parent.expression.getText() === 'evaluateExpression') {
+    add(node.template.rawText, true);
+    return;
+  }
   if (ts.isStringLiteralLike(node)) {
+    // Keep deliberate OOM and hung-serialization tests in the isolated
+    // suite only. The old runtime can hang the benchmark host indefinitely.
+    if (node.getSourceFile().fileName.endsWith('expression-process.test.ts') &&
+        /new ArrayBuffer|while\s*\(/.test(node.text)) return;
     const p = node.parent;
     const list = ts.isArrayLiteralExpression(p) && ts.isVariableDeclaration(p.parent) && p.parent.name.getText() === 'ESCAPES';
     add(node.text, list || (ts.isVariableDeclaration(p) && p.name.getText() === 'expr') ||
@@ -38,11 +48,10 @@ function visit(node) {
   }
   ts.forEachChild(node, visit);
 }
-for (const root of ['data', 'ops', 'tests']) {
+for (const root of ['data', 'ops', 'tests', 'scripts', 'src'].filter(r => fs.existsSync(r))) {
   for (const file of fs.readdirSync(root, { recursive: true })) {
     const full = path.join(root, file);
-    // Never evaluate the new process-limit probes under the baseline runtime.
-    if (file.endsWith('expression-process.test.ts')) continue;
+    if ((root === 'scripts' || root === 'src') && !/seed/i.test(file)) continue;
     if (/\.json$/.test(file)) {
       try { walk(JSON.parse(fs.readFileSync(full, 'utf8'))); } catch { console.warn('Skipping non-JSON', file); }
     } else if (/\.[cm]?[tj]s$/.test(file)) {
@@ -51,12 +60,26 @@ for (const root of ['data', 'ops', 'tests']) {
   }
 }
 const scope = { state: { data: { x: 2, msg: 'hi', list: [1, 2, 3] }, items: [{ id: 1 }, { id: 2 }], a: 3, b: 4, flag: true }, parameters: {} };
+// Preserve own undefined fields, invalid dates, NaN, -0 and array holes.
+// Normalize realm prototypes, never stringify away type differences.
+function canonical(v) {
+  if (types.isDate(v)) return ['date', v.getTime()];
+  if (types.isPromise(v) || typeof v === 'function') return ['unsupported'];
+  if (v && typeof v === 'object') {
+    return [Array.isArray(v) ? v.length : 'object', Object.keys(v).map(k => [k, canonical(v[k])])];
+  }
+  return [typeof v, v];
+}
 function outcome(api, expr) {
   try {
-    const v = api.evaluateExpression(expr, scope);
-    return [typeof v, JSON.stringify(v)?.replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/g, '<instant>')];
-  } catch { return ['error']; }
+    return canonical(api.evaluateExpression(expr, scope));
+  } catch (err) { return ['error', err.name, err.message]; }
 }
+for (const expr of [
+  'new Date(123456789)', 'new Date(NaN)', '({a: undefined, b: [undefined, new Date(0)]})',
+  '[NaN, Infinity, -Infinity, -0, 12345678901234567890n]', '"x".repeat(8 * 1024 * 1024)',
+  'state.data.missing.field', '(() => {throw new Error("x".repeat(2048))})()', 'state.data.x +',
+]) corpus.add(expr);
 function bench(api, expr, batch = 500) {
   const times = [];
   for (let j = 0; j < 6; j++) {
@@ -75,15 +98,34 @@ withPrivateDesktopRun({ runId: 'bench' }, () => {
   for (const expr of ['state.data.x', 'state.data.x + 1', 'state.items.map(i => i.id)']) {
     console.log(expr, 'microseconds before/after', bench(before, expr), bench(after, expr));
   }
-  let changed = 0;
+  let changed = 0, rejected = 0;
   let errors = 0;
-  for (const expr of corpus) {
+  for (const source of corpus) {
+    // Pin only the wall clock reads, preserving real Date values and formatting.
+    const expr = source.replace(/\bnew Date\(\)/g, 'new Date(1700000000000)').replace(/\bDate.now\(\)/g, '1700000000000');
     const a = outcome(before, expr);
     const b = outcome(after, expr);
-    if (!isDeepStrictEqual(a, b)) {
+    if (a[0] === 'unsupported' && b[0] === 'error' && b[2].endsWith('Expected a data value')) {
+      rejected++;
+      console.log('Rejected non-data', expr.slice(0, 96));
+    } else if (!isDeepStrictEqual(a, b)) {
       changed++;
-      console.log('Difference', expr.slice(0, 96), a[0], b[0]);
+      console.log('Difference', expr.slice(0, 96), a[0], b[0], a[0] === 'error' ? a[2].slice(0,120) : '', b[0] === 'error' ? b[2].slice(0,120) : '');
     } else if (a[0] === 'error') errors++;
   }
-  console.log({ total: corpus.size, errors, changed });
+  console.log({ total: corpus.size, errors, rejected, changed });
+  if (changed) process.exitCode = 1;
 });
+
+// Synchronous evaluation on a single worker thread. Give every call a
+// separate run owner so this includes cold starts and pool eviction.
+for (const expr of ['state.data.x', 'state.data.x + 1']) {
+  for (const [name, api] of [['before', before], ['after', after]]) {
+    const started = performance.now();
+    for (let i = 0; i < 50; i++) {
+      const actual = withPrivateDesktopRun({ runId: 'cold-' + i }, () => api.evaluateExpression(expr, scope));
+      if (actual !== (expr.includes('+') ? 3 : 2)) throw Error('Unexpected result');
+    }
+    console.log(name, expr, '50 owners, mean us', ((performance.now() - started) * 20).toFixed(1));
+  }
+}

@@ -31,7 +31,7 @@ const runtimeFields = new Set([
 ]);
 
 export function isRuntimePath(path: string): boolean {
-    return runtimeFields.has(path.split('.', 1)[0]);
+    return runtimeFields.has(path.split('.', 1)[0].split('[', 1)[0]);
 }
 
 // Bound expansion before stringify, including repeated references to a large
@@ -127,13 +127,26 @@ export function evaluateExpression(
     }
 
     if (expression.length > 256 * 1024) throw new SafeExpressionError('Expression too long');
-    // Only walk own data. A missing intermediate may still be an error in
-    // JavaScript, so leave that case to the normal evaluator.
-    if (/^(?:state|parameters)(?:\.[A-Za-z_$][\w$]*)+$/.test(expression)) {
-        if (expression.startsWith('state.') && isRuntimePath(expression.slice(6))) return undefined;
-        const value = getByPath(scope, expression);
-        if (value === null || typeof value === 'string' || typeof value === 'boolean' ||
-            (typeof value === 'number' && Number.isFinite(value))) return value;
+    // An absent final field is undefined. Missing intermediates and
+    // inherited members still need JavaScript's normal errors and semantics.
+    const simple = /^(?:state|parameters)(?:\.[A-Za-z_$][\w$]*)+$/.test(expression);
+    if (simple) {
+        const parts = expression.split('.');
+        if (parts[0] === 'state' && runtimeFields.has(parts[1])) return undefined;
+        let value: unknown = scope;
+        for (const [index, key] of parts.entries()) {
+            if (typeof value !== 'string' && !Array.isArray(value) && !isPlainObject(value)) break;
+            const field = Object.getOwnPropertyDescriptor(value, key);
+            if (!field) {
+                if (index === parts.length - 1 && !(key in Object(value))) return undefined;
+                break;
+            }
+            if (!('value' in field) || (!field.enumerable && key !== 'length')) break;
+            value = field.value;
+            if (index !== parts.length - 1) continue;
+            if (value == null || typeof value === 'string' || typeof value === 'boolean') return value;
+            if (typeof value === 'number') return Number.isFinite(value) ? value || 0 : null;
+        }
     }
     // Copy only what the expression can reach (see scopePruning.ts). Variables
     // it never names are left out and bound as undefined below.
@@ -143,6 +156,11 @@ export function evaluateExpression(
     try {
         const references = new Map<string, string>();
         const scopeJson = serializeScope(scope, bound, plan, expression, references);
+        // Object paths return the same detached JSON data as the VM.
+        if (simple) {
+            const resolved = getByPath(JSON.parse(scopeJson), expression);
+            if (resolved !== undefined) return resolved;
+        }
         const bindings = bound
             .map((key) => `const ${key}=__s[${JSON.stringify(key)}];`)
             .join('');
@@ -203,6 +221,7 @@ export function getByPath(data: unknown, path: string): unknown {
             if (typeof current !== 'object' && typeof current !== 'string') return undefined;
             const field = Object.getOwnPropertyDescriptor(current, token);
             if (!field || !('value' in field) || typeof field.value === 'function') return undefined;
+            if (field.value === process || field.value === process.env) return undefined;
             current = field.value;
         }
     }

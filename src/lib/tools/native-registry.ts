@@ -13,7 +13,8 @@ import type { ToolAnnotations } from './tool-annotations';
 import type { ToolEffect } from './all/effect';
 import { callTool, searchTools } from './all/meta';
 import { registerElements } from './native/elements';
-import { getCapabilityProfile } from '../run/contextLookup';
+import { recordGrantDifference } from '../permissions/resolve';
+import { getAuditProfile, getCapabilityProfile } from '../run/contextLookup';
 import { enforceToolCapability, isFailClosedResource } from '../permissions/enforce';
 import { CapabilityDeniedError } from '../permissions/types';
 import { persistDenial } from '../permissions/persist-denial';
@@ -563,6 +564,14 @@ export class NativeToolRegistry {
       // has to reach enforce. (Previously this was `if (profile)`, which skipped
       // enforcement entirely for unprofiled runs and defeated fail-closed.)
       enforceToolCapability(profile ?? null, name, args ?? {}, resolved ?? undefined);
+      const proposed = getAuditProfile(context?.state);
+      if (proposed !== undefined) {
+        try {
+          enforceToolCapability(proposed, name, args ?? {}, resolved ?? undefined);
+        } catch (err) {
+          if (err instanceof CapabilityDeniedError) recordGrantDifference(name, err.resource, err.action);
+        }
+      }
     } catch (err) {
       if (err instanceof CapabilityDeniedError) {
         if (err.resource === 'elements') {
@@ -574,7 +583,7 @@ export class NativeToolRegistry {
         // (already live in prod) are ALWAYS enforced — shadow only relaxes the new
         // fail-closed exec/computer resources.
         const shadow =
-          name !== 'private_desktop' && process.env.PERMISSIONS_SHADOW === 'true' && isFailClosedResource(err.resource);
+          !activeRunContext()?.callerGrantsEnforced && name !== 'private_desktop' && process.env.PERMISSIONS_SHADOW === 'true' && isFailClosedResource(err.resource);
         console.warn(
           `[NativeRegistry] capability ${shadow ? 'SHADOW-' : ''}DENY: tool=${name} ` +
             `resource=${err.resource} action=${err.action} address=${err.address} profile=${err.profileName}`,
@@ -591,6 +600,9 @@ export class NativeToolRegistry {
         void auditAttempt(context, name, err.resource, err.action, err.address, 'blocked', 'shadow_capability');
       }
       else {
+        if (activeRunContext()?.callerGrantsEnforced) {
+          return { isError: true, content: [{ type: 'text', text: 'Could not verify caller grants.' }] };
+        }
         if (tool.server === 'elements') {
           return { isError: true, content: [{ type: 'text', text: 'Check the Elements grant before trying again.' }] };
         }

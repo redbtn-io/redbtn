@@ -63,6 +63,7 @@ import type {
   NativeMcpResult,
 } from '../native-registry';
 import { isSystemResource } from '../../system-resource';
+import { activeRunContext } from '../../run/private-desktops';
 import { getGraphRegistry, getNeuronRegistry, getMemory, getMcpClient, getRunPublisher, getOverrideCeiling } from '../../run/contextLookup';
 import { MODEL_DRIVEN_STATE_KEY, isModelDrivenState } from '../caller-trust';
 import { followChild } from '../../run/waiting';
@@ -422,7 +423,13 @@ const invokeGraphTool: NativeToolDefinition = {
     // still its ceiling (run()). A parent without an override passes nothing
     // and the child runs on its own graph's profile, as before.
     const inheritedProfile = getOverrideCeiling(context?.state);
-    const inheritedOverride = inheritedProfile ? { capabilityProfileOverride: inheritedProfile } : {};
+    // The publisher identifies the owner. Delegated child runs must keep
+    // resolving connections and account grants for the verified caller.
+    const delegated = activeRunContext()?.identity?.callerUserId;
+    const inheritedOverride = {
+      ...(inheritedProfile ? { capabilityProfileOverride: inheritedProfile } : {}),
+      ...(delegated ? { connectionIdentityUserId: delegated } : {}),
+    };
 
     // Generate child runId up front so we can return it immediately for
     // wait:false. `run()` accepts the runId in its options.
