@@ -78,14 +78,17 @@ export function errorTurnNote(kind: ResponseKind): string {
 }
 
 /**
- * Format a compact, clearly-labelled note for an interrupted turn
- * in the model's context showing what tools finished and any partial output.
+ * Format a clearly-labelled note for an interrupted turn in the model's
+ * context: which tools finished, and all of the text that was written, because
+ * the person may have read it. Never an empty message, also when there is
+ * neither.
  */
 export function formatInterruptedTurnNote(message: {
   content?: unknown;
   toolExecutions?: Array<{
     tool?: string;
     name?: string;
+    toolName?: string;
     parameters?: unknown;
     result?: unknown;
     status?: string;
@@ -94,9 +97,10 @@ export function formatInterruptedTurnNote(message: {
 }): string {
   const parts: string[] = ['[Note: This turn was interrupted by the user while executing.'];
 
-  if (Array.isArray(message.toolExecutions) && message.toolExecutions.length > 0) {
-    const toolSummaries = message.toolExecutions.map((t) => {
-      const name = t.tool || t.name || 'tool';
+  const finished = (Array.isArray(message.toolExecutions) ? message.toolExecutions : []).filter((t) => t.status !== 'running');
+  if (finished.length > 0) {
+    const toolSummaries = finished.map((t) => {
+      const name = t.tool || t.name || t.toolName || 'tool';
       let resStr = '';
       if (t.result !== undefined && t.result !== null) {
         let raw = typeof t.result === 'string' ? t.result : JSON.stringify(t.result);
@@ -112,12 +116,9 @@ export function formatInterruptedTurnNote(message: {
 
   const rawContent = typeof message.content === 'string' ? message.content : '';
   const partial = rawContent.trim();
-  if (partial) {
-    const snippet = partial.length > 300 ? partial.slice(0, 297) + '...' : partial;
-    parts.push(`Partial output before interrupt: "${snippet}".`);
-  }
+  if (partial) parts.push(`Partial output before interrupt: "${partial}".`);
+  if (parts.length === 1) parts.push('Nothing was written or finished before that.');
 
-  parts.push(']');
-  return parts.join(' ');
+  return `${parts.join(' ')} ]`;
 }
 

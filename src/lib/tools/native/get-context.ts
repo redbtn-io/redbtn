@@ -16,6 +16,8 @@ import { resolveCallerUserId, checkConversationAccess } from './_conversation-ac
 import { isUsableConversationId } from '../../conversation/conversation-id';
 import { errorTurnNote, formatInterruptedTurnNote } from '../../conversation/response-kind';
 import { withAttachmentLines } from '../../conversation/attachments';
+import type { CurrentTurn } from '../../conversation/message-order';
+import { resolveAttachmentSource } from '../../nodes/universal/executors/multimodalMessage';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -50,6 +52,24 @@ function getMemoryManager(): MemoryManager {
     _memoryManager = new MemoryManager(redisUrl);
   }
   return _memoryManager;
+}
+
+/**
+ * What the run that asks was started with, if it asks for its own
+ * conversation: the messages of people `data.messages` ends with (run.ts puts
+ * them there). One without words is not among them, only its files are known.
+ */
+function currentTurn(state: AnyObject | undefined, conversationId: string): CurrentTurn | undefined {
+  const data = state?.data;
+  if (!data || (data.options && data.options.conversationId !== conversationId)) return undefined;
+  const all: AnyObject[] = Array.isArray(data.messages) ? data.messages : [];
+  const messages = all.slice(all.map((m) => m?.role !== 'user').lastIndexOf(true) + 1).map(({ content, name }) =>
+    // From an earlier call of this tool: in a group it puts the name in front.
+    ({ content: name && typeof content === 'string' && content.startsWith(`${name}: `) ? content.slice(name.length + 2) : content }));
+  const files = resolveAttachmentSource(state);
+  if (!messages.length && files.length) messages.push({ content: '' });
+  if (!messages.length) return undefined;
+  return { messages, files, runId: state?.runId ?? data.runId, agentId: data.options?.agentId };
 }
 
 const getContext: NativeToolDefinition = {
@@ -250,8 +270,10 @@ const getContext: NativeToolDefinition = {
       }
 
       // Fetch recent messages within token limit
+      const current = currentTurn(context?.state, conversationId);
       const loaded = await mm.getContextForConversation(conversationId, {
         includeErrorTurns: errorTurns !== 'omit',
+        ...(current ? { current } : {}),
       });
       const recentMessages = loaded.map((m) => {
         if (m.kind === 'interrupted') {

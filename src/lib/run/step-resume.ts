@@ -8,19 +8,25 @@
  * The interrupted run (A) keeps a per-step record of its in-flight work in
  * Redis (`run:step-resume:{runA}`, field = step key):
  *   - API neurons: the tool-loop transcript (system/user/assistant tool_calls/
- *     tool results), written after every iteration and on abort, with a
- *     synthetic "interrupted before completion" result for any call that never
- *     returned.
+ *     tool results), written after every iteration and when the run is stopped
+ *     or steered, with a synthetic "interrupted before completion" result for
+ *     any call that never returned, and with the text of an answer that was cut
+ *     off. This is the ONE place a continued step gets the earlier work from:
+ *     of the conversation it takes only what the person has said since.
  *   - CLI neurons (claude-code, agy-cli, codex-cli): the session/conversation/thread id (known
  *     before or captured the moment the CLI emits it) and, on abort, the CLI's
  *     own transcript files, so the session can be resumed on any worker.
- * A completed step deletes its record.
+ * A completed step deletes its record, and the one it continued.
+ *
+ * A run can be stopped before it reaches the step. It has no record then, only
+ * the note which run it continues (`noteContinuedRun`), and the next one goes
+ * on from there.
  *
  * The continuing run (B) is started with `resumeFromRunId = A`, which the
  * engine surfaces as `state.data.previousRun`. When B executes the SAME step
  * (same graph node id + step index) it consumes A's record: the API loop is
- * seeded with A's messages and the CLI `--resume`s A's session, then the new
- * prompt is appended behind an [INTERRUPT NOTICE]. Nothing per graph beyond
+ * seeded with A's messages and the CLI `--resume`s A's session, then whatever the
+ * person has said since is appended behind an [INTERRUPT NOTICE]. Nothing per graph beyond
  * passing `resumeFromRunId`. A step opts out with `continueInterrupted: false`.
  *
  * Not checkpoint-based on purpose: LangGraph only checkpoints at node
@@ -28,10 +34,14 @@
  */
 import * as zlib from 'zlib';
 import { createHash } from 'node:crypto';
+import { forStoredRun } from './stored-state';
+import { redactSensitive } from '../utils/redact-sensitive';
 import { RunKeys } from './types';
 import { getRunPublisher } from './contextLookup';
 import { activeRunContext } from './private-desktops';
 import { CHECK_IN } from './lane';
+import { shownFile, type AttachmentRef } from '../conversation/attachments';
+import { mergeMessageContent } from '../nodes/universal/executors/normalizeMessages';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -51,6 +61,15 @@ export interface StoredMessage {
   tool_call_id?: string;
   name?: string;
   additional_kwargs?: AnyObject;
+  /** By their place in `content`: the files whose pictures were there. The line of text that is there now stands for them. */
+  pictures?: Record<number, AttachmentRef>;
+}
+
+/** One message of the person, before several in a row were joined. */
+export interface PersonMessage {
+  /** The same for this message in every run (`messageKey`). */
+  key: string;
+  content: unknown;
 }
 
 export interface StepResumeRecord {
@@ -62,6 +81,10 @@ export interface StepResumeRecord {
   updatedAt: number;
   /** API: the loop transcript. */
   messages?: StoredMessage[];
+  /** API: the keys of the person's messages that were known when it was opened. */
+  said?: string[];
+  /** API: nothing was said or done since: it ends with what the person said last. */
+  idle?: boolean;
   /** CLI: 'claude-code' | 'agy-cli' | 'codex-cli' | ... */
   cli?: string;
   /** CLI: session (claude) or conversation (agy) id. */
@@ -76,9 +99,17 @@ export const MAX_RECORD_BYTES = 6 * 1024 * 1024;
 export const INTERRUPTED_TOOL_RESULT =
   'Interrupted before completion: the run was stopped while this tool call was running, so its result is unknown. ' +
   'Re-run it only if you still need it.';
+export const NOT_STARTED_TOOL_RESULT = 'Not run: the run was stopped before this call began. Make it again only if you still need it.';
 export const INTERRUPT_NOTICE_TAG = '[INTERRUPT NOTICE]';
 /** Minimum spacing of the periodic API transcript copy (see StepResumeTracker.checkpoint). */
 export const CHECKPOINT_MIN_INTERVAL_MS = 60_000;
+/** Field of a run's records that names the run it continues. No step key looks like it. */
+const CONTINUES = '_continues';
+
+/** Text the agent was still writing when it was stopped. */
+export function unfinishedText(text: string): string {
+  return `${text.trimEnd()}\n\n[Unfinished: you were stopped here. The person may have read this far.]`;
+}
 
 export function stepResumeTtlSeconds(): number {
   const raw = Number(process.env.STEP_RESUME_TTL_SECONDS);
@@ -114,6 +145,8 @@ export async function saveStepResume(
   record: StepResumeRecord,
 ): Promise<void> {
   const key = RunKeys.stepResume(runId);
+  // Providers may repeat arguments in content blocks and additional_kwargs.
+  if (record.kind === 'api') record = redactSensitive(forStoredRun(record));
   let body = JSON.stringify(record);
   if (Buffer.byteLength(body) > MAX_RECORD_BYTES && record.messages) {
     body = JSON.stringify({ ...record, messages: shrinkMessages(record.messages, MAX_RECORD_BYTES) });
@@ -148,9 +181,9 @@ export async function loadStepResume(
 
 /**
  * Load the interrupted run's record for this step, waiting briefly while the
- * interrupted step is still writing its final state (`in-progress`): the
- * continuing run is queued ~2 s after the interrupt, and a CLI step needs a
- * moment to copy its transcript after the child is killed.
+ * interrupted step is still writing its final state (`in-progress`): a CLI step
+ * needs a moment to copy its transcript after the child is killed, an API step
+ * until the tool it runs has ended. What is there after that wait is used.
  */
 export async function awaitStepResume(
   redis: StepResumeRedis,
@@ -158,15 +191,36 @@ export async function awaitStepResume(
   stepKey: string,
   opts: { kind?: 'api' | 'cli'; maxWaitMs?: number; pollMs?: number } = {},
 ): Promise<StepResumeRecord | null> {
-  const maxWait = opts.maxWaitMs ?? 15_000;
-  const poll = opts.pollMs ?? 500;
-  const deadline = Date.now() + maxWait;
   let rec = await loadStepResume(redis, runId, stepKey);
-  while (rec && rec.status === 'in-progress' && (opts.kind ?? rec.kind) === 'cli' && Date.now() < deadline) {
+  const cli = (opts.kind ?? rec?.kind) === 'cli';
+  const poll = opts.pollMs ?? (cli ? 500 : 100);
+  const deadline = Date.now() + (opts.maxWaitMs ?? (cli ? 15_000 : 1_000));
+  while (rec && rec.status === 'in-progress' && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, poll));
     rec = await loadStepResume(redis, runId, stepKey);
   }
   return rec;
+}
+
+/** Note at the start of a run which one it continues, for the case that it is stopped before its step begins. */
+export async function noteContinuedRun(redis: StepResumeRedis, runId: string, previousRunId: string): Promise<void> {
+  const key = RunKeys.stepResume(runId);
+  await redis.hset(key, CONTINUES, previousRunId);
+  await redis.expire(key, stepResumeTtlSeconds());
+}
+
+/** The record of the last run in the row that got as far as this step. */
+async function findStepResume(
+  redis: StepResumeRedis, runId: string, stepKey: string, kind: 'api' | 'cli',
+): Promise<{ record: StepResumeRecord | null; runId: string }> {
+  const seen = new Set<string>();
+  for (let id = runId; ;) {
+    const record = await awaitStepResume(redis, id, stepKey, { kind });
+    seen.add(id);
+    const before = record ? null : await redis.hget(RunKeys.stepResume(id), CONTINUES);
+    if (!before || seen.has(before) || seen.size >= 50) return { record, runId: id };
+    id = before;
+  }
 }
 
 // ─── Messages ────────────────────────────────────────────────────────────────
@@ -194,9 +248,15 @@ function messageType(m: AnyObject): string {
 
 const DATA_URL_RE = /data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g;
 
+const OMITTED = '[image omitted on resume]';
+const isPicture = (part: AnyObject): boolean => part.type === 'image_url' || part.type === 'image' || part.type === 'media';
+/** Stands for a picture that is no stored file, and tells one such picture from another. */
+const omitted = (part: AnyObject): string =>
+  `${OMITTED} ${createHash('sha256').update(JSON.stringify(part)).digest('hex').slice(0, 8)}`;
+
 function slimContent(content: unknown, isToolResult: boolean): unknown {
   if (typeof content === 'string') {
-    const s = content.replace(DATA_URL_RE, '[image omitted on resume]');
+    const s = content.replace(DATA_URL_RE, OMITTED);
     return isToolResult && s.length > MAX_TOOL_RESULT_CHARS
       ? `${s.slice(0, MAX_TOOL_RESULT_CHARS)}\n…[truncated on resume: ${s.length} chars]`
       : s;
@@ -204,11 +264,7 @@ function slimContent(content: unknown, isToolResult: boolean): unknown {
   if (Array.isArray(content)) {
     return content.map((part: AnyObject) => {
       if (!part || typeof part !== 'object') return part;
-      if (part.type === 'image_url' || part.type === 'image' || part.type === 'media') {
-        // The digest tells one picture from another (see buildContinuedMessages).
-        const digest = createHash('sha256').update(JSON.stringify(part)).digest('hex').slice(0, 8);
-        return { type: 'text', text: `[image omitted on resume] ${digest}` };
-      }
+      if (isPicture(part)) return { type: 'text', text: shownFile(part)?.line ?? omitted(part) };
       if (part.type === 'text' && typeof part.text === 'string') {
         return { ...part, text: slimContent(part.text, isToolResult) };
       }
@@ -229,6 +285,13 @@ export function toStoredMessage(m: AnyObject): StoredMessage | null {
     : null;
   if (!role) return null;
   const out: StoredMessage = { role, content: slimContent(m.content, role === 'tool') };
+  // Some providers get the name, so without it the same message would be another one.
+  if (typeof m.name === 'string' && m.name) out.name = m.name;
+  const pictures = (Array.isArray(m.content) ? m.content : []).flatMap((part: unknown, i: number) => {
+    const file = shownFile(part)?.file;
+    return file ? [[i, file] as const] : [];
+  });
+  if (pictures.length) out.pictures = Object.fromEntries(pictures);
   if (role === 'assistant') {
     if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
       out.tool_calls = m.tool_calls.map((c: AnyObject) => ({
@@ -246,10 +309,7 @@ export function toStoredMessage(m: AnyObject): StoredMessage | null {
       }
     }
   }
-  if (role === 'tool') {
-    out.tool_call_id = m.tool_call_id;
-    if (m.name) out.name = m.name;
-  }
+  if (role === 'tool') out.tool_call_id = m.tool_call_id;
   return out;
 }
 
@@ -303,10 +363,9 @@ export function noticeFor(newPrompt: string, previousRunId?: string): string {
       `gives its status and error, where unsaved work was saved, and the runs it was waiting for with how each ended. `
     : '';
   return (
-    `${INTERRUPT_NOTICE_TAG} You were interrupted mid-turn. Everything above is your own work so far, exactly as ` +
-    `you left it; a tool call that was still running did not finish. ${record}A new message has arrived. Decide from it ` +
-    `whether to continue the interrupted work or pivot: do not redo work you already did, and if the new message ` +
-    `is about something else, answer it and say what is left of the earlier task.\n\nNew message:\n${newPrompt}`
+    `${INTERRUPT_NOTICE_TAG} You were stopped because something new was said. Above is your work so far; a tool call that was ` +
+    `still running has no result. The newest message decides what happens with the unfinished task: go on with it, change it ` +
+    `or drop it. It also decides how you answer. Do not repeat work that is done. ${record}\n\nNew messages, oldest first:\n${newPrompt}`
   );
 }
 
@@ -382,13 +441,15 @@ export function claudeProjectSlug(cwd: string): string {
 export function fromStoredMessage(m: StoredMessage): AnyObject {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const lc = require('@langchain/core/messages');
+  const name = m.name ? { name: m.name } : {};
   switch (m.role) {
     case 'system':
       return new lc.SystemMessage({ content: m.content as never });
     case 'user':
-      return new lc.HumanMessage({ content: m.content as never });
+      return new lc.HumanMessage({ content: m.content as never, ...name });
     case 'assistant':
       return new lc.AIMessage({
+        ...name,
         content: (m.content ?? '') as never,
         tool_calls: (m.tool_calls ?? []).map((c) => ({ id: c.id, name: c.name, args: c.args ?? {}, type: 'tool_call' })),
         additional_kwargs: m.additional_kwargs ?? {},
@@ -398,16 +459,11 @@ export function fromStoredMessage(m: StoredMessage): AnyObject {
       return new lc.ToolMessage({
         content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? ''),
         tool_call_id: String(m.tool_call_id ?? ''),
-        ...(m.name ? { name: m.name } : {}),
+        ...name,
       });
   }
 }
 
-/**
- * The continuing run's opening: FRESH system message(s) from this run, the
- * interrupted run's transcript (its own system dropped), then this run's new
- * user turn behind the interrupt notice.
- */
 /**
  * A lane check-in without a transcript to resume: add the check-in to the
  * last user message instead of sending two user turns in a row.
@@ -428,41 +484,79 @@ export function appendToLastUser(baseMessages: AnyObject[], text: string): AnyOb
   return [...out, new lc.HumanMessage({ content: text })];
 }
 
-export function buildContinuedMessages(
-  baseMessages: AnyObject[], resumed: StoredMessage[], notice?: string, previousRunId?: string,
-): AnyObject[] {
-  const freshSystem = baseMessages.filter((m) => messageType(m) === 'system');
-  let lastUser = -1;
-  for (let i = baseMessages.length - 1; i >= 0; i--) {
-    const t = messageType(baseMessages[i]);
-    if (t === 'human' || t === 'user') {
-      lastUser = i;
-      break;
-    }
+/** The messages of the person in a request, for a step that does not hand them over one by one. */
+function personMessages(messages: AnyObject[]): PersonMessage[] {
+  return messages
+    .filter((m) => /^(human|user)$/.test(messageType(m)))
+    .map((m) => ({ key: contentText(toStoredMessage(m)?.content).trim(), content: m.content }));
+}
+
+/**
+ * What the person has said that the transcript does not have yet. `said`: what
+ * it has, by key. The two lists overlap: the history of a chat loses its oldest
+ * messages, and gets new ones at its end. The context join has already removed
+ * the run input's copy. Two messages with identical words can both be real.
+ */
+function newMessages(all: PersonMessage[], said: string[] = [], idle = false): PersonMessage[] {
+  // The last one started this run. It is new, whatever it says, unless nobody has reacted to it yet.
+  let from = Math.max(0, all.length - 1);
+  let longest = 0;
+  for (let end = 0; said.length && end < all.length - (idle ? 0 : 1); end++) {
+    let n = 0;
+    while (n <= end && n < said.length && all[end - n].key === said[said.length - 1 - n]) n++;
+    if (n > longest) [longest, from] = [n, end + 1];
   }
-  // The transcript was saved without pictures. As far as this run's own opening
-  // is the same conversation, take it from there: it has them.
-  const opening = baseMessages.filter((m) => messageType(m) !== 'system');
-  let same = true;
-  const history = closeDanglingToolCalls(resumed.filter((m) => m.role !== 'system')).map((m, i) => {
-    same &&= !!opening[i] && JSON.stringify(toStoredMessage(opening[i])) === JSON.stringify(m);
-    return same ? opening[i] : fromStoredMessage(m);
-  });
+  return all.slice(from);
+}
+
+export interface ContinueOptions {
+  /** Every message of the person in this run's own history, oldest first. */
+  person?: PersonMessage[];
+  /** Of the transcript's record. */
+  said?: string[];
+  idle?: boolean;
+  /** Pictures of the transcript, by the files its messages name. */
+  pictures?: Map<AttachmentRef, unknown>;
+}
+
+/**
+ * The continuing run's opening: FRESH system message(s) from this run, the
+ * interrupted run's transcript (its own system dropped) as the model has read
+ * it, then what the person has said since, behind the interrupt notice. After a
+ * run that had not said or done anything yet there is nothing to give notice
+ * of: the new messages just follow the earlier ones, like any in a row.
+ */
+export function buildContinuedMessages(
+  baseMessages: AnyObject[], resumed: StoredMessage[], notice?: string, previousRunId?: string, options: ContinueOptions = {},
+): AnyObject[] {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const lc = require('@langchain/core/messages');
-  const newUser = lastUser >= 0 ? baseMessages[lastUser] : null;
-  const newContent = newUser?.content;
-  let continued: AnyObject;
-  if (notice) {
-    continued = new lc.HumanMessage({ content: notice });
-  } else if (Array.isArray(newContent)) {
-    const text = contentText(newContent);
-    const rest = newContent.filter((p: AnyObject) => !(p && p.type === 'text'));
-    continued = new lc.HumanMessage({ content: [{ type: 'text', text: noticeFor(text, previousRunId) }, ...rest] as never });
-  } else {
-    continued = new lc.HumanMessage({ content: noticeFor(contentText(newContent ?? ''), previousRunId) });
+  const freshSystem = baseMessages.filter((m) => messageType(m) === 'system');
+  // A picture that is no stored file: this run may have the very same one.
+  const same = new Map<string, unknown>();
+  for (const part of baseMessages.flatMap((m) => (Array.isArray(m.content) ? m.content : []))) {
+    if (part && typeof part === 'object' && isPicture(part)) same.set(omitted(part), part);
   }
-  return [...freshSystem, ...history, continued];
+  const history = closeDanglingToolCalls(resumed.filter((m) => m.role !== 'system'));
+  const messages = history.map((m) => fromStoredMessage(!Array.isArray(m.content) ? m : {
+    ...m,
+    content: m.content.map((part: AnyObject, i) => options.pictures?.get(m.pictures?.[i] as AttachmentRef) ?? same.get(part?.text) ?? part),
+  }));
+  if (notice) return [...freshSystem, ...messages, new lc.HumanMessage({ content: notice })];
+
+  const fresh = newMessages(options.person ?? personMessages(baseMessages), options.said, options.idle);
+  let content = fresh.length ? fresh.map((m) => m.content).reduce((all, next) => mergeMessageContent(all, next)) : undefined;
+  if (options.idle) {
+    if (content === undefined) return [...freshSystem, ...messages];
+    const last = messages[messages.length - 1];
+    const joins = !!last && messageType(last) === 'human';
+    if (joins) content = mergeMessageContent((messages.pop() as AnyObject).content, content);
+    return [...freshSystem, ...messages, new lc.HumanMessage({ content: content as never, ...(joins && last.name ? { name: last.name } : {}) })];
+  }
+  const noticed = !Array.isArray(content) ? noticeFor(contentText(content), previousRunId)
+    : contentText(content).includes(INTERRUPT_NOTICE_TAG) ? content
+    : [{ type: 'text', text: noticeFor('', previousRunId) }, ...content];
+  return [...freshSystem, ...messages, new lc.HumanMessage({ content: noticed as never })];
 }
 
 /**
@@ -470,11 +564,15 @@ export function buildContinuedMessages(
  * failure degrades to "no continuation", exactly today's behaviour.
  */
 export class StepResumeTracker {
-  /** The interrupted run's record this step continues (consumed). */
+  /** The interrupted run's record this step continues. */
   resumed: StepResumeRecord | null = null;
+  /** The run that record belongs to. It is kept until this step is done, for a retry of it. */
+  private source: string | null = null;
   private lastSavedCount = -1;
   private lastSavedAt = 0;
   private messagesRef: AnyObject[] | null = null;
+  private opening = 0;
+  private said: string[] | undefined;
 
   private constructor(
     private readonly redis: StepResumeRedis | null,
@@ -518,15 +616,15 @@ export class StepResumeTracker {
       : tracker.previousRunId && tracker.previousRunId !== runId ? tracker.previousRunId : null;
     if (redis && source) {
       try {
-        const rec = await awaitStepResume(redis, source, tracker.stepKey, { kind });
-        if (rec && rec.kind === kind) {
+        // A check-in is about this run's own attempt, never about the run before.
+        const { record: rec, runId: from } = tracker.checkIn
+          ? { record: await awaitStepResume(redis, source, tracker.stepKey, { kind }), runId: source }
+          : await findStepResume(redis, source, tracker.stepKey, kind);
+        if (rec?.kind === kind) {
           tracker.resumed = rec;
-          // Consumed: a second execution of this step in THIS run (a loop)
-          // must not be seeded again. The check-in's own record is replaced
-          // by the new attempt's checkpoints.
-          if (!tracker.checkIn) await deleteStepResume(redis, source, tracker.stepKey);
+          tracker.source = from;
           (deps?.log ?? console.log)(
-            `[StepResume] ${tracker.stepKey}: continuing ${tracker.checkIn ? 'the silent attempt of' : 'interrupted'} run ${source} ` +
+            `[StepResume] ${tracker.stepKey}: continuing ${tracker.checkIn ? 'the silent attempt of' : 'interrupted'} run ${from} ` +
               `(${kind}${rec.messages ? `, ${rec.messages.length} messages` : ''}${rec.sessionId ? `, session ${rec.sessionId}` : ''})`,
           );
         }
@@ -541,19 +639,31 @@ export class StepResumeTracker {
     return !!this.redis && !!this.runId;
   }
 
+  /** API: the files whose pictures the transcript has lost, by message, and those of the new messages after them. */
+  files(person: PersonMessage[] = []): AttachmentRef[][] {
+    const files = (this.resumed?.messages ?? []).map((m) => Object.values(m.pictures ?? {}));
+    if (!files.some((list) => list.length)) return [];
+    const fresh = newMessages(person, this.resumed?.said, this.resumed?.idle);
+    return [...files, ...fresh.map((m) => (Array.isArray(m.content) ? m.content.flatMap((part) => shownFile(part)?.file ?? []) : []))];
+  }
+
   /** API: the opening messages for this step (seeded when continuing). */
-  seed(baseMessages: AnyObject[]): AnyObject[] {
-    const msgs = this.resumed?.messages?.length
-      ? buildContinuedMessages(baseMessages, this.resumed.messages, this.checkIn ? CHECK_IN : undefined, this.previousRunId)
+  seed(baseMessages: AnyObject[], options: Pick<ContinueOptions, 'person' | 'pictures'> = {}): AnyObject[] {
+    const person = options.person ?? personMessages(baseMessages);
+    const { said, idle, messages } = this.resumed ?? {};
+    const msgs = messages?.length
+      ? buildContinuedMessages(baseMessages, messages, this.checkIn ? CHECK_IN : undefined, this.previousRunId, { ...options, person, said, idle })
       : this.checkIn ? appendToLastUser(baseMessages, CHECK_IN) : [...baseMessages];
+    this.said = person.map((m) => m.key);
+    this.opening = msgs.length;
     this.messagesRef = msgs;
     return msgs;
   }
 
   /**
    * API: persist the transcript so far (call at each iteration boundary).
-   * Throttled: an interrupt saves the exact transcript in onError() anyway;
-   * this periodic copy only covers a process that dies outright.
+   * Throttled: a stop saves the exact transcript anyway; this periodic copy
+   * only covers a process that dies outright.
    */
   async checkpoint(messages: AnyObject[] = this.messagesRef ?? []): Promise<void> {
     if (!this.enabled || messages.length === this.lastSavedCount) return;
@@ -561,7 +671,19 @@ export class StepResumeTracker {
     if (now - this.lastSavedAt < CHECKPOINT_MIN_INTERVAL_MS) return;
     this.lastSavedAt = now;
     this.lastSavedCount = messages.length;
-    await this.save({ status: 'in-progress', messages: toStoredTranscript(messages) });
+    await this.saveTranscript('in-progress', messages);
+  }
+
+  /**
+   * API: the run was cancelled. Whatever is finished is saved now: the tool
+   * that is still running may ignore that, and the next run does not wait.
+   */
+  async snapshot(): Promise<void> {
+    if (this.enabled && this.messagesRef) await this.saveTranscript('in-progress', this.messagesRef);
+  }
+
+  private saveTranscript(status: StepResumeRecord['status'], messages: AnyObject[]): Promise<void> {
+    return this.save({ status, messages: toStoredTranscript(messages), said: this.said, idle: messages.length <= this.opening });
   }
 
   /** CLI: the prompt for this attempt (resumed sessions get only the new message). */
@@ -584,22 +706,27 @@ export class StepResumeTracker {
 
   /** The step finished: nothing to continue. */
   async complete(): Promise<void> {
-    if (!this.enabled) return;
+    await this.forget(this.runId);
+    if (this.source && this.source !== this.runId) await this.forget(this.source);
+  }
+
+  private async forget(runId: string | null): Promise<void> {
+    if (!this.enabled || !runId) return;
     try {
-      await deleteStepResume(this.redis!, this.runId!, this.stepKey);
+      await deleteStepResume(this.redis!, runId, this.stepKey);
     } catch {
       /* best-effort */
     }
   }
 
-  /** API: the step threw. Interrupt => keep a well-formed transcript; else drop it. */
-  async onError(err: unknown, aborted: boolean): Promise<void> {
+  /** API: the step threw. Stopped => keep a well-formed transcript; else drop it. */
+  async onError(err: unknown, stopped: boolean): Promise<void> {
     if (!this.enabled) return;
-    if (aborted && this.kind === 'api' && this.messagesRef) {
-      await this.save({ status: 'interrupted', messages: toStoredTranscript(this.messagesRef) });
+    if (stopped && this.kind === 'api' && this.messagesRef) {
+      await this.saveTranscript('interrupted', this.messagesRef);
       return;
     }
-    if (!aborted) await this.complete();
+    if (!stopped) await this.forget(this.runId);
     void err;
   }
 
@@ -614,6 +741,12 @@ export class StepResumeTracker {
         updatedAt: Date.now(),
         ...partial,
       } as StepResumeRecord);
+      // Once the stopped successor is durable it supersedes the earlier
+      // transcript. Otherwise a later lookup can walk past a completed step
+      // and revive stale work. Keep the source during retries and failed saves.
+      if (partial.status === 'interrupted' && this.source && this.source !== this.runId) {
+        await this.forget(this.source);
+      }
     } catch (err) {
       console.warn(`[StepResume] save failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`);
     }

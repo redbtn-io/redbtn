@@ -18,6 +18,8 @@ import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
 import { Lane, laneFor, LANE_IDLE_MS } from '../lib/run/lane';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
 import { endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/private-desktops';
+import { noteContinuedRun } from '../lib/run/step-resume';
+import { unanswered } from '../lib/run/unanswered';
 import { runControlRegistry, waitAtMost, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
 import { endJobsOnCancel } from '../lib/run/background-jobs';
 import { adoptRunJobs, forgetRunJobs } from '../lib/tools/native/_job-store';
@@ -31,6 +33,7 @@ import { ConnectionManager, type UserConnection, type ConnectionProvider } from 
 import { createMongoCheckpointer } from '../lib/graphs/MongoCheckpointer';
 import { resolveRecursionLimit, isGraphRecursionError, formatRecursionLimitError } from '../lib/graphs/recursionLimit';
 import { SYSTEM_TEMPLATES } from '../lib/types/graph';
+import { forStoredRun } from '../lib/run/stored-state';
 import { isPlainObject } from '../lib/nodes/universal/scopePruning';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const IORedisModule = require('ioredis');
@@ -505,13 +508,6 @@ function stripNonSerializable(obj: Record<string, unknown>): Record<string, unkn
   return out;
 }
 
-/** The earlier run was handed its `_secrets` for itself: they stay out of the snapshot, at any depth. */
-function withoutSecrets<T>(value: T): T {
-  if (Array.isArray(value)) return value.map(withoutSecrets) as T;
-  if (!isPlainObject(value)) return value;
-  return Object.fromEntries(Object.entries(value).filter(([key]) => key !== '_secrets').map(([key, v]) => [key, withoutSecrets(v)])) as T;
-}
-
 function readPositiveMs(raw: unknown, fallback: number): number {
   const value = typeof raw === 'number' ? raw : Number(raw);
   if (Number.isFinite(value) && value > 0) return value;
@@ -981,7 +977,7 @@ async function loadPreviousRunSnapshot(
   newTrigger: Record<string, unknown> | undefined,
   reason?: string,
 ): Promise<PreviousRunSnapshot | null> {
-  newTrigger = withoutSecrets(newTrigger);
+  newTrigger = forStoredRun(newTrigger);
   try {
     const checkpointer = createMongoCheckpointer();
     // First try: lookup with the new conversation_id. If MongoCheckpointer
@@ -1007,12 +1003,18 @@ async function loadPreviousRunSnapshot(
     }
     const channelValues = (tuple.checkpoint?.channel_values as Record<string, unknown>) || {};
     const stripped = stripNonSerializable(channelValues);
+    // Keep the predecessor's identity, but don't nest a full checkpoint for
+    // every steer. The step transcript carries the work across the whole chain.
+    const data = stripped.data;
+    if (isPlainObject(data) && isPlainObject(data.previousRun) && typeof data.previousRun.runId === 'string') {
+      stripped.data = { ...data, previousRun: { runId: data.previousRun.runId } };
+    }
     return {
       runId: prevRunId,
       interruptedAt: Date.now(),
       reason,
       newTrigger,
-      state: withoutSecrets(stripped),
+      state: forStoredRun(stripped),
     };
   } catch (err) {
     console.warn(`[run] loadPreviousRunSnapshot(${prevRunId}) failed:`, err);
@@ -1218,8 +1220,9 @@ async function executeNonStreaming(
     const { thinking, cleanedContent: answer } = extractThinkingFromContent(responseContent);
     const cleanedContent = await terminalMessage(publisher, answer, 'normally');
     // A node failure that reached END with no output is a FAILED run, not a
-    // completed one — report it as such instead of a silent empty success.
-    const nodeError = unconsumedNodeError(result.data, answer);
+    // completed one — report it as such instead of a silent empty success. So
+    // is one that leaves the person who wrote without any answer.
+    const nodeError = unconsumedNodeError(result.data, answer) ?? unanswered(initialState, result.data, answer);
     if (nodeError) {
       throw new Error(nodeError);
     }
@@ -1525,8 +1528,9 @@ async function executeStreaming(
     // Use graph output data if available, fall back to initial state data
     const finalData = graphOutputData || initialState.data || {};
     // A node failure that reached END with no output is a FAILED run, not a
-    // completed one — report it as such instead of a silent empty success.
-    const nodeError = unconsumedNodeError(finalData, answer);
+    // completed one — report it as such instead of a silent empty success. So
+    // is one that leaves the person who wrote without any answer.
+    const nodeError = unconsumedNodeError(finalData, answer) ?? unanswered(initialState, finalData, answer);
     if (nodeError) {
       throw new Error(nodeError);
     }
@@ -1928,6 +1932,12 @@ export async function run(
   if (!redis) {
     // Can't publish without redis — just throw for the worker's outer catch.
     throw new Error('[run] Redis client not available');
+  }
+
+  // First of all: a run that is stopped while it still waits for the lock is continued as well.
+  if (options.resumeFromRunId) {
+    noteContinuedRun(redis, runId, options.resumeFromRunId).catch((err: unknown) =>
+      console.warn(`[run] Could not note that ${runId} continues ${options.resumeFromRunId}:`, err instanceof Error ? err.message : err));
   }
 
   const lockKey = options.conversationId || runId;

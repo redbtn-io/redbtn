@@ -69,6 +69,8 @@ export async function executeWithErrorHandlingDetailed<T>(
         type: string;
         number?: number;
         field?: string;
+        /** The run is being stopped: no retry and no substitute, the error goes out as it is. */
+        stopped?: () => boolean;
     }
 ): Promise<{ value: T; recovered: RecoveredStepFailure | null }> {
     const { retry = 0, retryDelay = 1000, fallbackValue, onError = 'throw' } = config || {};
@@ -90,6 +92,7 @@ export async function executeWithErrorHandlingDetailed<T>(
             lastError = error instanceof Error ? error : new Error(String(error));
             attempt++;
             console.warn(`[ErrorHandler] ${stepInfo?.type || 'Step'} failed (attempt ${attempt}/${retry + 1}):`, lastError.message);
+            if (stepInfo?.stopped?.()) throw lastError;
 
             // If we have retries left, wait and try again. Never repeat what may have run.
             if (attempt <= retry && !mayHaveRun(lastError)) {

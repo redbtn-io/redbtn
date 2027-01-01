@@ -67,6 +67,7 @@ import { isUsableConversationId } from '../conversation/conversation-id';
 import { assertChatComponentSpec } from '../chat-components/spec-schema';
 import { laneFor } from './lane';
 import { heartbeatAutomationSlot, releaseAutomationSlot } from './automation-concurrency';
+import { withoutSecrets } from './stored-state';
 import { redactSensitive } from '../utils/redact-sensitive';
 import { clampForLog } from '../utils/clamp-for-log';
 import { bullmqPrefix } from '../channel';
@@ -262,6 +263,8 @@ export class RunPublisher {
    * "running" because the UI can't find it in the current segment.
    */
   private toolSegmentIds = new Map<string, string>();
+  /** The person has got a file or a card from this run. */
+  showedMedia = false;
   /** The verdict being published. It stands: interrupt() then only waits for it. */
   private verdict?: Promise<void>;
 
@@ -498,7 +501,7 @@ export class RunPublisher {
       userId: this.userId,
       graphId,
       graphName,
-      input: resolvedInput,
+      input: withoutSecrets(resolvedInput),
       conversationId,
     });
     await this.saveState();
@@ -637,7 +640,7 @@ export class RunPublisher {
     if (output) {
       if (output.content !== undefined) this.state!.output.content = output.content;
       if (output.thinking !== undefined) this.state!.output.thinking = output.thinking;
-      if (output.data !== undefined) this.state!.output.data = output.data;
+      if (output.data !== undefined) this.state!.output.data = withoutSecrets(output.data);
     }
     // `state.output.content` holds the full run output across every segment
     // (returned to automations, subgraphs, webhooks, and the API). For the
@@ -805,7 +808,7 @@ export class RunPublisher {
       type: 'run_complete',
       metadata: this.state!.metadata,
       usage: this.state!.usage,
-      output: eventOutput,
+      output: withoutSecrets(eventOutput),
       exitCode,
       timestamp: Date.now(),
     });
@@ -1145,7 +1148,7 @@ export class RunPublisher {
     }
     this.state!.graph.nodesExecuted++;
     if (output) {
-      this.state!.output.data = { ...this.state!.output.data, ...output };
+      this.state!.output.data = { ...this.state!.output.data, ...withoutSecrets(output) };
     }
     await this.saveState();
     await this.publish({
@@ -1334,6 +1337,7 @@ export class RunPublisher {
     caption?: string;
   }): Promise<void> {
     this.ensureInitialized();
+    this.showedMedia = true;
     const event = {
       type: 'attachment' as const,
       ...params,
@@ -1394,6 +1398,7 @@ export class RunPublisher {
       emittedAt,
     };
     const validated = assertChatComponentSpec(assembled);
+    this.showedMedia = true;
 
     const event = {
       type: 'component' as const,
