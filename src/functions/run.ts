@@ -25,9 +25,7 @@ import { endJobsOnCancel } from '../lib/run/background-jobs';
 import { adoptRunJobs, forgetRunJobs } from '../lib/tools/native/_job-store';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
 import { getOrCreateMeteringClient, withOrgStamp } from '../lib/run/meteringClient';
-import { resolveCapabilityProfile } from '../lib/permissions/resolve';
-import { normalizeProfile } from '../lib/permissions/enforce';
-import { constrainProfile } from '../lib/permissions/constrain';
+import { resolveRunProfile } from '../lib/permissions/resolve';
 import type { CapabilityProfile } from '../lib/permissions/types';
 import { ConnectionManager, type UserConnection, type ConnectionProvider } from '../lib/connections';
 import { createMongoCheckpointer } from '../lib/graphs/MongoCheckpointer';
@@ -2100,16 +2098,11 @@ export async function run(
     // Same account scope as callTool: lets neurons see each tool's schema.
     (toolName, scope, serverName) => red.mcpRegistry?.findTool?.(toolName, scope, serverName),
   );
-  // Data-permissions: resolve the agent's capability profile from the graph
-  // config (if any). `null` when the graph declares no profile → the run is
-  // UNPROFILED and the native-tool gate is a no-op (backward compatible). When
-  // present, the native-tool dispatch chokepoint enforces it fail-closed. We
-  // resolve here (not in the tool layer) so the profile is fixed at run start
-  // and can't be swapped mid-run by a state-mutating step.
-  const declaredProfile = resolveCapabilityProfile(compiledGraph?.config);
-  const capabilityProfile = options.capabilityProfileOverride
-    ? constrainProfile(normalizeProfile(options.capabilityProfileOverride) ?? { name: 'override', capabilities: [] }, declaredProfile)
-    : declaredProfile;
+  // Read after the conversation lock wait, including on resume. Delegation
+  // uses the same principal as the connection manager and MCP client.
+  const capabilityProfile = await resolveRunProfile(
+    compiledGraph?.config, options.connectionIdentityUserId ?? userId, options.capabilityProfileOverride,
+  );
   const runCtx = runControlRegistry.register(runId, WORKER_ID, {
     runPublisher: publisher,
     neuronRegistry: red.neuronRegistry,
@@ -2140,7 +2133,7 @@ export async function run(
     capabilityProfile: capabilityProfile ?? undefined,
     // Graphs this run starts or steps into stay inside an override grant
     // (lib/run/contextLookup `getOverrideCeiling`).
-    capabilityProfileIsOverride: options.capabilityProfileOverride ? true : undefined,
+    capabilityProfileIsOverride: true,
   });
   // Background jobs end with a cancelled run, also those another worker started
   // before this one took the run up, and those of a run that was steered or cut

@@ -1,22 +1,6 @@
-/**
- * Resolve a capability profile from a graph config.
- *
- * A graph config may declare a `capabilities` profile (an agent jail). At run
- * start, `run.ts` calls `resolveCapabilityProfile(graphConfig)` and stashes the
- * result on the run control context. The native-tool dispatch chokepoint reads
- * it back via `getCapabilityProfile(state)`.
- *
- * Resolution is intentionally forgiving in ONE direction only: a missing or
- * malformed profile resolves to `null` (= unprofiled = unrestricted), which
- * preserves backward compatibility. A WELL-FORMED profile is honored exactly
- * and enforced strictly. The asymmetry is deliberate — we never want a config
- * typo to silently lock a user out of their own data, but a real profile must
- * be airtight.
- *
- * @module lib/permissions/resolve
- */
-
-import { normalizeProfile } from './enforce';
+import { isFailClosedResource, normalizeProfile } from './enforce';
+import { loadAccountDoc } from '../accounts/account-doc';
+import { intersectProfiles } from './constrain';
 import type { CapabilityProfile } from './types';
 
 /**
@@ -30,8 +14,8 @@ export const GRAPH_CAPABILITIES_FIELD = 'capabilities' as const;
  *
  * @param graphConfig The GraphConfig (compiledGraph.config), or any object that
  *                    may carry a `capabilities` field.
- * @returns A normalized profile, or `null` when none is declared / it's
- *          malformed (→ run is unrestricted).
+ * @returns A normalized profile, or `null` when none is declared.
+ *          Invalid declarations also return null.
  */
 export function resolveCapabilityProfile(
   graphConfig: unknown,
@@ -40,26 +24,33 @@ export function resolveCapabilityProfile(
   const raw = (graphConfig as Record<string, unknown>)[GRAPH_CAPABILITIES_FIELD];
   if (raw === undefined || raw === null) return null;
 
-  const profile = normalizeProfile(raw);
+  return normalizeProfile(raw);
+}
 
-  // A present-but-empty `capabilities: {...}` that normalizes to zero grants is
-  // a VALID lockdown profile (deny everything). But a present-but-unparseable
-  // value (e.g. a string, or an object with no `capabilities` array) normalizes
-  // to null — we log that, because it almost certainly indicates an authoring
-  // mistake, and fall through to unrestricted (the safe-for-availability
-  // choice). Operators see the warning and can fix the config.
-  if (profile === null) {
-    try {
-      const gid = (graphConfig as Record<string, unknown>).graphId;
-      console.warn(
-        `[permissions] graph '${String(gid)}' declares a 'capabilities' field ` +
-          `but it could not be parsed into a capability profile — treating the ` +
-          `run as UNPROFILED (unrestricted). Fix the profile shape to enforce it.`,
-      );
-    } catch {
-      /* ignore logging failure */
-    }
+/**
+ * Account profiles are operator-managed on the accounts database, never
+ * taken from run state or a graph. An account with no profile has the same
+ * defaults as an unprofiled tool call. A failed lookup grants nothing.
+ */
+export async function resolveRunProfile(
+  config: unknown, caller: string, override?: CapabilityProfile,
+): Promise<CapabilityProfile | null> {
+  const denied: CapabilityProfile = { name: 'unavailable', capabilities: [] };
+  const graph = resolveCapabilityProfile(config);
+  if (!graph && (config as { capabilities?: unknown } | null)?.capabilities != null) return denied;
+  const supplied = override === undefined ? null : normalizeProfile(override) ?? denied;
+  const request = graph && supplied ? intersectProfiles(supplied, graph) : graph ?? supplied;
+  try {
+    const account = await loadAccountDoc(caller);
+    if (!account) return denied;
+    const raw = account.capabilityProfile;
+    const grants = raw === undefined ? null : normalizeProfile(raw) ?? denied;
+    if (request && grants) return intersectProfiles(request, grants);
+    // Neither a missing graph declaration nor missing account grants
+    // can opt a caller into execution, workspace or machine access.
+    const one = request ?? grants;
+    return one && { ...one, capabilities: one.capabilities.filter(g => !isFailClosedResource(g.resource)) };
+  } catch {
+    return denied;
   }
-
-  return profile;
 }

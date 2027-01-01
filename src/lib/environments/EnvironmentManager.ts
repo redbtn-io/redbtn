@@ -3,8 +3,8 @@
  *
  * # What this is
  *
- * A worker-process singleton that owns a `Map<environmentId, EnvironmentSession>`.
- * First-call to `acquire()` for a given environmentId opens a fresh session;
+ * A worker-process singleton that owns a `pool of sessions per caller, target and credential`.
+ * First-call to `acquire()` for a given pool key opens a fresh session;
  * subsequent calls return the same live session and reset its idle timer.
  * After `idleTimeoutMs` of no activity (or `maxLifetimeMs` of total uptime),
  * the session closes itself and removes itself from the pool.
@@ -42,6 +42,7 @@
  * @module lib/environments/EnvironmentManager
  */
 
+import { createHash } from 'node:crypto';
 import { EnvironmentSession, type SshClientFactory, type OnExecCompleteHandler } from './EnvironmentSession';
 import { DesktopAgentSession } from './DesktopAgentSession';
 import { BrowserSession } from './BrowserSession';
@@ -141,7 +142,7 @@ export class EnvironmentManager {
 
   /**
    * Tracks in-flight `acquire()` calls so concurrent acquires for the same
-   * environmentId share the same opening promise rather than racing two
+   * pool key share the same opening promise rather than racing two
    * SSH handshakes.
    */
   private readonly opening = new Map<string, Promise<IEnvironmentSession>>();
@@ -184,7 +185,13 @@ export class EnvironmentManager {
    *   - Verify the `userId` has access to this environment.
    */
   async acquire(env: IEnvironment, sshKey: string, userId: string): Promise<IEnvironmentSession> {
-    const id = env.environmentId;
+    if (!userId) throw new Error('A session requires a caller');
+    // Keep credentials out of identifiers and diagnostics. Both the warm pool
+    // and pending handshakes must agree on the entire connection identity.
+    const id = JSON.stringify([
+      env.environmentId, userId, env.kind, env.installId, env.host, env.port, env.user,
+      env.workingDir, env.secretRef, createHash('sha256').update(sshKey).digest('hex'),
+    ]);
 
     // 1. Warm path — live session already in the pool.
     const existing = this.sessions.get(id);
@@ -274,11 +281,11 @@ export class EnvironmentManager {
       .then(() => session)
       .catch((err) => {
         // Failed to open — clean up the stale entry and propagate.
-        this.sessions.delete(id);
+        if (this.sessions.get(id) === session) this.sessions.delete(id);
         throw err;
       })
       .finally(() => {
-        this.opening.delete(id);
+        if (this.opening.get(id) === openingPromise) this.opening.delete(id);
       });
 
     this.opening.set(id, openingPromise);
@@ -307,17 +314,14 @@ export class EnvironmentManager {
    * Idempotent — closing an unknown environmentId resolves silently.
    */
   async forceClose(environmentId: string): Promise<void> {
-    const session = this.sessions.get(environmentId);
-    if (!session) return;
-    try {
-      await session.close('force-close');
-    } finally {
-      // The lifecycle listener should have removed it already, but defensive.
-      const current = this.sessions.get(environmentId);
-      if (current === session) {
-        this.sessions.delete(environmentId);
+    const matches = [...this.sessions].filter(([, s]) => s.environmentId === environmentId);
+    await Promise.all(matches.map(async ([id, session]) => {
+      try {
+        await session.close('force-close');
+      } finally {
+        if (this.sessions.get(id) === session) this.sessions.delete(id);
       }
-    }
+    }));
   }
 
   /**
@@ -327,7 +331,7 @@ export class EnvironmentManager {
    */
   status(environmentId: string): EnvironmentStatus | null {
     // SSH-oriented introspection — read the concrete session's runtime fields.
-    const session = this.sessions.get(environmentId) as EnvironmentSession | undefined;
+    const session = [...this.sessions.values()].find(s => s.environmentId === environmentId) as EnvironmentSession | undefined;
     if (!session) return null;
     // The reconnect buffer belongs to `EnvironmentSession`. A push
     // (DesktopAgentSession) entry has no socket to drop and therefore no buffer
@@ -352,10 +356,10 @@ export class EnvironmentManager {
 
   /**
    * Snapshot of all currently registered environment IDs. For tests /
-   * diagnostics / operational metrics. Cheap — just a map keys clone.
+   * diagnostics / operational metrics. Do not expose internal pool keys.
    */
   ids(): string[] {
-    return Array.from(this.sessions.keys());
+    return [...new Set(Array.from(this.sessions.values(), s => s.environmentId))];
   }
 
   /**

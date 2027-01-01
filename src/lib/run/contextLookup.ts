@@ -117,12 +117,8 @@ export function getCapabilityProfile(state: any): any | undefined {
  * The grant a graph reached from this point must stay inside, or `null` when
  * there is none.
  *
- * Only a run whose profile was handed to it (`RunOptions.capabilityProfileOverride`)
- * has one. For such a run it is the profile in force at this point: the
- * subgraph-scoped profile inside a subgraph step, else the run's own. Grants
- * derived during the run (a workspace checkout's exec) are left out, so a
- * nested graph earns its own. A run whose profile is its graph's declaration,
- * or that has none, returns `null` and nested graphs behave as before.
+ * Runs started by run() carry a ceiling even without an explicit override.
+ * Derived workspace grants remain local to their invocation.
  */
 export function getOverrideCeiling(state: any): CapabilityProfile | null {
   const ctx = runControlRegistry.get(resolveRunId(state));

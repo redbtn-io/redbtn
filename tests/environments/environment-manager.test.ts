@@ -46,6 +46,28 @@ describe('EnvironmentManager — acquire()', () => {
     await manager.closeAll();
   });
 
+  it('sessions belong to their caller, credential and target, even during open', async () => {
+    const env = buildEnv({ environmentId: 'env_shared' });
+    const sessions = await Promise.all([
+      manager.acquire(env, 'key', 'a'),
+      manager.acquire(env, 'key', 'b'),
+      manager.acquire(env, 'rotated', 'a'),
+      manager.acquire({ ...env, host: 'new.example' }, 'key', 'a'),
+    ]);
+    expect(new Set(sessions).size).toBe(4);
+    expect(await manager.acquire(env, 'key', 'b')).toBe(sessions[1]);
+    expect(manager.ids()).toEqual(['env_shared']);
+    await manager.forceClose('env_shared');
+    expect(manager.size()).toBe(0);
+  });
+
+  it('separates relay installs and callers', async () => {
+    const env = buildEnv({ kind: 'cli', installId: 'one' });
+    const first = await manager.acquire(env, '', 'a');
+    expect(await manager.acquire(env, '', 'b')).not.toBe(first);
+    expect(await manager.acquire({ ...env, installId: 'two' }, '', 'a')).not.toBe(first);
+  });
+
   it('cold acquire opens a new session', async () => {
     const env = buildEnv({ environmentId: 'env_a' });
     const session = await manager.acquire(env, 'key', 'user_a');
