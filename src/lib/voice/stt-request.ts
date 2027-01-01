@@ -319,6 +319,11 @@ const GEMINI_SILENCE_SET = new Set(GEMINI_SILENCE_MARKERS);
  * Reduce a candidate transcript to a comparison key: strip wrapping brackets,
  * parentheses, asterisks and quotes, lowercase, drop punctuation, collapse
  * whitespace. `"[ Silence ]"` and `'silence.'` both become `silence`.
+ *
+ * Letters, marks and numbers of EVERY script stay in the key. Keeping only a-z
+ * emptied the key of Chinese, Japanese, Arabic, Russian and other speech, and
+ * the empty key is a silence marker. An empty key must mean the model's answer
+ * held no words at all.
  */
 function silenceKey(text: string): string {
   return text
@@ -326,7 +331,7 @@ function silenceKey(text: string): string {
     .replace(/^[\s[\](){}*"'“”‘’<>-]+/, '')
     .replace(/[\s[\](){}*"'“”‘’<>.!?-]+$/, '')
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
