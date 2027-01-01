@@ -14,11 +14,135 @@ on:
 permissions:
   contents: read
 
+# Separate protected runs even while queued (a group only has one pending slot).
+concurrency:
+  group: >-
+    ci-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{
+    github.head_ref || github.ref_name }}-${{
+    contains(fromJSON('["beta","main"]'), github.head_ref || github.ref_name) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ !contains(fromJSON('["beta","main"]'), github.head_ref || github.ref_name) }}
+
 jobs:
-  verify:
-    # The fenced runner on redServer. It used to share one runner with the web app.
+  plan:
+    runs-on: { group: redserver-light }
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    env:
+      # One part for real processes, the rest for Vitest's normal file shards.
+      SHARDS: '[1,2]'
+    outputs:
+      shards: ${{ steps.inputs.outputs.shards }}
+      tree: ${{ steps.inputs.outputs.tree }}
+      proof: ${{ steps.lookup.outcome == 'success' && steps.lookup.outputs.proof || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - id: inputs
+        run: |
+          echo "shards=$SHARDS" >> "$GITHUB_OUTPUT"
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+      - name: Look for a recent full test run
+        id: lookup
+        continue-on-error: true
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ steps.inputs.outputs.tree }}
+          TRUSTED: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          # No npm install or PR-supplied script in the decision job. Changes
+          # to CI itself always get the full suite on the PR.
+          if [[ "$(git rev-parse HEAD:.github)" == "$(git rev-parse "$TRUSTED:.github")" ]]; then
+            git show "$TRUSTED:.github/scripts/test-reuse.mjs" > "$RUNNER_TEMP/test-reuse.mjs"
+            node "$RUNNER_TEMP/test-reuse.mjs"
+          fi
+
+  checks:
     runs-on: { group: redserver-light }
     timeout-minutes: 30
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - *node
+      - name: Test the reuse decision
+        run: node --test .github/scripts/test-reuse.test.mjs
+
+      # Long-lived BASIC auth (username + base64 `_password`), the same pattern as
+      # webapp beta-ci.yml. REDBTN_NPM_PASSWORD holds the unencoded password, so it
+      # is base64-encoded here. The old REDBTN_NPM_TOKEN (`_auth`) held the retired
+      # redrun-build credential, which the registry now rejects with 401. CI only
+      # appeared to work while actions/setup-node restored an npm cache that already
+      # held every @redbtn tarball. `npm whoami` is NOT a validity check (Verdaccio
+      # answers 200 for any credential), so the step fetches a scoped packument.
+      - &authenticate
+        name: Authenticate to @redbtn registry
+        env:
+          REDBTN_NPM_USER: ${{ secrets.REDBTN_NPM_USER }}
+          REDBTN_NPM_PASSWORD: ${{ secrets.REDBTN_NPM_PASSWORD }}
+          NPM_REGISTRY: https://registry.redbtn.io
+        run: |
+          set -eu
+          { test -n "${REDBTN_NPM_USER:-}" && test -n "${REDBTN_NPM_PASSWORD:-}"; } || { echo 'REDBTN_NPM_USER / REDBTN_NPM_PASSWORD are not configured' >&2; exit 1; }
+          npmrc="$RUNNER_TEMP/redbtn-npmrc"
+          umask 077
+          {
+            printf '@redbtn:registry=%s\n' "$NPM_REGISTRY"
+            printf '//registry.redbtn.io/:username=%s\n' "$REDBTN_NPM_USER"
+            printf '//registry.redbtn.io/:_password=%s\n' "$(printf '%s' "$REDBTN_NPM_PASSWORD" | base64 -w0)"
+            printf 'always-auth=true\n'
+          } > "$npmrc"
+          echo "NPM_CONFIG_USERCONFIG=$npmrc" >> "$GITHUB_ENV"
+          NPM_CONFIG_USERCONFIG="$npmrc" npm view @redbtn/redbtn name --registry "$NPM_REGISTRY" >/dev/null
+
+      - &install
+        name: Install dependencies
+        run: npm ci
+
+      - name: Lint (eslint, no autofix)
+        run: npm run lint:check
+
+      - &build
+        name: Build and type-check (tsc)
+        env:
+          MONGODB_URI: mongodb://placeholder/ci
+          REDIS_URL: redis://placeholder
+          JWT_SECRET: ci-build-placeholder-do-not-use
+          NODE_ENV: test
+          NEXTAUTH_SECRET: ci-build-placeholder-do-not-use
+        run: npm run build
+
+      - name: Check packaged entry points
+        run: |
+          npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
+          node - "$RUNNER_TEMP/pack.json" <<'NODE'
+          const [{ files }] = require(process.argv[2])
+          const { main, types } = require('./package.json')
+          for (const path of [main, types]) {
+            if (!files.some(file => file.path === path)) throw Error(`Missing package entry: ${path}`)
+          }
+          NODE
+
+  tests:
+    needs: plan
+    if: needs.plan.outputs.proof == ''
+    name: Tests (${{ matrix.part }} of ${{ strategy.job-total }})
+    runs-on: { group: redserver-light }
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.plan.outputs.shards) }}
 
     # The conversation-attribution tests assert on documents that actually land
     # in Mongo, so CI runs a real MongoDB rather than skipping them. Without this
@@ -42,57 +166,14 @@ jobs:
           --health-start-period 20s
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          # No npm archive: the runner keeps its own cache, and packing it kept its disk busy.
-
-      # Long-lived BASIC auth (username + base64 `_password`), the same pattern as
-      # webapp beta-ci.yml. REDBTN_NPM_PASSWORD holds the unencoded password, so it
-      # is base64-encoded here. The old REDBTN_NPM_TOKEN (`_auth`) held the retired
-      # redrun-build credential, which the registry now rejects with 401. CI only
-      # appeared to work while actions/setup-node restored an npm cache that already
-      # held every @redbtn tarball. `npm whoami` is NOT a validity check (Verdaccio
-      # answers 200 for any credential), so the step fetches a scoped packument.
-      - name: Authenticate to @redbtn registry
-        env:
-          REDBTN_NPM_USER: ${{ secrets.REDBTN_NPM_USER }}
-          REDBTN_NPM_PASSWORD: ${{ secrets.REDBTN_NPM_PASSWORD }}
-          NPM_REGISTRY: https://registry.redbtn.io
-        run: |
-          set -eu
-          { test -n "${REDBTN_NPM_USER:-}" && test -n "${REDBTN_NPM_PASSWORD:-}"; } || { echo 'REDBTN_NPM_USER / REDBTN_NPM_PASSWORD are not configured' >&2; exit 1; }
-          npmrc="$RUNNER_TEMP/redbtn-npmrc"
-          umask 077
-          {
-            printf '@redbtn:registry=%s\n' "$NPM_REGISTRY"
-            printf '//registry.redbtn.io/:username=%s\n' "$REDBTN_NPM_USER"
-            printf '//registry.redbtn.io/:_password=%s\n' "$(printf '%s' "$REDBTN_NPM_PASSWORD" | base64 -w0)"
-            printf 'always-auth=true\n'
-          } > "$npmrc"
-          echo "NPM_CONFIG_USERCONFIG=$npmrc" >> "$GITHUB_ENV"
-          NPM_CONFIG_USERCONFIG="$npmrc" npm view @redbtn/redbtn name --registry "$NPM_REGISTRY" >/dev/null
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Lint (eslint, no autofix)
-        run: npm run lint:check
-
-      - name: Build
-        env:
-          MONGODB_URI: mongodb://placeholder/ci
-          REDIS_URL: redis://placeholder
-          JWT_SECRET: ci-build-placeholder-do-not-use
-          NODE_ENV: test
-          NEXTAUTH_SECRET: ci-build-placeholder-do-not-use
-        run: npm run build
-
-      - name: Test
+      - *checkout
+      - *node
+      - *authenticate
+      - *install
+      # Several suites exercise compiled modules or skip when dist is missing.
+      - *build
+      # The Actions jobs API preserves this name even after GitHub removes the PR merge ref.
+      - name: Test tree ${{ needs.plan.outputs.tree }}
         env:
           # Points at the MongoDB service container above. Tests that need a real
           # database read MONGODB_TEST_URI first, so they run for real here.
@@ -103,4 +184,47 @@ jobs:
           JWT_SECRET: ci-build-placeholder-do-not-use
           NODE_ENV: test
           NEXTAUTH_SECRET: ci-build-placeholder-do-not-use
-        run: npm test -- --retry=1
+        run: |
+          [[ "$(git rev-parse 'HEAD^{tree}')" == "${{ needs.plan.outputs.tree }}" ]]
+          # These slow suites share _job-world cleanup of /tmp/job_*, cmd_*
+          # and lane_* on the host. Never distribute them across runners.
+          process_suites=(
+            tests/tools/background-jobs.test.ts
+            tests/workspaces/lane-ask.test.ts
+            tests/workspaces/lane-processes.test.ts
+            tests/workspaces/lane.test.ts
+          )
+          part=${{ matrix.part }}
+          total=${{ strategy.job-total }}
+          args=()
+          if (( total > 1 )); then
+            if (( part == 1 )); then
+              args=("${process_suites[@]}")
+            else
+              args=("${process_suites[@]/#/--exclude=}" "--shard=$((part-1))/$((total-1))")
+            fi
+          fi
+          npm test -- --retry=1 "${args[@]}"
+
+  verify:
+    if: always()
+    needs: [plan, checks, tests]
+    runs-on: { group: redserver-light }
+    timeout-minutes: 5
+    steps:
+      - name: Require checks and every test part or a proven match
+        env:
+          PLAN: ${{ needs.plan.result }}
+          CHECKS: ${{ needs.checks.result }}
+          TESTS: ${{ needs.tests.result }}
+          PROOF: ${{ needs.plan.outputs.proof }}
+        run: |
+          echo "Plan $PLAN, checks $CHECKS, tests $TESTS"
+          [[ "$PLAN" == success && "$CHECKS" == success ]]
+          if [[ -n "$PROOF" ]]; then
+            [[ "$TESTS" == skipped && "$PROOF" =~ ^[0-9]+$ ]]
+            url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$PROOF"
+            echo "Tests passed in [run $PROOF]($url) for the same inputs." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            [[ "$TESTS" == success ]]
+          fi
