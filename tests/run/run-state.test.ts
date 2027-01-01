@@ -18,6 +18,14 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
   beforeAll(() => { engine = loadEngine(); });
   beforeEach(() => {
     for (const method of ['log', 'warn', 'error'] as const) vi.spyOn(console, method).mockImplementation(() => {});
+    // These tests exercise successful reads and desktop operations as the
+    // owner. The caller grants are independent of each graph declaration.
+    vi.spyOn(engine.load('lib/accounts/account-doc.js'), 'loadAccountDoc').mockResolvedValue({
+      capabilityProfile: { name: 'fixture', capabilities: [
+        { resource: 'state', actions: ['read'], selector: '*' },
+        { resource: 'computer', actions: ['control'], selector: 'private-desktop' },
+      ] },
+    });
     vi.stubEnv('INTERNAL_SERVICE_KEY', 'service-key');
     vi.stubEnv('WEBAPP_URL', 'http://hub.test');
     requests = [];
