@@ -1,3 +1,4 @@
+import { withPrivateDesktopRun } from '../../src/lib/run/private-desktops';
 /**
  * Interrupt continuation (lib/run/step-resume.ts): an interrupted neuron step
  * keeps its transcript; the run started with resumeFromRunId continues it.
@@ -240,6 +241,21 @@ describe('API tool loop: interrupt, then continue', () => {
 });
 
 describe('CLI records', () => {
+  it('resumes for the same linked caller only', async () => {
+    const redis = fakeRedis();
+    await saveStepResume(redis as Any, 'runA', {
+      v: 1, stepKey: 'operator#2', kind: 'cli', status: 'interrupted', updatedAt: 1,
+      principal: { owner: 'bot', caller: 'alice' }, cli: 'codex-cli', sessionId: 's',
+    });
+    const resume = (callerUserId: string) => withPrivateDesktopRun({
+      identity: { userId: 'bot', callerUserId, previousRunId: 'runA' },
+    } as Any, () => StepResumeTracker.create({
+      runId: 'runB', _currentGraphNodeId: 'operator', _currentStepIndex: 2, previousRun: { runId: 'runA' },
+    }, {}, 'cli', undefined, { redis: redis as Any }));
+    expect((await resume('bob')).resumed).toBeNull();
+    expect((await resume('alice')).resumed?.sessionId).toBe('s');
+  });
+
   it('a continuing run waits for the interrupted CLI step to finish saving its transcript', async () => {
     const redis = fakeRedis();
     await saveStepResume(redis as Any, 'runA', { v: 1, stepKey: 'k', kind: 'cli', status: 'in-progress', updatedAt: 1, cli: 'claude-code', sessionId: 's' });

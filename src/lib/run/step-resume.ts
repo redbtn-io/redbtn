@@ -73,6 +73,8 @@ export interface PersonMessage {
 }
 
 export interface StepResumeRecord {
+  /** Captured from the run registry. Legacy records have only a server-selected run id. */
+  principal?: { owner: string; caller: string };
   v: 1;
   stepKey: string;
   kind: 'api' | 'cli';
@@ -568,6 +570,7 @@ export class StepResumeTracker {
   resumed: StepResumeRecord | null = null;
   /** The run that record belongs to. It is kept until this step is done, for a retry of it. */
   private source: string | null = null;
+  private readonly identity = activeRunContext()?.identity;
   private lastSavedCount = -1;
   private lastSavedAt = 0;
   private messagesRef: AnyObject[] | null = null;
@@ -620,6 +623,11 @@ export class StepResumeTracker {
         const { record: rec, runId: from } = tracker.checkIn
           ? { record: await awaitStepResume(redis, source, tracker.stepKey, { kind }), runId: source }
           : await findStepResume(redis, source, tracker.stepKey, kind);
+        // A linked chat can change callers between turns. Never transfer
+        // an API transcript or a CLI session across that boundary.
+        const id = tracker.identity;
+        if (rec?.principal && (rec.principal.owner !== id?.userId ||
+          rec.principal.caller !== (id?.callerUserId ?? id?.userId))) return tracker;
         if (rec?.kind === kind) {
           tracker.resumed = rec;
           tracker.source = from;
@@ -734,6 +742,9 @@ export class StepResumeTracker {
     try {
       await saveStepResume(this.redis!, this.runId!, {
         v: 1,
+        ...(this.identity ? { principal: {
+          owner: this.identity.userId, caller: this.identity.callerUserId ?? this.identity.userId,
+        } } : {}),
         stepKey: this.stepKey,
         kind: this.kind,
         status: 'in-progress',

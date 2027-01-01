@@ -886,7 +886,7 @@ describe('runClaudeCodeStep', () => {
        process.exit(0);`,
     );
 
-    await run({}, { data: { runId: 'r', workspaceInstructions: 'WORKSPACE RULES' } }).promise;
+    await run({}, { data: { runId: 'r', workspaceId: 'dedicated', workspaceInstructions: 'WORKSPACE RULES' } }).promise;
 
     const seen = JSON.parse(fs.readFileSync(dump, 'utf8'));
     expect(seen.env.MONGODB_URI).toBeUndefined();
@@ -898,12 +898,13 @@ describe('runClaudeCodeStep', () => {
 
     // The cwd is a placeholder that exists and holds nothing: no CLAUDE.md, no
     // settings, no hooks can be discovered from it.
-    expect(seen.cwd.endsWith('/ws/workspace/tree')).toBe(true);
+    expect(seen.cwd.startsWith(seen.env.TMPDIR + '/')).toBe(true);
+    expect(fs.existsSync(seen.cwd)).toBe(false);
     expect(fs.existsSync(seen.cwd) ? fs.readdirSync(seen.cwd) : []).toEqual([]);
 
     const systemPrompt = seen.argv[seen.argv.indexOf('--system-prompt') + 1];
     expect(systemPrompt).toContain('NODE PREFIX');
-    expect(systemPrompt).toContain(BRIDGE_PREAMBLE.replace('%TREE%', '/ws/workspace/tree'));
+    expect(systemPrompt).toContain(BRIDGE_PREAMBLE.replace('%TREE%', '/workspace'));
     expect(systemPrompt).toContain('You are the coder.');
     expect(systemPrompt).toContain('WORKSPACE RULES');
     expect(seen.stdin).toBe('Do the thing.');

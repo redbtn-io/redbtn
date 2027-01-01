@@ -237,6 +237,7 @@ function getNestedProperty(obj, path) {
         if (current === null || current === undefined) {
             return undefined;
         }
+        if (!Object.prototype.hasOwnProperty.call(current, part)) return undefined;
         current = current[part];
     }
     return current;

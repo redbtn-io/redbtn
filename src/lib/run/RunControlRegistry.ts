@@ -208,13 +208,12 @@ export interface RunControlContext {
     sourcePlans?: Map<string, Record<string, unknown>>;
   };
   /**
-   * True when `capabilityProfile` came from `RunOptions.capabilityProfileOverride`
-   * (a grant handed to the run, e.g. computed from an identity's manifest)
-   * rather than from the graph's own declaration. Graphs this run starts or
-   * steps into (`invoke_graph` child runs, subgraph steps, graphs used as
-   * tools) then stay inside that grant: see `getOverrideCeiling`.
+   * The profile is a ceiling for nested runs and subgraph steps.
+   * Set for every run resolved against the caller's account.
    */
   capabilityProfileIsOverride?: boolean;
+  callerGrantsEnforced?: boolean;
+  callerGrantAudit?: { profile: import('../permissions/types').CapabilityProfile | null };
   /** Who the run acts for, from its options. What state says is checked against it (`pin-identity.ts`). */
   identity?: Readonly<{ userId: string; callerUserId?: string; secretsIdentity?: string; accountTier?: number; previousRunId?: string; conversationId?: string }>;
   /** Server-supplied owner and actual graph. Never read either from a tool's arguments. */
@@ -323,6 +322,8 @@ export class RunControlRegistry {
       | 'meteringClient'
       | 'capabilityProfile'
       | 'capabilityProfileIsOverride'
+      | 'callerGrantAudit'
+      | 'callerGrantsEnforced'
       | 'privateDesktop'
       | 'identity'
       | 'elements'
@@ -372,6 +373,8 @@ export class RunControlRegistry {
       | 'meteringClient'
       | 'capabilityProfile'
       | 'capabilityProfileIsOverride'
+      | 'callerGrantAudit'
+      | 'callerGrantsEnforced'
     >>,
   ): void {
     const ctx = this.contexts.get(runId);

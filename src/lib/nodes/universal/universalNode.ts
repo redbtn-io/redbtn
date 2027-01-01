@@ -17,6 +17,7 @@
  * - Resolved parameters are available as {{parameters.xxx}} in templates
  */
 
+import { convertFlatToNested, safeOutputKey } from './stateUpdates';
 import { executeStep } from './stepExecutor';
 import { getNodeSystemPrefix } from '../../utils/node-helpers';
 import { runControlRegistry } from '../../run/RunControlRegistry';
@@ -607,37 +608,6 @@ export const universalNode = async (state: any): Promise<Partial<any>> => {
 };
 
 /**
- * Convert flat dot-notation object to nested object
- * Example: { 'data.executionPlan': {...}, 'data.hasPlan': true }
- *       → { data: { executionPlan: {...}, hasPlan: true } }
- */
-function convertFlatToNested(flat: Record<string, any>): Record<string, any> {
-    const nested: Record<string, any> = {};
-    for (const [key, value] of Object.entries(flat)) {
-        if (!key.includes('.')) {
-            // Top-level field, set directly
-            nested[key] = value;
-        } else {
-            // Nested field with dot notation
-            const parts = key.split('.');
-            let current: Record<string, any> = nested;
-            // Navigate/create nested structure
-            for (let i = 0; i < parts.length - 1; i++) {
-                const part = parts[i];
-                if (!(part in current)) {
-                    current[part] = {};
-                }
-                current = current[part];
-            }
-            // Set the final value
-            const lastPart = parts[parts.length - 1];
-            current[lastPart] = value;
-        }
-    }
-    return nested;
-}
-
-/**
  * Deep merge two objects, merging nested objects recursively
  * Includes protection against circular references and deep nesting
  */
@@ -678,6 +648,7 @@ function deepMergeObjects(target: any, source: any, depth = 0, seen = new WeakSe
     const result: Record<string, any> = { ...target };
 
     for (const key of Object.keys(source)) {
+        if (!safeOutputKey(key)) continue;
         const sourceValue = source[key];
         const targetValue = result[key];
 

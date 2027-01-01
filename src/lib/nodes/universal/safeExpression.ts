@@ -1,44 +1,6 @@
-/**
- * safeExpression — evaluate author-controlled expressions from graph/node steps
- * without handing them the worker's globals.
- *
- * Graph "transform" / "conditional" / "loop" steps and `{{ ... }}` template
- * expressions let any signed-in author write a JavaScript expression that the
- * worker then evaluates. The previous implementation compiled each one with
- * `new Function(...)`, which runs with the worker's full global scope, so
- * `{{ process.env.JWT_SECRET }}` or
- * `{{ ({}).constructor.constructor("return process.env")() }}` could read the
- * worker's secrets. This module keeps expression authoring but evaluates inside
- * a `node:vm` context that cannot reach `process`, `require`, `Buffer`,
- * `module`, `global`, or any other host global.
- *
- * How the boundary holds (every claim is exercised in the test suite, whose
- * escape matrix runs directly against this vm-only boundary):
- *  - `contextCodeGeneration.strings = false` makes any reconstructed
- *    `Function("…")()` / `eval("…")` throw `EvalError`, which kills the
- *    `constructor.constructor("return process")()` family even though those
- *    constructors exist inside the sandbox.
- *  - The expression runs inside a `"use strict"` IIFE, so top-level `this` is
- *    `undefined` and `this.constructor.constructor(...)` can no longer walk out
- *    to the host realm's `Function`.
- *  - The sandbox global is a null-prototype object, so `globalThis.constructor`
- *    is `undefined` as well.
- *  - Scope ({ state }, { state, parameters }, …) crosses the boundary as a JSON
- *    string and is rebuilt with the sandbox's own `JSON.parse`, so every object
- *    and array the author can touch has sandbox-realm prototypes:
- *    `state.items.map.constructor` is the sandbox `Function` (policed by
- *    `strings:false`), not the host one. `structuredClone` would NOT be enough —
- *    a cloned host object keeps the host `Object`/`Array` prototypes, whose
- *    `.constructor.constructor` is the host `Function` (demonstrated in tests).
- *  - A wall-clock `timeout` bounds `while(true){}`-style DoS.
- *  - `import()` has no loader here and is made to fail closed instead of killing
- *    the worker with `ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING`.
- *
- * The standard intrinsics a fresh vm context already supplies (Math, JSON, Date,
- * Object, Array, String, Number, Boolean, RegExp, …) remain available, which is
- * what keeps legitimate expressions working.
- */
-import * as vm from 'node:vm';
+/** Serialize the minimal scope here. Only the child evaluates source text. */
+import { randomUUID } from 'node:crypto';
+import { runExpression } from './expression/pool';
 import { isPlainObject, planScope, scopePruningEnabled, type Keep } from './scopePruning';
 
 /** Thrown when an expression is rejected, fails to evaluate, or times out. */
@@ -53,103 +15,91 @@ export interface EvaluateOptions {
     /**
      * Wall-clock budget for running the expression itself, in milliseconds.
      * Defaults to 250ms. Rebuilding the scope inside the sandbox has its own,
-     * size-scaled budget (see scopeLoadBudgetMs) so large state cannot eat it.
+     * size-scaled budget in the child so large state cannot eat it.
      */
     timeoutMs?: number;
 }
 
 const DEFAULT_TIMEOUT_MS = 250;
 
-const STARVED = Symbol('starved');
+// Legacy callers can still carry infrastructure on the state object itself.
+// These names are reserved at the root, never inside ordinary graph data.
+const runtimeFields = new Set([
+    '_abortController', '_graphRegistry', '_wsSend', 'connectionManager',
+    'neuronRegistry', 'mcpClient', 'mcpRegistry', 'runPublisher', 'graphPublisher',
+    'meteringClient', 'logger', 'memory',
+]);
 
-/** The second chance of an expression that was kept waiting, see `starved`. */
-const STARVED_TIMEOUT_MS = 2_000;
-
-/** CPU milliseconds this thread has used, or the process where Node cannot tell. */
-function cpuMs(): number {
-    const read = (process as unknown as { threadCpuUsage?: () => NodeJS.CpuUsage }).threadCpuUsage;
-    const { user, system } = read ? read.call(process) : process.cpuUsage();
-    return (user + system) / 1000;
+export function isRuntimePath(path: string): boolean {
+    return runtimeFields.has(path.split('.', 1)[0].split('[', 1)[0]);
 }
 
-/**
- * Did a script time out because the machine kept it waiting? The limit counts
- * real time. On a machine whose disk is swapping, a one line expression can get
- * no CPU for a quarter of a second, and on 2026-12-29 that ended an agent run 13
- * seconds after its start. An endless loop burns the CPU it is given, so it is
- * not starved and gets no second chance.
- */
-function starved(err: unknown, budgetMs: number, usedCpuMs: number): boolean {
-    return (err as { code?: unknown } | null)?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT' && usedCpuMs < budgetMs / 2;
-}
+// Bound expansion before stringify, including repeated references to a large
+// subtree. Only plain data crosses the pipe. Skip accessors and runtime clients.
+function serializeScope(
+    scope: Record<string, unknown>, bound: string[], plan: Map<string, Keep | undefined> | null,
+    expression: string, references: Map<string, string>,
+): string {
+    const ancestors = new Set<object>();
+    const state = Object.getOwnPropertyDescriptor(scope, 'state')?.value;
+    let remaining = 64 * 1024 * 1024;
+    let nodes = 1_000_000;
 
-/**
- * Budget for rebuilding the scope inside the sandbox: 250ms plus 100ms per MB
- * of serialised scope. This step only runs the sandbox's own JSON.parse on data
- * the engine produced, so it cannot loop; the budget just keeps a pathological
- * multi-hundred-MB scope from stalling the worker forever.
- */
-function scopeLoadBudgetMs(scopeJsonLength: number): number {
-    return DEFAULT_TIMEOUT_MS + Math.ceil(scopeJsonLength / 1_000_000) * 100;
-}
-
-/**
- * Convert a scope value to a JSON-safe structure. True cycles are dropped (a
- * value cannot reference itself through the result) while DAGs (a shared ref on
- * sibling branches) are preserved; Dates become ISO strings, non-finite numbers
- * and BigInt are normalised, and functions/symbols/undefined are omitted — the
- * same shape `JSON.stringify` produces, but without throwing on a cycle. The
- * conditional/loop sites can be handed large or self-referential state, so this
- * must never throw on one.
- */
-function toJsonSafe(value: unknown, ancestors: Set<object>): unknown {
-    if (value === null) return null;
-    const type = typeof value;
-    if (type === 'string' || type === 'boolean') return value;
-    if (type === 'number') return Number.isFinite(value as number) ? value : null;
-    if (type === 'bigint') return (value as bigint).toString();
-    if (type !== 'object') return undefined; // function, symbol, undefined
-
-    const obj = value as object;
-    if (obj instanceof Date) return Number.isNaN(obj.getTime()) ? null : obj.toISOString();
-    if (ancestors.has(obj)) return undefined; // break a true cycle
-    ancestors.add(obj);
-    let result: unknown;
-    if (Array.isArray(obj)) {
-        result = obj.map((item) => {
-            const mapped = toJsonSafe(item, ancestors);
-            return mapped === undefined ? null : mapped;
-        });
-    } else {
-        const record: Record<string, unknown> = {};
-        for (const key of Object.keys(obj as Record<string, unknown>)) {
-            const mapped = toJsonSafe((obj as Record<string, unknown>)[key], ancestors);
-            if (mapped !== undefined) record[key] = mapped;
+    // A graph can select a run credential from several sources with ||.
+    // Send only opaque references for keys explicitly named in the expression.
+    // Only a reference returned intact by this call is resolved by the worker.
+    const names = expression.includes('_secrets') ? new Set(expression.match(/[\w$]+/g)) : null;
+    function secretReferences(map: unknown): Record<string, string> | undefined {
+        if (!names || !isPlainObject(map)) return undefined;
+        const result: Record<string, string> = Object.create(null);
+        for (const key of Object.keys(map)) {
+            if (!names.has(key)) continue;
+            const secret = Object.getOwnPropertyDescriptor(map, key)?.value;
+            if (typeof secret !== 'string') continue;
+            const ref = secret ? randomUUID() : '';
+            if (ref) references.set(ref, secret);
+            result[key] = ref;
         }
-        result = record;
+        return result;
     }
-    ancestors.delete(obj);
-    return result;
-}
 
-/**
- * `toJsonSafe` restricted to the parts of `value` a Keep tree names. It walks
- * the original objects with the same ancestor set, so cycles and shared
- * references serialise exactly as the full scope would, minus the keys the
- * expression cannot reach.
- */
-function toJsonSafePruned(value: unknown, keep: Keep, ancestors: Set<object>): unknown {
-    if (keep.whole || !isPlainObject(value)) return toJsonSafe(value, ancestors);
-    if (ancestors.has(value)) return undefined;
-    ancestors.add(value);
-    const record: Record<string, unknown> = {};
-    for (const [key, child] of keep.children) {
-        if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
-        const mapped = toJsonSafePruned(value[key], child, ancestors);
-        if (mapped !== undefined) record[key] = mapped;
+    function copy(value: unknown, keep?: Keep): unknown {
+        remaining -= typeof value === 'string' ? Buffer.byteLength(value) : 1;
+        if (--nodes < 0 || remaining < 0) throw new Error('Expression scope too large');
+        if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+        if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+        if (typeof value === 'bigint') return value.toString();
+        if (typeof value !== 'object' || ancestors.has(value)) return undefined;
+        if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+        if (value === process.env || (!Array.isArray(value) && !isPlainObject(value))) return undefined;
+
+        ancestors.add(value);
+        try {
+            if (Array.isArray(value)) {
+                if (value.length > nodes) throw new Error('Expression array too large');
+                return Array.from({ length: value.length }, (_, i) =>
+                    copy(Object.getOwnPropertyDescriptor(value, i)?.value) ?? null);
+            }
+            const children = keep && !keep.whole ? keep.children : undefined;
+            const record: Record<string, unknown> = Object.create(null);
+            for (const key of children?.keys() ?? Object.keys(value)) {
+                if (value === state && runtimeFields.has(key)) continue;
+                remaining -= Buffer.byteLength(key);
+                const field = Object.getOwnPropertyDescriptor(value, key);
+                if (!field?.enumerable || !('value' in field)) continue;
+                record[key] = key === '_secrets' ? secretReferences(field.value) : copy(field.value, children?.get(key));
+            }
+            return record;
+        } finally {
+            ancestors.delete(value);
+        }
     }
-    ancestors.delete(value);
-    return record;
+
+    const safe: Record<string, unknown> = Object.create(null);
+    for (const key of bound) {
+        if (key !== '_secrets') safe[key] = copy(Object.getOwnPropertyDescriptor(scope, key)?.value, plan?.get(key));
+    }
+    return JSON.stringify(safe);
 }
 
 const VALID_SCOPE_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -176,67 +126,41 @@ export function evaluateExpression(
         }
     }
 
+    if (expression.length > 256 * 1024) throw new SafeExpressionError('Expression too long');
+    // An absent final field is undefined. Missing intermediates and
+    // inherited members still need JavaScript's normal errors and semantics.
+    const simple = /^(?:state|parameters)(?:\.[A-Za-z_$][\w$]*)+$/.test(expression);
+    if (simple) {
+        const parts = expression.split('.');
+        if (parts[0] === 'state' && runtimeFields.has(parts[1])) return undefined;
+        let value: unknown = scope;
+        for (const [index, key] of parts.entries()) {
+            if (typeof value !== 'string' && !Array.isArray(value) && !isPlainObject(value)) break;
+            const field = Object.getOwnPropertyDescriptor(value, key);
+            if (!field) {
+                if (index === parts.length - 1 && !(key in Object(value))) return undefined;
+                break;
+            }
+            if (!('value' in field) || (!field.enumerable && key !== 'length')) break;
+            value = field.value;
+            if (index !== parts.length - 1) continue;
+            if (value == null || typeof value === 'string' || typeof value === 'boolean') return value;
+            if (typeof value === 'number') return Number.isFinite(value) ? value || 0 : null;
+        }
+    }
     // Copy only what the expression can reach (see scopePruning.ts). Variables
     // it never names are left out and bound as undefined below.
     const plan = scopePruningEnabled() ? planScope(expression, keys) : null;
     const bound = keys.filter((key) => !plan || plan.get(key) !== undefined);
 
-    let scopeJson: string | undefined;
     try {
-        const ancestors = new Set<object>();
-        const safe: Record<string, unknown> = {};
-        for (const key of bound) {
-            const value = (scope as Record<string, unknown>)[key];
-            const keep = plan?.get(key);
-            const mapped = keep ? toJsonSafePruned(value, keep, ancestors) : toJsonSafe(value, ancestors);
-            if (mapped !== undefined) safe[key] = mapped;
+        const references = new Map<string, string>();
+        const scopeJson = serializeScope(scope, bound, plan, expression, references);
+        // Object paths return the same detached JSON data as the VM.
+        if (simple) {
+            const resolved = getByPath(JSON.parse(scopeJson), expression);
+            if (resolved !== undefined) return resolved;
         }
-        scopeJson = JSON.stringify(safe);
-    } catch (err) {
-        throw new SafeExpressionError(
-            `Scope is not serializable: ${err instanceof Error ? err.message : String(err)}`,
-        );
-    }
-    if (typeof scopeJson !== 'string') scopeJson = '{}';
-
-    // Everything below happens in a fresh sandbox, so a second attempt starts clean.
-    const attempt = (loadMs: number, runMs: number, retry: boolean): unknown => {
-        // Null-prototype sandbox: `globalThis.constructor` is undefined, and nothing
-        // the fresh context does not install is reachable.
-        const sandbox: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-        sandbox.__scope_json__ = scopeJson;
-        const context = vm.createContext(sandbox, {
-            codeGeneration: { strings: false, wasm: false },
-            microtaskMode: 'afterEvaluate',
-        });
-        const scriptOptions = {
-            // No module loader is wired, so `import()` has nothing to load.
-            // Make it reject (fail closed) rather than throw the uncaught
-            // ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING that would crash the worker.
-            importModuleDynamically: () => {
-                throw new SafeExpressionError('Dynamic import is not allowed in expressions');
-            },
-        };
-
-        let phase = loadMs;
-        let before = cpuMs();
-
-        // Phase 1: rebuild the scope with the sandbox's own JSON.parse (so every
-        // object has sandbox-realm prototypes) under a size-scaled budget. This
-        // runs engine-produced JSON only, never author code.
-        try {
-            vm.runInContext(
-                '"use strict";globalThis.__s=JSON.parse(globalThis.__scope_json__);globalThis.__scope_json__=undefined;',
-                context,
-                { timeout: loadMs, ...scriptOptions } as unknown as vm.RunningScriptOptions,
-            );
-        } catch (err) {
-            if (retry && starved(err, phase, cpuMs() - before)) return STARVED;
-            throw new SafeExpressionError(
-                `Expression scope could not be loaded: ${err instanceof Error ? err.message : String(err)}`,
-            );
-        }
-
         const bindings = bound
             .map((key) => `const ${key}=__s[${JSON.stringify(key)}];`)
             .join('');
@@ -257,48 +181,17 @@ export function evaluateExpression(
             expression +
             ');})((function(){const s=globalThis.__s;globalThis.__s=undefined;return s;})())';
 
-        // Phase 2: the author expression, under the normal (DoS) budget.
-        phase = runMs;
-        before = cpuMs();
-        try {
-            return vm.runInContext(code, context, {
-                timeout: runMs,
-                ...scriptOptions,
-            } as unknown as vm.RunningScriptOptions);
-        } catch (err) {
-            if (err instanceof SafeExpressionError) throw err;
-            if (retry && starved(err, phase, cpuMs() - before)) return STARVED;
-            throw new SafeExpressionError(
-                `Expression evaluation failed: ${err instanceof Error ? err.message : String(err)}`,
-            );
+        const timeout = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+        if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2000) {
+            throw new SafeExpressionError('Invalid expression timeout');
         }
-    };
-    const loadMs = scopeLoadBudgetMs(scopeJson.length);
-    const runMs = opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    let result = attempt(loadMs, runMs, true);
-    if (result === STARVED) {
-        result = attempt(Math.max(loadMs, STARVED_TIMEOUT_MS), Math.max(runMs, STARVED_TIMEOUT_MS), false);
+        const result = runExpression(code, scopeJson, timeout);
+        return typeof result === 'string' ? references.get(result) ?? result : result;
+    } catch (err) {
+        throw new SafeExpressionError(
+            `Expression evaluation failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
     }
-
-    // A thenable can only come from an async escape attempt (e.g. `import('fs')`),
-    // never a legitimate value expression. Swallow its settlement so an unhandled
-    // rejection cannot crash the worker; the promise itself carries no secret.
-    if (
-        result !== null &&
-        typeof result === 'object' &&
-        typeof (result as { then?: unknown }).then === 'function'
-    ) {
-        try {
-            (result as Promise<unknown>).then(
-                () => undefined,
-                () => undefined,
-            );
-        } catch {
-            /* ignore */
-        }
-    }
-
-    return result;
 }
 
 /** Evaluate `expression` and coerce the result to a boolean. */
@@ -324,10 +217,12 @@ export function getByPath(data: unknown, path: string): unknown {
         const tokens = parsePathSegment(segment);
         if (tokens === null) return undefined;
         for (const token of tokens) {
-            if (current === null || current === undefined) return undefined;
-            const type = typeof current;
-            if (type !== 'object' && type !== 'string' && type !== 'function') return undefined;
-            current = (current as Record<string, unknown>)[token];
+            if (current == null || current === process || current === process.env) return undefined;
+            if (typeof current !== 'object' && typeof current !== 'string') return undefined;
+            const field = Object.getOwnPropertyDescriptor(current, token);
+            if (!field || !('value' in field) || typeof field.value === 'function') return undefined;
+            if (field.value === process || field.value === process.env) return undefined;
+            current = field.value;
         }
     }
     return current;

@@ -22,7 +22,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import type { NeuronStepConfig } from '../types';
-import { renderTemplate, getNestedProperty } from '../templateRenderer';
+import { renderTemplate, getStateProperty } from '../templateRenderer';
 import { attachmentsAsText } from './messageAttachments';
 import {
   startRunToolBridge,
@@ -323,7 +323,7 @@ function buildPrompts(config: NeuronStepConfig, state: AnyObject, tree: string):
     system.push(state.data.workspaceInstructions);
   }
   const match = config.userPrompt?.match(/^\{\{state\.([\w.]+)\}\}$/);
-  const messages = match ? attachmentsAsText(getNestedProperty(state, match[1]), config, state) : undefined;
+  const messages = match ? attachmentsAsText(getStateProperty(state, match[1]), config, state) : undefined;
   const user = Array.isArray(messages)
     ? messages.map((message: AnyObject) => {
         const content = typeof message?.content === 'string'
@@ -370,7 +370,7 @@ export function assertCopilotTextOnlyInput(config: NeuronStepConfig, state: AnyO
     .some((prompt) => {
       const refs = prompt.matchAll(/\{\{state\.([\w.]+)\}\}/g);
       for (const match of refs) {
-        if (containsNonTextPart(getNestedProperty(state, match[1]))) return true;
+        if (containsNonTextPart(getStateProperty(state, match[1]))) return true;
       }
       return false;
     });

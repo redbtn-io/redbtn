@@ -46,6 +46,28 @@ describe('EnvironmentManager — acquire()', () => {
     await manager.closeAll();
   });
 
+  it('sessions belong to their caller, credential and target, even during open', async () => {
+    const env = buildEnv({ environmentId: 'env_shared' });
+    const sessions = await Promise.all([
+      manager.acquire(env, 'key', 'a'),
+      manager.acquire(env, 'key', 'b'),
+      manager.acquire(env, 'rotated', 'a'),
+      manager.acquire({ ...env, host: 'new.example' }, 'key', 'a'),
+    ]);
+    expect(new Set(sessions).size).toBe(4);
+    expect(await manager.acquire(env, 'key', 'b')).toBe(sessions[1]);
+    expect(manager.ids()).toEqual(['env_shared']);
+    await manager.forceClose('env_shared');
+    expect(manager.size()).toBe(0);
+  });
+
+  it('separates relay installs and callers', async () => {
+    const env = buildEnv({ kind: 'cli', installId: 'one' });
+    const first = await manager.acquire(env, '', 'a');
+    expect(await manager.acquire(env, '', 'b')).not.toBe(first);
+    expect(await manager.acquire({ ...env, installId: 'two' }, '', 'a')).not.toBe(first);
+  });
+
   it('cold acquire opens a new session', async () => {
     const env = buildEnv({ environmentId: 'env_a' });
     const session = await manager.acquire(env, 'key', 'user_a');
@@ -53,6 +75,21 @@ describe('EnvironmentManager — acquire()', () => {
     expect(session.state).toBe('open');
     expect(manager.size()).toBe(1);
     expect(manager.ids()).toEqual(['env_a']);
+  });
+
+  it('separates pending and warm sessions by caller, target, checkout and key', async () => {
+    const env = buildEnv({ environmentId: 'shared' });
+    const sessions = await Promise.all([
+      manager.acquire(env, 'key', 'alice'),
+      manager.acquire(env, 'key', 'bob'),
+      manager.acquire(env, 'rotated', 'alice'),
+      manager.acquire({ ...env, host: 'new-host' }, 'key', 'alice'),
+      manager.acquire({ ...env, checkoutId: 'other' }, 'key', 'alice'),
+    ]);
+    expect(new Set(sessions).size).toBe(5);
+    expect(await manager.acquire(env, 'key', 'bob')).toBe(sessions[1]);
+    await manager.forceClose('shared');
+    expect(manager.size()).toBe(0);
   });
 
   it('warm acquire returns the same session instance', async () => {

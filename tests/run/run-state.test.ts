@@ -18,6 +18,14 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
   beforeAll(() => { engine = loadEngine(); });
   beforeEach(() => {
     for (const method of ['log', 'warn', 'error'] as const) vi.spyOn(console, method).mockImplementation(() => {});
+    // These tests exercise successful reads and desktop operations as the
+    // owner. The caller grants are independent of each graph declaration.
+    vi.spyOn(engine.load('lib/accounts/account-doc.js'), 'loadAccountDoc').mockResolvedValue({
+      capabilityProfile: { name: 'fixture', capabilities: [
+        { resource: 'state', actions: ['read'], selector: '*' },
+        { resource: 'computer', actions: ['control'], selector: 'private-desktop' },
+      ] },
+    });
     vi.stubEnv('INTERNAL_SERVICE_KEY', 'service-key');
     vi.stubEnv('WEBAPP_URL', 'http://hub.test');
     requests = [];
@@ -47,6 +55,12 @@ describe.skipIf(!existsSync(DIST) && !process.env.CI)('state written by a graph'
       ['a step before a nested graph', [[set('data._capabilityScope', null), subgraph('inner')]]],
     ])('holds whatever is written by %s', async (_name, steps) => {
       await jailed(steps, graph('inner', [[read]]));
+      expect(reads()).toBe(0);
+    });
+
+    it('retains the caller ceiling when mapping input into a nested graph', async () => {
+      vi.stubEnv('REDBTN_CALLER_GRANTS', 'enforce');
+      await jailed([[subgraph('inner', { inputMapping: { q: 'state.data.query' } })]], graph('inner', [[read]]));
       expect(reads()).toBe(0);
     });
 

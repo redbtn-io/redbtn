@@ -17,7 +17,8 @@ import type { Red } from '../index';
 import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
 import { Lane, laneFor, LANE_IDLE_MS } from '../lib/run/lane';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
-import { endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/private-desktops';
+import { getAuditProfile } from '../lib/run/contextLookup';
+import { activeRunContext, endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/private-desktops';
 import { noteContinuedRun } from '../lib/run/step-resume';
 import { unanswered } from '../lib/run/unanswered';
 import { runControlRegistry, waitAtMost, type CancelResult, type CancelAck } from '../lib/run/RunControlRegistry';
@@ -25,9 +26,7 @@ import { endJobsOnCancel } from '../lib/run/background-jobs';
 import { adoptRunJobs, forgetRunJobs } from '../lib/tools/native/_job-store';
 import { TOOL_CANCEL_GRACE_MS_DEFAULT } from '../lib/run/tool-cancel';
 import { getOrCreateMeteringClient, withOrgStamp } from '../lib/run/meteringClient';
-import { resolveCapabilityProfile } from '../lib/permissions/resolve';
-import { normalizeProfile } from '../lib/permissions/enforce';
-import { constrainProfile } from '../lib/permissions/constrain';
+import { resolveRunGrants } from '../lib/permissions/resolve';
 import type { CapabilityProfile } from '../lib/permissions/types';
 import { ConnectionManager, type UserConnection, type ConnectionProvider } from '../lib/connections';
 import { createMongoCheckpointer } from '../lib/graphs/MongoCheckpointer';
@@ -973,6 +972,7 @@ async function executeWithRunProgressWatchdog(
  */
 async function loadPreviousRunSnapshot(
   prevRunId: string,
+  identity: Pick<RunOptions, 'userId' | 'connectionIdentityUserId'>,
   conversationId: string | undefined,
   newTrigger: Record<string, unknown> | undefined,
   reason?: string,
@@ -1003,6 +1003,14 @@ async function loadPreviousRunSnapshot(
     }
     const channelValues = (tuple.checkpoint?.channel_values as Record<string, unknown>) || {};
     const stripped = stripNonSerializable(channelValues);
+    const fields = isPlainObject(stripped.data) ? stripped.data : {};
+    const previousOwner = stripped.userId ?? fields.userId;
+    const previousCaller = stripped.callerUserId ?? fields.callerUserId ?? previousOwner;
+    if ((previousOwner && previousOwner !== identity.userId) ||
+        (previousCaller && previousCaller !== (identity.connectionIdentityUserId ?? identity.userId))) {
+      console.warn('[run] Skipping continuation for a different caller');
+      return null;
+    }
     // Keep the predecessor's identity, but don't nest a full checkpoint for
     // every steer. The step transcript carries the work across the whole chain.
     const data = stripped.data;
@@ -2046,6 +2054,7 @@ export async function run(
     console.log(`[run] Resuming context from prior run ${options.resumeFromRunId}`);
     previousRun = await loadPreviousRunSnapshot(
       options.resumeFromRunId,
+      options,
       options.conversationId,
       input,
       // We don't carry the prior interrupt's reason here — the caller (worker
@@ -2100,16 +2109,15 @@ export async function run(
     // Same account scope as callTool: lets neurons see each tool's schema.
     (toolName, scope, serverName) => red.mcpRegistry?.findTool?.(toolName, scope, serverName),
   );
-  // Data-permissions: resolve the agent's capability profile from the graph
-  // config (if any). `null` when the graph declares no profile → the run is
-  // UNPROFILED and the native-tool gate is a no-op (backward compatible). When
-  // present, the native-tool dispatch chokepoint enforces it fail-closed. We
-  // resolve here (not in the tool layer) so the profile is fixed at run start
-  // and can't be swapped mid-run by a state-mutating step.
-  const declaredProfile = resolveCapabilityProfile(compiledGraph?.config);
-  const capabilityProfile = options.capabilityProfileOverride
-    ? constrainProfile(normalizeProfile(options.capabilityProfileOverride) ?? { name: 'override', capabilities: [] }, declaredProfile)
-    : declaredProfile;
+  // Read after the conversation lock wait, including on resume. Delegation
+  // uses the same principal as the connection manager and MCP client.
+  // Compare a nested invocation against the ceiling it would inherit,
+  // without changing its effective grant or exposing that ceiling in state.
+  const parent = options.source?.application === 'invoke_graph' ? activeRunContext() : undefined;
+  const grants = await resolveRunGrants(
+    compiledGraph?.config, options.connectionIdentityUserId ?? userId, options.capabilityProfileOverride,
+    parent?.callerGrantAudit ? getAuditProfile(parent, false) : undefined,
+  );
   const runCtx = runControlRegistry.register(runId, WORKER_ID, {
     runPublisher: publisher,
     neuronRegistry: red.neuronRegistry,
@@ -2127,7 +2135,7 @@ export async function run(
       callerUserId: options.connectionIdentityUserId || undefined,
       secretsIdentity: options.connectionIdentityUserId ? options.secretsIdentity ?? 'caller' : undefined,
       accountTier: userSettings.accountTier,
-      previousRunId: options.resumeFromRunId,
+      previousRunId: previousRun?.runId,
       conversationId: options.conversationId,
     }),
     elements: options.conversationId ? {
@@ -2137,10 +2145,7 @@ export async function run(
       mode: options.elementsMode,
       innerWidth: options.innerWidth,
     } : undefined,
-    capabilityProfile: capabilityProfile ?? undefined,
-    // Graphs this run starts or steps into stay inside an override grant
-    // (lib/run/contextLookup `getOverrideCeiling`).
-    capabilityProfileIsOverride: options.capabilityProfileOverride ? true : undefined,
+    ...grants,
   });
   // Background jobs end with a cancelled run, also those another worker started
   // before this one took the run up, and those of a run that was steered or cut

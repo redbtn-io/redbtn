@@ -17,6 +17,7 @@
  *   archived.
  */
 
+import { StreamBacklog } from '../run/stream-backlog';
 import { guardedUpdate } from '../run/guarded-update';
 import { storedMessageKind, type ResponseKind } from './response-kind';
 import type Redis from 'ioredis';
@@ -88,6 +89,7 @@ export interface ConversationPublisherOptions {
 }
 
 export class ConversationPublisher {
+  private readonly streamBacklog = new StreamBacklog();
   private readonly redis: Redis;
   private readonly conversationId: string;
   private readonly userId?: string;
@@ -631,7 +633,10 @@ export class ConversationPublisher {
     if (!isEphemeral) {
       await this.redis.rpush(this.eventsKey, json);
       await this.redis.expire(this.eventsKey, this.ttl);
-      this._enqueueArchive(event).catch(() => {});
+      const archive = this._enqueueArchive(event).catch(() => {});
+      if (event.type === 'content_chunk' || event.type === 'thinking_chunk') {
+        await this.streamBacklog.track(archive, event.content);
+      }
     }
   }
 

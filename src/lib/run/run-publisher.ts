@@ -45,6 +45,7 @@ import {
   type AutomationRunsCollection,
   type GenerationsCollection,
 } from './progress-heartbeat';
+import { appendReport, StreamBacklog } from './stream-backlog';
 import { StreamPublisher, StreamSubscriber } from '@redbtn/redstream';
 import {
   type RunState,
@@ -249,12 +250,13 @@ export class RunPublisher {
   /**
    * Text streamed into the CURRENT conversation segment only (reset whenever
    * `ensureSegment` opens a new segment, and updated by `chunk` /
-   * `replaceOutputContent`). `state.output.content` holds the full run text
+   * `replaceOutputContent`). `state.output.content` holds bounded run text
    * across all segments for automations, subgraphs, webhooks, and the API,
    * while `convPublisher.publishRunComplete` targets only `convMessageId` (the
    * last segment) and must carry only that segment's own text.
    */
   private currentSegmentContent = '';
+  private readonly streamBacklog = new StreamBacklog();
   /**
    * toolId → the conversation segment (message id) the tool was STARTED in.
    * tool_complete / tool_error / tool_progress must target that same segment —
@@ -642,7 +644,7 @@ export class RunPublisher {
       if (output.thinking !== undefined) this.state!.output.thinking = output.thinking;
       if (output.data !== undefined) this.state!.output.data = withoutSecrets(output.data);
     }
-    // `state.output.content` holds the full run output across every segment
+    // `state.output.content` holds bounded run output across every segment
     // (returned to automations, subgraphs, webhooks, and the API). For the
     // conversation stream, `publishRunComplete` targets only the LAST segment
     // (`convMessageId`), so pass that segment's own text unless the caller
@@ -1235,7 +1237,7 @@ export class RunPublisher {
 
   async chunk(content: string): Promise<void> {
     this.ensureInitialized();
-    this.state!.output.content += content;
+    this.state!.output.content = appendReport(this.state!.output.content, content);
     await this.publish({ type: 'chunk', content, timestamp: Date.now() });
     // Forward to conversation stream
     if (this.convPublisher && this.convMessageId) {
@@ -1246,17 +1248,18 @@ export class RunPublisher {
       // leading trim rather than opening an empty segment.
       if (content.trim().length > 0) await this.ensureSegment('content');
       if (this.currentSegmentKind === 'content') {
-        this.currentSegmentContent += content;
-        this.convPublisher.streamContent(this.runId, this.convMessageId, content).catch((err) => {
+        this.currentSegmentContent = appendReport(this.currentSegmentContent, content);
+        const forward = this.convPublisher.streamContent(this.runId, this.convMessageId, content).catch((err) => {
           console.warn("[RunPublisher] Conv forward content_chunk failed:", err);
         });
+        await this.streamBacklog.track(forward, content);
       }
     }
   }
 
   async thinkingChunk(content: string): Promise<void> {
     this.ensureInitialized();
-    this.state!.output.thinking += content;
+    this.state!.output.thinking = appendReport(this.state!.output.thinking, content);
     await this.publish({ type: 'chunk', content, thinking: true, timestamp: Date.now() });
     // Forward to conversation stream
     if (this.convPublisher && this.convMessageId) {
@@ -1264,9 +1267,10 @@ export class RunPublisher {
       // (non-whitespace) reasoning text so empty reasoning never mints a bubble.
       if (content.trim().length > 0) await this.ensureSegment('thinking');
       if (this.currentSegmentKind === 'thinking') {
-        this.convPublisher.streamThinking(this.runId, this.convMessageId, content).catch((err) => {
+        const forward = this.convPublisher.streamThinking(this.runId, this.convMessageId, content).catch((err) => {
           console.warn("[RunPublisher] Conv forward thinking_chunk failed:", err);
         });
+        await this.streamBacklog.track(forward, content);
       }
     }
   }
@@ -1781,10 +1785,12 @@ export class RunPublisher {
     }
     // Terminal delivery is awaited so a process cannot emit/log completion and
     // then exit before the durable archive job has even reached BullMQ. Other
-    // high-volume events remain fire-and-forget; the direct Mongo status mirror
+    // events can overlap within the stream backlog. The direct Mongo status mirror
     // above and orphan reconciliation protect terminal correctness.
     if (isTerminalRunEvent(event)) {
       await this._enqueueArchive(event);
+    } else if (event.type === 'chunk') {
+      await this.streamBacklog.track(this._enqueueArchive(event).catch(() => {}), event.content);
     } else {
       this._enqueueArchive(event).catch(() => {});
     }

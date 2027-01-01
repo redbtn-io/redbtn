@@ -9,6 +9,7 @@
  * - Retry logic with progressive refinement
  * - Batch processing with result accumulation
  */
+import { convertFlatToNested, safeOutputKey } from '../stateUpdates';
 import type { LoopStepConfig } from '../types';
 import { executeStep } from '../stepExecutor';
 import { checkAbort } from '../universalNode';
@@ -21,45 +22,14 @@ import { evaluateBoolean } from '../safeExpression';
 const DEBUG = false;
 
 /**
- * Convert flat dot-notation object to nested object
- * Example: { 'data.executionPlan': {...}, 'data.hasPlan': true }
- *       → { data: { executionPlan: {...}, hasPlan: true } }
- */
-function convertFlatToNested(flat: Record<string, any>): Record<string, any> {
-    const nested: Record<string, any> = {};
-    for (const [key, value] of Object.entries(flat)) {
-        if (!key.includes('.')) {
-            // Top-level field, set directly
-            nested[key] = value;
-        }
-        else {
-            // Nested field with dot notation
-            const parts = key.split('.');
-            let current: Record<string, any> = nested;
-            // Navigate/create nested structure
-            for (let i = 0; i < parts.length - 1; i++) {
-                const part = parts[i];
-                if (!(part in current)) {
-                    current[part] = {};
-                }
-                current = current[part];
-            }
-            // Set the final value
-            const lastPart = parts[parts.length - 1];
-            current[lastPart] = value;
-        }
-    }
-    return nested;
-}
-
-/**
  * Deep merge source into target (mutates target)
  */
 function deepMergeInPlace(target: Record<string, any>, source: Record<string, any>): void {
     for (const key of Object.keys(source)) {
+        if (!safeOutputKey(key)) continue;
         if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key])) {
             // Recursively merge nested objects
-            if (!target[key]) {
+            if (!Object.prototype.hasOwnProperty.call(target, key) || !target[key]) {
                 target[key] = {};
             }
             deepMergeInPlace(target[key], source[key]);

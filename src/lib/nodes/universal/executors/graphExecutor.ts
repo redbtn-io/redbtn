@@ -20,7 +20,8 @@ import {
     clearSubgraphProfile,
     getOverrideCeiling,
 } from '../../../run/contextLookup';
-import { withPrivateDesktopScope } from '../../../run/private-desktops';
+import { activeRunContext, withPrivateDesktopScope } from '../../../run/private-desktops';
+import { getStateProperty } from '../templateRenderer';
 import { intersectProfiles } from '../../../permissions/constrain';
 import { resolveCapabilityProfile } from '../../../permissions/resolve';
 import { MODEL_DRIVEN_STATE_KEY, isModelDrivenState } from '../../../tools/caller-trust';
@@ -89,14 +90,7 @@ const MAX_SUBGRAPH_DEPTH = 5;
 function resolveStatePath(path: string, state: any): any {
     // Strip {{...}} wrapper if present
     const cleaned = path.trim().replace(/^\{\{(.+)\}\}$/, '$1').trim();
-    // Navigate the path
-    const parts = cleaned.split('.');
-    let current: any = { state };
-    for (const part of parts) {
-        if (current === undefined || current === null) return undefined;
-        current = current[part];
-    }
-    return current;
+    return cleaned.startsWith('state.') ? getStateProperty(state, cleaned.slice(6)) : undefined;
 }
 
 /**
@@ -104,10 +98,13 @@ function resolveStatePath(path: string, state: any): any {
  */
 function setNestedPath(obj: Record<string, any>, path: string, value: any): void {
     const parts = path.split('.');
+    if (parts.some(p => ['__proto__', 'constructor', 'prototype'].includes(p))) {
+        throw new Error('Invalid graph mapping path');
+    }
     let current = obj;
     for (let i = 0; i < parts.length - 1; i++) {
         const key = parts[i];
-        if (typeof current[key] !== 'object' || current[key] === null) {
+        if (!Object.prototype.hasOwnProperty.call(current, key) || typeof current[key] !== 'object' || current[key] === null) {
             current[key] = {};
         }
         current = current[key];
@@ -397,7 +394,7 @@ export async function executeGraph(
                 || (subConfig.userId != null && String(subConfig.userId) === String(userId));
             if (trusted) {
                 capabilityScopeId = threadId;
-                setSubgraphProfile(capabilityScopeId, subProfile);
+                setSubgraphProfile(capabilityScopeId, subProfile, state);
                 subInput.data._capabilityScope = capabilityScopeId;
                 console.log(`[GraphExecutor] Subgraph '${graphId}' running under its OWN capability profile (trusted).`);
             } else {
@@ -412,11 +409,13 @@ export async function executeGraph(
 
     let result: any;
     const t0 = Date.now();
-    // Without a profile of its own it keeps the one its data came with; mapped
-    // input carries none.
+    // Mapping does not loosen a caller ceiling. In audit mode keep the old
+    // visible scope and compare against the enclosing one out of band.
+    const inherited = activeRunContext()?.callerGrantsEnforced
+        ? state.data?._capabilityScope : mapped ? undefined : subInput.data._capabilityScope;
     const invoke = () => withPrivateDesktopScope(capabilityScopeId,
         () => compiledGraph.graph.invoke(subInput, invokeConfig),
-        capabilityScopeId ?? (mapped ? undefined : subInput.data._capabilityScope), graphId);
+        capabilityScopeId ?? inherited, graphId);
 
     try {
         if (timeout && timeout > 0) {

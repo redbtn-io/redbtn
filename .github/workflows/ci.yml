@@ -92,6 +92,9 @@ jobs:
           NEXTAUTH_SECRET: ci-build-placeholder-do-not-use
         run: npm run build
 
+      - name: Check isolated expressions
+        run: node scripts/check-expression.cjs
+
       - name: Test
         env:
           # Points at the MongoDB service container above. Tests that need a real

@@ -131,7 +131,7 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 
 import type { NeuronStepConfig } from '../types';
-import { renderTemplate, getNestedProperty } from '../templateRenderer';
+import { renderTemplate, getStateProperty } from '../templateRenderer';
 import { attachmentsAsText } from './messageAttachments';
 import { resolveTools, partitionToolRefs } from '../../../tools/tool-resolver';
 import {
@@ -1773,7 +1773,7 @@ function buildSystemPrompt(config: NeuronStepConfig, state: AnyObject, preamble:
 function buildUserPrompt(config: NeuronStepConfig, state: AnyObject): string {
   const match = config.userPrompt?.match(/^\{\{state\.([\w.]+)\}\}$/);
   if (match) {
-    const value = attachmentsAsText(getNestedProperty(state, match[1]), config, state);
+    const value = attachmentsAsText(getStateProperty(state, match[1]), config, state);
     if (Array.isArray(value)) {
       return value
         .map((msg: AnyObject) => {

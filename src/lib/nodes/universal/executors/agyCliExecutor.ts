@@ -148,7 +148,7 @@ import * as os from 'os';
 import * as crypto from 'crypto';
 
 import type { NeuronStepConfig } from '../types';
-import { renderTemplate, getNestedProperty } from '../templateRenderer';
+import { renderTemplate, getStateProperty } from '../templateRenderer';
 import { attachmentsAsText } from './messageAttachments';
 import { resolveTools, partitionToolRefs } from '../../../tools/tool-resolver';
 import {
@@ -353,6 +353,21 @@ export function decodeKeychainAgyToken(raw: string): string {
   return trimmed;
 }
 
+function readKeychainToken(): string {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-keychain-'));
+  try {
+    return execFileSync('/usr/bin/security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w'], {
+      cwd,
+      env: { PATH: '/usr/bin:/bin', TMPDIR: cwd },
+      encoding: 'utf8',
+      timeout: 10_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
 /**
  * Read THIS machine's current agy login, read-only, at spawn time.
  *
@@ -370,11 +385,7 @@ export function readHostAgyToken(opts: {
     try {
       const raw = opts.readKeychain
         ? opts.readKeychain()
-        : execFileSync('security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w'], {
-            encoding: 'utf8',
-            timeout: 10_000,
-            stdio: ['ignore', 'pipe', 'ignore'],
-          });
+        : readKeychainToken();
       const decoded = decodeKeychainAgyToken(raw);
       if (decoded) return decoded;
     } catch {
@@ -389,7 +400,7 @@ export function readHostAgyToken(opts: {
   }
 }
 
-/** Mount point every workspace container uses; the worker cwd mirrors it. */
+/** Mount point used by the workspace bridge. */
 const WS_ROOT = '/ws';
 
 /** Workspace name used when the run carries no workspace. */
@@ -1326,7 +1337,9 @@ export async function runAgyCliStep(
   fs.chmodSync(dir, 0o700);
   const home = path.join(realDir(dir), 'home');
 
-  const cwd = ensureCwd(mount.tree, dir);
+  // mount.tree names the remote workspace and can be shared across runs.
+  const cwd = path.join(dir, 'cwd');
+  fs.mkdirSync(cwd, { mode: 0o700 });
 
   let bridge: RunToolBridge | null = null;
   // `stdio: ['pipe', 'pipe', 'pipe']`: the prompt is one NDJSON message written
@@ -2089,28 +2102,6 @@ async function persistRefreshedToken(
 }
 
 /**
- * Best-effort placeholder cwd, empty on purpose.
- *
- * This CLI auto-discovers `GEMINI.md`, `AGENTS.md` and `.agents/rules/*.md`
- * from the working directory, so an empty directory is not hygiene here — it is
- * the only thing stopping an untrusted tree from writing the system prompt.
- */
-function ensureCwd(tree: string, dir: string): string {
-  try {
-    fs.mkdirSync(tree, { recursive: true });
-    return tree;
-  } catch (err) {
-    const fallback = path.join(dir, tree.replace(/^\//, ''));
-    console.warn(
-      `[AgyCli] could not create placeholder cwd ${tree} (${(err as Error)?.message}); ` +
-        `using ${fallback}`,
-    );
-    fs.mkdirSync(fallback, { recursive: true });
-    return fallback;
-  }
-}
-
-/**
  * System prompt: node prefix, then the bridge preamble, then the step's own
  * prompt, then the workspace's own instructions. Same order and same sources as
  * the claude-code twin, so a step moved between providers reads identically.
@@ -2135,7 +2126,7 @@ function buildSystemPrompt(config: NeuronStepConfig, state: AnyObject, preamble:
 function buildUserPrompt(config: NeuronStepConfig, state: AnyObject): string {
   const match = config.userPrompt?.match(/^\{\{state\.([\w.]+)\}\}$/);
   if (match) {
-    const value = attachmentsAsText(getNestedProperty(state, match[1]), config, state);
+    const value = attachmentsAsText(getStateProperty(state, match[1]), config, state);
     if (Array.isArray(value)) {
       return value
         .map((msg: AnyObject) => {

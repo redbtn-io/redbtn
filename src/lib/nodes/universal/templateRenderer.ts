@@ -35,7 +35,7 @@
  */
 
 import { getGlobalStateClient } from '../../globalState';
-import { evaluateExpression } from './safeExpression';
+import { evaluateExpression, isRuntimePath } from './safeExpression';
 
 /**
  * Build a GlobalStateClient scoped to the current run's user.
@@ -202,7 +202,7 @@ function renderPaths(text: string, state: any, pass: number, data: (value: strin
             console.warn(`[TemplateRenderer] Parameter not found: parameters.${path}`);
             return match; // Return original {{parameters.xxx}} if not found
         }
-        const value = getNestedProperty(state, path);
+        const value = getStateProperty(state, path);
         if (value !== undefined) return data(asText(value));
         // Fallback: try data. prefix (migration support)
         if (!path.startsWith('data.')) {
@@ -285,8 +285,17 @@ export function renderParameters(parameters: Record<string, any>, state: any): R
  */
 export function getNestedProperty(obj: any, path: string): any {
     return path.split('.').reduce((current, key) => {
-        return current?.[key];
+        if (current == null || current === process || current === process.env || typeof current === 'function') return undefined;
+        const field = Object.getOwnPropertyDescriptor(current, key);
+        if (!field || !('value' in field) || typeof field.value === 'function') return undefined;
+        return field.value === process || field.value === process.env ? undefined : field.value;
     }, obj);
+}
+
+// State paths also occur outside {{...}}, e.g. message fields, transform
+// inputs and graph mappings. Apply the same reserved-root rule everywhere.
+export function getStateProperty(state: any, path: string): any {
+    return isRuntimePath(path) ? undefined : getNestedProperty(state, path);
 }
 
 /**
@@ -360,7 +369,7 @@ export function resolveValue(value: any, state: any, options: ResolveValueOption
             } else {
                 // state.xxx
                 const path = expression.slice('state.'.length);
-                const resolved = getNestedProperty(state, path);
+                const resolved = getStateProperty(state, path);
                 if (resolved !== undefined) {
                     return resolved;
                 }

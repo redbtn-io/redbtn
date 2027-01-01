@@ -67,7 +67,7 @@ import * as readline from 'readline';
 
 import type { NeuronStepConfig } from '../types';
 import { CLAUDE_CODE_EFFORT_LEVELS, DEFAULT_CLAUDE_CODE_EFFORT } from '../../../types/neuron';
-import { renderTemplate, getNestedProperty } from '../templateRenderer';
+import { renderTemplate, getStateProperty } from '../templateRenderer';
 import { attachmentsAsText } from './messageAttachments';
 import { resolveTools, partitionToolRefs } from '../../../tools/tool-resolver';
 import {
@@ -226,7 +226,7 @@ export function runDirRoot(): string {
   return process.env.REDBTN_RUN_DIR_ROOT || '/tmp/redbtn-run';
 }
 
-/** Mount point every workspace container uses; the worker cwd mirrors it. */
+/** Mount point used by the workspace bridge. */
 const WS_ROOT = '/ws';
 
 /** Workspace name used when the run carries no workspace (Phase 1). */
@@ -528,11 +528,8 @@ export function sanitizeSegment(raw: string, fallback: string): string {
 /**
  * Where the model believes it is working.
  *
- * Phase 2 hands this down as `data.ws` from `workspace_checkout`. Phase 1 has
- * no workspace, so the cwd is a stable placeholder: only the transcript slug
- * (`/ws/<name>/tree` → `-ws-<name>-tree`) depends on it, and keeping it
- * identical to the container's cwd is what lets an in-container CLI agent
- * resume the same session later.
+ * This logical workspace path belongs to the bridge. The local CLI
+ * always starts in its own empty directory.
  */
 export function resolveWorkspaceMount(state: AnyObject): { name: string; tree: string } {
   const ws = state?.data?.ws;
@@ -1294,12 +1291,9 @@ export async function runClaudeCodeStep(
   fs.chmodSync(dir, 0o700);
   fs.mkdirSync(path.join(dir, 'home', '.claude'), { recursive: true, mode: 0o700 });
 
-  // Placeholder cwd. Empty on purpose: nothing from an untrusted tree — no
-  // CLAUDE.md, no `.claude/settings.json`, no hooks — can be discovered from
-  // it, and the transcript slug it produces (`-ws-<name>-tree`) is the same one
-  // an in-container agent produces, which is what makes a session resumable
-  // across machines later.
-  const cwd = ensureCwd(mount.tree, dir);
+  // mount.tree names the remote workspace and can be shared across runs.
+  const cwd = path.join(dir, 'cwd');
+  fs.mkdirSync(cwd, { mode: 0o700 });
 
   let bridge: RunToolBridge | null = null;
   let child: ChildProcessWithoutNullStreams | null = null;
@@ -2052,28 +2046,6 @@ export async function runClaudeCodeStep(
 // =============================================================================
 
 /**
- * Best-effort placeholder cwd.
- *
- * `/ws` is created and chowned by the worker image, but a dev box, a test and
- * a read-only rootfs are all real, so a failure falls back inside the step dir
- * rather than failing the step. Only the transcript slug depends on the path.
- */
-function ensureCwd(tree: string, dir: string): string {
-  try {
-    fs.mkdirSync(tree, { recursive: true });
-    return tree;
-  } catch (err) {
-    const fallback = path.join(dir, tree.replace(/^\//, ''));
-    console.warn(
-      `[ClaudeCode] could not create placeholder cwd ${tree} (${(err as Error)?.message}); ` +
-        `using ${fallback}`,
-    );
-    fs.mkdirSync(fallback, { recursive: true });
-    return fallback;
-  }
-}
-
-/**
  * System prompt: node prefix, then the bridge preamble, then the step's own
  * prompt, then the workspace's own instructions (AGENTS.md / CLAUDE.md, read
  * into `data.workspaceInstructions` by a setup step — auto-discovery is
@@ -2107,7 +2079,7 @@ function buildSystemPrompt(config: NeuronStepConfig, state: AnyObject, preamble:
 function buildUserPrompt(config: NeuronStepConfig, state: AnyObject): string {
   const match = config.userPrompt?.match(/^\{\{state\.([\w.]+)\}\}$/);
   if (match) {
-    const value = attachmentsAsText(getNestedProperty(state, match[1]), config, state);
+    const value = attachmentsAsText(getStateProperty(state, match[1]), config, state);
     if (Array.isArray(value)) {
       return value
         .map((msg: AnyObject) => {
