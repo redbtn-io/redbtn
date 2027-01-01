@@ -22,6 +22,7 @@ import { countTokens, freeTiktoken } from '../utils/tokenizer';
 import { StoredToolExecution } from './database';
 import { storedMessageKind, type ResponseKind } from '../conversation/response-kind';
 import { storedAttachments, withAttachmentLines, type AttachmentRef } from '../conversation/attachments';
+import { inReadingOrder, messageOrigin, messageTime, withCurrentLast, type CurrentTurn } from '../conversation/message-order';
 import {
   assertUsableConversationId,
   isUsableConversationId,
@@ -52,6 +53,28 @@ export interface ConversationMessage {
   kind?: ResponseKind;
   /** Files sent with the message, as references (no urls, no data). */
   attachments?: AttachmentRef[];
+  /** The run that wrote it, the agent it ran as, and the tool that posted it, where known. */
+  runId?: string;
+  agentId?: string;
+  source?: string;
+}
+
+/** A message as it is stored in `user_conversations.messages[]`. */
+function toConversationMessage(m: Record<string, any>): ConversationMessage {
+  const kind = storedMessageKind(m);
+  const attachments = storedAttachments(m);
+  return {
+    id: (m.id ?? m.messageId) as string | undefined,
+    role: m.role,
+    content: m.content ?? '',
+    senderId: typeof m.senderId === 'string' ? m.senderId : undefined,
+    timestamp: messageTime(m.timestamp) ?? Date.now(),
+    thinking: typeof m.thinking === 'string' ? m.thinking : undefined,
+    toolExecutions: Array.isArray(m.toolExecutions) ? m.toolExecutions : [],
+    ...(kind ? { kind } : {}),
+    ...(attachments ? { attachments } : {}),
+    ...messageOrigin(m),
+  };
 }
 
 export interface ConversationMetadata {
@@ -162,21 +185,27 @@ export class MemoryManager {
    */
   async getContextForConversation(
     conversationId: string,
-    options: { includeErrorTurns?: boolean; includeEmptyAssistant?: boolean } = {},
+    options: {
+      includeErrorTurns?: boolean;
+      includeEmptyAssistant?: boolean;
+      /** What the asking run was started with: goes to the end, so the budget never cuts it off. */
+      current?: CurrentTurn;
+    } = {},
   ): Promise<ConversationMessage[]> {
     assertUsableConversationId(conversationId, 'MemoryManager.getContextForConversation');
-    const all = await this.getMessages(conversationId);
+    const all = await this.getMessages(conversationId, options.current?.runId);
     // Error / fallback turns are left out BEFORE budgeting so they neither
     // reach the model nor spend its token budget. So are assistant messages
     // with no text: turn-by-turn segmentation persists a tool-only segment
     // (content "", toolExecutions set) before the reply's content segment,
     // and an empty assistant turn in model input is noise at best (some
     // providers reject it) and doubles every reply's assistant turn.
-    const messages = all.filter(
+    const shown = all.filter(
       (m) =>
         (options.includeErrorTurns || !m.kind || m.kind === 'interrupted') &&
         (options.includeEmptyAssistant || !isEmptyAssistantMessage(m) || m.kind === 'interrupted'),
     );
+    const messages = options.current ? withCurrentLast(shown, options.current) : shown;
     
     // Calculate tokens and return messages that fit within limit
     let totalTokens = 0;
@@ -327,8 +356,12 @@ export class MemoryManager {
    * we don't fall back to the cache — the cache is at most a snapshot
    * of an older Mongo state, so an "empty in Mongo" must mean "empty"
    * (e.g. a freshly created conv).
+   *
+   * They come in the order they are read in, not the one they were written in
+   * (see `../conversation/message-order.ts`), and are cached in it.
+   * `currentRunId`: the run they are read for.
    */
-  async getMessages(conversationId: string): Promise<ConversationMessage[]> {
+  async getMessages(conversationId: string, currentRunId?: string): Promise<ConversationMessage[]> {
     assertUsableConversationId(conversationId, 'MemoryManager.getMessages');
     const key = `conversations:${conversationId}:messages`;
 
@@ -342,24 +375,14 @@ export class MemoryManager {
       }
 
       const filter = this.buildConversationFilter(conversationId);
-      // $slice: -N returns the last N array elements (chronological tail)
+      // $slice: -N returns the last N array elements (the last written)
       const doc = await db.collection('user_conversations').findOne(
         filter,
         { projection: { messages: { $slice: -this.REDIS_MESSAGE_LIMIT } } },
       );
       const embedded: Array<Record<string, any>> = Array.isArray(doc?.messages) ? doc.messages : [];
 
-      const dbMessages: ConversationMessage[] = embedded.map((m) => ({
-        id: (m.id ?? m.messageId) as string | undefined,
-        role: m.role,
-        content: m.content ?? '',
-        senderId: typeof m.senderId === 'string' ? m.senderId : undefined,
-        timestamp: m.timestamp instanceof Date ? m.timestamp.getTime() : Number(m.timestamp) || Date.now(),
-        thinking: typeof m.thinking === 'string' ? m.thinking : undefined,
-        toolExecutions: Array.isArray(m.toolExecutions) ? m.toolExecutions : [],
-        ...(storedMessageKind(m) ? { kind: storedMessageKind(m) } : {}),
-        ...(storedAttachments(m) ? { attachments: storedAttachments(m) } : {}),
-      }));
+      const dbMessages = inReadingOrder(embedded, currentRunId).map(toConversationMessage);
 
       // Refresh the Redis cache opportunistically so subsequent
       // addMessage callers' dedup-by-id checks remain correct. Do
@@ -407,15 +430,7 @@ export class MemoryManager {
     const doc = await db.collection('user_conversations').findOne(filter);
     const embedded: Array<Record<string, any>> = Array.isArray(doc?.messages) ? doc.messages : [];
 
-    return embedded.map((m) => ({
-      id: (m.id ?? m.messageId) as string | undefined,
-      role: m.role,
-      content: m.content ?? '',
-      timestamp: m.timestamp instanceof Date ? m.timestamp.getTime() : Number(m.timestamp) || Date.now(),
-      thinking: typeof m.thinking === 'string' ? m.thinking : undefined,
-      toolExecutions: Array.isArray(m.toolExecutions) ? m.toolExecutions : [],
-      ...(storedMessageKind(m) ? { kind: storedMessageKind(m) } : {}),
-    }));
+    return inReadingOrder(embedded).map(toConversationMessage);
   }
 
   /**

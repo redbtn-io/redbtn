@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
-import { StepResumeTracker, saveStepResume, contentText, type StepResumeRedis } from '../../src/lib/run/step-resume';
+import { StepResumeTracker, noteContinuedRun, saveStepResume, contentText, type StepResumeRedis } from '../../src/lib/run/step-resume';
 import { CHECK_IN } from '../../src/lib/run/lane';
 
 function redis(): StepResumeRedis & { data: Map<string, Map<string, string>> } {
@@ -55,6 +55,15 @@ describe('lane check-in continues the silent attempt', () => {
     expect(seeded).toHaveLength(2);
     expect(contentText(seeded[1].content)).toBe('do the task\n\n' + CHECK_IN);
     expect(tracker.userPrompt('do the task')).toBe('do the task\n\n' + CHECK_IN);
+  });
+
+  it('is about the attempt of this run, not about the run that it continues', async () => {
+    const r = redis();
+    await saveStepResume(r, 'run_before', { v: 1, stepKey: 'out:data.result', kind: 'cli', status: 'interrupted', updatedAt: 1, cli: 'codex-cli', sessionId: 'old' });
+    await noteContinuedRun(r, 'run_lane', 'run_before');
+    const checkIn = await StepResumeTracker.create(state, { outputField: 'data.result', laneCheckIn: true }, 'cli', 'n', { redis: r, log: () => {} });
+    expect(checkIn.resumed).toBeNull();
+    expect(checkIn.userPrompt('do the task')).toBe('do the task\n\n' + CHECK_IN);
   });
 
   it('an ordinary step is unchanged', async () => {

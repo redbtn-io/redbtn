@@ -90,6 +90,23 @@ describe('concat: get_context_history {messages} envelope', () => {
     expect(concatMessagesDeduped([{ role: 'user', content: '' }], [history[1]])).toHaveLength(1);
   });
 
+  it('others wrote since: the stored copy of the current turn moves to the end', async () => {
+    const history = [
+      { role: 'user', content: 'Alice: hi', name: 'Alice' },
+      { role: 'assistant', content: 'hello' },
+      { role: 'user', content: 'Alice: and this?', name: 'Alice', attachments: [{ attachmentId: 'att_1', kind: 'image' }] },
+      { role: 'user', content: 'Bob: hm', name: 'Bob' },
+    ];
+    const result = await run(CONTEXT_NODE_CONCAT, { contextMessages: envelope(history), messages: [{ role: 'user', content: 'and this?' }] });
+    expect(result).toEqual([history[0], history[1], history[3], history[2]]);
+  });
+
+  it('a message with the same id is the same one wherever it stands', () => {
+    const history = [{ id: 'm1', role: 'user', content: 'x' }, { id: 'm2', role: 'assistant', content: 'y' }];
+    expect(concatMessagesDeduped(history, [{ id: 'm1', role: 'user', content: 'x' }])).toEqual([history[1], history[0]]);
+    expect(concatMessagesDeduped(history, [{ id: 'm3', role: 'user', content: 'x' }])).toHaveLength(3);
+  });
+
   it('does not drop an earlier turn that merely repeats the current text', async () => {
     const history = [
       { role: 'user', content: 'again' },
