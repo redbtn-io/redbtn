@@ -153,6 +153,8 @@ describe('copilot-sdk distributed subscription lease', () => {
 
   it('uses the same Redis pool key for concurrent SDK sessions with distinct credentials', async () => {
     const shared = new SharedRedis();
+    // Let all ten fake clients reach the fleet lease even on a small worker.
+    vi.stubEnv('CLI_MEMORY_BUDGET_MB', '8192');
     const previousRoot = process.env.REDBTN_RUN_DIR_ROOT;
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-sdk-global-pool-'));
     process.env.REDBTN_RUN_DIR_ROOT = root;
@@ -209,6 +211,7 @@ describe('copilot-sdk distributed subscription lease', () => {
         redisFactory: async () => shared,
       })).rejects.toMatchObject({ code: 'copilot_sdk_queue_timeout' });
     } finally {
+      vi.unstubAllEnvs();
       controllers.forEach((controller) => controller.abort());
       await Promise.all(runs.map((run) => expect(run).rejects.toMatchObject({ name: 'AbortError' })));
       fs.rmSync(root, { recursive: true, force: true });

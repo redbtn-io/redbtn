@@ -4,13 +4,14 @@
 const vm = process.getBuiltinModule('node:vm');
 const fs = process.getBuiltinModule('node:fs');
 const { isPromise } = process.getBuiltinModule('node:util').types;
-const fd = 3;
+const once = process.argv[2] === 'once';
 const limit = 64 * 1024 * 1024;
 process.dlopen(module, process.argv[1]);
 process.permission.drop?.('addons');
 process.on('unhandledRejection', () => {});
 
 function transfer(buffer, operation) {
+    const fd = once ? (operation === fs.readSync ? 0 : 1) : 3;
     for (let offset = 0; offset < buffer.length;) {
         const count = operation(fd, buffer, offset, buffer.length - offset);
         if (!count) process.exit(0);
@@ -85,6 +86,6 @@ function next() {
     header.writeUInt32BE(output.length);
     transfer(header, fs.writeSync);
     transfer(output, fs.writeSync);
-    setImmediate(next);
+    if (!once) setImmediate(next);
 }
 next();

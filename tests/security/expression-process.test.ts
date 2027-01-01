@@ -89,3 +89,10 @@ it('lets a graph select a named credential while keeping its contents in the wor
   expect(evaluateExpression('JSON.stringify(' + path + '.KEY)', { state })).not.toContain('example credential');
   expect(evaluateExpression(path + '.MISSING || "fallback"', { state })).toBe('fallback');
 });
+
+it('reaps standalone calls before the next synchronous call', () => {
+  const launches = vi.mocked(spawn);
+  launches.mockClear();
+  expect(evaluateExpression('2 + 2', {})).toBe(4);
+  expect(launches).not.toHaveBeenCalled();
+});

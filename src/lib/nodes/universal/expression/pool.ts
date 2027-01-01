@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -27,6 +27,48 @@ function close(owner: object, slot: Slot): void {
     if (slot.cwd) fs.rmdir(slot.cwd, () => {});
 }
 
+function launchOptions() {
+    program ??= fs.readFileSync(path.join(__dirname, 'child.cjs'), 'utf8');
+    const filter = path.resolve(__dirname, '../../../../..', 'dist/lib/nodes/universal/expression/filter.node');
+    const args = [
+        '--permission', '--allow-addons', '--allow-fs-read=' + filter,
+        '--jitless', '--max-old-space-size=160', '--max-semi-space-size=4',
+        '-e', program, filter,
+    ];
+    const options = {
+        env: Object.create(null) as NodeJS.ProcessEnv,
+        cwd: fs.mkdtempSync(path.join(tmpdir(), 'red-expression-')),
+        ...(process.getuid?.() === 0 ? { uid: 65534, gid: 65534 } : {}),
+    };
+    return { args, options };
+}
+
+// Without a run there is no trusted pool key. Reap each child synchronously
+// so a long batch cannot fill the PID table while the event loop is busy.
+function standalone(header: Buffer, frame: Buffer, timeout: number): unknown {
+    const { args, options } = launchOptions();
+    try {
+        const result = spawnSync(process.execPath, [...args, 'once'], {
+            ...options, input: Buffer.concat([header, frame]), timeout,
+            maxBuffer: MAX_BYTES + 4, killSignal: 'SIGKILL',
+        });
+        if (result.error) throw result.error;
+        const data = result.stdout;
+        if (result.status !== 0 || data.length < 4 || data.readUInt32BE() !== data.length - 4) {
+            throw Error('Expression process stopped');
+        }
+        return readReply(data.subarray(4));
+    } finally {
+        fs.rmdirSync(options.cwd);
+    }
+}
+
+function readReply(response: Buffer): unknown {
+    const reply = JSON.parse(response.toString());
+    if (typeof reply.error === 'string') throw Error(reply.error);
+    return reply.encoded === true ? decode(reply.value) : reply.value;
+}
+
 function acquire(owner: object): Slot {
     const previous = pool.get(owner);
     if (previous) {
@@ -38,20 +80,11 @@ function acquire(owner: object): Slot {
         const [key, oldest] = pool.entries().next().value!;
         close(key, oldest);
     }
-    program ??= fs.readFileSync(path.join(__dirname, 'child.cjs'), 'utf8');
-    const filter = path.resolve(__dirname, '../../../../..', 'dist/lib/nodes/universal/expression/filter.node');
-    const cwd = fs.mkdtempSync(path.join(tmpdir(), 'red-expression-'));
+    const { args, options } = launchOptions();
+    const { cwd } = options;
     let child: ChildProcess;
     try {
-        child = spawn(process.execPath, [
-            '--permission', '--allow-addons', '--allow-fs-read=' + filter,
-            '--jitless', '--max-old-space-size=160', '--max-semi-space-size=4',
-            '-e', program, filter,
-        ], {
-            env: Object.create(null), cwd,
-            ...(process.getuid?.() === 0 ? { uid: 65534, gid: 65534 } : {}),
-            stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
-        });
+        child = spawn(process.execPath, args, { ...options, stdio: ['ignore', 'ignore', 'ignore', 'pipe'] });
     } catch (error) {
         fs.rmdirSync(cwd);
         throw error;
@@ -96,16 +129,18 @@ function transfer(fd: number, frame: Buffer, write: boolean, deadline: number): 
 // A reused process belongs exclusively to one live run object. Calls outside
 // a run have no trusted principal and get a single-use process.
 export function runExpression(code: string, json: string, timeout: number): unknown {
-    const run = activeRunContext();
-    const owner = run ?? {};
+    const owner = activeRunContext();
     const frame = Buffer.from(JSON.stringify({ code, json, timeout }));
     if (frame.length > MAX_BYTES) throw Error('Expression input exceeds limit');
-    const deadline = performance.now() + 3000 + timeout * 2 + Math.ceil(frame.length / 1e6) * 150;
+    const budget = 3000 + timeout * 2 + Math.ceil(frame.length / 1e6) * 150;
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(frame.length);
+    if (!owner) return standalone(header, frame, budget);
+
+    const deadline = performance.now() + budget;
     const slot = acquire(owner);
-    let reply;
+    let value: unknown;
     try {
-        const header = Buffer.alloc(4);
-        header.writeUInt32BE(frame.length);
         transfer(slot.fd, header, true, deadline);
         transfer(slot.fd, frame, true, deadline);
         transfer(slot.fd, header, false, deadline);
@@ -113,9 +148,7 @@ export function runExpression(code: string, json: string, timeout: number): unkn
         if (!size || size > MAX_BYTES) throw Error('Invalid expression response');
         const response = Buffer.alloc(size);
         transfer(slot.fd, response, false, deadline);
-        reply = JSON.parse(response.toString());
-        if (typeof reply.error === 'string') throw Error(reply.error);
-        if (reply.encoded === true) reply.value = decode(reply.value);
+        value = readReply(response);
         // Once the child has bootstrapped the filter disallows file opens.
         // Unlink the empty directory before returning it to the pool.
         if (slot.cwd) {
@@ -126,11 +159,9 @@ export function runExpression(code: string, json: string, timeout: number): unkn
         close(owner, slot);
         throw err;
     }
-    if (run) {
-        pool.set(owner, slot);
-        slot.idle = setTimeout(() => close(owner, slot), 15_000).unref();
-    } else close(owner, slot);
-    return reply.value;
+    pool.set(owner, slot);
+    slot.idle = setTimeout(() => close(owner, slot), 15_000).unref();
+    return value;
 }
 
 // Undo the child's escaping of values without a JSON representation. No
