@@ -166,6 +166,14 @@ import {
   type CodexAuthStore,
   type CodexLockRedisClient,
 } from './codexCliAuth';
+import {
+  MAX_ID_CHARS,
+  appendTail,
+  clipMiddle,
+  createLineReader,
+  createPublishQueue,
+  type PublishQueue,
+} from './cli-stream';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -185,9 +193,6 @@ export const RUN_POLL_INTERVAL_MS = 60_000;
 
 /** Sanity bound on prompt size (prompt goes on stdin, not argv). */
 export const MAX_PROMPT_BYTES = 4 * 1024 * 1024;
-
-/** Cap on stdout so a wedged child cannot OOM the worker. */
-export const MAX_STDOUT_BYTES = 32 * 1024 * 1024;
 
 /** Bytes of stderr kept for diagnostics on failure. */
 export const STDERR_TAIL_BYTES = 2048;
@@ -819,7 +824,8 @@ export function checkForbiddenCodexItem(item: unknown): string | null {
     else if (Array.isArray(obj.changes) && obj.changes[0]?.path) {
       detail = String(obj.changes[0].path).slice(0, 120);
     }
-    return detail ? `${itemType}(${detail})` : itemType;
+    const name = itemType.slice(-64);
+    return detail ? `${name}(${detail})` : name;
   }
 
   return null;
@@ -830,8 +836,14 @@ function isTransientReconnectMessage(msg: string): boolean {
   return /^Reconnecting\.\.\.\s*\d+\/\d+/i.test(msg.trim());
 }
 
-/** Parse the full JSONL stdout from `codex exec --json`. */
-export function parseCodexJsonl(stdout: string): ParsedCodexStream {
+/**
+ * Incremental parser of `codex exec --json` stdout. Keeps the last messages,
+ * usage totals and a bounded number of errors and denials, never the stream.
+ */
+export function createCodexJsonlParser(): {
+  push: (rawLine: string) => AnyObject | null;
+  result: () => ParsedCodexStream;
+} {
   let threadId: string | null = null;
   let finalAnswer: string | null = null;
   let lastAgentMessage: string | null = null;
@@ -843,23 +855,20 @@ export function parseCodexJsonl(stdout: string): ParsedCodexStream {
   const forbiddenItems: string[] = [];
   let mcpToolCalls = 0;
 
-  for (const rawLine of stdout.split('\n')) {
-    const line = rawLine.trim();
-    if (!line.startsWith('{')) continue;
-    let ev: AnyObject;
-    try {
-      ev = JSON.parse(line) as AnyObject;
-    } catch {
-      continue;
-    }
+  const addError = (message: string): void => {
+    nonFatalErrors.push(clipMiddle(message));
+    if (nonFatalErrors.length > 20) nonFatalErrors.shift();
+  };
+
+  const consume = (ev: AnyObject): void => {
     const type = typeof ev.type === 'string' ? ev.type : '';
     if (type === 'thread.started' && typeof ev.thread_id === 'string' && ev.thread_id) {
-      threadId = ev.thread_id;
+      threadId = ev.thread_id.slice(0, MAX_ID_CHARS);
     } else if (type === 'item.started' || type === 'item.updated' || type === 'item.completed') {
       const item = ev.item as AnyObject | undefined;
-      if (!item || typeof item !== 'object') continue;
+      if (!item || typeof item !== 'object') return;
       const forbidden = checkForbiddenCodexItem(item);
-      if (forbidden && !forbiddenItems.includes(forbidden)) {
+      if (forbidden && forbiddenItems.length < 20 && !forbiddenItems.includes(forbidden)) {
         forbiddenItems.push(forbidden);
       }
       if (type === 'item.completed') {
@@ -873,7 +882,7 @@ export function parseCodexJsonl(stdout: string): ParsedCodexStream {
         } else if (itemType === 'mcp_tool_call' || itemType === 'mcpToolCall') {
           if (item.server === BRIDGE_SERVER_NAME) mcpToolCalls += 1;
         } else if (itemType === 'error' && typeof item.message === 'string') {
-          nonFatalErrors.push(item.message);
+          addError(item.message);
         }
       }
     } else if (type === 'turn.completed') {
@@ -888,28 +897,50 @@ export function parseCodexJsonl(stdout: string): ParsedCodexStream {
           : typeof ev.message === 'string'
             ? ev.message
             : 'Codex turn failed';
-      turnFailedError = msg;
+      turnFailedError = clipMiddle(msg);
     } else if (type === 'error' && typeof ev.message === 'string') {
       if (isTransientReconnectMessage(ev.message)) {
-        nonFatalErrors.push(ev.message);
+        addError(ev.message);
       } else {
-        fatalError = ev.message;
+        fatalError = clipMiddle(ev.message);
       }
     }
-  }
+  };
 
   return {
-    threadId,
-    finalAnswer,
-    lastAgentMessage,
-    usage,
-    turnCompleted,
-    turnFailedError,
-    fatalError,
-    nonFatalErrors,
-    forbiddenItems,
-    mcpToolCalls,
+    push(rawLine) {
+      const line = rawLine.trim();
+      if (!line.startsWith('{')) return null;
+      let ev: AnyObject;
+      try {
+        ev = JSON.parse(line) as AnyObject;
+      } catch {
+        return null;
+      }
+      if (!ev || typeof ev !== 'object') return null;
+      consume(ev);
+      return ev;
+    },
+    result: () => ({
+      threadId,
+      finalAnswer,
+      lastAgentMessage,
+      usage,
+      turnCompleted,
+      turnFailedError,
+      fatalError,
+      nonFatalErrors,
+      forbiddenItems,
+      mcpToolCalls,
+    }),
   };
+}
+
+/** Parse a complete JSONL stdout from `codex exec --json`. */
+export function parseCodexJsonl(stdout: string): ParsedCodexStream {
+  const parser = createCodexJsonlParser();
+  for (const line of stdout.split('\n')) parser.push(line);
+  return parser.result();
 }
 
 // =============================================================================
@@ -1109,6 +1140,7 @@ export async function runCodexCliStep(
 
   let bridge: RunToolBridge | null = null;
   let child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
+  let publishQueue: PublishQueue | null = null;
   let unregisterCancel: (() => void) | null = null;
   let onAbort: (() => void) | null = null;
   let wallTimer: NodeJS.Timeout | null = null;
@@ -1152,6 +1184,7 @@ export async function runCodexCliStep(
       }
     }
     ctl.killReason = reason;
+    publishQueue?.release();
     console.warn(`[CodexCli] killing CLI child for run ${runId}: ${reason}`);
     signalGroup('SIGTERM');
     killTimer = setTimeout(() => signalGroup('SIGKILL'), SIGKILL_GRACE_MS);
@@ -1432,23 +1465,22 @@ export async function runCodexCliStep(
     // ── Real-time stdout JSONL monitor + optional streaming ────────────────
     const streamToUser =
       (config as AnyObject).stream === true && typeof publisher?.chunk === 'function';
-    let publishChain: Promise<void> = Promise.resolve();
+    publishQueue = createPublishQueue(child.stdout, (err) =>
+      console.warn('[CodexCli] chunk publish failed:', err),
+    );
+    const queue = publishQueue;
+    // A kill that already happened must not leave stdout paused.
+    if (ctl.killReason) queue.release();
+    const parser = createCodexJsonlParser();
     let published = '';
-    let lineRemainder = '';
     const liveForbidden: string[] = [];
 
     const onStdoutLine = (rawLine: string): void => {
-      const line = rawLine.trim();
-      if (!line.startsWith('{')) return;
-      let ev: AnyObject;
-      try {
-        ev = JSON.parse(line) as AnyObject;
-      } catch {
-        return;
-      }
+      const ev = parser.push(rawLine);
+      if (!ev) return;
       if (ev.type === 'thread.started' && typeof ev.thread_id === 'string' && ev.thread_id) {
         if (!effectiveThreadId) {
-          effectiveThreadId = ev.thread_id;
+          effectiveThreadId = ev.thread_id.slice(0, MAX_ID_CHARS) as string;
           void resumeTracker.recordSession('codex-cli', effectiveThreadId);
         }
         return;
@@ -1478,32 +1510,15 @@ export async function runCodexCliStep(
           ev.item.text.length > 0
         ) {
           const safeText = redactSecrets(ev.item.text, preparedAuth.secretsToRedact);
-          published += safeText;
-          publishChain = publishChain.then(async () => {
-            try {
-              await publisher!.chunk(safeText);
-            } catch (err) {
-              console.warn('[CodexCli] chunk publish failed:', err);
-            }
-          });
+          published = appendTail(published, safeText);
+          queue.push(safeText.length, () => publisher!.chunk(safeText));
         }
       }
     };
 
-    let stdout = '';
-    let stdoutOverflowed = false;
+    const lines = createLineReader(onStdoutLine);
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      if (stdout.length + chunk.length > MAX_STDOUT_BYTES) {
-        stdoutOverflowed = true;
-        requestKill(`stdout exceeded ${MAX_STDOUT_BYTES} bytes`);
-        return;
-      }
-      stdout += chunk;
-      const lines = (lineRemainder + chunk).split('\n');
-      lineRemainder = lines.pop() ?? '';
-      for (const line of lines) onStdoutLine(line);
-    });
+    child.stdout.on('data', (chunk: string) => lines.push(chunk));
 
     let stderrTail = '';
     child.stderr.setEncoding('utf8');
@@ -1527,11 +1542,11 @@ export async function runCodexCliStep(
       },
     );
 
-    if (lineRemainder) onStdoutLine(lineRemainder);
-    await publishChain;
+    lines.end();
+    await queue.done();
 
     // ── Outcome ────────────────────────────────────────────────────────────
-    const parsed = parseCodexJsonl(stdout);
+    const parsed = parser.result();
     const stderrClean = stderrTail.trim();
     const allForbidden = [...new Set([...liveForbidden, ...parsed.forbiddenItems])];
 
@@ -1556,13 +1571,6 @@ export async function runCodexCliStep(
         'codex_timeout',
         `codex-cli step '${stepId}' exceeded ${runTimeoutMs} ms of run time ` +
           `(of a ${timeoutMs} ms budget) and was killed`,
-      );
-    }
-
-    if (stdoutOverflowed) {
-      throw new CodexCliError(
-        'codex_failed',
-        `codex-cli step '${stepId}' wrote more than ${MAX_STDOUT_BYTES} bytes to stdout`,
       );
     }
 

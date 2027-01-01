@@ -174,6 +174,16 @@ import {
 } from './cli-slot';
 import { DEFAULT_CLI_STEP_TIMEOUT_MS, resolveStepTimeoutMs } from '../../../neurons/run-limits';
 import { reported } from '../../../neurons/token-breakdown';
+import {
+  MAX_LINE_CHARS,
+  MAX_REPORT_CHARS,
+  appendTail,
+  clipMiddle,
+  clipTail,
+  createLineReader,
+  createPublishQueue,
+  type PublishQueue,
+} from './cli-stream';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -226,16 +236,6 @@ export const MAX_JSON_SCHEMA_ARG_BYTES = 100 * 1024;
 
 /** Bytes of stderr kept for the error message on a failure. */
 export const STDERR_TAIL_BYTES = 2048;
-
-/**
- * Cap on stdout, so a wedged child cannot OOM the worker.
- *
- * `stream-json` writes more than `json` did — an `init` line, then a
- * `step_update` per step carrying that step's text delta — so this holds the
- * whole NDJSON stream, not just one envelope. 32 MiB is still far past any turn
- * a neuron step should produce.
- */
-export const MAX_STDOUT_BYTES = 32 * 1024 * 1024;
 
 /**
  * The ONE permission grant the child gets. See §2 of the module comment.
@@ -1081,6 +1081,36 @@ export function parseAgyEnvelope(stdout: string): AgyEnvelope | null {
 }
 
 /**
+ * Incremental `parseAgyEnvelope`: keeps the last result line, plus the first
+ * few MiB raw for the multi-line legacy `--output-format json` object.
+ */
+export function createAgyEnvelopeCollector(): {
+  push: (line: string) => void;
+  result: () => AgyEnvelope | null;
+} {
+  let last: AgyEnvelope | null = null;
+  let whole: string[] | null = [];
+  let wholeChars = 0;
+  return {
+    push(line) {
+      if (whole) {
+        wholeChars += line.length + 1;
+        if (wholeChars > MAX_LINE_CHARS / 2) whole = null;
+        else whole.push(line);
+      }
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{') || !(trimmed.includes('"result"') || trimmed.includes('"status"'))) return;
+      try {
+        last = unwrapAgyResult(JSON.parse(trimmed)) ?? last;
+      } catch {
+        /* not this line */
+      }
+    },
+    result: () => (whole ? parseAgyEnvelope(whole.join('\n')) : null) ?? last,
+  };
+}
+
+/**
  * The metering shape the CLI's usage is mapped onto.
  *
  * This CLI reports its cache reads OUTSIDE the input total: a turn with
@@ -1336,6 +1366,7 @@ export async function runAgyCliStep(
   // interactive login ("paste the authorization code here") from parking a
   // worker slot waiting for a human who is not there.
   let child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
+  let publishQueue: PublishQueue | null = null;
   let unregisterCancel: (() => void) | null = null;
   let onAbort: (() => void) | null = null;
   let wallTimer: NodeJS.Timeout | null = null;
@@ -1393,6 +1424,7 @@ export async function runAgyCliStep(
       }
     }
     ctl.killReason = reason;
+    publishQueue?.release();
     console.warn(`[AgyCli] killing CLI child for run ${runId}: ${reason}`);
     signalGroup('SIGTERM');
     killTimer = setTimeout(() => signalGroup('SIGKILL'), SIGKILL_GRACE_MS);
@@ -1685,13 +1717,19 @@ export async function runAgyCliStep(
     // they arrive when the node asked for streaming. One serial publish chain
     // keeps them in order (see the claude-code executor's ORDERING note).
     const streamToUser = (config as AnyObject).stream === true && typeof publisher?.chunk === 'function';
-    let publishChain: Promise<void> = Promise.resolve();
+    publishQueue = createPublishQueue(child.stdout, (err) =>
+      console.warn('[AgyCli] chunk publish failed:', err),
+    );
+    const queue = publishQueue;
+    // A kill that already happened must not leave stdout paused.
+    if (ctl.killReason) queue.release();
+    const envelopes = createAgyEnvelopeCollector();
     let published = '';
-    let lineRemainder = '';
     // What each refused tool step reached for (tool + target), so a denial is
     // diagnosable from the error rather than just "ViewFile".
     const deniedSteps: string[] = [];
     const onStdoutLine = (line: string): void => {
+      envelopes.push(line);
       // Record the conversation id the moment the CLI names it (every
       // step_update carries it), so an interrupt can still find the session.
       if (!effectiveConversationId) {
@@ -1706,29 +1744,13 @@ export async function runAgyCliStep(
       const delta = agyTextDelta(line);
       if (delta) lane?.activity();
       if (!streamToUser || !delta) return;
-      published += delta;
-      publishChain = publishChain.then(async () => {
-        try {
-          await publisher!.chunk(delta);
-        } catch (err) {
-          console.warn('[AgyCli] chunk publish failed:', err);
-        }
-      });
+      published = appendTail(published, delta);
+      queue.push(delta.length, () => publisher!.chunk(delta));
     };
 
-    let stdout = '';
-    let stdoutOverflowed = false;
+    const lines = createLineReader(onStdoutLine);
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      if (stdout.length + chunk.length > MAX_STDOUT_BYTES) {
-        stdoutOverflowed = true;
-        return;
-      }
-      stdout += chunk;
-      const lines = (lineRemainder + chunk).split('\n');
-      lineRemainder = lines.pop() ?? '';
-      for (const line of lines) onStdoutLine(line);
-    });
+    child.stdout.on('data', (chunk: string) => lines.push(chunk));
 
     let stderrTail = '';
     let stderrSeen = '';
@@ -1761,8 +1783,8 @@ export async function runAgyCliStep(
       },
     );
 
-    if (lineRemainder) onStdoutLine(lineRemainder);
-    await publishChain;
+    lines.end();
+    await queue.done();
 
     // ── the refreshed token, back to the cache ─────────────────────────────
     // Done before any throw below, because a run that FAILED may still have
@@ -1774,7 +1796,7 @@ export async function runAgyCliStep(
     if (!hostLogin) await persistRefreshedToken(home, stateDir, secretToken, startingToken);
 
     // ── outcome ────────────────────────────────────────────────────────────
-    const envelope = parseAgyEnvelope(stdout);
+    const envelope = envelopes.result();
     const stderrClean = stripGlogNoise(stderrTail).trim();
 
     // The interactive-login kill wins over everything: it is the most specific
@@ -1797,13 +1819,6 @@ export async function runAgyCliStep(
     if (ctl.killReason && !envelope) {
       throw abortError(`agy-cli step '${stepId}' stopped: ${ctl.killReason}`);
     }
-    if (stdoutOverflowed) {
-      throw new AgyCliError(
-        'agy_failed',
-        `agy-cli step '${stepId}' wrote more than ${MAX_STDOUT_BYTES} bytes to stdout`,
-      );
-    }
-
     if (!envelope) {
       if (looksLikeAuthPrompt(stderrClean)) {
         throw new AgyCliError(
@@ -1850,11 +1865,13 @@ export async function runAgyCliStep(
       await auditDenials(publisher, stepId, denials);
     }
 
-    const finalText = typeof envelope.response === 'string' ? envelope.response : '';
+    const response = typeof envelope.response === 'string' ? envelope.response : '';
+    // Structured output has to stay parseable; the line limit already bounds it.
+    const finalText = config.structuredOutput ? response : clipTail(response, MAX_REPORT_CHARS);
     const isError = envelope.status !== 'SUCCESS';
 
     if (isError) {
-      const detail = stripGlogNoise(envelope.error || '').trim() || stderrClean || '(no detail)';
+      const detail = clipMiddle(stripGlogNoise(envelope.error || '').trim() || stderrClean || '(no detail)');
       // Matched ONLY against the CLI's own `error` field and stderr, never
       // against `response`. `response` is the model's text, and a model that
       // can choose the platform's error code can manufacture "rotate the

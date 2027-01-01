@@ -1516,3 +1516,33 @@ describe('live text streaming', () => {
     expect(chunks).toEqual([]);
   });
 });
+
+// =============================================================================
+// Very large stdout
+// =============================================================================
+
+/** Child code: write a line, waiting while the pipe is full. */
+const PUT_LINE = `const put = (o) => {
+  const buf = Buffer.from(JSON.stringify(o) + "\\n");
+  for (let at = 0; at < buf.length;) {
+    try { at += require("fs").writeSync(1, buf, at); } catch (e) { if (e.code !== "EAGAIN") throw e; }
+  }
+};
+const MB = "y".repeat(1024 * 1024);
+`;
+
+describe('runAgyCliStep with more than 100 MB of stdout', () => {
+  it('finishes with the tail of the answer and the usage', async () => {
+    process.env.AGY_CLI_BIN = writeFakeAgy(`${PUT_LINE}
+      for (let i = 0; i < 105; i++) {
+        put({ event: "step_update", step_update: { step_index: i, step_type: "agent_response", text_delta: MB } });
+      }
+      put({ event: "result", result: { ...${JSON.stringify(SUCCESS_ENVELOPE)}, response: MB.repeat(20) + "END-OF-REPORT" } });
+    `);
+    const { result, usage } = await runStep({ stream: true });
+    const out = result['data.out'] as string;
+    expect(out.endsWith('END-OF-REPORT')).toBe(true);
+    expect(out.length).toBeLessThan(2 * 1024 * 1024);
+    expect((usage[0].response as Any).usage_metadata.input_tokens).toBe(5551 + 8130);
+  }, 120_000);
+});
