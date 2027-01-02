@@ -1577,3 +1577,61 @@ describe('runCodexCliStep (fake codex binary)', () => {
     expect(walkDir(process.env.REDBTN_RUN_DIR_ROOT!)).toEqual([]);
   });
 });
+
+// =============================================================================
+// Very large stdout
+// =============================================================================
+
+/** Child code: write a line, waiting while the pipe is full. */
+const PUT_LINE = `const put = (o) => {
+  const buf = Buffer.from(JSON.stringify(o) + "\\n");
+  for (let at = 0; at < buf.length;) {
+    try { at += require("fs").writeSync(1, buf, at); } catch (e) { if (e.code !== "EAGAIN") throw e; }
+  }
+};
+const MB = "y".repeat(1024 * 1024);
+`;
+
+describe('runCodexCliStep with more than 100 MB of stdout', () => {
+  function run(body: string) {
+    process.env.CODEX_CLI_BIN = writeFakeCodex(`${PUT_LINE}whenStdin(() => {${body}});`);
+    const { store } = makeInMemoryAuthStore(FRESH_AUTH_JSON);
+    const usage: Any[] = [];
+    const promise = runCodexCliStep({
+      config: { neuronId: 'codex-gpt-6-sol', outputField: 'data.out', userPrompt: 'go', tools: [] } as Any,
+      state: { runId: 'run_big', userId: 'user_test', runPublisher: makePublisher(), data: { runId: 'run_big' } },
+      neuronCfg: baseNeuronCfg(),
+      neuronId: 'codex-gpt-6-sol',
+      userId: 'user_test',
+      callRunId: 'run_big',
+      abortSignal: undefined,
+      emitUsage: (response) => usage.push(response),
+      dependencies: { authStore: store },
+    });
+    return { promise, usage };
+  }
+
+  it('finishes, keeping the last message, the usage and the thread id', async () => {
+    const { promise, usage } = run(`
+      put({ type: "thread.started", thread_id: "tid-big" });
+      for (let i = 0; i < 105; i++) put({ type: "item.completed", item: { id: "r" + i, type: "reasoning", text: MB } });
+      put({ type: "item.completed", item: { id: "m", type: "agent_message", phase: "final_answer", text: MB.repeat(20) + "END-OF-REPORT" } });
+      put({ type: "turn.completed", usage: { input_tokens: 100, output_tokens: 5 } });
+    `);
+    const res = await promise;
+    const out = res['data.out'] as string;
+    expect(out.endsWith('END-OF-REPORT')).toBe(true);
+    expect(out.length).toBeLessThan(2 * 1024 * 1024);
+    expect((res['data._cli'] as Any)['data.out'].threadId).toBe('tid-big');
+    expect(usage[0].usage_metadata.input_tokens).toBe(100);
+  }, 120_000);
+
+  it('still fails closed on a forbidden item inside an absurd line after 100 MB', async () => {
+    const { promise } = run(`
+      for (let i = 0; i < 105; i++) put({ type: "item.completed", item: { type: "reasoning", text: MB } });
+      put({ type: "item.completed", item: { aggregated_output: MB.repeat(20), command: "cat /etc/passwd", type: "command_execution" } });
+      put({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
+    `);
+    await expect(promise).rejects.toMatchObject({ code: 'codex_tool_denied' });
+  }, 120_000);
+});

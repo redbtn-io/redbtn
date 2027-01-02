@@ -122,6 +122,16 @@ import {
 } from './cli-slot';
 import { DEFAULT_CLI_STEP_TIMEOUT_MS, resolveStepTimeoutMs } from '../../../neurons/run-limits';
 import { addReported, reported } from '../../../neurons/token-breakdown';
+import {
+  MAX_ID_CHARS,
+  MAX_REPORT_CHARS,
+  appendTail,
+  clipMiddle,
+  clipTail,
+  createLineReader,
+  createPublishQueue,
+  type PublishQueue,
+} from './cli-stream';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -142,9 +152,6 @@ export const RUN_POLL_INTERVAL_MS = 60_000;
 
 /** Sanity bound on the prompt (it goes over stdin, so this is not an argv cap). */
 export const MAX_PROMPT_BYTES = 4 * 1024 * 1024;
-
-/** Cap on stdout, so a wedged child cannot OOM the worker. */
-export const MAX_STDOUT_BYTES = 32 * 1024 * 1024;
 
 /** Bytes of stderr kept for the error message on a failure. */
 export const STDERR_TAIL_BYTES = 4096;
@@ -658,14 +665,16 @@ export interface OpencodeUsage {
  */
 export interface OpencodeStreamState {
   sessionId: string | null;
-  /** Every text part, in order (what the user saw streamed). */
+  /** The latest text parts, in order (the tail of what the user saw streamed). */
   texts: string[];
   /** Text parts since the last `step_start` — the final message. */
   lastStepTexts: string[];
   steps: number;
   toolCalls: number;
   bridgeToolCalls: number;
+  /** The first few of `denialCount`. */
   denials: Array<{ tool: string; error: string }>;
+  denialCount: number;
   tokens: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number };
   /** Those of `tokens` that the CLI reported at least once. */
   reported: { reasoning?: number; cacheRead?: number; cacheWrite?: number };
@@ -682,11 +691,26 @@ export function createOpencodeStreamState(): OpencodeStreamState {
     toolCalls: 0,
     bridgeToolCalls: 0,
     denials: [],
+    denialCount: 0,
     tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
     reported: {},
     cost: 0,
     error: null,
   };
+}
+
+const MAX_TEXT_PARTS = 1024;
+const MAX_DENIALS_KEPT = 50;
+
+/** Append, dropping the oldest parts beyond the report tail. */
+function keepTextTail(parts: string[], text: string): void {
+  parts.push(clipTail(text, MAX_REPORT_CHARS));
+  let chars = 0;
+  let first = parts.length;
+  while (first > 0 && parts.length - first < MAX_TEXT_PARTS && chars + parts[first - 1].length <= MAX_REPORT_CHARS) {
+    chars += parts[--first].length;
+  }
+  if (first > 0) parts.splice(0, first);
 }
 
 function num(value: unknown): number {
@@ -707,7 +731,7 @@ export function handleOpencodeLine(state: OpencodeStreamState, line: string): st
     return null;
   }
   if (!event || typeof event !== 'object') return null;
-  if (typeof event.sessionID === 'string' && !state.sessionId) state.sessionId = event.sessionID;
+  if (typeof event.sessionID === 'string' && !state.sessionId) state.sessionId = event.sessionID.slice(0, MAX_ID_CHARS);
   const part: AnyObject = event.part && typeof event.part === 'object' ? event.part : {};
   switch (event.type) {
     case 'step_start':
@@ -717,8 +741,8 @@ export function handleOpencodeLine(state: OpencodeStreamState, line: string): st
     case 'text': {
       const text = typeof part.text === 'string' ? part.text : typeof event.text === 'string' ? event.text : '';
       if (!text) return null;
-      state.texts.push(text);
-      state.lastStepTexts.push(text);
+      keepTextTail(state.texts, text);
+      keepTextTail(state.lastStepTexts, text);
       return text;
     }
     case 'tool_use': {
@@ -728,7 +752,10 @@ export function handleOpencodeLine(state: OpencodeStreamState, line: string): st
       const st = part.state && typeof part.state === 'object' ? part.state : {};
       const error = typeof st.error === 'string' ? st.error : '';
       if (st.status === 'error' && /permission denied|permission\.rejected|declined/i.test(error)) {
-        state.denials.push({ tool: tool.slice(0, 64), error: error.slice(0, 200) });
+        state.denialCount += 1;
+        if (state.denials.length < MAX_DENIALS_KEPT) {
+          state.denials.push({ tool: tool.slice(0, 64), error: error.slice(0, 200) });
+        }
       }
       return null;
     }
@@ -748,13 +775,14 @@ export function handleOpencodeLine(state: OpencodeStreamState, line: string): st
     case 'error': {
       const err = event.error && typeof event.error === 'object' ? event.error : {};
       state.error = {
-        type: typeof err.type === 'string' ? err.type : undefined,
-        message:
+        type: typeof err.type === 'string' ? err.type.slice(0, MAX_ID_CHARS) : undefined,
+        message: clipMiddle(
           typeof err.message === 'string'
             ? err.message
             : typeof err.data?.message === 'string'
               ? err.data.message
               : JSON.stringify(err).slice(0, 500),
+        ),
         status: typeof err.status === 'number' ? err.status : undefined,
       };
       return null;
@@ -918,6 +946,7 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
 
   let bridge: RunToolBridge | null = null;
   let child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
+  let publishQueue: PublishQueue | null = null;
   let unregisterCancel: (() => void) | null = null;
   let onAbort: (() => void) | null = null;
   let wallTimer: NodeJS.Timeout | null = null;
@@ -948,6 +977,7 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
   const requestKill = (reason: string): void => {
     if (ctl.killReason) return;
     ctl.killReason = reason;
+    publishQueue?.release();
     console.warn(`[Opencode] killing CLI child for run ${runId}: ${reason}`);
     signalGroup('SIGTERM');
     killTimer = setTimeout(() => signalGroup('SIGKILL'), SIGKILL_GRACE_MS);
@@ -1142,43 +1172,30 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
     // conversation in the order the model produced it (see the claude-code
     // executor's ORDERING note for the incident that taught this).
     const stream = createOpencodeStreamState();
-    let publishChain: Promise<void> = Promise.resolve();
+    publishQueue = createPublishQueue(child.stdout, (err) =>
+      console.warn('[Opencode] chunk publish failed:', err),
+    );
+    const queue = publishQueue;
+    // A kill that already happened must not leave stdout paused.
+    if (ctl.killReason) queue.release();
     let published = '';
     const publishText = (text: string): void => {
       if (text) lane?.activity();
       if (!streamToUser || !publisher?.chunk) return;
       const piece = published && !published.endsWith('\n') ? `\n\n${text}` : text;
-      published += piece;
-      publishChain = publishChain.then(async () => {
-        try {
-          await publisher.chunk(piece);
-        } catch (err) {
-          console.warn('[Opencode] chunk publish failed:', err);
-        }
-      });
+      published = appendTail(published, piece);
+      queue.push(piece.length, () => publisher.chunk(piece));
     };
     // OPENCODE_CLI_DEBUG=1 echoes the CLI's event stream (bounded, redacted)
     // to the worker log: the fastest way to see what the model actually did.
     const debug = process.env.OPENCODE_CLI_DEBUG === '1';
-    let stdoutBytes = 0;
-    let stdoutOverflowed = false;
-    let remainder = '';
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      stdoutBytes += chunk.length;
-      if (stdoutBytes > MAX_STDOUT_BYTES) {
-        if (!stdoutOverflowed) requestKill('stdout exceeded its cap');
-        stdoutOverflowed = true;
-        return;
-      }
-      const lines = (remainder + chunk).split('\n');
-      remainder = lines.pop() ?? '';
-      for (const line of lines) {
-        if (debug) console.log('[Opencode][debug] stdout', redactSecret(line, credential?.value).slice(0, 800));
-        const text = handleOpencodeLine(stream, line);
-        if (text) publishText(text);
-      }
+    const lines = createLineReader((line) => {
+      if (debug) console.log('[Opencode][debug] stdout', redactSecret(line, credential?.value).slice(0, 800));
+      const text = handleOpencodeLine(stream, line);
+      if (text) publishText(text);
     });
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => lines.push(chunk));
 
     let stderrTail = '';
     child.stderr.setEncoding('utf8');
@@ -1193,11 +1210,8 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
       });
       child!.once('close', (code, signal) => resolve({ code, signal }));
     });
-    if (remainder) {
-      const text = handleOpencodeLine(stream, remainder);
-      if (text) publishText(text);
-    }
-    await publishChain;
+    lines.end();
+    await queue.done();
 
     // ── metering: whatever was spent, on every path ────────────────────────
     const usage = mapOpencodeUsage(stream);
@@ -1206,10 +1220,10 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
     }
 
     // ── denied built-in calls are a security event, never a shrug ──────────
-    if (stream.denials.length > 0) {
+    if (stream.denialCount > 0) {
       console.error(
         `[Opencode][security] run ${runId} step ${stepId}: the CLI attempted ` +
-          `${stream.denials.length} built-in tool call(s) the policy denies`,
+          `${stream.denialCount} built-in tool call(s) the policy denies`,
         stream.denials.slice(0, 10),
       );
       await auditDenials(publisher, stepId, stream.denials);
@@ -1223,18 +1237,15 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
         `opencode step '${stepId}' exceeded ${runTimeoutMs} ms of run time and was killed`,
       );
     }
-    if (stdoutOverflowed) {
-      throw new OpencodeCliError('opencode_failed', `opencode wrote more than ${MAX_STDOUT_BYTES} bytes to stdout`);
-    }
     if (ctl.killReason) throw abortError(`opencode step '${stepId}' stopped: ${ctl.killReason}`);
     if (stream.error && stream.error.type !== 'aborted') throw classifyOpencodeError(stream.error);
 
     const finalText = joinTextParts(stream.lastStepTexts.length > 0 ? stream.lastStepTexts : stream.texts);
     if (!finalText.trim()) {
-      if (stream.denials.length > 0) {
+      if (stream.denialCount > 0) {
         throw new OpencodeCliError(
           'opencode_tool_denied',
-          `opencode step '${stepId}' produced no output: the CLI reached for ${stream.denials.length} ` +
+          `opencode step '${stepId}' produced no output: the CLI reached for ${stream.denialCount} ` +
             `built-in tool(s) the policy denies (${stream.denials.map((d) => d.tool).slice(0, 8).join(', ')}).`,
         );
       }
@@ -1279,7 +1290,7 @@ export async function runOpencodeStep(options: RunOpencodeStepOptions): Promise<
       numSteps: stream.steps,
       toolCalls: stream.toolCalls,
       bridgeToolCalls: stream.bridgeToolCalls,
-      permissionDenials: stream.denials.length,
+      permissionDenials: stream.denialCount,
       permissionDenialNames: stream.denials.slice(0, 20).map((d) => d.tool),
       totalCostUsd: stream.cost,
       usage,

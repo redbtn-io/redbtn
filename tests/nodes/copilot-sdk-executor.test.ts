@@ -649,3 +649,15 @@ describe('Copilot SDK typed events, usage, and lifecycle', () => {
     expect(fs.existsSync(path.join(run.root, 'copilot-sdk-test-run'))).toBe(false);
   });
 });
+
+describe('Copilot SDK long jobs', () => {
+  it('does not end after more than 100 MB of assistant text', async () => {
+    const chunk = 'z'.repeat(1024 * 1024);
+    const run = stepHarness({ deltas: Array.from({ length: 105 }, () => chunk), finalText: 'END-OF-REPORT', timeoutMs: 60_000 });
+    const result = await run.promise;
+    expect(result['data.answer']).toBe('END-OF-REPORT');
+    expect(run.state.runPublisher.replaceOutputContent).toHaveBeenLastCalledWith('END-OF-REPORT');
+    // A publisher that falls behind is not fed an ever-growing queue.
+    expect(run.chunks.join('').length).toBeLessThan(8 * 1024 * 1024);
+  }, 120_000);
+});

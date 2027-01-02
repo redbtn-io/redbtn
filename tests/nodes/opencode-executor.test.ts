@@ -643,3 +643,37 @@ describe('runOpencodeStep', () => {
     expect(__opencodeLiveChildCount()).toBe(0);
   });
 });
+
+// =============================================================================
+// Very large stdout
+// =============================================================================
+
+/** Child code: write a line, waiting while the pipe is full. */
+const PUT_LINE = `const put = (o) => {
+  const buf = Buffer.from(JSON.stringify(o) + "\\n");
+  for (let at = 0; at < buf.length;) {
+    try { at += require("fs").writeSync(1, buf, at); } catch (e) { if (e.code !== "EAGAIN") throw e; }
+  }
+};
+const MB = "y".repeat(1024 * 1024);
+`;
+
+describe('runOpencodeStep with more than 100 MB of stdout', () => {
+  it('finishes with the last message, the usage and the session id', async () => {
+    const events = turn(['END-OF-REPORT'], { session: 'ses_big' });
+    process.env.OPENCODE_CLI_BIN = writeFakeOpencode(`${PUT_LINE}
+      whenPrompt(() => {
+        put({ type: "step_start", sessionID: "ses_big", part: {} });
+        for (let i = 0; i < 105; i++) put({ type: "text", sessionID: "ses_big", part: { type: "text", text: MB } });
+        put({ type: "tool_use", part: { state: { output: MB.repeat(20), status: "completed" }, tool: "redbtn_read_file" } });
+        ${emitAll(events)}
+      });
+    `);
+    const { result, usage } = await runStep({ stream: true });
+    expect(result['data.out']).toBe('END-OF-REPORT');
+    const cli = (result['data._cli'] as Any)['data.out'];
+    expect(cli.sessionId).toBe('ses_big');
+    expect(cli.bridgeToolCalls).toBe(1);
+    expect(usage[0].response.usage_metadata.input_tokens).toBe(400);
+  }, 120_000);
+});

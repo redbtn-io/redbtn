@@ -63,7 +63,6 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import * as readline from 'readline';
 
 import type { NeuronStepConfig } from '../types';
 import { CLAUDE_CODE_EFFORT_LEVELS, DEFAULT_CLAUDE_CODE_EFFORT } from '../../../types/neuron';
@@ -111,6 +110,16 @@ import {
   resolveToolIterationLimit,
 } from '../../../neurons/run-limits';
 import { reported } from '../../../neurons/token-breakdown';
+import {
+  MAX_ID_CHARS,
+  MAX_LINE_CHARS,
+  appendTail,
+  clipMiddle,
+  createLineReader,
+  createPublishQueue,
+  shortenJsonLine,
+  type PublishQueue,
+} from './cli-stream';
 
 // =============================================================================
 // Constants
@@ -161,8 +170,8 @@ export const MAX_JSON_SCHEMA_ARG_BYTES = 100 * 1024;
 /** Bytes of stderr kept for the error message on a non-zero exit. */
 export const STDERR_TAIL_BYTES = 2048;
 
-/** A single stdout line longer than this is dropped rather than parsed. */
-const MAX_STREAM_LINE_BYTES = 8 * 1024 * 1024;
+/** Tail of a message remembered to match its `assistant` envelope. */
+const LEDGER_TAIL_CHARS = 64 * 1024;
 
 /**
  * `--effort` levels the 2.1.263 CLI accepts.
@@ -816,24 +825,25 @@ export function createStreamHandler(hooks: StreamHandlerHooks = {}): {
    * `assistant` envelope contributes nothing. Mixing the two is what let a
    * second writer interleave text into an already-ordered stream.
    */
-  let pendingDeltaText = '';
+  let pending = { length: 0, tail: '' };
   let sawDelta = false;
-  const emittedByMessage = new Map<string, string>();
+  // Length and tail of what each message emitted, not its whole text.
+  const emittedByMessage = new Map<string, { length: number; tail: string }>();
+  const extend = (prior: { length: number; tail: string }, more: string) => ({
+    length: prior.length + more.length,
+    tail: appendTail(prior.tail, more, LEDGER_TAIL_CHARS),
+  });
 
   function emit(text: string): void {
     if (!text) return;
-    state.text += text;
+    state.text = appendTail(state.text, text);
     hooks.onText?.(text);
   }
 
   function handle(line: string): void {
-    const trimmed = line.trim();
+    let trimmed = line.trim();
     if (!trimmed) return;
-    if (Buffer.byteLength(trimmed, 'utf8') > MAX_STREAM_LINE_BYTES) {
-      state.unparsedLines += 1;
-      console.warn('[ClaudeCode] dropped an oversized stream-json line');
-      return;
-    }
+    if (trimmed.length > MAX_LINE_CHARS) trimmed = shortenJsonLine(trimmed);
     let event: AnyObject;
     try {
       event = JSON.parse(trimmed);
@@ -860,7 +870,7 @@ export function createStreamHandler(hooks: StreamHandlerHooks = {}): {
           // A new assistant message begins: close the previous message's
           // ledger and start it again from nothing.
           if (event.parent_tool_use_id == null) {
-            pendingDeltaText = '';
+            pending = { length: 0, tail: '' };
             sawDelta = false;
           }
           return;
@@ -871,7 +881,7 @@ export function createStreamHandler(hooks: StreamHandlerHooks = {}): {
         const fromSubagent = event.parent_tool_use_id != null;
         if (delta.type === 'text_delta' && typeof delta.text === 'string') {
           if (fromSubagent) return;
-          pendingDeltaText += delta.text;
+          pending = extend(pending, delta.text);
           sawDelta = true;
           emit(delta.text);
         } else if (
@@ -879,7 +889,7 @@ export function createStreamHandler(hooks: StreamHandlerHooks = {}): {
           typeof delta.thinking === 'string'
         ) {
           if (fromSubagent) return;
-          state.thinking += delta.thinking;
+          state.thinking = appendTail(state.thinking, delta.thinking);
           if (delta.thinking) hooks.onThinking?.(delta.thinking);
         }
         return;
@@ -890,14 +900,14 @@ export function createStreamHandler(hooks: StreamHandlerHooks = {}): {
         // from the bridge with real tool ids, so `tool_use` blocks are ignored
         // here.
         if (typeof event.request_id === 'string' && state.requestIds.length < 64) {
-          state.requestIds.push(event.request_id);
+          state.requestIds.push(event.request_id.slice(0, MAX_ID_CHARS));
         }
         if (event.parent_tool_use_id != null) return; // a subagent's turn
         const message = event.message;
-        const messageId = typeof message?.id === 'string' ? message.id : null;
+        const messageId = typeof message?.id === 'string' ? message.id.slice(0, MAX_ID_CHARS) : null;
         const hadDeltas = sawDelta;
-        const priorFromDeltas = pendingDeltaText;
-        pendingDeltaText = '';
+        const priorFromDeltas = pending;
+        pending = { length: 0, tail: '' };
         sawDelta = false;
         // ONE source per message. When the message streamed deltas, they are
         // the whole of it — a real capture shows the envelope's text equal to
@@ -913,12 +923,12 @@ export function createStreamHandler(hooks: StreamHandlerHooks = {}): {
         // No deltas for this message: the envelope IS the stream. Emit exactly
         // the suffix beyond what this message id has already contributed, so a
         // repeated or grown envelope never republishes what was shown.
-        const prior = messageId ? (emittedByMessage.get(messageId) ?? '') : '';
+        const prior = (messageId ? emittedByMessage.get(messageId) : undefined) ?? { length: 0, tail: '' };
         const full = assistantMessageText(message);
         let tail = '';
-        if (!prior) {
+        if (!prior.length) {
           tail = full;
-        } else if (full.startsWith(prior)) {
+        } else if (full.slice(prior.length - prior.tail.length, prior.length) === prior.tail) {
           tail = full.slice(prior.length);
         } else if (full) {
           console.warn(
@@ -929,7 +939,7 @@ export function createStreamHandler(hooks: StreamHandlerHooks = {}): {
         emit(tail);
         if (messageId) {
           if (emittedByMessage.size >= 256) emittedByMessage.clear();
-          emittedByMessage.set(messageId, prior + tail);
+          emittedByMessage.set(messageId, extend(prior, tail));
         }
         return;
       }
@@ -1304,7 +1314,7 @@ export async function runClaudeCodeStep(
   let bridge: RunToolBridge | null = null;
   let child: ChildProcessWithoutNullStreams | null = null;
   let unregisterCancel: (() => void) | null = null;
-  let reader: readline.Interface | null = null;
+  let publishQueue: PublishQueue | null = null;
   let onAbort: (() => void) | null = null;
   let wallTimer: NodeJS.Timeout | null = null;
   let killTimer: NodeJS.Timeout | null = null;
@@ -1373,6 +1383,7 @@ export async function runClaudeCodeStep(
       }
     }
     ctl.killReason = reason;
+    publishQueue?.release();
     console.warn(`[ClaudeCode] killing CLI child for run ${runId}: ${reason}`);
     signalGroup('SIGTERM');
     killTimer = setTimeout(() => signalGroup('SIGKILL'), SIGKILL_GRACE_MS);
@@ -1662,23 +1673,19 @@ export async function runClaudeCodeStep(
     // thinking share the chain so their interleaving is preserved too. The
     // chain is awaited before the step finalises, so nothing is still in
     // flight when the run completes.
-    let publishChain: Promise<void> = Promise.resolve();
-    const enqueuePublish = (publish: () => unknown, label: string): void => {
-      publishChain = publishChain.then(async () => {
-        try {
-          await publish();
-        } catch (err) {
-          console.warn(`[ClaudeCode] ${label} publish failed:`, err);
-        }
-      });
-    };
+    publishQueue = createPublishQueue(child.stdout, (err) =>
+      console.warn('[ClaudeCode] stream publish failed:', err),
+    );
+    const queue = publishQueue;
+    // A kill that already happened must not leave stdout paused.
+    if (ctl.killReason) queue.release();
 
     const handler = createStreamHandler({
       onText: streamToUser && publisher?.chunk
-        ? (text) => enqueuePublish(() => publisher.chunk(text), 'chunk')
+        ? (text) => queue.push(text.length, () => publisher.chunk(text))
         : lane ? text => { if (text) lane.activity(); } : undefined,
       onThinking: streamToUser && publisher?.thinkingChunk
-        ? (text) => enqueuePublish(() => publisher.thinkingChunk(text), 'thinkingChunk')
+        ? (text) => queue.push(text.length, () => publisher.thinkingChunk(text))
         : lane ? text => { if (text) lane.activity(); } : undefined,
       onInit: (init) => {
         const failure = assertInitEvent(init, expectedTools);
@@ -1697,16 +1704,15 @@ export async function runClaudeCodeStep(
       },
     });
 
-    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-    reader = rl;
-    const readerDone = new Promise<void>((resolve) => rl.once('close', () => resolve()));
-    rl.on('line', (line) => {
+    const lines = createLineReader((line) => {
       try {
         handler.handle(line);
       } catch (err) {
         console.warn('[ClaudeCode] stream handler threw:', err);
       }
     });
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => lines.push(chunk));
 
     // stderr is quoted verbatim into thrown errors, which reach the run
     // record, the archive and an ops DM. The CLI has no business echoing its
@@ -1731,10 +1737,9 @@ export async function runClaudeCodeStep(
         child!.once('close', (code, signal) => resolve({ code, signal }));
       },
     );
-    // The child's `close` fires after its stdio has closed, but wait for the
-    // reader as well: the last line of the stream is the `result` event, and
-    // dropping it would turn a completed run into "no result event".
-    await readerDone;
+    // `close` fires after stdio has closed, so all of stdout has arrived. The
+    // last line (usually the `result` event) may lack a newline.
+    lines.end();
 
     // ── outcome ────────────────────────────────────────────────────────────
     // The init guard wins over everything: it fired before a turn completed.
@@ -1804,7 +1809,7 @@ export async function runClaudeCodeStep(
 
     // Everything this step queued has been published, in order, before the
     // run is allowed to finish.
-    await publishChain;
+    await queue.done();
 
     // ── the answer and the stream must agree ───────────────────────────────
     // `result.result` is the authority on the final answer; the stream is what
@@ -1917,8 +1922,9 @@ export async function runClaudeCodeStep(
     }
 
     if (isError && !softMaxTurns) {
-      const detail =
-        (typeof result.result === 'string' && result.result) || stderrTail.trim() || '(no detail)';
+      const detail = clipMiddle(
+        (typeof result.result === 'string' && result.result) || stderrTail.trim() || '(no detail)',
+      );
       // Match ONLY against stderr, never `result.result`. That field is the
       // model's own text, and the model is steerable by workspace
       // instructions and tool output the platform did not write — so letting
@@ -2000,13 +2006,6 @@ export async function runClaudeCodeStep(
       }
     } catch (err) {
       console.warn('[ClaudeCode] could not keep the interrupted transcript:', err);
-    }
-    if (reader) {
-      try {
-        reader.close();
-      } catch {
-        /* already closed */
-      }
     }
     if (wallTimer) clearTimeout(wallTimer);
     if (killTimer) clearTimeout(killTimer);

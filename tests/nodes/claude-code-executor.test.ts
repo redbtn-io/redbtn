@@ -1424,3 +1424,46 @@ function walk(dir: string): string[] {
   }
   return out;
 }
+
+// =============================================================================
+// Very large stdout
+// =============================================================================
+
+/** Child code: write a line, waiting while the pipe is full. */
+const PUT_LINE = `const put = (o) => {
+  const buf = Buffer.from(JSON.stringify(o) + "\\n");
+  for (let at = 0; at < buf.length;) {
+    try { at += require("fs").writeSync(1, buf, at); } catch (e) { if (e.code !== "EAGAIN") throw e; }
+  }
+};
+const MB = "y".repeat(1024 * 1024);
+`;
+
+describe('runClaudeCodeStep with more than 100 MB of stdout', () => {
+  it('finishes with the result, dropping nothing it needs', async () => {
+    process.env.CLAUDE_CODE_BIN = writeFakeCli(`${PUT_LINE}
+      ${EMIT_INIT}
+      for (let i = 0; i < 105; i++) put({ type: "user", message: { content: MB } });
+      put({ type: "user", message: { content: MB.repeat(20) } });
+      for (let i = 0; i < 20; i++) put(${JSON.stringify(textDelta('@'))}.type && { ...${JSON.stringify(textDelta(''))}, event: { type: "content_block_delta", delta: { type: "text_delta", text: MB } } });
+      put({ ...${JSON.stringify(RESULT_EVENT)}, result: MB.repeat(20) + "END-OF-REPORT" });
+      process.exit(0);
+    `);
+    const publisher = makePublisher();
+    const runId = 'run_big_claude';
+    const out = await runClaudeCodeStep({
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      config: { neuronId: 'opus-5', outputField: 'data.out', userPrompt: 'go', stream: true, tools: [] } as any,
+      state: baseState(runId, publisher),
+      neuronCfg: NEURON_CFG,
+      neuronId: 'opus-5',
+      userId: 'user_test',
+      callRunId: runId,
+      abortSignal: undefined,
+      emitUsage: () => undefined,
+    });
+    const text = out['data.out'] as string;
+    expect(text.endsWith('END-OF-REPORT')).toBe(true);
+    expect(text.length).toBeLessThan(2 * 1024 * 1024);
+  }, 120_000);
+});

@@ -47,6 +47,12 @@ import {
 } from './cli-slot';
 import { DEFAULT_CLI_STEP_TIMEOUT_MS, resolveStepTimeoutMs } from '../../../neurons/run-limits';
 import { addReported, reported } from '../../../neurons/token-breakdown';
+import {
+  MAX_PUBLISH_BACKLOG_CHARS,
+  appendTail,
+  clipMiddle,
+  clipTail,
+} from './cli-stream';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -54,8 +60,12 @@ type AnyObject = Record<string, any>;
 /** Step wall clock when unset (12 h; was 30 min). `timeoutMs: 0` = none. lib/neurons/run-limits. */
 export const DEFAULT_TIMEOUT_MS = DEFAULT_CLI_STEP_TIMEOUT_MS;
 export const MAX_PROMPT_BYTES = 4 * 1024 * 1024;
+/** The answer and streamed text are kept as a tail within this size; never fatal. */
 export const MAX_ASSISTANT_OUTPUT_BYTES = 16 * 1024 * 1024;
+/** Characters that fit that size however they encode. */
+const MAX_ASSISTANT_CHARS = Math.floor(MAX_ASSISTANT_OUTPUT_BYTES / 3);
 export const MAX_USAGE_EVENTS = 256;
+const MAX_DENIED_KEPT = 50;
 export const MAX_USAGE_MODELS = 32;
 export const STDERR_TAIL_BYTES = 2048;
 const RUN_POLL_INTERVAL_MS = 60_000;
@@ -563,14 +573,19 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
   const unsubscribe: Array<() => void> = [];
   let publishChain: Promise<void> = Promise.resolve();
   let finalText = '';
+  // The tail of what was streamed, and how much was streamed in all.
   let streamedText = '';
+  let streamedLength = 0;
+  // Text waiting for the publisher; live chunks are skipped past the limit.
+  let publishBacklog = 0;
+  let publishGap = false;
   let streamRedactionBuffer = '';
   let streamToUser = false;
-  let streamedBytes = 0;
   let usageEventCount = 0;
   let droppedUsageEvents = 0;
   const usageByModel = new Map<string, UsageBucket>();
   const deniedToolNames: string[] = [];
+  let deniedCount = 0;
   const ctl: { stopReason: string | null; timedOut: boolean; leaseLost: boolean } = {
     stopReason: null, timedOut: false, leaseLost: false,
   };
@@ -615,10 +630,16 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
     streamRedactionBuffer = streamRedactionBuffer.slice(safeBoundary);
     const safeText = redactSecret(safeRaw, token);
     if (!safeText) return;
-    streamedText += safeText;
+    streamedText = appendTail(streamedText, safeText, MAX_ASSISTANT_CHARS);
+    streamedLength += safeText.length;
+    if (publishBacklog > MAX_PUBLISH_BACKLOG_CHARS) {
+      publishGap = true;
+      return;
+    }
+    publishBacklog += safeText.length;
     publishChain = publishChain.then(async () => { await publishChunk!(safeText); }).catch((error) => {
       console.warn('[CopilotSdk] text chunk publish failed:', redactSecret(String(error), token));
-    });
+    }).then(() => { publishBacklog -= safeText.length; });
   };
 
   const queueStartedAt = Date.now();
@@ -812,7 +833,8 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
         const name = request.kind === 'mcp'
           ? `${request.serverName}/${request.toolName}`
           : `${request.kind}/${'toolName' in request ? String(request.toolName) : 'unknown'}`;
-        deniedToolNames.push(name.slice(0, 160));
+        deniedCount += 1;
+        if (deniedToolNames.length < MAX_DENIED_KEPT) deniedToolNames.push(name.slice(0, 160));
         console.error(`[CopilotSdk][security] denied non-bridge tool request in run ${runId}, step ${stepId}: ${name.slice(0, 160)}`);
       }),
     });
@@ -826,21 +848,13 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
     let finalEventText = '';
     unsubscribe.push(session.on('assistant.message', (event) => {
       if (event.agentId == null && typeof event.data?.content === 'string') {
-        finalEventText = redactSecret(event.data.content, token);
+        finalEventText = clipTail(redactSecret(event.data.content, token), MAX_ASSISTANT_CHARS);
       }
     }));
     unsubscribe.push(session.on('assistant.message_delta', (event) => {
       if (event.agentId != null || typeof event.data?.deltaContent !== 'string') return;
-      const delta = redactSecret(event.data.deltaContent, token);
+      const delta = clipTail(redactSecret(event.data.deltaContent, token), MAX_ASSISTANT_CHARS);
       if (delta) lane?.activity();
-      streamedBytes += Buffer.byteLength(delta, 'utf8');
-      if (streamedBytes > MAX_ASSISTANT_OUTPUT_BYTES) {
-        requestStop('assistant output limit exceeded', new CopilotSdkError(
-          'copilot_sdk_output_too_large',
-          `Copilot SDK response exceeded ${MAX_ASSISTANT_OUTPUT_BYTES} bytes`,
-        ));
-        return;
-      }
       if (streamToUser && publisher?.chunk) {
         streamRedactionBuffer += delta;
         flushRedactedStream();
@@ -876,7 +890,7 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
       unsubscribe.push(session!.on('session.idle', event => {
         if (event.data.mode !== 'autopilot') resolve(undefined);
       }));
-      unsubscribe.push(session!.on('session.error', event => reject(new Error(event.data.message))));
+      unsubscribe.push(session!.on('session.error', event => reject(new Error(clipMiddle(String(event.data.message))))));
       void session!.send({ prompt: prompts.user }).catch(reject);
     })) : await controlled(session.sendAndWait({ prompt: prompts.user }, remainingMs));
     if (ctl.leaseLost) throw new CopilotSdkError('copilot_sdk_lease_lost', 'Copilot SDK stopped because its fleet-wide subscription lease was lost');
@@ -885,19 +899,18 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
     finalText = typeof response?.data?.content === 'string'
       ? redactSecret(response.data.content, token)
       : finalEventText || streamedText;
-    if (Buffer.byteLength(finalText, 'utf8') > MAX_ASSISTANT_OUTPUT_BYTES) {
-      throw new CopilotSdkError('copilot_sdk_output_too_large', `Copilot SDK response exceeded ${MAX_ASSISTANT_OUTPUT_BYTES} bytes`);
-    }
+    finalText = clipTail(finalText, MAX_ASSISTANT_CHARS);
     if (streamToUser) {
       // Flush only after the final event is known so a token fragmented across
       // any number of SDK deltas can never escape through RunPublisher.chunk.
       // Rebuild the buffered suffix from the authoritative final response to
       // account for SDK stream corrections before publishing it.
-      if (streamedText.length <= finalText.length && finalText.startsWith(streamedText)) {
-        streamRedactionBuffer = finalText.slice(streamedText.length);
+      if (streamedLength <= finalText.length && finalText.slice(streamedLength - streamedText.length, streamedLength) === streamedText) {
+        streamRedactionBuffer = finalText.slice(streamedLength);
       } else {
         streamRedactionBuffer = finalText;
         streamedText = '';
+        streamedLength = 0;
         if (publisher?.replaceOutputContent) {
           try { await controlled(Promise.resolve(publisher.replaceOutputContent(''))); }
           catch (error) {
@@ -915,11 +928,11 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
     if (!finalText.trim() && deniedToolNames.length) {
       throw new CopilotSdkError(
         'copilot_sdk_tool_denied',
-        `Copilot SDK returned no answer after requesting ${deniedToolNames.length} tool(s) denied by the run policy.`,
+        `Copilot SDK returned no answer after requesting ${deniedCount} tool(s) denied by the run policy.`,
       );
     }
     if (!finalText.trim()) throw new CopilotSdkError('copilot_sdk_empty_result', 'Copilot SDK completed without a root assistant message');
-    if (streamToUser && streamedText !== finalText && publisher?.replaceOutputContent) {
+    if (streamToUser && (publishGap || streamedText !== finalText) && publisher?.replaceOutputContent) {
       try { await controlled(Promise.resolve(publisher.replaceOutputContent(finalText))); } catch (error) {
         if (ctl.stopReason) throw error;
         console.warn('[CopilotSdk] final stream reconciliation failed:', redactSecret(String(error), token));
@@ -940,7 +953,7 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
         ...reported({ cacheReadTokens: bucket.reported.cacheRead, cacheWriteTokens: bucket.reported.cacheWrite }),
       })),
       usageEventsDropped: droppedUsageEvents,
-      permissionDenials: deniedToolNames.length,
+      permissionDenials: deniedCount,
       permissionDenialNames: deniedToolNames.slice(0, 20),
       totalCostUsdEstimate: 0,
     };
