@@ -24,6 +24,7 @@ export function flattenSystemContent(content: unknown): string {
   if (Array.isArray(content)) {
     return content
       .map((part) => {
+        if (typeof part === 'string') return part;
         if (part && typeof part === 'object' && (part as { type?: string }).type === 'text') {
           return (part as { text?: string }).text || '';
         }

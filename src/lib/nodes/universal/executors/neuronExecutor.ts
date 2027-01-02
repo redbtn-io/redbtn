@@ -668,6 +668,9 @@ export async function executeNeuron(rawConfig: NeuronStepConfig, state: any): Pr
   );
 }
 
+const messageReference = /^\{\{state\.([\w.]+)\}\}$/;
+const keepFirstSystem = Symbol('keepFirstSystem');
+
 // Runtime tool names alone never create an Elements grant.
 export async function prepareElements(config: NeuronStepConfig, raw: NeuronStepConfig, state: any): Promise<NeuronStepConfig> {
   const key = (ref: ToolRef) => {
@@ -686,15 +689,22 @@ export async function prepareElements(config: NeuronStepConfig, raw: NeuronStepC
   });
   if (!enabled || !access) return { ...config, tools };
   const guide = elementsPrompt(access);
-  let prompt = config.systemPrompt ?? '';
-  const path = config.userPrompt?.match(/^\{\{state\.([\w.]+)\}\}$/)?.[1];
-  if (path && !prompt && !state.systemPrefix) {
-    const first = getNestedProperty(state, path)?.[0];
-    // Carried text must not become executable template syntax.
-    if (first?.role === 'system' && typeof first.content === 'string') prompt = first.content.replace(/\{(?=\{)/g, '{ ');
-  }
+  const prompt = config.systemPrompt ?? '';
   const systemPrompt = prompt.includes(guide) ? prompt : [prompt, guide].filter(Boolean).join('\n\n');
-  return { ...config, tools, systemPrompt };
+  // Generated guidance is supplemental. Only an authored prompt overrides history.
+  const prepared = { ...config, tools, systemPrompt, [keepFirstSystem]: !raw.systemPrompt };
+  return prepared;
+}
+
+/** Both API paths work on a copy. History is data, never input to renderTemplate. */
+function applySystemPrompt(messages: any[], config: NeuronStepConfig & { [keepFirstSystem]?: boolean }, state: any) {
+  if (!config.systemPrompt && !state.systemPrefix) return;
+  const first = messages[0]?.role === 'system' ? messages.shift() : undefined;
+  const carried = first && (!config.systemPrompt || config[keepFirstSystem])
+    ? flattenSystemContent(first.content) : '';
+  const step = config.systemPrompt ? renderTemplate(config.systemPrompt, state) : '';
+  const content = [state.systemPrefix, carried, step].filter(Boolean).join('\n\n');
+  if (content) messages.unshift({ role: 'system', content });
 }
 
 /**
@@ -967,7 +977,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     const block = Array.isArray(repos) ? repositoryPrompt(repos) : '';
     if (block) {
       // Insert as a template value so a worker note cannot introduce template expressions.
-      const field = !config.systemPrompt && config.userPrompt.match(/^\{\{state\.([\w.]+)\}\}$/)?.[1];
+      const field = !config.systemPrompt && config.userPrompt.match(messageReference)?.[1];
       const first = field ? getNestedProperty(state, field)?.[0] : undefined;
       const carried = first?.role === 'system' ? flattenSystemContent(first.content) : '';
       state.data.ws.repositoryPrompt = [carried, block].filter(Boolean).join('\n\n');
@@ -1952,7 +1962,7 @@ async function buildOpening(
   withFiles: (messages: any[], tools: boolean) => Promise<any[]>,
   tools: boolean,
 ): Promise<{ messages: any[]; person: PersonMessage[] }> {
-  const field = config.userPrompt.match(/^\{\{state\.([\w.]+)\}\}$/)?.[1];
+  const field = config.userPrompt.match(messageReference)?.[1];
   const value = field ? getNestedProperty(state, field) : undefined;
   const timed = messageTimeSettings(config, state);
   let messages: any[];
@@ -1976,12 +1986,7 @@ async function buildOpening(
     messages = [Object.assign(message, time)];
     person = tools ? [{ key: messageKey({ content: text }), content: message.content, ...time }] : [];
   }
-  if (config.systemPrompt || state.systemPrefix) {
-    const rendered = config.systemPrompt ? renderTemplate(config.systemPrompt, state) : '';
-    const content = [state.systemPrefix, rendered].filter(Boolean).join('\n\n');
-    if (messages[0]?.role === 'system') messages[0] = { role: 'system', content };
-    else if (content || Array.isArray(value)) messages.unshift({ role: 'system', content });
-  }
+  applySystemPrompt(messages, config, state);
   if (timed) {
     messages = messages.map(m => m.timestamp === undefined ? m : { ...m, ...sentTime(m.timestamp) });
   } else {

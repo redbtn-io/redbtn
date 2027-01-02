@@ -7,6 +7,7 @@
  * session's explicit `gitHubToken`; its runtime environment is an allowlist
  * and never inherits GH_TOKEN, GITHUB_TOKEN, or direct model API keys.
  */
+import { promptsFor } from '../../../config/prompts';
 import { laneFor, waitInLane } from '../../../run/lane';
 import {
   CopilotClient,
@@ -239,6 +240,7 @@ export function buildCopilotSdkSessionConfig(params: {
   token: string;
   model: string;
   systemPrompt: string;
+  replaceIdentity?: boolean;
   cwd: string;
   toolNames: string[];
   bridgeServer: Record<string, unknown>;
@@ -249,7 +251,10 @@ export function buildCopilotSdkSessionConfig(params: {
     model: params.model,
     gitHubToken: params.token,
     workingDirectory: params.cwd,
-    systemMessage: { content: params.systemPrompt },
+    // Whole-message replacement also removes the SDK's safety instructions.
+    systemMessage: params.replaceIdentity
+      ? { mode: 'customize', sections: { preamble: { action: 'replace', content: params.systemPrompt } } }
+      : { content: params.systemPrompt },
     streaming: params.streaming,
     mcpServers: { [BRIDGE_SERVER_NAME]: params.bridgeServer as unknown as MCPStdioServerConfig },
     availableTools: resolveCopilotToolFilter(BRIDGE_SERVER_NAME, params.toolNames),
@@ -798,6 +803,7 @@ export async function runCopilotSdkStep(options: RunCopilotSdkStepOptions): Prom
       token,
       model,
       systemPrompt: prompts.system,
+      replaceIdentity: promptsFor(state, config).copilot.replaceIdentity,
       cwd,
       toolNames: bridge.toolNames,
       bridgeServer: buildBridgeServer(bridge),

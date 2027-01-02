@@ -12,6 +12,8 @@
  * of inferring it from a single fused input number.
  */
 import { describe, expect, it, vi } from 'vitest';
+import { getNativeRegistry } from '../../src/lib/tools/native-registry';
+import now from '../../src/lib/tools/native/now';
 import { executeNeuron } from '../../src/lib/nodes/universal/executors/neuronExecutor';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -46,7 +48,7 @@ function makeHarness(neuronConfig: Any, over: Any = {}): Harness {
 
   const neuronRegistry = {
     getConfig: vi.fn(async () => neuronConfig),
-    getModel: vi.fn(async () => ({ bindTools: vi.fn() })),
+    getModel: vi.fn(async () => ({ bindTools: vi.fn(() => ({})) })),
     callNeuron: vi.fn(async (_id: Any, _userId: Any, messages: Any, options: Any) => {
       calls.push({ messages, options });
       return options?.stream ? chunks() : { content: 'ok' };
@@ -84,6 +86,34 @@ const baseConfig = {
 
 /** Let the fire-and-forget metering emit settle. */
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+describe.each([false, true])('message arrays with native tools=%s', native => {
+  it.each([
+    ['Graph', undefined, 'Graph\n\nOwn {{state.data.secret}}'],
+    ['Graph', 'Step {{state.data.name}}', 'Graph\n\nStep test'],
+    ['', 'Step {{state.data.name}}', 'Step test'],
+  ])('combines prefix "%s" with the effective prompt "%s"', async (systemPrefix, systemPrompt, expected) => {
+    const messages = [{ role: 'system', content: 'Own {{state.data.secret}}' }, { role: 'user', content: 'hi' }];
+    const original = structuredClone(messages);
+    const h = makeHarness({ provider: 'openai', model: 'gpt-5' }, {
+      systemPrefix, data: { messages, name: 'test', secret: 'private' },
+    });
+    if (native) {
+      getNativeRegistry().register('now', now);
+      h.state.neuronRegistry.callNeuron.mockImplementation(async (_id: string, _user: string, sent: Any[], options: Any) => {
+        h.calls.push({ messages: sent, options });
+        return { content: 'ok', tool_calls: [] };
+      });
+    }
+    await executeNeuron({
+      ...baseConfig, userPrompt: '{{state.data.messages}}', systemPrompt,
+      ...(native ? { tools: ['now'], toolStrategy: 'native' } : {}),
+    } as Any, h.state);
+    expect(h.calls[0].messages[0].content).toBe(expected);
+    expect(messages).toEqual(original);
+    if (native) expect((await h.state.neuronRegistry.getModel.mock.results[0].value).bindTools).toHaveBeenCalled();
+  });
+});
 
 describe('neuronExecutor — Anthropic prompt cache breakpoints', () => {
   it('marks the system prompt with cache_control for an anthropic neuron', async () => {

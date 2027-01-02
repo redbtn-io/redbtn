@@ -12,15 +12,56 @@ const read = (path: string) => JSON.parse(readFileSync(path, 'utf8'));
 describe('graph-owned identity', () => {
   it('matches the exact old sentence in the seeds that call a model and otherwise adds nothing', () => {
     const template = read('ops/run-agent/run-agent.graph.json').config.nodeSystemPrefix;
+    // The deployment flattens the config envelope into the registry document.
+    const triage = read('ops/red-ops/red-ops-triage.node.json');
+    const registry = new Map([[triage.nodeId, triage.config]]);
     for (const path of ['ops/workspace-task/workspace-task.graph.json', 'ops/red-ops/red-coordinator.graph.after.json', 'data/graphs/autonomous-workspace-agent.json']) {
-      expect(read(path).config.nodeSystemPrefix).toBe(template);
+      const graph = read(path);
+      expect(graph.config.nodeSystemPrefix).toBe(template);
+      delete graph.config.nodeSystemPrefix;
+      expect(inspectGraph(graph, registry).fields.nodeSystemPrefix).toBe(template);
     }
-    expect(read('data/graphs/claude-agent.json').config.nodeSystemPrefix).toBe(template);
+    expect(read('data/graphs/claude-agent.json').config.nodeSystemPrefix).toBeUndefined();
     const date = new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
     expect(getNodeSystemPrefix(11, 'Review', template)).toBe('You are a Review node and the 11th node in a cognition graph for artificial intelligence named Red. Today is ' + date + '.');
     expect(getNodeSystemPrefix(1, 'Copy')).toBe('');
     expect(initialSystemMessage()).toBe('');
     expect(initialSystemMessage('{{device}} / {{application}}', { device: '{{application}}' })).toBe('{{application}} / unknown');
+  });
+
+  it('keeps the exact legacy prefix on migration, including the changing ordinal', () => {
+    const legacy = 'You are a {{nodeName}} node and the {{ordinal}} node in a cognition graph for artificial intelligence named Red. Today is {{date}}.';
+    const single = { type: 'neuron', config: { userPrompt: 'hello' } };
+    for (const node of [{ id: 'shared' }, { id: 'inline', config: single }, { id: 'direct', ...single }]) {
+      const result = inspectGraph({ nodes: [node] }, new Map([['shared', single]]));
+      expect(result.missing).toEqual([]);
+      expect(result.fields.nodeSystemPrefix).toBe(legacy);
+    }
+    const stable = 'You are a {{nodeName}} node.';
+    expect(getNodeSystemPrefix(1, 'Review', stable)).toBe(getNodeSystemPrefix(2, 'Review', stable));
+    expect(getNodeSystemPrefix(1, 'Review', legacy)).not.toBe(getNodeSystemPrefix(2, 'Review', legacy));
+  });
+
+  it('finds startup reads in registry defaults, node overrides and graph parameters', () => {
+    const parameters = { instructions: { type: 'string', default: '{{state.data.systemMessage}}' } };
+    const lookup = { id: 'shared' };
+    for (const [graph, node] of [
+      [{ nodes: [lookup] }, { parameters }],
+      [{ nodes: [{ ...lookup, config: { parameters } }] }, {}],
+      [{ nodes: [lookup], parameters }, {}],
+    ]) {
+      const result = inspectGraph(graph, new Map([['shared', { steps: [], ...node }]]));
+      expect(result.fields.initialSystemMessage).toBeTruthy();
+    }
+  });
+
+  it('ignores a conditional destination and the implicit error handler', () => {
+    const registry = new Map([['error_handler', read('data/nodes/error_handler.json')]]);
+    const step = { type: 'conditional', config: { setField: 'data.systemMessage', trueValue: 'ok' } };
+    const nodes = [{ id: 'write', config: { steps: [step] } }];
+    expect(inspectGraph({ nodes }, registry).fields).toEqual({});
+    expect(inspectGraph(read('data/graphs/claude-agent.json'), registry).fields).toEqual({});
+    expect(inspectGraph({ nodes: [{ id: 'error_handler' }] }, registry).fields.nodeSystemPrefix).toBeTruthy();
   });
 
   it('distinguishes the shared respond node from a node which only writes systemMessage', () => {
@@ -71,13 +112,16 @@ describe('engineConfig.prompts', () => {
 });
 
 it('previews, applies once and undoes only unchanged graph settings', async () => {
-  const seed = { userId: 'system', nodes: [{ id: 'invoke', config: { steps: [] } }] };
+  const seed = { userId: 'system', nodes: [{ id: 'invoke' }] };
   const graphs = ['a', 'b'].map(graphId => ({ ...seed, graphId, _id: graphId, config: { lane: true } }));
   const original = structuredClone(graphs);
   const saved: any[] = [];
   const db = { collection(name: string) {
     switch (name) {
-      case 'nodes': return { find: () => [read('data/nodes/error_handler.json')] };
+      case 'nodes': return { find: (_: any, { projection }: any) => {
+        expect(projection).toMatchObject({ type: 1, config: 1, parameters: 1 });
+        return [{ nodeId: 'invoke', type: 'neuron', config: { userPrompt: 'hello' } }];
+      } };
       case 'engineConfig': return { findOne: () => ({ _id: 'prompts' }) };
       case 'graph_seed_backups': return {
         find: () => [...saved],
@@ -86,6 +130,7 @@ it('previews, applies once and undoes only unchanged graph settings', async () =
       };
       case 'graphs': return {
         find: () => graphs,
+        findOne: (filter: any) => graphs.find(row => row._id === filter._id && JSON.stringify(row.config) === JSON.stringify(filter.config)),
         updateOne(filter: any, update: any) {
           const g = graphs.find(row => row._id === filter._id && JSON.stringify(row.config) === JSON.stringify(filter.config));
           if (g) g.config = structuredClone(update.$set.config);
@@ -103,8 +148,69 @@ it('previews, applies once and undoes only unchanged graph settings', async () =
   expect(saved).toHaveLength(2);
   expect(graphs[0].config).toHaveProperty('nodeSystemPrefix');
   graphs[1].config.lane = false;
-  await migrate(db, { apply: true, undo: true }, quiet);
+  for (const apply of [false, true]) {
+    const log: any[] = [];
+    await migrate(db, { apply, undo: true }, (...args: any[]) => log.push(args));
+    expect(log).toEqual([
+      [apply ? 'undo' : 'would undo', 'a', ['nodeSystemPrefix']],
+      ['skipped changed or missing document', 'b'],
+    ]);
+    if (!apply) expect(saved).toHaveLength(2);
+  }
   expect(graphs[0]).toEqual(original[0]);
   expect(graphs[1].config.lane).toBe(false);
   expect(saved.map(b => b.graph)).toEqual(['b']);
+});
+
+describe('engineConfig seed and rollback', () => {
+  function fixture() {
+    const saved: any[] = [];
+    const records = new Map<string, any>();
+    const db = { collection(name: string) {
+      if (name === 'graph_seed_backups') return {
+        find: () => [...saved],
+        insertOne(row: any) { saved.push(structuredClone(row)); return { insertedId: 1 }; },
+        deleteOne() { saved.pop(); },
+      };
+      if (name === 'engineConfig') return {
+        findOne: () => records.get('prompts'),
+        insertOne(doc: any) {
+          // Mongo puts _id first. The backup must already match the stored order.
+          const stored = { _id: doc._id, ...doc };
+          expect(JSON.stringify(saved[0].added)).toBe(JSON.stringify(stored));
+          if (records.has('prompts')) throw Object.assign(new Error('duplicate'), { code: 11000 });
+          records.set('prompts', structuredClone(stored));
+        },
+        deleteOne(filter: any) {
+          const match = JSON.stringify(records.get('prompts')) === JSON.stringify(filter.$expr.$eq[1].$literal);
+          return { deletedCount: Number(match && records.delete('prompts')) };
+        },
+      };
+      return { find: () => [] };
+    } };
+    return { saved, records, run: (options = {}) => migrate(db, { apply: true, ...options }, () => {}) };
+  }
+
+  it.each([true, false])('backs up before writing, reruns and undoes legacyImages=%s', async legacyImages => {
+    const { run, saved, records } = fixture();
+    await run({ legacyImages });
+    await run({ legacyImages });
+    expect(saved).toHaveLength(1);
+    expect(records.get('prompts').image.prompt).toBe(legacyImages
+      ? read('ops/migrations/agent-prompts.legacy.json').imagePrompt : SHIPPED_PROMPTS.image.prompt);
+    if (!legacyImages) await expect(run({ legacyImages: true })).rejects.toThrow('--legacy-images');
+    await run({ undo: true });
+    expect(records.size).toBe(0);
+    expect(saved).toHaveLength(0);
+  });
+
+  it('cannot undo a competing insert after a duplicate key', async () => {
+    const { run, saved, records } = fixture();
+    const attempt = run();
+    records.set('prompts', { _id: 'prompts', ...SHIPPED_PROMPTS });
+    await expect(attempt).rejects.toThrow('duplicate');
+    await run({ undo: true });
+    expect(saved).toHaveLength(0);
+    expect(records.size).toBe(1);
+  });
 });

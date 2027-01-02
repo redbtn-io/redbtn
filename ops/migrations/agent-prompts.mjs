@@ -1,11 +1,11 @@
 // MONGODB_URI=... node ops/migrations/agent-prompts.mjs --db NAME [--apply] [--undo]
 // See docs/agent-prompts.md for selection and rollout. No data is sent to a model.
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { MongoClient } from 'mongodb';
 
 const read = file => JSON.parse(readFileSync(new URL(file, import.meta.url), 'utf8'));
-const prefix = read('../run-agent/run-agent.graph.json').config.nodeSystemPrefix;
 const legacy = read('./agent-prompts.legacy.json');
 const shipped = read('../../src/lib/config/prompts.defaults.json');
 const migration = 'agent-prompts-v1';
@@ -15,24 +15,35 @@ function hasNeuron(steps) {
   return Array.isArray(steps) && steps.some(s => s.type === 'neuron' || hasNeuron(s.config?.steps) || hasNeuron(s.config?.body));
 }
 
-// GraphRegistry uses the published nodes when present. Inline steps win over nodeId.
+// The registry stores both { steps } and single { type, config } documents.
+function stepsOf(node) {
+  if (Array.isArray(node)) return node;
+  return node?.steps ?? (node?.type ? [node] : []);
+}
+
+// Only declared nodes count. The compiler adds an error_handler to every graph.
 export function inspectGraph(graph, registry, include = []) {
   const missing = [];
-  const nodes = [...(graph.published?.nodes ?? graph.nodes ?? [])];
-  // compileGraphFromConfig installs this registry node on the failure path.
-  if (!nodes.some(n => n.id === 'error_handler')) nodes.push({ id: 'error_handler' });
-  const steps = nodes.map(n => {
-    if (n.config?.steps) return n.config.steps;
-    const key = n.config?.nodeId || n.id;
-    if (!registry.has(key)) missing.push(key);
-    return registry.get(key);
+  const parameters = [graph.parameters, graph.config?.parameters];
+  const steps = (graph.published?.nodes ?? graph.nodes ?? []).map(n => {
+    const config = n.config ?? {};
+    parameters.push(n.parameters, config.parameters);
+    if (config.steps || config.type === 'neuron' || (config.type && config.config)) return stepsOf(config);
+    if (n.type === 'neuron' && !config.nodeId) return [n];
+    const key = config.nodeId || n.id;
+    const node = registry.get(key);
+    if (!node) missing.push(key);
+    parameters.push(node?.parameters);
+    return stepsOf(node);
   });
-  // A write (e.g. redbtn-cli-router) alone does not depend on the startup value.
-  const templates = JSON.stringify(steps, (key, value) =>
-    key === 'outputField' || key === 'description' ? undefined : value);
+  // A destination (e.g. redbtn-cli-router) alone does not read the startup value.
+  const templates = JSON.stringify([steps, parameters], (key, value) =>
+    ['outputField', 'setField', 'description'].includes(key) ? undefined : value);
   const fields = {};
   const config = graph.config ?? {};
-  if (!Object.hasOwn(config, 'nodeSystemPrefix') && (steps.some(hasNeuron) || /\bsystemPrefix\b/.test(templates))) fields.nodeSystemPrefix = prefix;
+  if (!Object.hasOwn(config, 'nodeSystemPrefix') && steps.some(hasNeuron)) {
+    fields.nodeSystemPrefix = legacy.nodeSystemPrefix;
+  }
   if (!Object.hasOwn(config, 'initialSystemMessage') && /\bsystemMessage\b/.test(templates)) {
     fields.initialSystemMessage = process.env.SYSTEM_PROMPT || legacy.initialSystemMessage;
   }
@@ -46,32 +57,57 @@ export async function migrate(db, { apply, undo, include = [], legacyImages = fa
   const backups = db.collection('graph_seed_backups');
   const records = db.collection('engineConfig');
   if (undo) {
-    for await (const row of backups.find({ migration })) {
+    // Restore the most recent layer first if a graph was seeded in multiple runs.
+    for await (const row of backups.find({ migration }, { sort: { _id: -1 } })) {
       const target = row.systemRecord ? records : graphs;
-      log('undo', row.graphId, Object.keys(row.added));
-      if (!apply) continue;
+      const filter = row.systemRecord
+        ? { _id: 'prompts', $expr: { $eq: ['$$ROOT', { $literal: row.added }] } }
+        : { _id: row.graph, config: row.added };
+      const removed = row.systemRecord ? ['prompts'] :
+        Object.keys(row.added).filter(key => !Object.hasOwn(row.previous ?? {}, key));
+      if (!apply) {
+        if (await target.findOne(filter)) log('would undo', row.graphId, removed);
+        else log('skipped changed or missing document', row.graphId);
+        continue;
+      }
       // Compare and swap. Do not roll back over an owner's later edits.
       const result = row.systemRecord
-        ? await target.deleteOne({ _id: 'prompts', $expr: { $eq: ['$$ROOT', { $literal: row.added }] } })
-        : await target.updateOne({ _id: row.graph, config: row.added }, row.previous === undefined
+        ? await target.deleteOne(filter)
+        : await target.updateOne(filter, row.previous === undefined
           ? { $unset: { config: '' } } : { $set: { config: row.previous } });
-      if (result.deletedCount || result.matchedCount) await backups.deleteOne({ _id: row._id });
-      else log('skipped changed or missing document', row.graphId);
+      if (result.deletedCount || result.matchedCount) {
+        log('undo', row.graphId, removed);
+        await backups.deleteOne({ _id: row._id });
+      } else log('skipped changed or missing document', row.graphId);
     }
     return;
   }
 
-  if (!await records.findOne({ _id: 'prompts' })) {
-    const added = { _id: 'prompts', ...shipped };
+  const existing = await records.findOne({ _id: 'prompts' });
+  if (existing && legacyImages && existing.image?.prompt !== legacy.imagePrompt) {
+    throw new Error('--legacy-images cannot overwrite engineConfig.prompts. Set image.prompt manually or undo the unchanged seed first.');
+  }
+  if (!existing) {
+    // MongoDB stores _id first. Back up the final BSON field order, including
+    // a unique marker so an interrupted attempt cannot undo another writer's seed.
+    const added = { _id: 'prompts', ...shipped, _seedId: randomUUID() };
     if (legacyImages) added.image = { ...added.image, prompt: legacy.imagePrompt };
     log('seed engineConfig.prompts', legacyImages ? 'legacy image prompt' : 'neutral image prompt');
     if (apply) {
-      await backups.insertOne({ migration, systemRecord: true, graphId: 'engineConfig.prompts', added });
-      await records.insertOne(added);
+      const saved = await backups.insertOne({ migration, systemRecord: true, graphId: 'engineConfig.prompts', added });
+      try {
+        await records.insertOne(added);
+      } catch (error) {
+        // A duplicate key means we lost the race. On an ambiguous network
+        // failure keep the backup in case the server committed the insert.
+        if (error.code === 11000) await backups.deleteOne({ _id: saved.insertedId });
+        throw error;
+      }
     }
   }
   const registry = new Map();
-  for await (const node of db.collection('nodes').find({}, { projection: { nodeId: 1, steps: 1 } })) registry.set(node.nodeId, node.steps);
+  const projection = { nodeId: 1, steps: 1, type: 1, config: 1, parameters: 1 };
+  for await (const node of db.collection('nodes').find({}, { projection })) registry.set(node.nodeId, node);
   for await (const graph of graphs.find({})) {
     const { eligible, fields, missing } = inspectGraph(graph, registry, include);
     if (missing.length) log('unresolved nodes', graph.graphId, missing);

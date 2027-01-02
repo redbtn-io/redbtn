@@ -228,7 +228,11 @@ export async function executeGraph(
     subInput.data.accountTier = state.data?.accountTier;
     subInput.data.defaultNeuronId = state.data?.defaultNeuronId;
     subInput.data.defaultWorkerNeuronId = state.data?.defaultWorkerNeuronId;
-    subInput.data.systemMessage = initialSystemMessage(compiledGraph.config?.config?.initialSystemMessage, state.data?.options?.source);
+    const childTemplate = compiledGraph.config?.config?.initialSystemMessage;
+    // An explicit mapping survives when the child has no template. A shallow copy does not.
+    if (typeof childTemplate === 'string' || !mapped || !Object.prototype.hasOwnProperty.call(inputMapping, 'systemMessage')) {
+        subInput.data.systemMessage = initialSystemMessage(childTemplate, state.data?.options?.source);
+    }
     // Carry conversation messages so subgraph nodes can use history
     if (!subInput.data.messages) {
         subInput.messages = state.messages || [];
