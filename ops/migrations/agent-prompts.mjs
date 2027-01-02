@@ -1,4 +1,4 @@
-// MONGODB_URI=... node ops/migrations/agent-prompts.mjs --db NAME [--apply] [--undo]
+// MONGODB_URI=... node ops/migrations/agent-prompts.mjs --db NAME [--include GRAPH_ID] [--nameless GRAPH_ID|all] [--apply] [--undo]
 // See docs/agent-prompts.md for selection and rollout. No data is sent to a model.
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -22,7 +22,10 @@ function stepsOf(node) {
 }
 
 // Only declared nodes count. The compiler adds an error_handler to every graph.
-export function inspectGraph(graph, registry, include = []) {
+// `nameless` graphs keep the date and the old rules, without the sentence that
+// calls the agent Red. Names a graph, or `all` for every graph that is not
+// selected otherwise. A shared flow serves many agents, so name it here.
+export function inspectGraph(graph, registry, include = [], nameless = []) {
   const missing = [];
   const parameters = [graph.parameters, graph.config?.parameters];
   const steps = (graph.published?.nodes ?? graph.nodes ?? []).map(n => {
@@ -39,20 +42,22 @@ export function inspectGraph(graph, registry, include = []) {
   // A destination (e.g. redbtn-cli-router) alone does not read the startup value.
   const templates = JSON.stringify([steps, parameters], (key, value) =>
     ['outputField', 'setField', 'description'].includes(key) ? undefined : value);
+  const system = graph.isSystem === true || ['system', systemOwner].includes(String(graph.userId));
+  const selected = include.includes(graph.graphId) || (system && !graph.parentGraphId && !graph.forkedFrom);
+  const unnamed = nameless.includes(graph.graphId) || (!selected && nameless.includes('all'));
+  const text = unnamed ? legacy.nameless : legacy;
   const fields = {};
   const config = graph.config ?? {};
   if (!Object.hasOwn(config, 'nodeSystemPrefix') && steps.some(hasNeuron)) {
-    fields.nodeSystemPrefix = legacy.nodeSystemPrefix;
+    fields.nodeSystemPrefix = text.nodeSystemPrefix;
   }
   if (!Object.hasOwn(config, 'initialSystemMessage') && /\bsystemMessage\b/.test(templates)) {
-    fields.initialSystemMessage = process.env.SYSTEM_PROMPT || legacy.initialSystemMessage;
+    fields.initialSystemMessage = (!unnamed && process.env.SYSTEM_PROMPT) || text.initialSystemMessage;
   }
-  const system = graph.isSystem === true || ['system', systemOwner].includes(String(graph.userId));
-  const eligible = include.includes(graph.graphId) || (system && !graph.parentGraphId && !graph.forkedFrom);
-  return { fields, eligible, missing };
+  return { fields, eligible: selected || unnamed, nameless: unnamed, missing };
 }
 
-export async function migrate(db, { apply, undo, include = [], legacyImages = false }, log = console.log) {
+export async function migrate(db, { apply, undo, include = [], nameless = [], legacyImages = false }, log = console.log) {
   const graphs = db.collection('graphs');
   const backups = db.collection('graph_seed_backups');
   const records = db.collection('engineConfig');
@@ -109,10 +114,10 @@ export async function migrate(db, { apply, undo, include = [], legacyImages = fa
   const projection = { nodeId: 1, steps: 1, type: 1, config: 1, parameters: 1 };
   for await (const node of db.collection('nodes').find({}, { projection })) registry.set(node.nodeId, node);
   for await (const graph of graphs.find({})) {
-    const { eligible, fields, missing } = inspectGraph(graph, registry, include);
+    const { eligible, fields, missing, nameless: unnamed } = inspectGraph(graph, registry, include, nameless);
     if (missing.length) log('unresolved nodes', graph.graphId, missing);
     if (!Object.keys(fields).length) continue;
-    log(eligible ? 'supply' : 'review only', graph.graphId, String(graph._id), Object.keys(fields));
+    log(unnamed ? 'supply nameless' : eligible ? 'supply' : 'review only', graph.graphId, String(graph._id), Object.keys(fields));
     if (!eligible || !apply) continue;
     const added = { ...graph.config, ...fields };
     const backup = { migration, graph: graph._id, graphId: graph.graphId, added };
@@ -132,7 +137,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const { parseArgs } = await import('node:util');
   const { values } = parseArgs({ options: {
     db: { type: 'string' }, 'dry-run': { type: 'boolean' }, apply: { type: 'boolean' }, undo: { type: 'boolean' },
-    include: { type: 'string', multiple: true }, 'legacy-images': { type: 'boolean' },
+    include: { type: 'string', multiple: true }, nameless: { type: 'string', multiple: true }, 'legacy-images': { type: 'boolean' },
   } });
   if (!process.env.MONGODB_URI || !values.db) throw new Error('Set MONGODB_URI and specify --db NAME');
   if (values.apply && values['dry-run']) throw new Error('Choose one of --dry-run or --apply');

@@ -17,6 +17,8 @@
 
 The scan follows published nodes, registry references, single and nested steps, and parameter values. It ignores the implicit error handler and write destinations. Check dynamically constructed references manually. Only system graphs without fork metadata are selected automatically. For a reviewed user graph, add `--include GRAPH_ID` to preview and apply. Explicit values, including empty strings, survive migration.
 
+A graph that is only listed for review loses the old sentence, and today's date with it. Add `--nameless all` to give those graphs the date and the old rules without the name. Use `--nameless GRAPH_ID` for a shared flow that answers as many agents, so none of them is told it is Red. A graph named both ways gets the nameless text.
+
 Use `--legacy-images` on upgrade to keep the previous software-engineering wording. Omit it for neutral image descriptions on a fresh install. If an existing prompts record differs, the flag stops the run before any writes. Set `image.prompt` manually or undo an unchanged seed before retrying.
 
 ### Rollback
