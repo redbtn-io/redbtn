@@ -102,6 +102,7 @@ describe('engineConfig.prompts', () => {
     const { resume, memory, empty } = mergePrompts(SHIPPED_PROMPTS, { resume: { tag: '[stop]', notice: '{{tag}} {{message}}' } },
       { resume: { tag: '[end]', unfinished: 'partial {{text}}' }, memory: { interruption: '<{{details}}>', partial: '{{text}}' }, empty: { retries: -1 } });
     expect(empty.retries).toBe(1);
+    expect(mergePrompts(SHIPPED_PROMPTS, { lane: { idleMs: 1, graceMs: 2000 } }).lane).toMatchObject({ idleMs: SHIPPED_PROMPTS.lane.idleMs, graceMs: 2000 });
     expect(unfinishedText('work ', resume)).toBe('partial work');
     expect(noticeFor('$& {{tag}}', 'run', resume)).toBe('[end] $& {{tag}}');
     expect(formatInterruptedTurnNote({ content: 'half' }, memory)).toBe('<half>');

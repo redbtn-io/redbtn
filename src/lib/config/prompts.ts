@@ -22,7 +22,9 @@ export function mergePrompts(base: Prompts, ...layers: (PromptOverrides | undefi
       for (const key of Object.keys(fields)) {
         const value = patch[key];
         if (typeof value !== typeof fields[key]) continue;
-        if (typeof value === 'number' && Number.isSafeInteger(value) && value >= (key === 'retries' ? 0 : 1)) fields[key] = value;
+        // The lane clocks also set how often progress is written. A second is the least.
+        const least = key === 'retries' ? 0 : key === 'idleMs' || key === 'graceMs' ? 1000 : 1;
+        if (typeof value === 'number' && Number.isSafeInteger(value) && value >= least) fields[key] = value;
         if (typeof value === 'boolean' || (typeof value === 'string' && value.trim())) fields[key] = value;
       }
     }

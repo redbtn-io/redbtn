@@ -290,7 +290,7 @@ export function makeCopilotPermissionHandler(
       if (allowedNames.has(rawName) || allowedNames.has(canonicalName)) return { kind: 'approve-once' };
     }
     onDenied(request);
-    return { kind: 'reject', feedback: 'This session may use only the current run’s explicitly configured Redbtn MCP tools.' };
+    return { kind: 'reject', feedback: 'This session may use only the current run’s explicitly configured tools.' };
   };
 }
 
