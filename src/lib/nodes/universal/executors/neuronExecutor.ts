@@ -667,6 +667,9 @@ export async function executeNeuron(rawConfig: NeuronStepConfig, state: any): Pr
   );
 }
 
+const messageReference = /^\{\{state\.([\w.]+)\}\}$/;
+const keepFirstSystem = Symbol('keepFirstSystem');
+
 // Runtime tool names alone never create an Elements grant.
 export async function prepareElements(config: NeuronStepConfig, raw: NeuronStepConfig, state: any): Promise<NeuronStepConfig> {
   const key = (ref: ToolRef) => {
@@ -685,15 +688,22 @@ export async function prepareElements(config: NeuronStepConfig, raw: NeuronStepC
   });
   if (!enabled || !access) return { ...config, tools };
   const guide = elementsPrompt(access);
-  let prompt = config.systemPrompt ?? '';
-  const path = config.userPrompt?.match(/^\{\{state\.([\w.]+)\}\}$/)?.[1];
-  if (path && !prompt && !state.systemPrefix) {
-    const first = getNestedProperty(state, path)?.[0];
-    // Carried text must not become executable template syntax.
-    if (first?.role === 'system' && typeof first.content === 'string') prompt = first.content.replace(/\{(?=\{)/g, '{ ');
-  }
+  const prompt = config.systemPrompt ?? '';
   const systemPrompt = prompt.includes(guide) ? prompt : [prompt, guide].filter(Boolean).join('\n\n');
-  return { ...config, tools, systemPrompt };
+  // Generated guidance is supplemental. Only an authored prompt overrides history.
+  const prepared = { ...config, tools, systemPrompt, [keepFirstSystem]: !raw.systemPrompt };
+  return prepared;
+}
+
+/** Both API paths work on a copy. History is data, never input to renderTemplate. */
+function applySystemPrompt(messages: any[], config: NeuronStepConfig & { [keepFirstSystem]?: boolean }, state: any) {
+  if (!config.systemPrompt && !state.systemPrefix) return;
+  const first = messages[0]?.role === 'system' ? messages.shift() : undefined;
+  const carried = first && (!config.systemPrompt || config[keepFirstSystem])
+    ? flattenSystemContent(first.content) : '';
+  const step = config.systemPrompt ? renderTemplate(config.systemPrompt, state) : '';
+  const content = [state.systemPrefix, carried, step].filter(Boolean).join('\n\n');
+  if (content) messages.unshift({ role: 'system', content });
 }
 
 /**
@@ -966,7 +976,7 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     const block = Array.isArray(repos) ? repositoryPrompt(repos) : '';
     if (block) {
       // Insert as a template value so a worker note cannot introduce template expressions.
-      const field = !config.systemPrompt && config.userPrompt.match(/^\{\{state\.([\w.]+)\}\}$/)?.[1];
+      const field = !config.systemPrompt && config.userPrompt.match(messageReference)?.[1];
       const first = field ? getNestedProperty(state, field)?.[0] : undefined;
       const carried = first?.role === 'system' ? flattenSystemContent(first.content) : '';
       state.data.ws.repositoryPrompt = [carried, block].filter(Boolean).join('\n\n');
@@ -1454,7 +1464,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
 
     // Check if userPrompt is a reference to an existing messages array
     // Pattern: {{state.messages}} or {{state.someMessagesField}} or {{state.data.messages}}
-    const messagesFieldMatch = config.userPrompt.match(/^\{\{state\.([\w\.]+)\}\}$/);
+    const messagesFieldMatch = config.userPrompt.match(messageReference);
     let messages: any[];
 
     if (messagesFieldMatch) {
@@ -1477,44 +1487,6 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
       if (Array.isArray(messagesArray)) {
         messages = [...await withFiles(messagesArray, false)]; // New array: state is not mutated
 
-        // If config.systemPrompt is provided or systemPrefix exists, prepend/replace system message
-        if (config.systemPrompt || state.systemPrefix) {
-          let systemPrompt = config.systemPrompt
-            ? renderTemplate(config.systemPrompt, state)
-            : '';
-
-          if (state.systemPrefix) {
-            systemPrompt = systemPrompt
-              ? `${state.systemPrefix}\n\n${systemPrompt}`
-              : state.systemPrefix;
-          }
-
-          // Check if first message is already a system message
-          if (messages.length > 0 && messages[0].role === 'system') {
-            // Replace existing system message
-            messages[0] = { role: 'system', content: systemPrompt };
-            if (DEBUG)
-              console.log('[NeuronExecutor] Using pre-built messages with system override', {
-                fieldName,
-                messageCount: messages.length
-              });
-          } else {
-            // Prepend system message
-            messages.unshift({ role: 'system', content: systemPrompt });
-            if (DEBUG)
-              console.log('[NeuronExecutor] Using pre-built messages with prepended system', {
-                fieldName,
-                messageCount: messages.length
-              });
-          }
-        } else {
-          if (DEBUG)
-            console.log('[NeuronExecutor] Using pre-built messages array', {
-              fieldName,
-              messageCount: messages.length
-            });
-        }
-
         // Audio of the run goes to the last user message, when configured or
         // together with a picture.
         if (config.audioInput || config.imageInput || config.multimodal || promptAttachments.some(isImageAttachment)) {
@@ -1529,19 +1501,8 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
           fieldName,
           type: typeof messagesArray
         });
-        // Fall into the else branch below by reassigning the local var used there
-        // We do this by rebuilding messages via the standard path.
-        let systemPrompt: string | undefined = config.systemPrompt
-          ? renderTemplate(config.systemPrompt, state)
-          : undefined;
-        if (state.systemPrefix) {
-          systemPrompt = systemPrompt
-            ? `${state.systemPrefix}\n\n${systemPrompt}`
-            : state.systemPrefix;
-        }
         const resolvedPrompt = messagesArray != null ? String(messagesArray) : renderTemplate(config.userPrompt, state);
         messages = [];
-        if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
         const multimodalMsg = buildMultimodalMessage(config, resolvedPrompt, state, promptAttachments);
         if (multimodalMsg) {
           messages.push(multimodalMsg);
@@ -1551,18 +1512,6 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
       }
 
     } else {
-      // Standard template rendering for prompts
-      let systemPrompt: string | undefined = config.systemPrompt
-        ? renderTemplate(config.systemPrompt, state)
-        : undefined;
-
-      // Prepend system prefix if available
-      if (state.systemPrefix) {
-        systemPrompt = systemPrompt
-          ? `${state.systemPrefix}\n\n${systemPrompt}`
-          : state.systemPrefix;
-      }
-
       const userPrompt = renderTemplate(config.userPrompt, state);
 
       if (DEBUG)
@@ -1573,9 +1522,6 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
 
       // Build messages — try multimodal first when configured
       messages = [];
-      if (systemPrompt) {
-        messages.push({ role: 'system', content: systemPrompt });
-      }
 
       // Attempt to build a multimodal HumanMessage (audio + image content parts)
       const multimodalMessage = buildMultimodalMessage(config, userPrompt, state, promptAttachments);
@@ -1587,7 +1533,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
       }
     }
 
-    // Normalize messages before sending to LLM
+    applySystemPrompt(messages, config, state);
     messages = normalizeMessages(messages);
     if (config.laneCheckIn) messages = appendToLastUser(messages, checkInText(promptsFor(state, config).lane));
     if (ask) messages = appendToLastUser(messages, ask);
@@ -2103,66 +2049,25 @@ async function buildBaseMessagesForToolLoop(
   promptAttachments: AttachmentRef[],
   withFiles: (messages: any[]) => Promise<any[]>,
 ): Promise<{ messages: any[]; person: PersonMessage[] }> {
-  const prompt = (text: string, message: any) => ({
-    messages: normalizeMessages(messages), person: [{ key: messageKey({ content: text }), content: message.content }],
-  });
-  const messagesFieldMatch = config.userPrompt.match(/^\{\{state\.([\w\.]+)\}\}$/);
+  const fieldName = config.userPrompt.match(messageReference)?.[1];
+  const value = fieldName ? getNestedProperty(state, fieldName) : undefined;
   let messages: any[];
-
-  if (messagesFieldMatch) {
-    const fieldName = messagesFieldMatch[1];
-    const messagesArray = getNestedProperty(state, fieldName);
-    if (!Array.isArray(messagesArray)) {
-      // Non-array: fall through to string rendering (same fix as main executor)
-      console.log('[NeuronExecutor] buildBaseMessages: field not array, treating as string prompt', fieldName);
-      const resolvedPrompt = messagesArray != null ? String(messagesArray) : renderTemplate(config.userPrompt, state);
-      let systemPrompt: string | undefined = config.systemPrompt ? renderTemplate(config.systemPrompt, state) : undefined;
-      if (state.systemPrefix) systemPrompt = systemPrompt ? `${state.systemPrefix}\n\n${systemPrompt}` : state.systemPrefix;
-      messages = [];
-      if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-      const message = buildMultimodalMessage(config, resolvedPrompt, state, promptAttachments) ?? { role: 'user', content: resolvedPrompt };
-      messages.push(message);
-      return prompt(resolvedPrompt, message);
-    }
-    messages = [...await withFiles(messagesArray)];
+  let person: PersonMessage[];
+  if (Array.isArray(value)) {
+    messages = [...await withFiles(value)];
     addAudioToLastUserMessage(messages, config, state);
-    const person = messages.flatMap((m, i): PersonMessage[] => {
-      const raw = messagesArray[i] ?? m;
+    person = messages.flatMap((m, i): PersonMessage[] => {
+      const raw = value[i] ?? m;
       return isUserMessage(m) ? [{ key: messageKey(raw), content: m.content }] : [];
     });
-
-    if (config.systemPrompt || state.systemPrefix) {
-      let systemPrompt = config.systemPrompt
-        ? renderTemplate(config.systemPrompt, state)
-        : '';
-      if (state.systemPrefix) {
-        systemPrompt = systemPrompt
-          ? `${state.systemPrefix}\n\n${systemPrompt}`
-          : state.systemPrefix;
-      }
-      if (messages.length > 0 && messages[0].role === 'system') {
-        messages[0] = { role: 'system', content: systemPrompt };
-      } else {
-        messages.unshift({ role: 'system', content: systemPrompt });
-      }
-    }
-    return { messages: normalizeMessages(messages), person };
   } else {
-    let systemPrompt: string | undefined = config.systemPrompt
-      ? renderTemplate(config.systemPrompt, state)
-      : undefined;
-    if (state.systemPrefix) {
-      systemPrompt = systemPrompt
-        ? `${state.systemPrefix}\n\n${systemPrompt}`
-        : state.systemPrefix;
-    }
-    const userPrompt = renderTemplate(config.userPrompt, state);
-    messages = [];
-    if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-    const message = buildMultimodalMessage(config, userPrompt, state, promptAttachments) ?? { role: 'user', content: userPrompt };
-    messages.push(message);
-    return prompt(userPrompt, message);
+    const text = value != null ? String(value) : renderTemplate(config.userPrompt, state);
+    const message = buildMultimodalMessage(config, text, state, promptAttachments) ?? { role: 'user', content: text };
+    messages = [message];
+    person = [{ key: messageKey({ content: text }), content: message.content }];
   }
+  applySystemPrompt(messages, config, state);
+  return { messages: normalizeMessages(messages), person };
 }
 
 /**

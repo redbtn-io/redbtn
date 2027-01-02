@@ -1,4 +1,7 @@
 {
+  "copilot": {
+    "replaceIdentity": false
+  },
   "resume": {
     "enabled": true,
     "noticeEnabled": true,

@@ -30,11 +30,10 @@
  * A cache breakpoint on volatile text is worse than no breakpoint: it pays the
  * 1.25x write on every call and never reads. Anything interpolated into the
  * system prompt that changes between runs (a clock at minute precision, a run
- * id, a state snapshot) destroys the hit rate for everything after it. The
- * engine's own contribution to that was `getNodeSystemPrefix()`, which is
- * prepended to EVERY neuron system prompt — it is now day-precision for
- * exactly this reason (see `src/lib/utils/node-helpers.ts`); graphs that need
- * the wall clock have the native `now` tool.
+ * id, a state snapshot) destroys the hit rate for everything after it.
+ * Graph prefixes can include a day-precision date. Migrated prefixes also
+ * include {{ordinal}}, which changes when a loop revisits a node. Omit it
+ * when cache reuse matters (see docs/agent-prompts.md).
  *
  * # Support
  *

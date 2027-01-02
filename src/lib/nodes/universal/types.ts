@@ -118,7 +118,7 @@ export interface NeuronStepConfig {
      * own fallback forced off, so chains and loops are impossible.
      */
     fallbackNeuronId?: string | null;
-    /** System message to guide LLM behavior (optional) */
+    /** A nonempty template overrides the first system message of an API message array. */
     systemPrompt?: string;
     /** User prompt - REQUIRED. Supports template variables like {{state.field}} */
     userPrompt: string;

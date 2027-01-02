@@ -117,6 +117,7 @@ function runRoot(): string {
 }
 
 function stepHarness(args: {
+  replaceIdentity?: boolean;
   timeoutMs?: number;
   abortSignal?: AbortSignal;
   structuredOutput?: unknown;
@@ -173,6 +174,7 @@ function stepHarness(args: {
       outputField: 'data.answer',
       userPrompt: 'hello',
       systemPrompt: 'Be concise',
+      prompts: { copilot: { replaceIdentity: args.replaceIdentity } },
       stream: true,
       tools: [],
       timeoutMs: args.timeoutMs ?? 5_000,
@@ -205,6 +207,18 @@ describe('Copilot SDK isolation and authorization', () => {
     expect(env).toMatchObject({ PATH: '/safe/bin', HOME: '/private/home', TMPDIR: '/private/run' });
     for (const key of ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GOOGLE_API_KEY', 'REDIS_URL']) {
       expect(env).not.toHaveProperty(key);
+    }
+  });
+
+  it('replaces only the identity preamble when opted in and defaults to append', async () => {
+    for (const replaceIdentity of [undefined, true]) {
+      const run = stepHarness({ replaceIdentity });
+      await run.promise;
+      const message = run.harness.captured.sessionConfig.systemMessage;
+      const content = expect.stringContaining('Be concise');
+      expect(message).toEqual(replaceIdentity
+        ? { mode: 'customize', sections: { preamble: { action: 'replace', content } } }
+        : { content });
     }
   });
 

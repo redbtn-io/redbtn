@@ -316,7 +316,7 @@ test('guidance is added once at client width, with 390 fallback, and omitted wit
   expect((await prepareElements(prepared, step, state)).systemPrompt).toBe(prepared.systemPrompt);
   const history = { ...state, data: { messages: [{ role: 'system', content: 'History' }] } };
   const messages = { ...step, systemPrompt: '', userPrompt: '{{state.data.messages}}' };
-  expect((await prepareElements(messages, messages, history)).systemPrompt).toBe('History\n\n' + buildGuidance(390));
+  expect((await prepareElements(messages, messages, history)).systemPrompt).toBe(buildGuidance(390));
   run().elements!.innerWidth = 722;
   expect((await prepareElements(step, step, state)).systemPrompt).toContain('722px');
   run().capabilityProfile = undefined;
@@ -394,6 +394,27 @@ test('links, column keys and addresses survive a read, so saving it back changes
     rows: [{ site: 'https://example.com/a?b=1', version: '10.5.2', inputTokens: 12 }] };
   hub.fetch.mockResolvedValueOnce(Response.json({ id: 'el_1', host: 'cn_thread1', doc }));
   expect((await call('elements_read', { what: 'element', id: 'el_1' })).json().doc).toEqual(doc);
+});
+
+test.each([
+  { systemPrefix: 'Graph', systemPrompt: undefined, expected: 'Graph\n\nLiteral {{state.data.secret}}\n\nRule' },
+  { systemPrefix: '', systemPrompt: undefined, expected: 'Literal {{state.data.secret}}\n\nRule' },
+  { systemPrefix: 'Graph', systemPrompt: 'Step {{state.data.name}}', expected: 'Graph\n\nStep test' },
+])('Elements keeps literal system text and adds guidance once ($expected)', async ({ systemPrefix, systemPrompt, expected }) => {
+  const callNeuron = vi.fn().mockResolvedValue({ content: 'Done', tool_calls: [] });
+  run().neuronRegistry = {
+    getConfig: async () => ({ provider: 'openai', model: 'model-api' }),
+    getModel: async () => ({ bindTools: () => ({}) }), callNeuron,
+  };
+  const messages = [
+    { role: 'system', content: [{ type: 'text', text: 'Literal {{state.data.secret}}' }, 'Rule'] },
+    { role: 'user', content: 'hi' },
+  ];
+  await executeNeuron({
+    neuronId: 'api', userPrompt: '{{state.data.messages}}', systemPrompt, outputField: 'data.out',
+    stream: false, toolStrategy: 'native', tools: names,
+  }, { ...state, systemPrefix, data: { runId, messages, name: 'test', secret: 'private' } });
+  expect(callNeuron.mock.calls[0][2][0].content).toBe(expected + '\n\n' + buildGuidance(390));
 });
 
 test('a real neuron step binds attachment tools, dispatches apply and omits input from the tool log', async () => {

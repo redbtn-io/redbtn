@@ -30,7 +30,7 @@ export function initialSystemMessage(template?: string, source?: { device?: stri
   });
 }
 
-/** Keep day precision so a cached system prefix is stable across turns. */
+/** The date changes daily. The legacy ordinal can still change on each visit to a node. */
 export function getNodeSystemPrefix(nodeNumber: number, nodeName: string, template?: string): string {
   if (typeof template !== 'string' || !template) return '';
   const now = new Date();
