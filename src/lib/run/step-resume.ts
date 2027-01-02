@@ -518,6 +518,8 @@ export interface ContinueOptions {
   /** Of the transcript's record. */
   said?: string[];
   idle?: boolean;
+  /** This run shows send times. Without, the record's own are dropped. */
+  timed?: boolean;
   /** Pictures of the transcript, by the files its messages name. */
   pictures?: Map<AttachmentRef, unknown>;
 }
@@ -542,17 +544,28 @@ export function buildContinuedMessages(
     if (part && typeof part === 'object' && isPicture(part)) same.set(omitted(part, resume), part);
   }
   const history = closeDanglingToolCalls(resumed.filter((m) => m.role !== 'system'), resume);
-  const messages = history.map((m) => fromStoredMessage(!Array.isArray(m.content) ? m : {
+  let messages: AnyObject[] = history.map((m) => fromStoredMessage(!Array.isArray(m.content) ? m : {
     ...m,
     content: m.content.map((part: AnyObject, i) => options.pictures?.get(m.pictures?.[i] as AttachmentRef) ?? same.get(part?.text) ?? part),
   }));
+  // The setting was switched off since: one message per turn, like any untimed run.
+  if (!options.timed && messages.some(m => m.sentAtMs !== undefined)) {
+    messages = messages.reduce<AnyObject[]>((all, m) => {
+      delete m.sentAtMs;
+      const last = all[all.length - 1];
+      if (last && messageType(last) === 'human' && messageType(m) === 'human') last.content = mergeMessageContent(last.content, m.content);
+      else all.push(m);
+      return all;
+    }, []);
+  }
   if (notice) return [...freshSystem, ...messages, new lc.HumanMessage({ content: notice })];
 
   const fresh = newMessages(options.person ?? personMessages(baseMessages), options.said, options.idle);
   // Keep timed messages separate until the request is rendered. A notice
   // has no send time of its own.
-  if (fresh.some(m => m.sentAtMs !== undefined) || (messages[messages.length - 1]?.sentAtMs !== undefined && fresh.length)) {
-    const heading = options.idle ? '' : noticeFor('', previousRunId, resume);
+  if (options.timed && (fresh.some(m => m.sentAtMs !== undefined) || (messages[messages.length - 1]?.sentAtMs !== undefined && fresh.length))) {
+    const noticed = options.idle || fresh.some(m => contentText(m.content).includes(resume.tag));
+    const heading = noticed ? '' : noticeFor('', previousRunId, resume).trimEnd();
     return [...freshSystem, ...messages, ...(heading ? [new lc.HumanMessage({ content: heading })] : []),
       ...fresh.map(m => Object.assign(new lc.HumanMessage({ content: m.content as never }), sentTime(m.sentAtMs)))];
   }
@@ -661,7 +674,7 @@ export class StepResumeTracker {
   }
 
   /** API: the opening messages for this step (seeded when continuing). */
-  seed(baseMessages: AnyObject[], options: Pick<ContinueOptions, 'person' | 'pictures'> = {}): AnyObject[] {
+  seed(baseMessages: AnyObject[], options: Pick<ContinueOptions, 'person' | 'pictures' | 'timed'> = {}): AnyObject[] {
     const person = options.person ?? personMessages(baseMessages);
     const { said, idle, messages } = this.resumed ?? {};
     const checkIn = this.checkIn ? checkInText(this.prompts.lane) : undefined;

@@ -21,8 +21,11 @@ export async function migrate(db, { graph: graphId, apply, undo }, log = console
   if (undo) {
     const saved = await backups.findOne(id);
     if (!saved) return log('No saved change');
-    log('restore previous config if unchanged', graphId);
-    if (!apply) return;
+    if (!apply) {
+      const same = JSON.stringify(graph.config) === JSON.stringify(saved.added);
+      return log(same ? 'would restore the previous config' : 'config changed since apply: undo would refuse', graphId);
+    }
+    log('restore previous config', graphId);
     const result = await graphs.updateOne({ _id: graph._id, graphId, config: saved.added },
       saved.previous === undefined ? { $unset: { config: '' } } : { $set: { config: saved.previous } });
     if (!result.matchedCount) throw new Error('Config changed since apply. Review saved config before undo.');

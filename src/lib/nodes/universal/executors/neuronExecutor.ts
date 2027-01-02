@@ -1969,8 +1969,7 @@ async function buildOpening(
   let person: PersonMessage[];
   if (Array.isArray(value)) {
     messages = [...await withFiles(value, tools)];
-    if (tools || config.audioInput || config.imageInput || config.multimodal || promptAttachments.some(isImageAttachment)
-        || (timed && state.data?.input?.audioData)) {
+    if (tools || config.audioInput || config.imageInput || config.multimodal || promptAttachments.some(isImageAttachment)) {
       addAudioToLastUserMessage(messages, config, state);
     }
     person = tools ? messages.flatMap((m, i): PersonMessage[] => {
@@ -2475,6 +2474,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
   const lostPictures = tracker.files(args.person);
   const messages: any[] = tracker.seed(baseMessages, {
     person: args.person,
+    timed: !!messageTimeSettings(config, state),
     pictures: lostPictures.length ? await args.picturesOf?.(lostPictures) : undefined,
   });
 

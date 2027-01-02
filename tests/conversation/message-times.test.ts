@@ -24,6 +24,14 @@ describe('message times', () => {
     expect(timesFor({ messageTimes: { defaultTimeZone: 'bad' } }, { graphConfig })!('user', 'hi', instant)).toBe('[Fri, Jan 1, 7:20 PM] hi');
   });
 
+  it('takes a step setting that arrives as JSON text', () => {
+    const step = { messageTimes: '{{parameters.messageTimes}}' };
+    const state = (value: unknown) => ({ graphConfig, parameters: { messageTimes: value } });
+    expect(timesFor(step, state('{"enabled":false}'))).toBeUndefined();
+    expect(timesFor(step, state('{"format":"24h"}'))!('user', 'hi', instant)).toBe('[Fri, Jan 1, 14:20] hi');
+    expect(timesFor(step, state('no JSON'))!('user', 'hi', instant)).toBe('[Fri, Jan 1, 2:20 PM] hi');
+  });
+
   it('uses the offset on each side of the DST jump and renders midnight as 00', () => {
     const stamp = timesFor({ messageTimes: { format: '24h', roles: ['assistant'] } }, { graphConfig })!;
     expect(stamp('assistant', 'a', '2027-03-14T05:00:00Z')).toBe('[Sun, Mar 14, 00:00] a');

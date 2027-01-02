@@ -48,7 +48,11 @@ type Step = { messageTimes?: MessageTimes | string };
 export function messageTimeSettings(config: Step, state: Fields): MessageTimes | undefined {
   const step = config.messageTimes;
   const key = typeof step === 'string' && step.match(/^\{\{parameters\.(\w+)\}\}$/)?.[1];
-  const override = key ? state.parameters?.[key] : step;
+  let override = key ? state.parameters?.[key] : step;
+  // A JSON field can arrive as its text.
+  if (typeof override === 'string') {
+    try { override = JSON.parse(override); } catch { override = undefined; }
+  }
   const settings: MessageTimes = { ...state.graphConfig?.messageTimes, ...override };
   const roles = settings.roles ?? ['user'];
   if (settings.enabled !== true || !Array.isArray(roles) || !roles.some(r => r === 'user' || r === 'assistant')) return;
