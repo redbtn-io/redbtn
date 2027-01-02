@@ -6,6 +6,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GEMINI_SILENCE_MARKERS, isGeminiSilence, transcribe } from '../../src/lib/voice/stt-request';
 
 const SPEECH: Array<[string, string]> = [
+  ['yes', 'Yes'],
+  ['no', 'No.'],
+  ['ok', 'OK'],
+  ['one digit', '0'],
+  ['digits', '42'],
+  ['emoji', '😀'],
+  ['emoji with skin tone', '👍🏽'],
+  ['flag', '🇯🇵'],
+  ['joined emoji', '👩‍💻'],
+  ['keycap', '#️⃣'],
+  ['emoji beside a marker', '🎵 music'],
+  ['flag beside a marker', 'silence 🇬🇷'],
+  ['joined emoji beside a marker', 'noise 👨‍👩‍👧'],
   ['Chinese', '今天天气很好。'],
   ['Japanese', 'こんにちは、元気ですか？'],
   ['Japanese katakana', 'コーヒー'],
@@ -56,6 +69,8 @@ describe('an answer that says nothing is still silence', () => {
     '[ Silence ]',
     '(no speech)',
     '*inaudible*',
+    '#silence',
+    'N/A',
     'No speech detected.',
     '（silence）',
     '...',

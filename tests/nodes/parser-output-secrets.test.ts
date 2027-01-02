@@ -10,15 +10,17 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { __setModelConfigForTests } from '../../src/lib/config/model-config';
 import { ParserExecutor } from '../../src/lib/nodes/universal/executors/parserExecutor';
 
 const AUDIO_RESPONSE = {
   candidates: [{ content: { parts: [{ inlineData: { data: 'BASE64AUDIO' } }] } }],
 };
 
-function ttsOutput() {
+function ttsOutput(ttsVoice?: string) {
   return {
     id: 'gemini-voice',
+    ttsVoice,
     type: 'tts_http' as const,
     condition: { voiceChannel: true },
     ttsEndpoint: 'https://tts.example/v1/{{secret:TTS_MODEL_PATH}}:generate',
@@ -29,10 +31,10 @@ function ttsOutput() {
   };
 }
 
-function makeParser(secrets: Record<string, string> | null) {
+function makeParser(secrets: Record<string, string> | null, voice?: string) {
   const parser = new ParserExecutor(
     { steps: [] } as any,
-    { inputField: 'chunk', outputField: 'parsedContent', bufferMode: 'chunk', outputs: [ttsOutput()] } as any,
+    { inputField: 'chunk', outputField: 'parsedContent', bufferMode: 'chunk', outputs: [ttsOutput(voice)] } as any,
   );
   parser.setContext({ voiceChannel: true, guildId: 'g-1', _secrets: secrets });
   return parser;
@@ -54,8 +56,17 @@ describe('ParserExecutor tts_http output — secret references', () => {
   });
 
   afterEach(() => {
+    __setModelConfigForTests(undefined);
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it.each([[undefined, 'Puck'], ['Charon', 'Charon']])('resolves the Gemini voice with override %j', async (voice, expected) => {
+    __setModelConfigForTests({ media: { ttsGeminiVoice: 'Puck' } });
+    const parser = makeParser({ TTS_MODEL_PATH: 'models/tts', GOOGLE_API_KEY: 'key', REDRUN_SEND_VOICE_KEY: 'key' }, voice);
+    await parser.feedText('Hello there. ');
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName).toBe(expected);
   });
 
   it('substitutes {{secret:NAME}} in ttsEndpoint, ttsHeaders, deliveryHeaders and deliveryBody', async () => {

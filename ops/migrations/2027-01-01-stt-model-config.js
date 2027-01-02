@@ -1,4 +1,4 @@
-// Put the speech-to-text models and instructions into the system record
+// Put the speech providers, voices, models and instructions into the system record
 // engineConfig/models, so they can be edited there without a release.
 // Only fields the record does not have are written: an edited value stays.
 // The engine works without this (it ships the same defaults).
@@ -6,11 +6,19 @@
 // Run with mongosh. Dry run unless APPLY is true:
 //   { echo 'var APPLY=false;'; cat 2027-01-01-stt-model-config.js; } | mongosh "$MONGODB_URI_ADMIN"
 //   { echo 'var APPLY=true;';  cat 2027-01-01-stt-model-config.js; } | mongosh "$MONGODB_URI_ADMIN"
+// Save the printed rollback commands on apply. Run them in mongosh to unset
+// only fields added by this run that still have the values written here.
 // `var DBS = [...]` changes the databases.
 if (typeof APPLY === 'undefined') var APPLY = false;
 if (typeof DBS === 'undefined') var DBS = ['redbtn', 'redbtn-beta'];
 
 const DEFAULTS = {
+  sttProvider: 'whisper',
+  ttsProvider: 'kokoro',
+  ttsGeminiVoice: 'Kore',
+  ttsKokoroVoice: 'af_heart',
+  ttsKokoro: 'kokoro',
+  ttsFallbackInstruction: "### DIRECTOR'S NOTES\nNeutral, natural narrator. Speak only the transcript below.\n\n### TRANSCRIPT",
   stt: 'gemini-2.5-flash-lite',
   sttFallback: 'gemini-2.5-flash',
   sttInstruction: [
@@ -40,4 +48,11 @@ for (const name of DBS) {
     { $set: Object.fromEntries(missing.map(([key, value]) => [`media.${key}`, value])) },
     { upsert: true },
   );
+  for (const [key, value] of missing) {
+    const field = 'media.' + key;
+    const filter = { _id: 'models', [field]: value };
+    const undo = { $unset: { [field]: '' } };
+    print('db.getSiblingDB(' + JSON.stringify(name) + ').engineConfig.updateOne(' +
+      JSON.stringify(filter) + ', ' + JSON.stringify(undo) + ');');
+  }
 }

@@ -7,12 +7,11 @@
  *
  * Behaviour preserved for back-compat:
  *   - Default provider: `gemini` (the original behaviour of this tool).
- *   - Default voice: `Kore` (the original Gemini voice).
+ *   - Uses the configured Gemini voice (ships as Kore).
  *   - Output: PCM 24 kHz mono 16-bit, base64-encoded — matches the legacy
  *     output shape that the Discord bot and other consumers depend on.
  *
- * New callers should use `synthesize_speech` directly, which defaults to
- * Kokoro and supports both providers.
+ * New callers should use `synthesize_speech` directly, which supports both providers.
  */
 
 import { reads } from '../tool-annotations';
@@ -36,8 +35,7 @@ const ttsSynthesizeTool: NativeToolDefinition = {
       },
       voice: {
         type: 'string',
-        description: 'Gemini TTS voice name (default: Kore)',
-        default: 'Kore',
+        description: 'Override the configured Gemini TTS voice.',
       },
       model: {
         type: 'string',
@@ -50,11 +48,11 @@ const ttsSynthesizeTool: NativeToolDefinition = {
 
   async handler(rawArgs: AnyObject, context: NativeToolContext): Promise<NativeMcpResult> {
     // Force provider=gemini and format=pcm to preserve the legacy output
-    // shape (base64 PCM 24 kHz mono 16-bit). Voice falls back to Kore.
+    // shape (base64 PCM 24 kHz mono 16-bit). The shared tool resolves the voice.
     const result = await synthesizeSpeechTool.handler(
       {
         text: rawArgs.text,
-        voice: rawArgs.voice || 'Kore',
+        voice: rawArgs.voice,
         provider: 'gemini',
         format: 'pcm',
       },

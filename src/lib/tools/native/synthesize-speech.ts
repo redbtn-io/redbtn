@@ -3,7 +3,7 @@
  *
  * Consolidated TTS tool. Routes to one of two providers:
  *
- *   - `kokoro` (default) — Kokoro TTS server (OpenAI-compatible audio/speech
+ *   - `kokoro` (shipped default) — Kokoro TTS server (OpenAI-compatible audio/speech
  *     endpoint at `${TTS_URL}/v1/audio/speech`). Returns WAV by default; PCM
  *     when `format: 'pcm'`.
  *
@@ -19,6 +19,7 @@
  * relied on Gemini-specific output). It will be removed in a follow-up.
  *
  * Environment:
+ *   GEMINI_TTS_MODEL — overrides media.tts
  *   TTS_URL        — Kokoro endpoint base (default: http://192.168.1.6:8880)
  *   GOOGLE_API_KEY — required when `provider: 'gemini'`
  */
@@ -26,7 +27,6 @@
 import { reads } from '../tool-annotations';
 import { loadModelConfig } from '../../config/model-config';
 import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '../native-registry';
-import { KOKORO_DEFAULT_VOICE } from '../../tts/synthesizer';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObject = Record<string, any>;
@@ -42,7 +42,6 @@ interface SynthesizeArgs {
 }
 
 const DEFAULT_KOKORO_BASE = 'http://192.168.1.6:8880';
-const DEFAULT_GEMINI_VOICE = 'Kore';
 
 /**
  * Gemini's TTS models briefly (2026-09) answered a bare transcript as if it
@@ -56,12 +55,12 @@ const DEFAULT_GEMINI_VOICE = 'Kore';
  * director's-notes / transcript sections, which the model treats as direction
  * rather than script (8 of 8 clean, never spoken).
  */
-export const GEMINI_TTS_FALLBACK_HEADER =
-  "### DIRECTOR'S NOTES\nNeutral, natural narrator. Speak only the transcript below.\n\n### TRANSCRIPT\n";
-
-export function geminiTtsPrompt(text: string, withDirection = false): string {
-  const t = String(text ?? '');
-  return withDirection ? GEMINI_TTS_FALLBACK_HEADER + t : t;
+export async function geminiTtsPrompt(text: string, withDirection = false): Promise<string> {
+  const transcript = String(text ?? '');
+  if (!withDirection) return transcript;
+  const { ttsFallbackInstruction } = (await loadModelConfig()).media;
+  // Config strings are trimmed. The separator belongs to the prompt.
+  return ttsFallbackInstruction + '\n' + transcript;
 }
 
 /** True for the 400 Gemini returns when it treats a transcript as a prompt. */
@@ -134,13 +133,14 @@ function pcmDurationMs(
  * caller wants the raw stream for downstream pipelines.
  */
 async function synthesizeWithKokoro(args: {
+  model: string;
   text: string;
   voice: string;
   format: Format;
   base: string;
   abortSignal: AbortSignal | null;
 }): Promise<{ audioBase64: string; mimeType: string; durationMs: number; model: string }> {
-  const { text, voice, format, base, abortSignal } = args;
+  const { text, voice, format, base, abortSignal, model } = args;
 
   // Map our `format` to Kokoro's `response_format`. Kokoro returns WAV when
   // asked for wav, and raw PCM bytes when asked for pcm.
@@ -152,7 +152,7 @@ async function synthesizeWithKokoro(args: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      model: 'kokoro',
+      model,
       input: text,
       voice,
       speed: 1.0,
@@ -191,7 +191,7 @@ async function synthesizeWithKokoro(args: {
     durationMs = wavDurationMs(buffer);
   }
 
-  return { audioBase64, mimeType, durationMs, model: 'kokoro' };
+  return { audioBase64, mimeType, durationMs, model };
 }
 
 /**
@@ -241,11 +241,12 @@ function wavDurationMs(buffer: Buffer): number {
  * tool registry at module load time.
  */
 async function synthesizeWithGemini(args: {
+  model: string;
   text: string;
   voice: string;
   format: Format;
 }): Promise<{ audioBase64: string; mimeType: string; durationMs: number; model: string }> {
-  const { text, voice, format } = args;
+  const { text, voice, format, model } = args;
 
   const apiKey = process.env.GOOGLE_API_KEY;
   if (!apiKey) {
@@ -262,11 +263,10 @@ async function synthesizeWithGemini(args: {
   const { GoogleGenAI } = require('@google/genai');
   const ai = new GoogleGenAI({ apiKey });
 
-  const model = process.env.GEMINI_TTS_MODEL || (await loadModelConfig()).media.tts;
-  const request = (withDirection: boolean) =>
+  const request = async (withDirection: boolean) =>
     ai.models.generateContent({
       model,
-      contents: [{ parts: [{ text: geminiTtsPrompt(text, withDirection) }] }],
+      contents: [{ parts: [{ text: await geminiTtsPrompt(text, withDirection) }] }],
       config: {
         responseModalities: ['AUDIO'],
         speechConfig: {
@@ -325,7 +325,7 @@ async function synthesizeWithGemini(args: {
 const synthesizeSpeechTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'Synthesize speech from text. Default provider is Kokoro (high-quality OSS TTS); Gemini is also available. Use to generate voice output for chat replies, audio messages, or read-aloud features.',
+    'Synthesize speech from text. Uses the configured provider (Kokoro or Gemini). Use to generate voice output for chat replies, audio messages, or read-aloud features.',
   server: 'voice',
   inputSchema: {
     type: 'object',
@@ -336,14 +336,12 @@ const synthesizeSpeechTool: NativeToolDefinition = {
       },
       voice: {
         type: 'string',
-        description:
-          "Voice identifier. Default depends on provider — 'af_heart' for kokoro, 'Kore' for gemini.",
+        description: 'Voice identifier. Defaults to the configured voice for this provider.',
       },
       provider: {
         type: 'string',
         enum: ['kokoro', 'gemini'],
-        description: 'Which TTS backend to use. Defaults to kokoro.',
-        default: 'kokoro',
+        description: 'Override the configured TTS provider.',
       },
       format: {
         type: 'string',
@@ -374,17 +372,17 @@ const synthesizeSpeechTool: NativeToolDefinition = {
       };
     }
 
+    const { media } = await loadModelConfig();
+    const defaultProvider = media.ttsProvider === 'gemini' ? 'gemini' : 'kokoro';
     const provider: Provider =
-      args.provider === 'gemini' || args.provider === 'kokoro'
-        ? args.provider
-        : 'kokoro';
+      args.provider === 'gemini' || args.provider === 'kokoro' ? args.provider : defaultProvider;
     const format: Format = args.format === 'pcm' ? 'pcm' : 'wav';
     const voice =
       typeof args.voice === 'string' && args.voice.trim()
         ? args.voice.trim()
         : provider === 'gemini'
-          ? DEFAULT_GEMINI_VOICE
-          : KOKORO_DEFAULT_VOICE;
+          ? media.ttsGeminiVoice
+          : media.ttsKokoroVoice;
 
     const startTime = Date.now();
     console.log(
@@ -397,6 +395,7 @@ const synthesizeSpeechTool: NativeToolDefinition = {
       if (provider === 'kokoro') {
         const base = process.env.TTS_URL || DEFAULT_KOKORO_BASE;
         result = await synthesizeWithKokoro({
+          model: media.ttsKokoro,
           text,
           voice,
           format,
@@ -404,7 +403,12 @@ const synthesizeSpeechTool: NativeToolDefinition = {
           abortSignal: context?.abortSignal ?? null,
         });
       } else {
-        result = await synthesizeWithGemini({ text, voice, format });
+        result = await synthesizeWithGemini({
+          model: process.env.GEMINI_TTS_MODEL || media.tts,
+          text,
+          voice,
+          format,
+        });
       }
 
       const elapsed = Date.now() - startTime;

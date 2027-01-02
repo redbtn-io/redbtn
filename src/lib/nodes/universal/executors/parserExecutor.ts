@@ -11,6 +11,7 @@
  */
 import type { NodeConfig, UniversalStep } from '../types';
 import { getToolResultErrorMessage } from './toolResultError';
+import { loadModelConfig } from '../../../config/model-config';
 import { pinRunIdentity } from '../../../run/pin-identity';
 // Static, unlike the transform/conditional executors below it: templateRenderer
 // pulls in nothing that reaches back here, and a lazy `require` of it is not
@@ -493,10 +494,11 @@ export class ParserExecutor {
         }
 
         ps._shouldSendText = false;
-        const voice = ttsVoice || 'Kore';
 
-        // Build the TTS request body from config template (provider-agnostic)
+        // Custom request templates supply their own voice. Only the Gemini body needs a default.
         const ttsRequestBody = output.ttsRequestBody;
+        const useTemplate = ttsRequestBody && typeof ttsRequestBody === 'object';
+        const voice = useTemplate ? undefined : ttsVoice || (await loadModelConfig()).media.ttsGeminiVoice;
         const ttsResponseFormat = output.ttsResponseFormat || 'json_base64'; // 'json_base64' | 'binary'
         const responsePath = ttsResponsePath || 'candidates[0].content.parts[0].inlineData.data';
         const ttsTextPrefix = output.ttsTextPrefix || ''; // e.g. "Say naturally: " for Gemini
@@ -509,7 +511,7 @@ export class ParserExecutor {
 
             // Build request body — render {{text}} placeholder in the template
             let requestBody: any;
-            if (ttsRequestBody && typeof ttsRequestBody === 'object') {
+            if (useTemplate) {
                 const rendered = JSON.parse(JSON.stringify(ttsRequestBody));
                 const replaceText = (obj: any): any => {
                     if (typeof obj === 'string') return obj.replace(/\{\{text\}\}/g, ttsTextPrefix + text);

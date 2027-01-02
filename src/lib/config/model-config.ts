@@ -24,6 +24,16 @@ export const MODEL_CONFIG_ID = 'models';
 const REFRESH_MS = 60_000;
 
 export interface MediaModels {
+  /** Default recogniser. A valid STT_PROVIDER overrides this. */
+  sttProvider: string;
+  /** Default provider for synthesize_speech. */
+  ttsProvider: string;
+  ttsGeminiVoice: string;
+  ttsKokoroVoice: string;
+  /** Model sent to the Kokoro speech endpoint. */
+  ttsKokoro: string;
+  /** Gemini retry direction. The prompt builder adds the transcript separator. */
+  ttsFallbackInstruction: string;
   /** Text to speech. `GEMINI_TTS_MODEL` overrides. */
   tts: string;
   /** Live speech recognition. `GEMINI_STT_MODEL` overrides. */
@@ -78,6 +88,12 @@ export const SHIPPED_MODEL_CONFIG: ModelConfig = Object.freeze({
     'nemotron-3.5-lightning': 'oCDFe9CQgjHL',
   }),
   media: Object.freeze({
+    sttProvider: 'whisper',
+    ttsProvider: 'kokoro',
+    ttsGeminiVoice: 'Kore',
+    ttsKokoroVoice: 'af_heart',
+    ttsKokoro: 'kokoro',
+    ttsFallbackInstruction: "### DIRECTOR'S NOTES\nNeutral, natural narrator. Speak only the transcript below.\n\n### TRANSCRIPT",
     tts: 'gemini-3.8-flash-tts',
     stt: 'gemini-2.5-flash-lite',
     sttInstruction: [
@@ -152,11 +168,8 @@ export async function loadModelConfig(): Promise<ModelConfig> {
   return inFlight;
 }
 
-/** The latest known configuration without waiting; refreshes in the background when stale. */
-export function currentModelConfig(): ModelConfig {
-  void loadModelConfig();
-  return current;
-}
+/** Wait for the first read even when called directly. */
+export const currentModelConfig = loadModelConfig;
 
 /** Test hook. */
 export function __setModelConfigForTests(stored: unknown): void {
