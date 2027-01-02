@@ -34,11 +34,11 @@ The Studio source is outside this repository. Verify that its node editor displa
 ## Rollout and reversal
 
 1. Complete the [graph prompt migration](agent-prompts.md) first. Deploy workers with this feature off. Verify the account field and that the direct flow loads the newest stored turn or passes its receipt time.
-2. There is no shared text graph seed here. In the worker database, select the original system record in `graphs` with `graphId` equal to `red-agent` for the redchat direct flow. Set only `config.messageTimes` to the object above. Verify the ID against the live route. The script reports date slots, skips existing settings and refuses missing, ambiguous, private or forked targets. Set `MONGODB_URI` and replace NAME with the worker database.
+2. There is no shared text graph seed here. In the worker database, select the system graph that the current version of the app's flow record names. For the redchat direct flow that is `app-flows-redchat-direct-v4` today. `red-agent` is a private graph and the script refuses it. Set only `config.messageTimes` to the object above. Verify the ID against the live route. The script reports date slots, skips existing settings and refuses missing, ambiguous, private or forked targets. Set `MONGODB_URI` and replace NAME with the worker database.
 
 ```sh
-node ops/migrations/message-times.mjs --db NAME --graph red-agent --dry-run
-node ops/migrations/message-times.mjs --db NAME --graph red-agent --apply
+node ops/migrations/message-times.mjs --db NAME --graph app-flows-redchat-direct-v4 --dry-run
+node ops/migrations/message-times.mjs --db NAME --graph app-flows-redchat-direct-v4 --apply
 ```
 
 3. Invalidate the graph cache or wait five minutes. Check two turns through the deployed model, including one across midnight. Compare the first request with the start of the second, and check that neither reply copies the label. Check chat text, the saved question, title, summary and search results. To run the optional two-turn test against a compatible chat endpoint, set `MESSAGE_TIMES_TEST_URL` to its OpenAI-compatible base URL, `MESSAGE_TIMES_TEST_MODEL` to its model and `MESSAGE_TIMES_TEST_KEY` if needed. Run `npm test -- tests/conversation/message-times-live.test.ts`. It asks for a sum and the elapsed minutes, then checks both answers and rejects copied labels.
@@ -47,6 +47,6 @@ node ops/migrations/message-times.mjs --db NAME --graph red-agent --apply
 To undo, restore any later template edits first. Preview the restore, then apply. Refresh caches. The backup in `graph_seed_backups` restores only an unchanged config. If it has changed, review the diff and remove just `config.messageTimes` manually. Undo this migration before undoing #797.
 
 ```sh
-node ops/migrations/message-times.mjs --db NAME --graph red-agent --undo
-node ops/migrations/message-times.mjs --db NAME --graph red-agent --undo --apply
+node ops/migrations/message-times.mjs --db NAME --graph app-flows-redchat-direct-v4 --undo
+node ops/migrations/message-times.mjs --db NAME --graph app-flows-redchat-direct-v4 --undo --apply
 ```
