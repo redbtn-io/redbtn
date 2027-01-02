@@ -80,6 +80,21 @@ describe('graph-owned identity', () => {
     expect(inspectGraph({ ...g, config: { nodeSystemPrefix: '' } }, nodes).fields).toEqual({});
     expect(inspectGraph({ ...g, published: { nodes: [] } }, nodes).fields).toEqual({});
   });
+
+  it('keeps the date and the rules, but no name, for graphs chosen as nameless', () => {
+    const nodes = new Map([['respond', read('data/nodes/respond.json').steps]]);
+    const mine = { graphId: 'mine', userId: 'private', nodes: [{ id: 'respond' }] };
+    const shared = { ...mine, graphId: 'shared-flow', userId: 'system' };
+    expect(inspectGraph(mine, nodes)).toMatchObject({ eligible: false, nameless: false });
+    for (const result of [inspectGraph(mine, nodes, [], ['all']), inspectGraph(shared, nodes, ['shared-flow'], ['shared-flow'])]) {
+      expect(result).toMatchObject({ eligible: true, nameless: true });
+      expect(result.fields.nodeSystemPrefix).toBe('Today is {{date}}.');
+      expect(result.fields.initialSystemMessage).toContain('Current date: {{date}}');
+      expect(JSON.stringify(result.fields)).not.toMatch(/\bRed\b/);
+    }
+    expect(inspectGraph(shared, nodes, [], ['all']).fields.nodeSystemPrefix).toContain('named Red');
+    expect(inspectGraph(mine, nodes, ['mine'], ['all']).fields.nodeSystemPrefix).toContain('named Red');
+  });
 });
 
 describe('engineConfig.prompts', () => {
