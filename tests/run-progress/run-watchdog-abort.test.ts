@@ -11,6 +11,7 @@ import { RunKeys, RunConfig } from '../../src/lib/run/types';
  */
 
 vi.mock('mongoose', () => ({
+  default: { connection: {} },
   models: {},
   Schema: class Schema {},
   model: () => ({

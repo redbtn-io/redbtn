@@ -10,6 +10,8 @@
  * state._subgraphDepth and rejects execution at depth > 5.
  */
 
+import { initialSystemMessage } from '../../../utils/node-helpers';
+
 // Static import (contextLookup has no back-edge to the executors, so this is
 // not circular — toolExecutor imports the same helper statically). Replaces an
 // earlier module-top `require`, which couldn't resolve the extensionless `.ts`
@@ -225,7 +227,11 @@ export async function executeGraph(
     subInput.data.accountTier = state.data?.accountTier;
     subInput.data.defaultNeuronId = state.data?.defaultNeuronId;
     subInput.data.defaultWorkerNeuronId = state.data?.defaultWorkerNeuronId;
-    subInput.data.systemMessage = state.data?.systemMessage;
+    const childTemplate = compiledGraph.config?.config?.initialSystemMessage;
+    // An explicit mapping survives when the child has no template. A shallow copy does not.
+    if (typeof childTemplate === 'string' || !mapped || !Object.prototype.hasOwnProperty.call(inputMapping, 'systemMessage')) {
+        subInput.data.systemMessage = initialSystemMessage(childTemplate, state.data?.options?.source);
+    }
     // Carry conversation messages so subgraph nodes can use history
     if (!subInput.data.messages) {
         subInput.messages = state.messages || [];

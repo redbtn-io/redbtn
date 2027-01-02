@@ -1,0 +1,67 @@
+{
+  "copilot": {
+    "replaceIdentity": false
+  },
+  "resume": {
+    "enabled": true,
+    "noticeEnabled": true,
+    "tag": "[INTERRUPT NOTICE]",
+    "notice": "{{tag}} You were stopped because something new was said. Above is your work so far; a tool call that was still running has no result. The newest message decides what happens with the unfinished task: go on with it, change it or drop it. It also decides how you answer. Do not repeat work that is done. {{record}}\n\nNew messages, oldest first:\n{{message}}",
+    "record": "How the earlier run ended is recorded: get_recent_runs with {\"runId\": \"{{runId}}\", \"includeOutput\": true} gives its status and error, where unsaved work was saved, and the runs it was waiting for with how each ended. ",
+    "interrupted": "Interrupted before completion: the run was stopped while this tool call was running, so its result is unknown. Re-run it only if you still need it.",
+    "notStarted": "Not run: the run was stopped before this call began. Make it again only if you still need it.",
+    "unfinished": "{{text}}\n\n[Unfinished: you were stopped here. The person may have read this far.]",
+    "omitted": "[image omitted on resume]",
+    "truncated": "{{text}}\n…[truncated on resume: {{length}} chars]",
+    "dropped": "[tool result dropped on resume to save space]",
+    "checkpointMs": 60000,
+    "ttlSeconds": 86400,
+    "cliPollMs": 500,
+    "apiPollMs": 100,
+    "cliWaitMs": 15000,
+    "apiWaitMs": 1000
+  },
+  "empty": {
+    "enabled": true,
+    "retries": 1,
+    "prompt": "Your answer was empty: the person has got nothing from you. Answer the newest message now. If a tool has already done what it asks for, say so in one sentence.",
+    "error": "The agent gave an empty answer, twice in a row. Please send your message again."
+  },
+  "lane": {
+    "enabled": true,
+    "idleMs": 2700000,
+    "graceMs": 300000,
+    "retries": 1,
+    "prompt": "Are you still working? No activity was seen for {{minutes}} minutes. Check the current workspace and report progress or continue from there. Do not repeat completed actions."
+  },
+  "memory": {
+    "enabled": true,
+    "context": "[Previous conversation context: {{text}}]",
+    "trailing": "## Previous Context Summary\n{{text}}\n\n",
+    "executive": "## Executive Summary\n{{text}}\n\n",
+    "previous": "Previous summary: {{text}}\n\n",
+    "message": "{{role}}: {{text}}",
+    "summaryPrompt": "Summarize the following conversation history concisely. Focus on information about the user, key topics, decisions, and important context. Retain key information from previous summaries if they exist. Only respond with the summary itself. Keep it over 500 but under 1000 words:\n\n{{text}}",
+    "executivePrompt": "Provide a comprehensive executive summary of the following conversation. Focus on:\n- User's goals and preferences\n- Key topics discussed\n- Important decisions or conclusions\n- Context that would be useful for future interactions\n\nKeep it concise but informative (200-400 words). Only respond with the summary itself:\n\n{{text}}",
+    "fallback": "[An earlier reply here was an automatic fallback message, not an answer; it is omitted.]",
+    "interrupted": "[This turn was interrupted by the user while executing.]",
+    "error": "[An earlier turn here failed before a real answer; its error message is omitted.]",
+    "interruption": "[Note: This turn was interrupted by the user while executing. {{details}} ]",
+    "tools": "Completed tool calls: {{tools}}.",
+    "partial": "Partial output before interrupt: \"{{text}}\".",
+    "idle": "Nothing was written or finished before that.",
+    "heading": "# Conversation Context: {{id}}\n\n",
+    "recent": "## Recent Messages ({{count}} messages, ~{{tokens}} tokens)\n\n",
+    "formattedMessage": "**{{who}}** ({{date}}):\n{{text}}\n\n",
+    "speaker": "{{who}}: {{text}}"
+  },
+  "image": {
+    "prompt": "Describe the image accurately. Include visible text verbatim in reading order, the layout, colours and relevant details. Distinguish observations from uncertainty. No preamble.",
+    "context": "{{prompt}}\nContext: {{hint}}",
+    "failure": "[image {{index}}: a vision model could not describe it ({{error}}). You cannot see this image; say so in your report.]"
+  },
+  "completion": {
+    "prompt": "You ended your turn without calling a tool and without your final report, so the task is not finished. Do not narrate what you will do next: do it now with your tools. When everything is done, finish with the required final report.",
+    "retries": 3
+  }
+}

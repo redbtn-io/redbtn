@@ -23,6 +23,9 @@
  *      that field succeeds, so a recovered response is not marked.
  */
 
+import defaults from '../config/prompts.defaults.json';
+import { fillSlots } from '../utils/node-helpers';
+
 export type ResponseKind = 'error' | 'fallback' | 'interrupted';
 
 /** State field a graph step sets to mark its response (`data.responseKind`). */
@@ -67,14 +70,8 @@ export function storedMessageKind(message: unknown): ResponseKind | undefined {
  * loader is asked to keep its place (`get_context_history` errorTurns:'note').
  * Deliberately carries none of the original text.
  */
-export function errorTurnNote(kind: ResponseKind): string {
-  if (kind === 'fallback') {
-    return '[An earlier reply here was an automatic fallback message, not an answer; it is omitted.]';
-  }
-  if (kind === 'interrupted') {
-    return '[This turn was interrupted by the user while executing.]';
-  }
-  return '[An earlier turn here failed before a real answer; its error message is omitted.]';
+export function errorTurnNote(kind: ResponseKind, memory = defaults.memory): string {
+  return kind === 'fallback' ? memory.fallback : kind === 'interrupted' ? memory.interrupted : memory.error;
 }
 
 /**
@@ -94,9 +91,8 @@ export function formatInterruptedTurnNote(message: {
     status?: string;
   }>;
   metadata?: Record<string, unknown>;
-}): string {
-  const parts: string[] = ['[Note: This turn was interrupted by the user while executing.'];
-
+}, memory = defaults.memory): string {
+  const parts: string[] = [];
   const finished = (Array.isArray(message.toolExecutions) ? message.toolExecutions : []).filter((t) => t.status !== 'running');
   if (finished.length > 0) {
     const toolSummaries = finished.map((t) => {
@@ -111,14 +107,11 @@ export function formatInterruptedTurnNote(message: {
       }
       return `${name}${resStr}`;
     }).join('; ');
-    parts.push(`Completed tool calls: ${toolSummaries}.`);
+    parts.push(fillSlots(memory.tools, { tools: toolSummaries }));
   }
 
   const rawContent = typeof message.content === 'string' ? message.content : '';
   const partial = rawContent.trim();
-  if (partial) parts.push(`Partial output before interrupt: "${partial}".`);
-  if (parts.length === 1) parts.push('Nothing was written or finished before that.');
-
-  return `${parts.join(' ')} ]`;
+  if (partial) parts.push(fillSlots(memory.partial, { text: partial }));
+  return fillSlots(memory.interruption, { details: parts.join(' ') || memory.idle });
 }
-

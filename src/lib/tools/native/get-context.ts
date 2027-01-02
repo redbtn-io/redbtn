@@ -9,6 +9,9 @@
  * Ported from: src/lib/mcp/servers/context-sse.ts → get_context_history
  */
 
+import { loadPrompts, promptsFor } from '../../config/prompts';
+import { fillSlots } from '../../utils/node-helpers';
+
 import { reads } from '../tool-annotations';
 import type { NativeToolDefinition, NativeMcpResult, NativeToolContext } from '../native-registry';
 import { MemoryManager } from '../../memory/memory';
@@ -255,12 +258,14 @@ const getContext: NativeToolDefinition = {
 
     try {
       const mm = getMemoryManager();
+      await loadPrompts();
+      const { memory } = promptsFor(context?.state, context?.state?.promptStep);
 
       // Fetch summary if requested
       let trailingSummary: string | null = null;
       let executiveSummary: string | null = null;
 
-      if (includeSummary) {
+      if (includeSummary && memory.enabled) {
         if (summaryType === 'trailing' || summaryType === 'both') {
           trailingSummary = await mm.getTrailingSummary(conversationId);
         }
@@ -279,14 +284,14 @@ const getContext: NativeToolDefinition = {
         if (m.kind === 'interrupted') {
           return {
             ...m,
-            content: formatInterruptedTurnNote(m),
+            content: formatInterruptedTurnNote(m, memory),
             thinking: undefined,
           };
         }
         if (errorTurns === 'note' && m.kind) {
           return {
             ...m,
-            content: errorTurnNote(m.kind),
+            content: errorTurnNote(m.kind, memory),
             thinking: undefined,
             toolExecutions: [],
           };
@@ -382,17 +387,15 @@ const getContext: NativeToolDefinition = {
           ],
         };
       } else if (format === 'formatted') {
-        let text = `# Conversation Context: ${conversationId}\n\n`;
-        if (trailingSummary) {
-          text += `## Previous Context Summary\n${trailingSummary}\n\n`;
-        }
-        if (executiveSummary) {
-          text += `## Executive Summary\n${executiveSummary}\n\n`;
-        }
-        text += `## Recent Messages (${recentMessages.length} messages, ~${totalTokens} tokens)\n\n`;
+        let text = fillSlots(memory.heading, { id: conversationId });
+        if (trailingSummary) text += fillSlots(memory.trailing, { text: trailingSummary });
+        if (executiveSummary) text += fillSlots(memory.executive, { text: executiveSummary });
+        text += fillSlots(memory.recent, { count: recentMessages.length, tokens: totalTokens });
         for (const msg of recentMessages) {
           const who = labelFor(msg) || msg.role.toUpperCase();
-          text += `**${who}** (${new Date(msg.timestamp).toISOString()}):\n${withAttachmentLines(msg.content, msg.attachments)}\n\n`;
+          text += fillSlots(memory.formattedMessage, {
+            who, date: new Date(msg.timestamp).toISOString(), text: withAttachmentLines(msg.content, msg.attachments),
+          });
         }
         return { content: [{ type: 'text', text }] };
       } else {
@@ -405,13 +408,13 @@ const getContext: NativeToolDefinition = {
         if (trailingSummary) {
           llmMessages.push({
             role: 'user',
-            content: `[Previous conversation context: ${trailingSummary}]`,
+            content: fillSlots(memory.context, { text: trailingSummary }),
           });
         }
         for (const msg of recentMessages) {
           const who = labelFor(msg);
           const content = multiParty && msg.role === 'user' && who
-            ? `${who}: ${msg.content}`
+            ? fillSlots(memory.speaker, { who, text: msg.content })
             : msg.content;
           llmMessages.push({
             role: msg.role,

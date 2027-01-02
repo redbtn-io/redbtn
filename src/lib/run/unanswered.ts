@@ -17,6 +17,7 @@
  *   - a run that was stopped: whoever stopped it knows, or the next run answers.
  * And whatever the text: a card, a file or a pushed message is an answer.
  */
+import { SHIPPED_PROMPTS, promptsFor, type PromptOverrides } from '../config/prompts';
 import { isUsableConversationId } from '../conversation/conversation-id';
 import { getRunPublisher } from './contextLookup';
 import { toTriggerType } from './trigger-types';
@@ -30,10 +31,8 @@ const ANSWER_FIELDS = ['data.response', 'response'];
 /** Tools that write to the chat themselves. */
 const WRITING_TOOLS = new Set(['push_message', 'store_message']);
 
-export const ASK_AGAIN =
-  'Your answer was empty: the person has got nothing from you. Answer the newest message now. ' +
-  'If a tool has already done what it asks for, say so in one sentence.';
-export const NO_ANSWER = 'The agent gave an empty answer, twice in a row. Please send your message again.';
+export const ASK_AGAIN = SHIPPED_PROMPTS.empty.prompt;
+export const NO_ANSWER = SHIPPED_PROMPTS.empty.error;
 
 const contextOf = (state: AnyObject) => runControlRegistry.get(state?.runId || state?.data?.runId);
 
@@ -82,18 +81,21 @@ async function isGroup(conversationId: string): Promise<boolean> {
 }
 
 /** Does this step owe the person an answer that `text` is not, and has the run given them nothing else? */
-export async function answerMissing(config: { outputField: string; stream?: boolean }, state: AnyObject, text: unknown): Promise<boolean> {
+export async function answerMissing(config: { outputField: string; stream?: boolean; prompts?: PromptOverrides }, state: AnyObject, text: unknown): Promise<boolean> {
   if (typeof text !== 'string' || readable(text)) return false;
-  if (isStopped(state)) return false;
+  if (isStopped(state) || !promptsFor(state, config).empty.enabled) return false;
   const speaks = config.stream === true || (!state?.data?._subgraph && ANSWER_FIELDS.includes(config.outputField));
   if (!speaks || !startedByPerson(state) || showedSomething(state)) return false;
   return !(await isGroup(conversationOf(state) as string).catch(() => false));
 }
 
 /** The second try was empty as well. The run goes on: a later step may still say something. */
-export function noteNoAnswer(state: AnyObject): void {
+export function noteNoAnswer(state: AnyObject, error = NO_ANSWER): void {
   const context = contextOf(state);
-  if (context) context.noAnswer = true;
+  if (context) {
+    context.noAnswer = true;
+    context.noAnswerError = error;
+  }
 }
 
 export const hasNoAnswer = (state: AnyObject): boolean => contextOf(state)?.noAnswer === true;
@@ -105,6 +107,6 @@ export const hasNoAnswer = (state: AnyObject): boolean => contextOf(state)?.noAn
  */
 export function unanswered(state: AnyObject, data: AnyObject | undefined, answer: string): string | null {
   if (readable(answer) || isStopped(state) || !startedByPerson(state) || showedSomething(state)) return null;
-  if (hasNoAnswer(state)) return NO_ANSWER;
+  if (hasNoAnswer(state)) return contextOf(state)?.noAnswerError ?? promptsFor(state).empty.error;
   return ANSWER_FIELDS.map((field) => data?._stepErrors?.[field]?.message).find((message) => typeof message === 'string' && message) ?? null;
 }

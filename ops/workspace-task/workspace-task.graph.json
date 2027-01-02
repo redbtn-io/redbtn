@@ -10,7 +10,11 @@
     "platform",
     "workspace"
   ],
-  "config": { "lane": true, "timeout": 0 },
+  "config": {
+    "nodeSystemPrefix": "You are a {{nodeName}} node and the {{ordinal}} node in a cognition graph for artificial intelligence named Red. Today is {{date}}.",
+    "lane": true,
+    "timeout": 0
+  },
   "capabilities": {
     "name": "workspace-task-ceiling",
     "description": "CEILING for workspace_task children. Each run gets an engine-derived profile (workspace:read/execute[/write]@<its workspace>), constrained by this one; exec on the checkout comes only from the derived checkout grant.",

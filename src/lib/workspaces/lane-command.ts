@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { IEnvironmentSession } from '../environments/IEnvironmentSession';
 import { EXEC_MAX_OUTPUT_BYTES, type ExecOptions, type ExecResult } from '../environments/types';
-import { LANE_IDLE_MS, type AliveCommand, type Lane } from '../run/lane';
+import { type AliveCommand, type Lane } from '../run/lane';
 import { endAtOnce } from '../run/background-jobs';
 import { again } from '../run/RunControlRegistry';
 import { JOB_MARK, lastOf, LEFT_ALONE, parseStart, readLast, shQuote, type JobEnd } from '../tools/native/_job-script';
@@ -154,7 +154,7 @@ export class LaneCommand implements AliveCommand {
         const sample = await this.look(signal).catch((): undefined => { signal?.throwIfAborted(); });
         if (sample && isOver(sample)) return sample;
         const quiet = (at: number) => Date.now() - Math.max(since, at);
-        if (this.lane.hasAgent && (quiet(this.lastSign) >= LANE_IDLE_MS || quiet(this.lastOutput) >= laneCommandSilentMs())) return undefined;
+        if (this.lane.hasAgent && (quiet(this.lastSign) >= this.lane.policy.idleMs || quiet(this.lastOutput) >= laneCommandSilentMs())) return undefined;
         if (sample) await onSample?.(sample);
       }
     } finally {
@@ -178,7 +178,7 @@ export class LaneCommand implements AliveCommand {
         ? 'This command is still running. It was not ended.'
         : `The machine has not answered for ${for_(this.lastSeen)}, so it is not known whether this command still runs. It was not ended.`,
       `It began ${for_(this.startedAt)} ago (${new Date(this.startedAt).toISOString()}).`,
-      !this.overdue && seen && (now - this.lastSign >= LANE_IDLE_MS
+      !this.overdue && seen && (now - this.lastSign >= this.lane.policy.idleMs
         ? `It has been quiet for ${for_(this.lastSign)}: no output and no use of the processor.`
         : `It uses the processor, but has written no output for ${for_(this.lastOutput)}.`),
       this.filesGone

@@ -51,7 +51,8 @@ function mergeGraphParameters(
  */
 function createConfigurableNode(
   graphNodeId: string,
-  config: Record<string, unknown> = {},
+  config: Record<string, unknown>,
+  graphConfig: GraphConfig['config'],
   inParallelContext = false,
 ) {
   return async (state: any) => {
@@ -67,6 +68,7 @@ function createConfigurableNode(
     //   identical to pre-PR-#125.
     const enhancedState = {
       ...state,
+      graphConfig,
       nodeConfig: {
         ...config,
         graphNodeId,
@@ -160,6 +162,7 @@ export function compileGraphFromConfig(config: GraphConfig): CompiledGraph {
     const wrappedFn = createConfigurableNode(
       node.id,
       mergeGraphParameters(config.parameters, node.config as Record<string, unknown> | undefined),
+      config.config,
       inParallel,
     );
     builder.addNode(node.id, wrappedFn);
@@ -168,7 +171,7 @@ export function compileGraphFromConfig(config: GraphConfig): CompiledGraph {
   // Step 3.5: Add global error handler node (if not already present)
   if (!config.nodes.some(n => n.id === 'error_handler')) {
     console.log(`[GraphCompiler]   Adding system node: error_handler`);
-    const errorHandlerFn = createConfigurableNode('error_handler', {});
+    const errorHandlerFn = createConfigurableNode('error_handler', {}, config.config);
     builder.addNode('error_handler', errorHandlerFn);
   }
 
@@ -440,6 +443,7 @@ function addFanOutEdge(builder: any, edge: GraphEdgeConfig, config: GraphConfig)
           const wrappedFn = createConfigurableNode(
             nodeId,
             mergeGraphParameters(config.parameters, nodeConfig.config as Record<string, unknown> | undefined),
+            config.config,
           );
           subBuilder.addNode(nodeId, wrappedFn);
         }

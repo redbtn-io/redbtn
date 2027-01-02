@@ -16,12 +16,25 @@ const red = (error: Error) =>
 describe('loadGraph when the graph cannot be used', () => {
   it.each([refused, missing])('fails an automation with the reason: $name', async (error) => {
     const r = red(error);
-    await expect(loadGraph(r, 'mine', 'u1', { fallback: false })).rejects.toThrow(`Failed to load graph 'mine': ${error.message}`);
+    await expect(loadGraph(r, 'mine', 'u1', { fallbackGraphId: null })).rejects.toThrow(`Failed to load graph 'mine': ${error.message}`);
     expect(r.graphRegistry.getGraph).toHaveBeenCalledTimes(1);
   });
 
-  it.each([refused, missing])('still answers a chat with the default assistant: $name', async (error) => {
-    const loaded = await loadGraph(red(error), 'mine', 'u1');
-    expect(loaded.graphId).not.toBe('mine');
+  it.each([refused, missing])('requires an explicit fallback for a chat: $name', async (error) => {
+    const r = red(error);
+    await expect(loadGraph(r, 'mine', 'u1')).rejects.toThrow(error.message);
+    expect(r.graphRegistry.getGraph).toHaveBeenCalledTimes(1);
+    const loaded = await loadGraph(r, 'mine', 'u1', { fallbackGraphId: 'backup' });
+    expect(loaded.graphId).toBe('backup');
+    expect(r.graphRegistry.getGraph).toHaveBeenLastCalledWith('backup', 'u1');
+  });
+
+  it('does not mask compilation failures or recurse on a missing fallback', async () => {
+    const r = red(new Error('step not found'));
+    await expect(loadGraph(r, 'mine', 'u1', { fallbackGraphId: 'backup' })).rejects.toThrow('step not found');
+    expect(r.graphRegistry.getGraph).toHaveBeenCalledTimes(1);
+    r.graphRegistry.getGraph.mockRejectedValue(missing);
+    await expect(loadGraph(r, 'mine', 'u1', { fallbackGraphId: 'backup' })).rejects.toThrow("graph 'backup'");
+    expect(r.graphRegistry.getGraph).toHaveBeenCalledTimes(3);
   });
 });

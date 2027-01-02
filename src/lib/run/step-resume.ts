@@ -39,7 +39,10 @@ import { redactSensitive } from '../utils/redact-sensitive';
 import { RunKeys } from './types';
 import { getRunPublisher } from './contextLookup';
 import { activeRunContext } from './private-desktops';
-import { CHECK_IN } from './lane';
+import { SHIPPED_PROMPTS, checkInText, promptsFor, type Prompts } from '../config/prompts';
+import { fillSlots } from '../utils/node-helpers';
+
+const defaults = SHIPPED_PROMPTS.resume;
 import { shownFile, type AttachmentRef } from '../conversation/attachments';
 import { mergeMessageContent } from '../nodes/universal/executors/normalizeMessages';
 
@@ -93,27 +96,24 @@ export interface StepResumeRecord {
   files?: Record<string, string>;
 }
 
-export const STEP_RESUME_TTL_SECONDS_DEFAULT = 24 * 60 * 60;
+export const STEP_RESUME_TTL_SECONDS_DEFAULT = defaults.ttlSeconds;
 export const MAX_TOOL_RESULT_CHARS = 40_000;
 export const MAX_RECORD_BYTES = 6 * 1024 * 1024;
-export const INTERRUPTED_TOOL_RESULT =
-  'Interrupted before completion: the run was stopped while this tool call was running, so its result is unknown. ' +
-  'Re-run it only if you still need it.';
-export const NOT_STARTED_TOOL_RESULT = 'Not run: the run was stopped before this call began. Make it again only if you still need it.';
-export const INTERRUPT_NOTICE_TAG = '[INTERRUPT NOTICE]';
-/** Minimum spacing of the periodic API transcript copy (see StepResumeTracker.checkpoint). */
-export const CHECKPOINT_MIN_INTERVAL_MS = 60_000;
+export const INTERRUPTED_TOOL_RESULT = defaults.interrupted;
+export const NOT_STARTED_TOOL_RESULT = defaults.notStarted;
+export const INTERRUPT_NOTICE_TAG = defaults.tag;
+export const CHECKPOINT_MIN_INTERVAL_MS = defaults.checkpointMs;
 /** Field of a run's records that names the run it continues. No step key looks like it. */
 const CONTINUES = '_continues';
 
 /** Text the agent was still writing when it was stopped. */
-export function unfinishedText(text: string): string {
-  return `${text.trimEnd()}\n\n[Unfinished: you were stopped here. The person may have read this far.]`;
+export function unfinishedText(text: string, resume = defaults): string {
+  return fillSlots(resume.unfinished, { text: text.trimEnd() });
 }
 
-export function stepResumeTtlSeconds(): number {
+export function stepResumeTtlSeconds(resume = defaults): number {
   const raw = Number(process.env.STEP_RESUME_TTL_SECONDS);
-  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : STEP_RESUME_TTL_SECONDS_DEFAULT;
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : resume.ttlSeconds;
 }
 
 /**
@@ -130,7 +130,7 @@ export function stepResumeKey(state: AnyObject, config: AnyObject): string {
 
 /** The interrupted run this run continues, if any (and the step allows it). */
 export function previousRunIdFor(state: AnyObject, config: AnyObject): string | undefined {
-  if (config?.continueInterrupted === false) return undefined;
+  if (config?.continueInterrupted === false || !promptsFor(state, config).resume.enabled) return undefined;
   const pr = state?.data?.previousRun ?? state?.previousRun;
   const id = pr?.runId;
   // A run continues the one it was started for, no other a step may name.
@@ -143,13 +143,14 @@ export async function saveStepResume(
   redis: StepResumeRedis,
   runId: string,
   record: StepResumeRecord,
+  resume = defaults,
 ): Promise<void> {
   const key = RunKeys.stepResume(runId);
   // Providers may repeat arguments in content blocks and additional_kwargs.
   if (record.kind === 'api') record = redactSensitive(forStoredRun(record));
   let body = JSON.stringify(record);
   if (Buffer.byteLength(body) > MAX_RECORD_BYTES && record.messages) {
-    body = JSON.stringify({ ...record, messages: shrinkMessages(record.messages, MAX_RECORD_BYTES) });
+    body = JSON.stringify({ ...record, messages: shrinkMessages(record.messages, MAX_RECORD_BYTES, resume) });
   }
   if (Buffer.byteLength(body) > MAX_RECORD_BYTES) {
     // Still too big (CLI transcript): keep the id, drop the files. A CLI
@@ -157,7 +158,7 @@ export async function saveStepResume(
     body = JSON.stringify({ ...record, files: undefined, messages: undefined, tooLarge: true });
   }
   await redis.hset(key, record.stepKey, body);
-  await redis.expire(key, stepResumeTtlSeconds());
+  await redis.expire(key, stepResumeTtlSeconds(resume));
 }
 
 export async function deleteStepResume(redis: StepResumeRedis, runId: string, stepKey: string): Promise<void> {
@@ -189,12 +190,13 @@ export async function awaitStepResume(
   redis: StepResumeRedis,
   runId: string,
   stepKey: string,
-  opts: { kind?: 'api' | 'cli'; maxWaitMs?: number; pollMs?: number } = {},
+  opts: { kind?: 'api' | 'cli'; maxWaitMs?: number; pollMs?: number; resume?: Prompts['resume'] } = {},
 ): Promise<StepResumeRecord | null> {
   let rec = await loadStepResume(redis, runId, stepKey);
   const cli = (opts.kind ?? rec?.kind) === 'cli';
-  const poll = opts.pollMs ?? (cli ? 500 : 100);
-  const deadline = Date.now() + (opts.maxWaitMs ?? (cli ? 15_000 : 1_000));
+  const timing = opts.resume ?? defaults;
+  const poll = opts.pollMs ?? (cli ? timing.cliPollMs : timing.apiPollMs);
+  const deadline = Date.now() + (opts.maxWaitMs ?? (cli ? timing.cliWaitMs : timing.apiWaitMs));
   while (rec && rec.status === 'in-progress' && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, poll));
     rec = await loadStepResume(redis, runId, stepKey);
@@ -203,19 +205,19 @@ export async function awaitStepResume(
 }
 
 /** Note at the start of a run which one it continues, for the case that it is stopped before its step begins. */
-export async function noteContinuedRun(redis: StepResumeRedis, runId: string, previousRunId: string): Promise<void> {
+export async function noteContinuedRun(redis: StepResumeRedis, runId: string, previousRunId: string, resume = defaults): Promise<void> {
   const key = RunKeys.stepResume(runId);
   await redis.hset(key, CONTINUES, previousRunId);
-  await redis.expire(key, stepResumeTtlSeconds());
+  await redis.expire(key, stepResumeTtlSeconds(resume));
 }
 
 /** The record of the last run in the row that got as far as this step. */
 async function findStepResume(
-  redis: StepResumeRedis, runId: string, stepKey: string, kind: 'api' | 'cli',
+  redis: StepResumeRedis, runId: string, stepKey: string, kind: 'api' | 'cli', resume: Prompts['resume'],
 ): Promise<{ record: StepResumeRecord | null; runId: string }> {
   const seen = new Set<string>();
   for (let id = runId; ;) {
-    const record = await awaitStepResume(redis, id, stepKey, { kind });
+    const record = await awaitStepResume(redis, id, stepKey, { kind, resume });
     seen.add(id);
     const before = record ? null : await redis.hget(RunKeys.stepResume(id), CONTINUES);
     if (!before || seen.has(before) || seen.size >= 50) return { record, runId: id };
@@ -248,25 +250,25 @@ function messageType(m: AnyObject): string {
 
 const DATA_URL_RE = /data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g;
 
-const OMITTED = '[image omitted on resume]';
+
 const isPicture = (part: AnyObject): boolean => part.type === 'image_url' || part.type === 'image' || part.type === 'media';
 /** Stands for a picture that is no stored file, and tells one such picture from another. */
-const omitted = (part: AnyObject): string =>
-  `${OMITTED} ${createHash('sha256').update(JSON.stringify(part)).digest('hex').slice(0, 8)}`;
+const omitted = (part: AnyObject, resume = defaults): string =>
+  `${resume.omitted} ${createHash('sha256').update(JSON.stringify(part)).digest('hex').slice(0, 8)}`;
 
-function slimContent(content: unknown, isToolResult: boolean): unknown {
+function slimContent(content: unknown, isToolResult: boolean, resume = defaults): unknown {
   if (typeof content === 'string') {
-    const s = content.replace(DATA_URL_RE, OMITTED);
+    const s = content.replace(DATA_URL_RE, () => resume.omitted);
     return isToolResult && s.length > MAX_TOOL_RESULT_CHARS
-      ? `${s.slice(0, MAX_TOOL_RESULT_CHARS)}\n…[truncated on resume: ${s.length} chars]`
+      ? fillSlots(resume.truncated, { text: s.slice(0, MAX_TOOL_RESULT_CHARS), length: s.length })
       : s;
   }
   if (Array.isArray(content)) {
     return content.map((part: AnyObject) => {
       if (!part || typeof part !== 'object') return part;
-      if (isPicture(part)) return { type: 'text', text: shownFile(part)?.line ?? omitted(part) };
+      if (isPicture(part)) return { type: 'text', text: shownFile(part)?.line ?? omitted(part, resume) };
       if (part.type === 'text' && typeof part.text === 'string') {
-        return { ...part, text: slimContent(part.text, isToolResult) };
+        return { ...part, text: slimContent(part.text, isToolResult, resume) };
       }
       return part;
     });
@@ -275,7 +277,7 @@ function slimContent(content: unknown, isToolResult: boolean): unknown {
 }
 
 /** Any LangChain message / plain {role} object -> StoredMessage. */
-export function toStoredMessage(m: AnyObject): StoredMessage | null {
+export function toStoredMessage(m: AnyObject, resume = defaults): StoredMessage | null {
   const t = messageType(m);
   const role: StoredMessage['role'] | null =
     t === 'system' ? 'system'
@@ -284,7 +286,7 @@ export function toStoredMessage(m: AnyObject): StoredMessage | null {
     : t === 'tool' ? 'tool'
     : null;
   if (!role) return null;
-  const out: StoredMessage = { role, content: slimContent(m.content, role === 'tool') };
+  const out: StoredMessage = { role, content: slimContent(m.content, role === 'tool', resume) };
   // Some providers get the name, so without it the same message would be another one.
   if (typeof m.name === 'string' && m.name) out.name = m.name;
   const pictures = (Array.isArray(m.content) ? m.content : []).flatMap((part: unknown, i: number) => {
@@ -319,7 +321,7 @@ export function toStoredMessage(m: AnyObject): StoredMessage | null {
  * call). Inserts a synthetic "interrupted before completion" result for each
  * call that never got one.
  */
-export function closeDanglingToolCalls(messages: StoredMessage[]): StoredMessage[] {
+export function closeDanglingToolCalls(messages: StoredMessage[], resume = defaults): StoredMessage[] {
   const out: StoredMessage[] = [];
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
@@ -334,7 +336,7 @@ export function closeDanglingToolCalls(messages: StoredMessage[]): StoredMessage
     }
     for (const c of m.tool_calls) {
       if (c.id && !answered.has(String(c.id))) {
-        out.push({ role: 'tool', tool_call_id: c.id, name: c.name, content: INTERRUPTED_TOOL_RESULT });
+        out.push({ role: 'tool', tool_call_id: c.id, name: c.name, content: resume.interrupted });
       }
     }
     i = j - 1;
@@ -342,31 +344,25 @@ export function closeDanglingToolCalls(messages: StoredMessage[]): StoredMessage
   return out;
 }
 
-export function toStoredTranscript(messages: AnyObject[]): StoredMessage[] {
-  return closeDanglingToolCalls(messages.map(toStoredMessage).filter((m): m is StoredMessage => !!m));
+export function toStoredTranscript(messages: AnyObject[], resume = defaults): StoredMessage[] {
+  return closeDanglingToolCalls(messages.map(m => toStoredMessage(m, resume)).filter((m): m is StoredMessage => !!m), resume);
 }
 
 /** Shrink tool results (oldest first) until the transcript fits `maxBytes`. */
-export function shrinkMessages(messages: StoredMessage[], maxBytes: number): StoredMessage[] {
+export function shrinkMessages(messages: StoredMessage[], maxBytes: number, resume = defaults): StoredMessage[] {
   const out = messages.map((m) => ({ ...m }));
   for (let i = 0; i < out.length && Buffer.byteLength(JSON.stringify(out)) > maxBytes; i++) {
-    if (out[i].role === 'tool') out[i].content = '[tool result dropped on resume to save space]';
+    if (out[i].role === 'tool') out[i].content = resume.dropped;
   }
   return out;
 }
 
-export function noticeFor(newPrompt: string, previousRunId?: string): string {
-  if (newPrompt.includes(INTERRUPT_NOTICE_TAG)) return newPrompt;
-  // What the archive holds: how it ended, saved work, and the runs it waited for.
-  const record = previousRunId
-    ? `How the earlier run ended is recorded: get_recent_runs with {"runId": "${previousRunId}", "includeOutput": true} ` +
-      `gives its status and error, where unsaved work was saved, and the runs it was waiting for with how each ended. `
-    : '';
-  return (
-    `${INTERRUPT_NOTICE_TAG} You were stopped because something new was said. Above is your work so far; a tool call that was ` +
-    `still running has no result. The newest message decides what happens with the unfinished task: go on with it, change it ` +
-    `or drop it. It also decides how you answer. Do not repeat work that is done. ${record}\n\nNew messages, oldest first:\n${newPrompt}`
-  );
+export function noticeFor(newPrompt: string, previousRunId?: string, resume = defaults): string {
+  if (!resume.noticeEnabled || newPrompt.includes(resume.tag)) return newPrompt;
+  const record = previousRunId ? fillSlots(resume.record, { runId: previousRunId }) : '';
+  const notice = fillSlots(resume.notice, { tag: resume.tag, record, message: newPrompt });
+  // A custom heading without a slot must never swallow the person's message.
+  return resume.notice.includes('{{message}}') ? notice : [notice, newPrompt].filter(Boolean).join('\n\n');
 }
 
 /** Text of a user message's content (string or parts). */
@@ -510,6 +506,7 @@ function newMessages(all: PersonMessage[], said: string[] = [], idle = false): P
 }
 
 export interface ContinueOptions {
+  resume?: Prompts['resume'];
   /** Every message of the person in this run's own history, oldest first. */
   person?: PersonMessage[];
   /** Of the transcript's record. */
@@ -531,13 +528,14 @@ export function buildContinuedMessages(
 ): AnyObject[] {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const lc = require('@langchain/core/messages');
+  const resume = options.resume ?? defaults;
   const freshSystem = baseMessages.filter((m) => messageType(m) === 'system');
   // A picture that is no stored file: this run may have the very same one.
   const same = new Map<string, unknown>();
   for (const part of baseMessages.flatMap((m) => (Array.isArray(m.content) ? m.content : []))) {
-    if (part && typeof part === 'object' && isPicture(part)) same.set(omitted(part), part);
+    if (part && typeof part === 'object' && isPicture(part)) same.set(omitted(part, resume), part);
   }
-  const history = closeDanglingToolCalls(resumed.filter((m) => m.role !== 'system'));
+  const history = closeDanglingToolCalls(resumed.filter((m) => m.role !== 'system'), resume);
   const messages = history.map((m) => fromStoredMessage(!Array.isArray(m.content) ? m : {
     ...m,
     content: m.content.map((part: AnyObject, i) => options.pictures?.get(m.pictures?.[i] as AttachmentRef) ?? same.get(part?.text) ?? part),
@@ -553,9 +551,9 @@ export function buildContinuedMessages(
     if (joins) content = mergeMessageContent((messages.pop() as AnyObject).content, content);
     return [...freshSystem, ...messages, new lc.HumanMessage({ content: content as never, ...(joins && last.name ? { name: last.name } : {}) })];
   }
-  const noticed = !Array.isArray(content) ? noticeFor(contentText(content), previousRunId)
-    : contentText(content).includes(INTERRUPT_NOTICE_TAG) ? content
-    : [{ type: 'text', text: noticeFor('', previousRunId) }, ...content];
+  const noticed = !Array.isArray(content) ? noticeFor(contentText(content), previousRunId, resume)
+    : !resume.noticeEnabled || contentText(content).includes(resume.tag) ? content
+    : [{ type: 'text', text: noticeFor('', previousRunId, resume) }, ...content];
   return [...freshSystem, ...messages, new lc.HumanMessage({ content: noticed as never })];
 }
 
@@ -582,6 +580,7 @@ export class StepResumeTracker {
     readonly neuronId: string | undefined,
     readonly previousRunId: string | undefined,
     /** A lane check-in: continue this run's own silent attempt. */
+    private readonly prompts: Prompts,
     readonly checkIn = false,
   ) {}
 
@@ -608,6 +607,7 @@ export class StepResumeTracker {
       kind,
       neuronId,
       previousRunIdFor(state, config),
+      promptsFor(state, config),
       config?.laneCheckIn === true,
     );
     // A check-in continues the silent attempt this run just stopped, whose
@@ -618,8 +618,8 @@ export class StepResumeTracker {
       try {
         // A check-in is about this run's own attempt, never about the run before.
         const { record: rec, runId: from } = tracker.checkIn
-          ? { record: await awaitStepResume(redis, source, tracker.stepKey, { kind }), runId: source }
-          : await findStepResume(redis, source, tracker.stepKey, kind);
+          ? { record: await awaitStepResume(redis, source, tracker.stepKey, { kind, resume: tracker.prompts.resume }), runId: source }
+          : await findStepResume(redis, source, tracker.stepKey, kind, tracker.prompts.resume);
         if (rec?.kind === kind) {
           tracker.resumed = rec;
           tracker.source = from;
@@ -651,9 +651,10 @@ export class StepResumeTracker {
   seed(baseMessages: AnyObject[], options: Pick<ContinueOptions, 'person' | 'pictures'> = {}): AnyObject[] {
     const person = options.person ?? personMessages(baseMessages);
     const { said, idle, messages } = this.resumed ?? {};
+    const checkIn = this.checkIn ? checkInText(this.prompts.lane) : undefined;
     const msgs = messages?.length
-      ? buildContinuedMessages(baseMessages, messages, this.checkIn ? CHECK_IN : undefined, this.previousRunId, { ...options, person, said, idle })
-      : this.checkIn ? appendToLastUser(baseMessages, CHECK_IN) : [...baseMessages];
+      ? buildContinuedMessages(baseMessages, messages, checkIn, this.previousRunId, { ...options, person, said, idle, resume: this.prompts.resume })
+      : checkIn ? appendToLastUser(baseMessages, checkIn) : [...baseMessages];
     this.said = person.map((m) => m.key);
     this.opening = msgs.length;
     this.messagesRef = msgs;
@@ -668,7 +669,7 @@ export class StepResumeTracker {
   async checkpoint(messages: AnyObject[] = this.messagesRef ?? []): Promise<void> {
     if (!this.enabled || messages.length === this.lastSavedCount) return;
     const now = Date.now();
-    if (now - this.lastSavedAt < CHECKPOINT_MIN_INTERVAL_MS) return;
+    if (now - this.lastSavedAt < this.prompts.resume.checkpointMs) return;
     this.lastSavedAt = now;
     this.lastSavedCount = messages.length;
     await this.saveTranscript('in-progress', messages);
@@ -683,13 +684,13 @@ export class StepResumeTracker {
   }
 
   private saveTranscript(status: StepResumeRecord['status'], messages: AnyObject[]): Promise<void> {
-    return this.save({ status, messages: toStoredTranscript(messages), said: this.said, idle: messages.length <= this.opening });
+    return this.save({ status, messages: toStoredTranscript(messages, this.prompts.resume), said: this.said, idle: messages.length <= this.opening });
   }
 
   /** CLI: the prompt for this attempt (resumed sessions get only the new message). */
   userPrompt(original: string): string {
-    if (this.resumed) return this.checkIn ? CHECK_IN : noticeFor(original, this.previousRunId);
-    return this.checkIn ? `${original}\n\n${CHECK_IN}` : original;
+    if (this.resumed) return this.checkIn ? checkInText(this.prompts.lane) : noticeFor(original, this.previousRunId, this.prompts.resume);
+    return this.checkIn ? `${original}\n\n${checkInText(this.prompts.lane)}` : original;
   }
 
   /** CLI: record the session id the moment it is known. */
@@ -740,7 +741,7 @@ export class StepResumeTracker {
         neuronId: this.neuronId,
         updatedAt: Date.now(),
         ...partial,
-      } as StepResumeRecord);
+      } as StepResumeRecord, this.prompts.resume);
       // Once the stopped successor is durable it supersedes the earlier
       // transcript. Otherwise a later lookup can walk past a completed step
       // and revive stale work. Keep the source during retries and failed saves.

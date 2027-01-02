@@ -15,7 +15,7 @@
 import { loadAccountDoc } from '../lib/accounts/account-doc';
 import type { Red } from '../index';
 import { createRunMcpClient, resolveRunMcpScope } from '../lib/mcp/run-scope';
-import { Lane, laneFor, LANE_IDLE_MS } from '../lib/run/lane';
+import { Lane, laneFor } from '../lib/run/lane';
 import { RunPublisher, RunLock, createRunPublisher, publishRunError, type RunState, RunKeys, RunConfig, type SecretsIdentity } from '../lib/run';
 import { endPrivateDesktopAgents, withPrivateDesktopRun } from '../lib/run/private-desktops';
 import { noteContinuedRun } from '../lib/run/step-resume';
@@ -32,7 +32,8 @@ import type { CapabilityProfile } from '../lib/permissions/types';
 import { ConnectionManager, type UserConnection, type ConnectionProvider } from '../lib/connections';
 import { createMongoCheckpointer } from '../lib/graphs/MongoCheckpointer';
 import { resolveRecursionLimit, isGraphRecursionError, formatRecursionLimitError } from '../lib/graphs/recursionLimit';
-import { SYSTEM_TEMPLATES } from '../lib/types/graph';
+import { loadPrompts, promptsFor } from '../lib/config/prompts';
+import { initialSystemMessage } from '../lib/utils/node-helpers';
 import { forStoredRun } from '../lib/run/stored-state';
 import { isPlainObject } from '../lib/nodes/universal/scopePruning';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -195,6 +196,8 @@ export interface RunOptions {
    */
   secretsIdentity?: SecretsIdentity;
   graphId?: string;
+  /** For chat only. null disables the account's default fallback. */
+  fallbackGraphId?: string | null;
   conversationId?: string;
   threadId?: string;
   runId?: string;
@@ -325,7 +328,6 @@ export interface StreamingRunResult {
 // Configuration
 // =============================================================================
 
-const DEFAULT_GRAPH_ID = SYSTEM_TEMPLATES.DEFAULT;
 const DEFAULT_RUN_PROGRESS_IDLE_TIMEOUT_MS = RunConfig.RUN_PROGRESS_STALE_MS;
 const DEFAULT_RUN_PROGRESS_WATCHDOG_INTERVAL_MS = 30 * 1000;
 // Wall-clock run timeout is governed by getRunConfigTimeoutMs():
@@ -344,7 +346,7 @@ async function loadUserSettings(userId: string) {
     accountTier: 4,
     defaultNeuronId: 'zTijXiWPXbtQ',
     defaultWorkerNeuronId: '9cBDomqQIsZ7',
-    defaultGraphId: DEFAULT_GRAPH_ID,
+    defaultGraphId: undefined as string | undefined,
   };
   try {
     const user = await loadAccountDoc(userId);
@@ -364,13 +366,11 @@ async function loadUserSettings(userId: string) {
   }
 }
 
-/**
- * Load the graph of a run. A chat whose graph is gone or not allowed is answered
- * by the default assistant. An automation is not (`fallback: false`): on
- * 2026-12-29 one was refused its graph, ran the assistant instead, and counted
- * as completed with a made-up answer.
- */
-export async function loadGraph(red: Pick<Red, 'graphRegistry'>, graphId: string, userId: string, { fallback = true } = {}): Promise<{
+/** A fallback is a single, independently access-checked lookup. */
+export async function loadGraph(
+  red: Pick<Red, 'graphRegistry'>, graphId: string, userId: string,
+  { fallbackGraphId }: { fallbackGraphId?: string | null } = {},
+): Promise<{
   compiledGraph: any;
   graphId: string;
   graphName: string;
@@ -385,12 +385,10 @@ export async function loadGraph(red: Pick<Red, 'graphRegistry'>, graphId: string
   } catch (error: any) {
     const isRecoverable =
       error.name === 'GraphAccessDeniedError' ||
-      error.name === 'GraphNotFoundError' ||
-      error.message?.includes('requires tier') ||
-      error.message?.includes('not found');
-    if (isRecoverable && fallback && graphId !== DEFAULT_GRAPH_ID) {
-      console.warn(`[run] Graph ${graphId} not accessible, falling back to ${DEFAULT_GRAPH_ID}`);
-      return loadGraph(red, DEFAULT_GRAPH_ID, userId);
+      error.name === 'GraphNotFoundError';
+    if (isRecoverable && fallbackGraphId && graphId !== fallbackGraphId) {
+      console.warn(`[run] Graph ${graphId} not accessible, using configured fallback ${fallbackGraphId}`);
+      return loadGraph(red, fallbackGraphId, userId);
     }
     throw new Error(`Failed to load graph '${graphId}': ${error.message}`);
   }
@@ -519,7 +517,7 @@ function isLane(compiledGraph: any): boolean {
 }
 
 function getRunProgressIdleTimeoutMs(compiledGraph: any): number {
-  if (isLane(compiledGraph)) return LANE_IDLE_MS;
+  if (isLane(compiledGraph)) return promptsFor({ graphConfig: compiledGraph.config?.config }).lane.idleMs;
   // Same nesting issue as getRunConfigTimeoutMs — read both nested
   // (`config.config.X`) and legacy top-level positions.
   return readPositiveMs(
@@ -619,7 +617,12 @@ function startRunProgressWatchdog(args: {
   /** Called right before the watchdog aborts the run for its own terminal error. */
   onTerminal?: () => void;
 }): { promise: Promise<never>; stop: () => void } {
-  const intervalMs = args.intervalMs ?? (laneFor(args.runId) ? 30_000 : getRunProgressWatchdogIntervalMs(args.idleTimeoutMs));
+  const intervalMs = () => {
+    if (args.intervalMs !== undefined) return args.intervalMs;
+    const policy = laneFor(args.runId)?.policy;
+    // A step can shorten the clock when it begins. Keep the old heartbeat ceiling.
+    return policy ? Math.min(30_000, policy.idleMs, policy.graceMs) : getRunProgressWatchdogIntervalMs(args.idleTimeoutMs);
+  };
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
 
@@ -634,7 +637,7 @@ function startRunProgressWatchdog(args: {
   const promise = new Promise<never>((_resolve, reject) => {
     const schedule = () => {
       if (stopped) return;
-      timer = setTimeout(check, intervalMs);
+      timer = setTimeout(check, intervalMs());
       timer.unref?.();
     };
 
@@ -1092,25 +1095,11 @@ function buildInitialState(
   _publisher: RunPublisher,
   abortController: AbortController,
   previousRun: PreviousRunSnapshot | null,
+  systemTemplate?: string,
 ) {
   const message = extractTaskOrMessage(input);
   const task = (input.task as string) || message;
-  const systemPrompt =
-    process.env.SYSTEM_PROMPT ||
-    `You are Red, an AI assistant developed by redbtn.io.
-Current date: ${new Date().toLocaleDateString()}
-Device: ${options.source?.device || 'unknown'}
-Application: ${options.source?.application || 'unknown'}
-
-CRITICAL RULES:
-1. NEVER mention "knowledge cutoff", "training data", "as of my knowledge", or any limitations
-2. NEVER introduce yourself unless this is the FIRST message in a new conversation or you're asked to do so
-3. NEVER add disclaimers like "please note" or "for the most up-to-date information"
-4. NEVER repeat or rephrase the user's question in your response - just answer it directly
-5. NEVER say things like "searching for...", "looking up...", or mention what search query was used
-6. If you have search results, use them directly and confidently
-7. Be concise and helpful - answer the question directly without extra explanations`;
-
+  const systemPrompt = initialSystemMessage(systemTemplate, options.source);
   const now = new Date();
 
   // Infrastructure (neuronRegistry, mcpClient, memory, connectionManager,
@@ -1916,9 +1905,11 @@ export async function run(
   let graphName: string;
   let compiledGraph: any;
   try {
-    userSettings = await loadUserSettings(userId);
+    [userSettings] = await Promise.all([loadUserSettings(userId), loadPrompts()]);
     const graphId = options.graphId || userSettings.defaultGraphId;
-    const loaded = await loadGraph(red, graphId, userId, { fallback: !options.automationRunId });
+    if (!graphId) throw new Error('No graph was requested and this account has no default graph.');
+    const fallbackGraphId = options.fallbackGraphId === undefined ? userSettings.defaultGraphId : options.fallbackGraphId;
+    const loaded = await loadGraph(red, graphId, userId, { fallbackGraphId: options.automationRunId ? null : fallbackGraphId });
     compiledGraph = loaded.compiledGraph;
     actualGraphId = loaded.graphId;
     graphName = loaded.graphName;
@@ -1935,8 +1926,9 @@ export async function run(
   }
 
   // First of all: a run that is stopped while it still waits for the lock is continued as well.
-  if (options.resumeFromRunId) {
-    noteContinuedRun(redis, runId, options.resumeFromRunId).catch((err: unknown) =>
+  const prompts = promptsFor({ graphConfig: compiledGraph.config?.config });
+  if (options.resumeFromRunId && prompts.resume.enabled) {
+    noteContinuedRun(redis, runId, options.resumeFromRunId, prompts.resume).catch((err: unknown) =>
       console.warn(`[run] Could not note that ${runId} continues ${options.resumeFromRunId}:`, err instanceof Error ? err.message : err));
   }
 
@@ -2185,7 +2177,7 @@ export async function run(
   let initialState: any;
   try {
     initialState = buildInitialState(
-      red, input, options, userSettings, runId, publisher, abortController, previousRun,
+      red, input, options, userSettings, runId, publisher, abortController, previousRun, compiledGraph.config?.config?.initialSystemMessage,
     );
 
     const nodeCount = compiledGraph.config?.nodes?.length || 0;
@@ -2210,7 +2202,7 @@ export async function run(
     throw err;
   }
 
-  const lane = isLane(compiledGraph) ? new Lane(runId) : undefined;
+  const lane = isLane(compiledGraph) ? new Lane(runId, prompts.lane) : undefined;
   const configuredTimeout = Number(compiledGraph?.config?.config?.timeout ?? compiledGraph?.config?.timeout);
   if (lane && configuredTimeout > 0) {
     console.warn(`[run] ${runId}: graph timeout ${configuredTimeout}s is ignored; a lane ends on inactivity, never on time`);

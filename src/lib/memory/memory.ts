@@ -17,6 +17,9 @@
  *   summary/metadata state; it is never authoritative.
  */
 
+import { loadPrompts, mergePrompts, type PromptOverrides } from '../config/prompts';
+import { fillSlots } from '../utils/node-helpers';
+
 import Redis from 'ioredis';
 import { countTokens, freeTiktoken } from '../utils/tokenizer';
 import { StoredToolExecution } from './database';
@@ -556,8 +559,10 @@ export class MemoryManager {
    * Trim messages and generate summary to bring conversation under token limit.
    * This includes any existing summary in the summarization.
    */
-  async trimAndSummarize(conversationId: string): Promise<void> {
+  async trimAndSummarize(conversationId: string, prompts?: PromptOverrides): Promise<void> {
     assertUsableConversationId(conversationId, 'MemoryManager.trimAndSummarize');
+    const { memory } = mergePrompts(await loadPrompts(), prompts);
+    if (!memory.enabled) return;
     const messages = await this.getMessages(conversationId);
     const existingSummary = await this.getTrailingSummary(conversationId);
     
@@ -613,11 +618,11 @@ export class MemoryManager {
     let contentToSummarize = '';
     
     if (existingSummary) {
-      contentToSummarize += `Previous summary: ${existingSummary}\n\n`;
+      contentToSummarize += fillSlots(memory.previous, { text: existingSummary });
     }
     
     contentToSummarize += messagesToSummarize
-      .map(m => `${m.role.toUpperCase()}: ${withAttachmentLines(m.content, m.attachments)}`)
+      .map(m => fillSlots(memory.message, { role: m.role.toUpperCase(), text: withAttachmentLines(m.content, m.attachments) }))
       .join('\n');
     
     // Return the content to summarize (caller will invoke LLM)
@@ -657,10 +662,13 @@ export class MemoryManager {
    */
   async summarizeIfNeeded(
     conversationId: string,
-    llmInvoker: (prompt: string) => Promise<string>
+    llmInvoker: (prompt: string) => Promise<string>,
+    prompts?: PromptOverrides,
   ): Promise<boolean> {
     assertUsableConversationId(conversationId, 'MemoryManager.summarizeIfNeeded');
     try {
+      const { memory } = mergePrompts(await loadPrompts(), prompts);
+      if (!memory.enabled) return false;
       const needsSummary = await this.needsSummarization(conversationId);
       
       if (!needsSummary) {
@@ -671,7 +679,7 @@ export class MemoryManager {
       console.log(`[Memory] Token limit exceeded for ${conversationId}: ${tokenCount} tokens - trimming and summarizing...`);
       
       // Trim messages to fit within token limit
-      await this.trimAndSummarize(conversationId);
+      await this.trimAndSummarize(conversationId, { memory });
       
       // Check if summary generation is needed
       const needsGeneration = await this.needsSummaryGeneration(conversationId);
@@ -688,7 +696,7 @@ export class MemoryManager {
       }
       
       // Create summary prompt
-      const summaryPrompt = this.buildSummaryPrompt(contentToSummarize);
+      const summaryPrompt = fillSlots(memory.summaryPrompt, { text: contentToSummarize });
       
       // Generate summary using the provided LLM invoker
       const summary = await llmInvoker(summaryPrompt);
@@ -713,10 +721,13 @@ export class MemoryManager {
    */
   async generateExecutiveSummary(
     conversationId: string,
-    llmInvoker: (prompt: string) => Promise<string>
+    llmInvoker: (prompt: string) => Promise<string>,
+    prompts?: PromptOverrides,
   ): Promise<void> {
     assertUsableConversationId(conversationId, 'MemoryManager.generateExecutiveSummary');
     try {
+      const { memory } = mergePrompts(await loadPrompts(), prompts);
+      if (!memory.enabled) return;
       const messages = await this.getMessages(conversationId);
       
       if (messages.length === 0) {
@@ -725,19 +736,10 @@ export class MemoryManager {
       
       // Build full conversation text
       const conversationText = messages
-        .map(m => `${m.role.toUpperCase()}: ${withAttachmentLines(m.content, m.attachments)}`)
+        .map(m => fillSlots(memory.message, { role: m.role.toUpperCase(), text: withAttachmentLines(m.content, m.attachments) }))
         .join('\n');
       
-      const prompt = `Provide a comprehensive executive summary of the following conversation. Focus on:
-- User's goals and preferences
-- Key topics discussed
-- Important decisions or conclusions
-- Context that would be useful for future interactions
-
-Keep it concise but informative (200-400 words). Only respond with the summary itself:
-
-${conversationText}`;
-      
+      const prompt = fillSlots(memory.executivePrompt, { text: conversationText });
       const summary = await llmInvoker(prompt);
       await this.setExecutiveSummary(conversationId, summary);
       
@@ -745,15 +747,6 @@ ${conversationText}`;
     } catch (error) {
       console.error('[Memory] Executive summary generation error:', error);
     }
-  }
-
-  /**
-   * Build the prompt for summarization (can be overridden or customized)
-   */
-  private buildSummaryPrompt(contentToSummarize: string): string {
-    return `Summarize the following conversation history concisely. Focus on information about the user, key topics, decisions, and important context. Retain key information from previous summaries if they exist. Only respond with the summary itself. Keep it over 500 but under 1000 words:
-
-${contentToSummarize}`;
   }
 
   /**

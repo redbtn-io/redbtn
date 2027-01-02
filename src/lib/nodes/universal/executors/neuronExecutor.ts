@@ -12,8 +12,8 @@
  * 5. This executor resolves those templates to actual values before using them
  */
 
-import { StepResumeTracker, INTERRUPTED_TOOL_RESULT, NOT_STARTED_TOOL_RESULT, appendToLastUser, unfinishedText, type PersonMessage } from '../../../run/step-resume';
-import { ASK_AGAIN, answerMissing, hasNoAnswer, noteNoAnswer } from '../../../run/unanswered';
+import { StepResumeTracker, appendToLastUser, unfinishedText, type PersonMessage } from '../../../run/step-resume';
+import { answerMissing, hasNoAnswer, noteNoAnswer } from '../../../run/unanswered';
 import { describeToolResultImages } from '../../../media/describe-image';
 import { stripImageDataForRecord } from '../../../media/image-prep';
 import type { NeuronStepConfig, ToolRef } from '../types';
@@ -80,7 +80,8 @@ import { resolveRunUserId } from '../../../tools/native/_run-identity';
 import { WorkspaceNotFoundError, type IWorkspace, type IWorkspaceCheckout } from '../../../workspaces/types';
 import { WorkspaceRepository } from '../../../workspaces/WorkspaceRepository';
 import { describeRescue } from '../../../workspaces/rescue';
-import { CHECK_IN, laneFor } from '../../../run/lane';
+import { SHIPPED_PROMPTS, checkInText, promptsFor } from '../../../config/prompts';
+import { laneFor } from '../../../run/lane';
 import { endLaneJobs } from '../../../run/background-jobs';
 import { waitedForBy } from '../../../run/waiting';
 import { acquireWorkspace, WorkspaceSession } from '../../../workspaces/WorkspaceLifecycle';
@@ -666,6 +667,9 @@ export async function executeNeuron(rawConfig: NeuronStepConfig, state: any): Pr
   );
 }
 
+const messageReference = /^\{\{state\.([\w.]+)\}\}$/;
+const keepFirstSystem = Symbol('keepFirstSystem');
+
 // Runtime tool names alone never create an Elements grant.
 export async function prepareElements(config: NeuronStepConfig, raw: NeuronStepConfig, state: any): Promise<NeuronStepConfig> {
   const key = (ref: ToolRef) => {
@@ -684,15 +688,22 @@ export async function prepareElements(config: NeuronStepConfig, raw: NeuronStepC
   });
   if (!enabled || !access) return { ...config, tools };
   const guide = elementsPrompt(access);
-  let prompt = config.systemPrompt ?? '';
-  const path = config.userPrompt?.match(/^\{\{state\.([\w.]+)\}\}$/)?.[1];
-  if (path && !prompt && !state.systemPrefix) {
-    const first = getNestedProperty(state, path)?.[0];
-    // Carried text must not become executable template syntax.
-    if (first?.role === 'system' && typeof first.content === 'string') prompt = first.content.replace(/\{(?=\{)/g, '{ ');
-  }
+  const prompt = config.systemPrompt ?? '';
   const systemPrompt = prompt.includes(guide) ? prompt : [prompt, guide].filter(Boolean).join('\n\n');
-  return { ...config, tools, systemPrompt };
+  // Generated guidance is supplemental. Only an authored prompt overrides history.
+  const prepared = { ...config, tools, systemPrompt, [keepFirstSystem]: !raw.systemPrompt };
+  return prepared;
+}
+
+/** Both API paths work on a copy. History is data, never input to renderTemplate. */
+function applySystemPrompt(messages: any[], config: NeuronStepConfig & { [keepFirstSystem]?: boolean }, state: any) {
+  if (!config.systemPrompt && !state.systemPrefix) return;
+  const first = messages[0]?.role === 'system' ? messages.shift() : undefined;
+  const carried = first && (!config.systemPrompt || config[keepFirstSystem])
+    ? flattenSystemContent(first.content) : '';
+  const step = config.systemPrompt ? renderTemplate(config.systemPrompt, state) : '';
+  const content = [state.systemPrefix, carried, step].filter(Boolean).join('\n\n');
+  if (content) messages.unshift({ role: 'system', content });
 }
 
 /**
@@ -965,31 +976,35 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
     const block = Array.isArray(repos) ? repositoryPrompt(repos) : '';
     if (block) {
       // Insert as a template value so a worker note cannot introduce template expressions.
-      const field = !config.systemPrompt && config.userPrompt.match(/^\{\{state\.([\w.]+)\}\}$/)?.[1];
+      const field = !config.systemPrompt && config.userPrompt.match(messageReference)?.[1];
       const first = field ? getNestedProperty(state, field)?.[0] : undefined;
       const carried = first?.role === 'system' ? flattenSystemContent(first.content) : '';
       state.data.ws.repositoryPrompt = [carried, block].filter(Boolean).join('\n\n');
       config = { ...config, systemPrompt: [config.systemPrompt, '{{state.data.ws.repositoryPrompt}}'].filter(Boolean).join('\n\n') };
     }
 
+    const prompts = promptsFor(state, config);
     if (lane) {
       // The check-in is its own message after the silent attempt's transcript
       // (see step-resume.ts), never text glued onto a prompt template.
       const result = await lane.agent(getRunSignal(state), (signal, checkIn) => executeAgentTurn(
         checkIn ? { ...config, laneCheckIn: true } : config,
         state, signal,
-      ));
+      ), prompts.lane);
       completed = !getRunSignal(state)?.aborted;
       return result;
     }
     const toolsBefore = toolsRun(state);
-    const result = await executeAgentTurn(config, state, getRunSignal(state));
-    // The tool loop has asked again by itself, with what its tools returned.
-    if (hasNoAnswer(state) || !(await answerMissing(config, state, result[config.outputField]))) return result;
-    // Nothing is begun anew that has already done something: a CLI agent runs its tools itself.
-    const again = toolsRun(state) > toolsBefore ? result : await executeAgentTurn(config, state, getRunSignal(state), ASK_AGAIN);
-    if (await answerMissing(config, state, again[config.outputField])) noteNoAnswer(state);
-    return again;
+    let result = await executeAgentTurn(config, state, getRunSignal(state));
+    // The native loop retries with its own transcript. Never restart a CLI after a side effect.
+    for (let retries = 0; !hasNoAnswer(state) && await answerMissing(config, state, result[config.outputField]); retries++) {
+      if (retries >= prompts.empty.retries || toolsRun(state) > toolsBefore) {
+        noteNoAnswer(state, prompts.empty.error);
+        break;
+      }
+      result = await executeAgentTurn(config, state, getRunSignal(state), prompts.empty.prompt);
+    }
+    return result;
   } finally {
     await finish();
   }
@@ -1021,8 +1036,8 @@ async function executeNeuronInternal(config: NeuronStepConfig, state: any): Prom
 const toolsRun = (state: any): number => getRunPublisher(state)?.getCachedState?.()?.tools?.length ?? 0;
 
 /** CLIs without a resumable transcript get the check-in after their prompt. */
-function withPromptCheckIn(config: NeuronStepConfig): NeuronStepConfig {
-  return config.laneCheckIn ? { ...config, userPrompt: `${config.userPrompt}\n\n${CHECK_IN}` } : config;
+function withPromptCheckIn(config: NeuronStepConfig, state: any): NeuronStepConfig {
+  return config.laneCheckIn ? { ...config, userPrompt: `${config.userPrompt}\n\n${checkInText(promptsFor(state, config).lane)}` } : config;
 }
 
 function hasModelOutput(chunk: any): boolean {
@@ -1137,7 +1152,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
     // fall through to an API model implementation.
     if (early?.provider === 'copilot-sdk') {
       return await runCopilotSdkStep({
-        config: withPromptCheckIn(cliConfig), state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
+        config: withPromptCheckIn(cliConfig, state), state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
       });
     }
 
@@ -1169,7 +1184,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
         !process.env.ZEN_API_KEY)
     ) {
       return await runOpencodeStep({
-        config: withPromptCheckIn(cliConfig), state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
+        config: withPromptCheckIn(cliConfig, state), state, neuronCfg: early, neuronId, userId, callRunId, abortSignal, emitUsage,
       });
     }
 
@@ -1449,7 +1464,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
 
     // Check if userPrompt is a reference to an existing messages array
     // Pattern: {{state.messages}} or {{state.someMessagesField}} or {{state.data.messages}}
-    const messagesFieldMatch = config.userPrompt.match(/^\{\{state\.([\w\.]+)\}\}$/);
+    const messagesFieldMatch = config.userPrompt.match(messageReference);
     let messages: any[];
 
     if (messagesFieldMatch) {
@@ -1472,44 +1487,6 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
       if (Array.isArray(messagesArray)) {
         messages = [...await withFiles(messagesArray, false)]; // New array: state is not mutated
 
-        // If config.systemPrompt is provided or systemPrefix exists, prepend/replace system message
-        if (config.systemPrompt || state.systemPrefix) {
-          let systemPrompt = config.systemPrompt
-            ? renderTemplate(config.systemPrompt, state)
-            : '';
-
-          if (state.systemPrefix) {
-            systemPrompt = systemPrompt
-              ? `${state.systemPrefix}\n\n${systemPrompt}`
-              : state.systemPrefix;
-          }
-
-          // Check if first message is already a system message
-          if (messages.length > 0 && messages[0].role === 'system') {
-            // Replace existing system message
-            messages[0] = { role: 'system', content: systemPrompt };
-            if (DEBUG)
-              console.log('[NeuronExecutor] Using pre-built messages with system override', {
-                fieldName,
-                messageCount: messages.length
-              });
-          } else {
-            // Prepend system message
-            messages.unshift({ role: 'system', content: systemPrompt });
-            if (DEBUG)
-              console.log('[NeuronExecutor] Using pre-built messages with prepended system', {
-                fieldName,
-                messageCount: messages.length
-              });
-          }
-        } else {
-          if (DEBUG)
-            console.log('[NeuronExecutor] Using pre-built messages array', {
-              fieldName,
-              messageCount: messages.length
-            });
-        }
-
         // Audio of the run goes to the last user message, when configured or
         // together with a picture.
         if (config.audioInput || config.imageInput || config.multimodal || promptAttachments.some(isImageAttachment)) {
@@ -1524,19 +1501,8 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
           fieldName,
           type: typeof messagesArray
         });
-        // Fall into the else branch below by reassigning the local var used there
-        // We do this by rebuilding messages via the standard path.
-        let systemPrompt: string | undefined = config.systemPrompt
-          ? renderTemplate(config.systemPrompt, state)
-          : undefined;
-        if (state.systemPrefix) {
-          systemPrompt = systemPrompt
-            ? `${state.systemPrefix}\n\n${systemPrompt}`
-            : state.systemPrefix;
-        }
         const resolvedPrompt = messagesArray != null ? String(messagesArray) : renderTemplate(config.userPrompt, state);
         messages = [];
-        if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
         const multimodalMsg = buildMultimodalMessage(config, resolvedPrompt, state, promptAttachments);
         if (multimodalMsg) {
           messages.push(multimodalMsg);
@@ -1546,18 +1512,6 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
       }
 
     } else {
-      // Standard template rendering for prompts
-      let systemPrompt: string | undefined = config.systemPrompt
-        ? renderTemplate(config.systemPrompt, state)
-        : undefined;
-
-      // Prepend system prefix if available
-      if (state.systemPrefix) {
-        systemPrompt = systemPrompt
-          ? `${state.systemPrefix}\n\n${systemPrompt}`
-          : state.systemPrefix;
-      }
-
       const userPrompt = renderTemplate(config.userPrompt, state);
 
       if (DEBUG)
@@ -1568,9 +1522,6 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
 
       // Build messages — try multimodal first when configured
       messages = [];
-      if (systemPrompt) {
-        messages.push({ role: 'system', content: systemPrompt });
-      }
 
       // Attempt to build a multimodal HumanMessage (audio + image content parts)
       const multimodalMessage = buildMultimodalMessage(config, userPrompt, state, promptAttachments);
@@ -1582,9 +1533,9 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
       }
     }
 
-    // Normalize messages before sending to LLM
+    applySystemPrompt(messages, config, state);
     messages = normalizeMessages(messages);
-    if (config.laneCheckIn) messages = appendToLastUser(messages, CHECK_IN);
+    if (config.laneCheckIn) messages = appendToLastUser(messages, checkInText(promptsFor(state, config).lane));
     if (ask) messages = appendToLastUser(messages, ask);
 
     // Check if this step should stream to user
@@ -2098,66 +2049,25 @@ async function buildBaseMessagesForToolLoop(
   promptAttachments: AttachmentRef[],
   withFiles: (messages: any[]) => Promise<any[]>,
 ): Promise<{ messages: any[]; person: PersonMessage[] }> {
-  const prompt = (text: string, message: any) => ({
-    messages: normalizeMessages(messages), person: [{ key: messageKey({ content: text }), content: message.content }],
-  });
-  const messagesFieldMatch = config.userPrompt.match(/^\{\{state\.([\w\.]+)\}\}$/);
+  const fieldName = config.userPrompt.match(messageReference)?.[1];
+  const value = fieldName ? getNestedProperty(state, fieldName) : undefined;
   let messages: any[];
-
-  if (messagesFieldMatch) {
-    const fieldName = messagesFieldMatch[1];
-    const messagesArray = getNestedProperty(state, fieldName);
-    if (!Array.isArray(messagesArray)) {
-      // Non-array: fall through to string rendering (same fix as main executor)
-      console.log('[NeuronExecutor] buildBaseMessages: field not array, treating as string prompt', fieldName);
-      const resolvedPrompt = messagesArray != null ? String(messagesArray) : renderTemplate(config.userPrompt, state);
-      let systemPrompt: string | undefined = config.systemPrompt ? renderTemplate(config.systemPrompt, state) : undefined;
-      if (state.systemPrefix) systemPrompt = systemPrompt ? `${state.systemPrefix}\n\n${systemPrompt}` : state.systemPrefix;
-      messages = [];
-      if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-      const message = buildMultimodalMessage(config, resolvedPrompt, state, promptAttachments) ?? { role: 'user', content: resolvedPrompt };
-      messages.push(message);
-      return prompt(resolvedPrompt, message);
-    }
-    messages = [...await withFiles(messagesArray)];
+  let person: PersonMessage[];
+  if (Array.isArray(value)) {
+    messages = [...await withFiles(value)];
     addAudioToLastUserMessage(messages, config, state);
-    const person = messages.flatMap((m, i): PersonMessage[] => {
-      const raw = messagesArray[i] ?? m;
+    person = messages.flatMap((m, i): PersonMessage[] => {
+      const raw = value[i] ?? m;
       return isUserMessage(m) ? [{ key: messageKey(raw), content: m.content }] : [];
     });
-
-    if (config.systemPrompt || state.systemPrefix) {
-      let systemPrompt = config.systemPrompt
-        ? renderTemplate(config.systemPrompt, state)
-        : '';
-      if (state.systemPrefix) {
-        systemPrompt = systemPrompt
-          ? `${state.systemPrefix}\n\n${systemPrompt}`
-          : state.systemPrefix;
-      }
-      if (messages.length > 0 && messages[0].role === 'system') {
-        messages[0] = { role: 'system', content: systemPrompt };
-      } else {
-        messages.unshift({ role: 'system', content: systemPrompt });
-      }
-    }
-    return { messages: normalizeMessages(messages), person };
   } else {
-    let systemPrompt: string | undefined = config.systemPrompt
-      ? renderTemplate(config.systemPrompt, state)
-      : undefined;
-    if (state.systemPrefix) {
-      systemPrompt = systemPrompt
-        ? `${state.systemPrefix}\n\n${systemPrompt}`
-        : state.systemPrefix;
-    }
-    const userPrompt = renderTemplate(config.userPrompt, state);
-    messages = [];
-    if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-    const message = buildMultimodalMessage(config, userPrompt, state, promptAttachments) ?? { role: 'user', content: userPrompt };
-    messages.push(message);
-    return prompt(userPrompt, message);
+    const text = value != null ? String(value) : renderTemplate(config.userPrompt, state);
+    const message = buildMultimodalMessage(config, text, state, promptAttachments) ?? { role: 'user', content: text };
+    messages = [message];
+    person = [{ key: messageKey({ content: text }), content: message.content }];
   }
+  applySystemPrompt(messages, config, state);
+  return { messages: normalizeMessages(messages), person };
 }
 
 /**
@@ -2325,13 +2235,8 @@ function generateToolId(toolName: string, iteration: number): string {
  * opt-in completion check (`config.completion`) sees a no-tool-call turn
  * whose text does not match `requireMatch`.
  */
-export const DEFAULT_COMPLETION_NUDGE =
-  'You ended your turn without calling a tool and without your final report, so the task is not finished. ' +
-  'Do not narrate what you will do next: do it now with your tools. ' +
-  'When everything is done, finish with the required final report.';
-
-/** Default nudges per run before the loop gives up and returns the last text as-is. */
-export const DEFAULT_COMPLETION_MAX_NUDGES = 3;
+export const DEFAULT_COMPLETION_NUDGE = SHIPPED_PROMPTS.completion.prompt;
+export const DEFAULT_COMPLETION_MAX_NUDGES = SHIPPED_PROMPTS.completion.retries;
 
 export interface CompletionCheck {
   regex: RegExp;
@@ -2348,10 +2253,10 @@ const warnedBadCompletionPatterns = new Set<string>();
  * `requireMatch`, `maxNudges: 0`, or an invalid regex) — callers then keep
  * today's behaviour (any no-tool-call turn is final). Never throws.
  */
-export function resolveCompletionCheck(completion: NeuronStepConfig['completion']): CompletionCheck | null {
+export function resolveCompletionCheck(completion: NeuronStepConfig['completion'], defaults = SHIPPED_PROMPTS.completion): CompletionCheck | null {
   const source = completion?.requireMatch;
   if (typeof source !== 'string' || !source) return null;
-  let maxNudges = DEFAULT_COMPLETION_MAX_NUDGES;
+  let maxNudges = defaults.retries;
   if (completion.maxNudges !== undefined) {
     const n = typeof completion.maxNudges === 'number' ? Math.floor(completion.maxNudges) : NaN;
     if (Number.isNaN(n)) return null;
@@ -2361,7 +2266,7 @@ export function resolveCompletionCheck(completion: NeuronStepConfig['completion'
   try {
     return {
       regex: new RegExp(source, completion.flags ?? 'i'),
-      nudge: completion.nudge ?? DEFAULT_COMPLETION_NUDGE,
+      nudge: completion.nudge ?? defaults.prompt,
       maxNudges,
     };
   } catch (err) {
@@ -2542,9 +2447,10 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
   const iterationLimit = resolveToolIterationLimit(config.maxToolIterations, DEFAULT_API_MAX_TOOL_ITERATIONS);
   const maxIterations = iterationLimit === null ? Infinity : iterationLimit;
   const repeatGuard = new RepeatedCallGuard(resolveMaxRepeatedToolCalls((config as any).maxRepeatedToolCalls));
-  const completionCheck = resolveCompletionCheck(config.completion);
+  const { resume, empty, completion } = promptsFor(state, config);
+  const completionCheck = resolveCompletionCheck(config.completion, completion);
   let completionNudges = 0;
-  let askedAgain = false;
+  let emptyRetries = 0;
   let modelRetries = 0;
   let consecutiveRefusals = 0;
   let stopLoop = false;
@@ -2707,7 +2613,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         });
       }
       if (stopped()) {
-        if (written.trim()) messages.push(new AIMessage({ content: unfinishedText(written) }));
+        if (written.trim()) messages.push(new AIMessage({ content: unfinishedText(written, resume) }));
         throw stop('while the model was answering');
       }
       // Not a word is an empty answer, too, where somebody waits for one.
@@ -2759,7 +2665,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
     // A stream that is cancelled may just end. What it says is not all of it,
     // and the arguments of a tool call can be cut off as well.
     if (stopped() && (live || lane || !toolCalls.length)) {
-      if (responseContent.trim()) messages.push(new AIMessage({ content: unfinishedText(responseContent) }));
+      if (responseContent.trim()) messages.push(new AIMessage({ content: unfinishedText(responseContent, resume) }));
       throw stop('while the model was answering');
     }
 
@@ -2787,16 +2693,16 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         );
       }
       if (await answerMissing(config, state, responseContent)) {
-        if (!askedAgain) {
-          askedAgain = true;
+        if (emptyRetries < empty.retries) {
+          emptyRetries++;
           // Two messages of the same role in a row are not for every provider.
           const last = messages[messages.length - 1];
-          if (isUserMessage(last)) messages.splice(-1, 1, ...appendToLastUser([last], ASK_AGAIN));
-          else messages.push({ role: 'user', content: ASK_AGAIN });
+          if (isUserMessage(last)) messages.splice(-1, 1, ...appendToLastUser([last], empty.prompt));
+          else messages.push({ role: 'user', content: empty.prompt });
           console.warn(`[NeuronExecutor] tool-loop turn ${iteration + 1} ended with nothing; asking once more`);
           continue;
         }
-        noteNoAnswer(state);
+        noteNoAnswer(state, empty.error);
       }
       finalContent = responseContent;
       // Show what the user has not seen yet: all of it, or with
@@ -2842,7 +2748,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
 
     const stopBeforeCall = (index: number): never => {
       for (const call of toolCalls.slice(index)) {
-        messages.push({ role: 'tool', tool_call_id: call?.id, name: call?.name ?? 'unknown_tool', content: NOT_STARTED_TOOL_RESULT });
+        messages.push({ role: 'tool', tool_call_id: call?.id, name: call?.name ?? 'unknown_tool', content: resume.notStarted });
       }
       showImages();
       throw stop('before a tool call');
@@ -2979,7 +2885,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
       // Narration and tool_start both await I/O. Recheck immediately before dispatch.
       if (stopped()) {
         if (onCancelHandler) runCtx?.controller.signal.removeEventListener('abort', onCancelHandler);
-        await runPublisher?.toolError(toolId, NOT_STARTED_TOOL_RESULT, { triggeredBy: 'neuron', neuronStepId });
+        await runPublisher?.toolError(toolId, resume.notStarted, { triggeredBy: 'neuron', neuronStepId });
         stopBeforeCall(index);
       }
       let result: unknown;
@@ -3028,7 +2934,7 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
         // SOMETHING in the message thread for the assistant's tool_call.
         // An interrupt killed this call: say so plainly, so the run that
         // continues this transcript knows the result is unknown, not an error.
-        result = abortSignal?.aborted ? INTERRUPTED_TOOL_RESULT : { error: errMsg, _toolError: true };
+        result = abortSignal?.aborted ? resume.interrupted : { error: errMsg, _toolError: true };
       } finally {
         if (!abortSignal?.aborted) lane?.activity();
         if (onCancelHandler && runCtx?.controller?.signal) {

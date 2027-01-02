@@ -26,8 +26,7 @@ import { SYSTEM_USER_ID } from '../system-resource';
  * Mongo `$or` branches that match a system-owned graph. System graphs were
  * migrated from the legacy `userId: 'system'` string to the canonical
  * `SYSTEM_USER_ID` ('000…001') + an `isSystem: true` flag. The registry must
- * match all three forms or system graphs (red-assistant, red-chat, etc.)
- * become invisible to every user and chat dispatch fails with
+ * match both forms or system graphs become invisible to every user and chat dispatch fails with
  * "Graph '…' not found for user …". See lib/system-resource.ts.
  */
 const SYSTEM_OWNER_BRANCHES: Array<Record<string, unknown>> = [
@@ -105,10 +104,7 @@ export class GraphRegistry {
       graphId,
       // isPublic: a public graph is loadable by ANY user — this is what
       // makes ecosystem agents (cli-agent et al.) attachable to
-      // conversations by accounts that don't own them. Without this
-      // branch the load threw GraphNotFoundError and loadGraph silently
-      // fell back to red-assistant, which looked like the wrong agent
-      // answering rather than an access failure.
+      // conversations by accounts that do not own them.
       $or: [{ userId }, { isPublic: true }, ...SYSTEM_OWNER_BRANCHES],
     });
     if (!doc) throw new GraphNotFoundError(`Graph '${graphId}' not found for user ${userId}`);

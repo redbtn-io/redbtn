@@ -1,4 +1,6 @@
 /** Runs in the shape the worker and the web app start them today. */
+import legacy from '../../ops/migrations/agent-prompts.legacy.json';
+import seed from '../../ops/run-agent/run-agent.graph.json';
 import { graph, set, tool, type Step } from '../run/_real-run';
 import { NARROW, WIDE } from './calls';
 import type { openWorld } from './world';
@@ -23,7 +25,11 @@ export function jobs(world: ReturnType<typeof openWorld>) {
     };
   };
   let count = 0; // a run id is also the thread its checkpoints are kept under
-  const run = (graphs: any[], options: any = {}, input: any = {}, red: any = {}) => engine.run(graphs, { userId: 'u-1', runId: `run-job-${++count}`, ...options }, input, {
+  const run = (graphs: any[], options: any = {}, input: any = {}, red: any = {}) => engine.run(
+    // Replay the old inputs with the exact prompt configuration they used to inherit.
+    graphs.map(g => ({ ...g, config: {
+      nodeSystemPrefix: seed.config.nodeSystemPrefix, initialSystemMessage: legacy.initialSystemMessage, ...g.config,
+    } })), { userId: 'u-1', runId: `run-job-${++count}`, ...options }, input, {
     redis, callMcpTool: async (...call: unknown[]) => { note('mcp', ...call); return { content: [{ type: 'text', text: '{"mcp":1}' }] }; }, ...red,
   });
   // What a node finds in `data`, without the answers of earlier steps.
