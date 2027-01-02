@@ -140,12 +140,12 @@ async function turn(messages: Any[], { current, neuron = VISION, neuronId = 'n',
     state,
   );
   state.data.messages = joined['data.messages'];
-  await executeNeuron({
+  const result = await executeNeuron({
     neuronId, systemPrompt: 'You are an assistant.', userPrompt: '{{state.data.messages}}', outputField: 'data.out', ...config,
   } as Any, state);
   if (!model) expect(sent).toHaveLength(1);
   for (const list of sent) expect(blankParts(list)).toEqual([]);
-  return { messages: sent[sent.length - 1].slice(1), sent, state };
+  return { messages: sent[sent.length - 1].slice(1), sent, state, result };
 }
 
 const pixels = (id: string, side?: number) => ({ type: 'image_url', image_url: { url: dataUrl(id, side) } });
@@ -176,6 +176,39 @@ const PATHS: Array<[string, Any]> = [
 
 for (const [path, config] of PATHS) {
   describe(`pictures of earlier messages (${path})`, () => {
+    it('keeps the exact model prefix across turns, leaving the stored and visible text alone', async () => {
+      const state = { graphConfig: { messageTimes: { enabled: true, defaultTimeZone: 'America/New_York' } } };
+      const first = { ...user('cat', [image('att_cat')]), timestamp: new Date('2027-01-01T19:20:00Z') };
+      const history = [first, { ...agent('ok'), timestamp: new Date('2027-01-01T19:21:00Z') },
+        { ...user('more'), timestamp: new Date('2027-01-02T05:00:00Z') }];
+      const original = structuredClone(history);
+      const before = await turn([first], { config, state });
+      const after = await turn(history, { config, state });
+      expect(JSON.stringify(after.sent[0].slice(0, 2))).toBe(JSON.stringify(before.sent[0]));
+      expect(after.sent[0][0].content).toContain('Do not copy');
+      expect(after.sent[0][0].content).not.toContain('Jan');
+      expect(after.messages.map(said)).toEqual([
+        { role: 'user', content: [text('[Fri, Jan 1, 2:20 PM]'), pixels('att_cat'), text('cat')] },
+        { role: 'assistant', content: 'ok' },
+        { role: 'user', content: '[Sat, Jan 2, 12:00 AM] more' },
+      ]);
+      expect(history).toEqual(original);
+      expect(after.result['data.out']).toBe('ok');
+      expect(JSON.stringify(after.state.data)).not.toContain('[Fri,');
+    });
+
+    it('does not invent a time or change a disabled request', async () => {
+      const history = [{ ...user('a'), timestamp: undefined }, user('b')];
+      const enabled = await turn(history, { config: { ...config, messageTimes: { enabled: true } } });
+      expect(enabled.messages.map(said)).toEqual([{ role: 'user', content: 'a\n\n[Thu, Jan 1, 12:00 AM] b' }]);
+      for (const settings of [{}, { enabled: false }]) {
+        const off = await turn(history, { config: { ...config, messageTimes: settings } });
+        expect(JSON.stringify(off.sent[0])).toBe(JSON.stringify([
+          { role: 'system', content: 'You are an assistant.' }, { role: 'user', content: 'a\n\nb', name: 'Alice' },
+        ]));
+      }
+    });
+
     it('photo, then question', async () => {
       const { messages } = await turn([user('my cat', [image('att_cat')]), agent('Nice.'), user('Which colour is it?')], { config });
       expect(messages.map(said)).toEqual([
@@ -399,6 +432,20 @@ describe('what counts as refused', () => {
     expect((await turn([...old, user('?')], { config: { historyImageBytes }, model: heavy })).sent).toHaveLength(1);
   });
 
+  it('keeps the first stamp through a tool call and an image retry', async () => {
+    const { sent } = await turn(chat(), {
+      config: { tools: ['now'], messageTimes: { enabled: true } },
+      model: (messages, call) => {
+        if (call === 1) return { content: '', tool_calls: [{ id: 'c1', name: 'now', args: {} }] };
+        refuses(['att_1'], refusal(413, 'Request too large'))(messages);
+      },
+    });
+    expect(sent).toHaveLength(3);
+    expect(sent[1].slice(0, sent[0].length)).toEqual(sent[0]);
+    expect(sent[2].slice(-2)).toEqual(sent[1].slice(-2));
+    for (const list of sent) expect(JSON.stringify(list[1].content).match(/\[Thu,/g)).toHaveLength(1);
+  });
+
   it('later in a tool loop: what the tools did stays, and is not done again', async () => {
     const { sent } = await turn(chat(), {
       config: { tools: ['now'] },
@@ -572,7 +619,7 @@ describe('on the wire', () => {
     { provider: 'custom', model: 'some-model', endpoint: 'http://models.test/v1' }, { provider: 'ollama', model: 'llava', endpoint: 'http://models.test' },
   ];
   for (const neuron of NEURONS) {
-    it(`${neuron.provider}: the request of the next turn starts with the messages of this one`, async () => {
+    it.each([false, true])(`${neuron.provider}: the next turn starts with this request (message times %s)`, async enabled => {
       const bodies: Any[] = [];
       vi.stubGlobal('fetch', vi.fn(async (url: Any, init: Any) => {
         if (String(url).startsWith('http://hub.test')) return hubFetch(url, init);
@@ -581,7 +628,7 @@ describe('on the wire', () => {
       }));
       const model = NeuronRegistry.prototype.createModel.call({}, { id: 'n', endpoint: '', apiKey: 'k', maxTokens: 16, ...neuron } as Any);
       const ask = async (chat: Any[]) => {
-        const { messages } = await turn(chat, { neuron });
+        const { messages } = await turn(chat, { neuron, config: { messageTimes: { enabled } } });
         bodies.length = 0;
         await model.invoke(messages).catch(() => undefined);
         expect(bodies.length).toBeGreaterThan(0);
@@ -591,6 +638,7 @@ describe('on the wire', () => {
       const now = await ask(chat);
       const next = await ask([...chat, agent('A dog.'), user('What was on the first?')]);
       const raw = (id: string) => picture(id).toString('base64');
+      expect(JSON.stringify(now).includes('[Thu, Jan 1, 12:00 AM]')).toBe(enabled);
       expect(JSON.stringify(now)).toContain(raw('att_1'));
       expect(JSON.stringify(now)).toContain(raw('att_2'));
       expect(next.length).toBeGreaterThan(now.length);

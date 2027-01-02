@@ -24,7 +24,7 @@ import * as path from 'path';
 
 import type { NeuronStepConfig } from '../types';
 import { renderTemplate, getNestedProperty } from '../templateRenderer';
-import { attachmentsAsText } from './messageAttachments';
+import { cliPrompt, cliSystem } from './cliPrompt';
 import {
   startRunToolBridge,
   cleanupOrphanedBridges,
@@ -327,19 +327,7 @@ function buildPrompts(config: NeuronStepConfig, state: AnyObject, tree: string):
   if (typeof state?.data?.workspaceInstructions === 'string' && state.data.workspaceInstructions.trim()) {
     system.push(state.data.workspaceInstructions);
   }
-  const match = config.userPrompt?.match(/^\{\{state\.([\w.]+)\}\}$/);
-  const messages = match ? attachmentsAsText(getNestedProperty(state, match[1]), config, state) : undefined;
-  const user = Array.isArray(messages)
-    ? messages.map((message: AnyObject) => {
-        const content = typeof message?.content === 'string'
-          ? message.content
-          : Array.isArray(message?.content)
-            ? message.content.map((part: AnyObject) => typeof part === 'string' ? part : part?.type === 'text' ? part.text ?? '' : '').join('')
-            : String(message?.content ?? '');
-        return `${message?.role || 'user'}: ${content}`;
-      }).join('\n\n')
-    : renderTemplate(config.userPrompt, state);
-  return { system: system.join('\n\n'), user };
+  return { system: cliSystem(system, config, state), user: cliPrompt(config, state, '') };
 }
 
 function containsNonTextPart(value: unknown, seen = new Set<object>(), depth = 0): boolean {

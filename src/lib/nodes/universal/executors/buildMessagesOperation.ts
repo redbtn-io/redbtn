@@ -14,7 +14,14 @@
  *      multimodal messages) is forwarded untouched.
  */
 
+import { sentTime } from '../../../conversation/message-times';
 import type { TransformStepConfig } from '../types';
+
+interface BuiltMessage {
+  role: string;
+  content: string | unknown[];
+  sentAtMs?: number;
+}
 
 export interface BuildMessagesDeps {
   renderTemplate: (template: string, state: any) => string;
@@ -25,7 +32,7 @@ export function executeBuildMessagesOperation(
   config: TransformStepConfig,
   state: any,
   deps: BuildMessagesDeps,
-): Array<{ role: string; content: string | unknown[] }> {
+): BuiltMessage[] {
   // Mode 1: Use existing field if specified
   if (config.useExistingField) {
     const existingMessages = deps.getNestedProperty(state, config.useExistingField);
@@ -43,17 +50,20 @@ export function executeBuildMessagesOperation(
     throw new Error('build-messages operation requires either messages array or useExistingField');
   }
 
-  const builtMessages: Array<{ role: string; content: string | unknown[] }> = [];
+  const builtMessages: BuiltMessage[] = [];
   for (const message of config.messages) {
     if (!message.role || !message.content) {
       throw new Error('Each message must have role and content properties');
     }
+    const time = sentTime(typeof message.timestamp === 'string'
+      ? deps.renderTemplate(message.timestamp, state) : message.timestamp);
     // Multimodal-safe passthrough: when content is already a parts array
     // (e.g. a template that pre-assembled image_url + text parts), forward
     // it untouched. renderTemplate would otherwise stringify the array.
     if (Array.isArray(message.content)) {
       builtMessages.push({
         role: message.role,
+        ...time,
         content: message.content as unknown[],
       });
       continue;
@@ -63,6 +73,7 @@ export function executeBuildMessagesOperation(
     builtMessages.push({
       role: message.role,
       content: renderedContent,
+      ...time,
     });
   }
   return builtMessages;

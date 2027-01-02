@@ -30,6 +30,7 @@ import { getRunPublisher, getNeuronRegistry, getMcpClient, getGraphRegistry, get
 import { decideWorkspace, workspaceGroups, addDerivedGrant, recordWorkspaceCheckout, revokeCheckoutGrants, repoSlug, listShippedPullRequests } from '../../../permissions/workspace-grants';
 import { listSavedLibraryFiles } from '../../../tools/native/library-upload';
 import { CapabilityDeniedError } from '../../../permissions/types';
+import { messageTimeSettings, modelMessage, scalarTime, sentTime, timesFor } from '../../../conversation/message-times';
 import { AIMessage, HumanMessage } from '@langchain/core/messages';
 import {
   resolveToolStrategy,
@@ -1392,7 +1393,7 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
           // never sees a callback for them (providers execute them
           // server-side), so they cannot count toward maxToolIterations.
           const resolved = await resolveTools(clientRefs, state);
-          const opening = await buildBaseMessagesForToolLoop(config, state, promptAttachments, (list) => withFiles(list, true));
+          const opening = await buildOpening(config, state, promptAttachments, withFiles, true);
           const finalContent = await runNativeToolUseLoop({
             config,
             state,
@@ -1462,79 +1463,8 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
       }
     }
 
-    // Check if userPrompt is a reference to an existing messages array
-    // Pattern: {{state.messages}} or {{state.someMessagesField}} or {{state.data.messages}}
-    const messagesFieldMatch = config.userPrompt.match(messageReference);
-    let messages: any[];
-
-    if (messagesFieldMatch) {
-      // User prompt is a direct reference to a messages field (e.g., {{state.messages}})
-      const fieldName = messagesFieldMatch[1];
-      console.log('[NeuronExecutor] ====== MESSAGES FIELD MODE ======');
-      console.log('[NeuronExecutor] Field name:', fieldName);
-
-      const messagesArray = getNestedProperty(state, fieldName);
-
-      // Debug: log what we got
-      console.log('[NeuronExecutor] Looking for messages at field:', fieldName);
-      console.log('[NeuronExecutor] state.data keys:', state.data ? Object.keys(state.data) : 'no data');
-      console.log(
-        '[NeuronExecutor] messagesArray type:',
-        typeof messagesArray,
-        Array.isArray(messagesArray) ? 'is array' : 'not array'
-      );
-
-      if (Array.isArray(messagesArray)) {
-        messages = [...await withFiles(messagesArray, false)]; // New array: state is not mutated
-
-        // Audio of the run goes to the last user message, when configured or
-        // together with a picture.
-        if (config.audioInput || config.imageInput || config.multimodal || promptAttachments.some(isImageAttachment)) {
-          addAudioToLastUserMessage(messages, config, state);
-        }
-      } else {
-        // The field resolved to a non-array (string, undefined, etc.).
-        // Fall through to standard template rendering rather than throwing —
-        // the intent is a string userPrompt like {{state.data.task}}, not a
-        // messages-array reference.  Treat it as regular template interpolation.
-        console.log('[NeuronExecutor] userPrompt field resolved to non-array, treating as string prompt', {
-          fieldName,
-          type: typeof messagesArray
-        });
-        const resolvedPrompt = messagesArray != null ? String(messagesArray) : renderTemplate(config.userPrompt, state);
-        messages = [];
-        const multimodalMsg = buildMultimodalMessage(config, resolvedPrompt, state, promptAttachments);
-        if (multimodalMsg) {
-          messages.push(multimodalMsg);
-        } else {
-          messages.push({ role: 'user', content: resolvedPrompt });
-        }
-      }
-
-    } else {
-      const userPrompt = renderTemplate(config.userPrompt, state);
-
-      if (DEBUG)
-        console.log('[NeuronExecutor] Building messages from templates', {
-          neuronId: neuronId,
-          outputField: config.outputField
-        });
-
-      // Build messages — try multimodal first when configured
-      messages = [];
-
-      // Attempt to build a multimodal HumanMessage (audio + image content parts)
-      const multimodalMessage = buildMultimodalMessage(config, userPrompt, state, promptAttachments);
-      if (multimodalMessage) {
-        messages.push(multimodalMessage);
-        console.log('[NeuronExecutor] Using multimodal HumanMessage for LLM call');
-      } else {
-        messages.push({ role: 'user', content: userPrompt });
-      }
-    }
-
-    applySystemPrompt(messages, config, state);
-    messages = normalizeMessages(messages);
+    const opening = await buildOpening(config, state, promptAttachments, withFiles, false);
+    let messages = forModel(config, state)(opening.messages);
     if (config.laneCheckIn) messages = appendToLastUser(messages, checkInText(promptsFor(state, config).lane));
     if (ask) messages = appendToLastUser(messages, ask);
 
@@ -1631,19 +1561,6 @@ async function executeAgentTurn(config: NeuronStepConfig, state: any, abortSigna
       // Always use streaming internally for 10-20% performance improvement
       // The streamToUser flag controls whether chunks reach the client
       console.log('[NeuronExecutor] ====== ENTERING STREAMING PATH ======');
-
-      // DEBUG: Log RAW messages BEFORE any normalization to find duplication source
-      console.log('[NeuronExecutor] RAW messages BEFORE normalization:', {
-        count: messages.length,
-        roles: messages.map((m: any) => m.role),
-        // Show content previews to identify duplicates
-        previews: messages.map((m: any, i: number) => ({
-          idx: i,
-          role: m.role,
-          contentStart: textOf(m.content).substring(0, 80),
-          contentLength: m.content?.length
-        }))
-      });
 
       // Normalize messages to prevent consecutive same-role messages (causes Ollama to hang)
       const normalizedMessages = normalizeMessages(messages);
@@ -2035,39 +1952,70 @@ async function neuronStepError(error: unknown, config: NeuronStepConfig, state: 
 // =============================================================================
 
 /**
- * Build the initial message list for the tool-use loop.
- *
- * Reuses the existing template-rendering logic — system prompt, multimodal
- * upgrade, messages-array mode, system prefix injection — but returns a
- * plain message array suitable for repeated calls in the loop instead of
- * mutating the executor's local `messages` variable. `person`: what the person
- * said, message by message, before those in a row became one.
+ * Plain and tool calls share one opening. Keep individual turns and their raw
+ * text for resume. Only join adjacent messages after each has its own time.
  */
-async function buildBaseMessagesForToolLoop(
+async function buildOpening(
   config: NeuronStepConfig,
   state: any,
   promptAttachments: AttachmentRef[],
-  withFiles: (messages: any[]) => Promise<any[]>,
+  withFiles: (messages: any[], tools: boolean) => Promise<any[]>,
+  tools: boolean,
 ): Promise<{ messages: any[]; person: PersonMessage[] }> {
-  const fieldName = config.userPrompt.match(messageReference)?.[1];
-  const value = fieldName ? getNestedProperty(state, fieldName) : undefined;
+  const field = config.userPrompt.match(messageReference)?.[1];
+  const value = field ? getNestedProperty(state, field) : undefined;
+  const timed = messageTimeSettings(config, state);
   let messages: any[];
   let person: PersonMessage[];
   if (Array.isArray(value)) {
-    messages = [...await withFiles(value)];
-    addAudioToLastUserMessage(messages, config, state);
-    person = messages.flatMap((m, i): PersonMessage[] => {
+    messages = [...await withFiles(value, tools)];
+    if (tools || config.audioInput || config.imageInput || config.multimodal || promptAttachments.some(isImageAttachment)) {
+      addAudioToLastUserMessage(messages, config, state);
+    }
+    person = tools ? messages.flatMap((m, i): PersonMessage[] => {
       const raw = value[i] ?? m;
-      return isUserMessage(m) ? [{ key: messageKey(raw), content: m.content }] : [];
-    });
+      return isUserMessage(m) ? [{
+        key: messageKey(raw), content: m.content, ...(timed && sentTime(raw.sentAtMs ?? raw.timestamp)),
+      }] : [];
+    }) : [];
   } else {
     const text = value != null ? String(value) : renderTemplate(config.userPrompt, state);
     const message = buildMultimodalMessage(config, text, state, promptAttachments) ?? { role: 'user', content: text };
-    messages = [message];
-    person = [{ key: messageKey({ content: text }), content: message.content }];
+    const time = timed ? sentTime(scalarTime(text, state)) : {};
+    messages = [Object.assign(message, time)];
+    person = tools ? [{ key: messageKey({ content: text }), content: message.content, ...time }] : [];
   }
   applySystemPrompt(messages, config, state);
-  return { messages: normalizeMessages(messages), person };
+  if (timed) {
+    messages = messages.map(m => m.timestamp === undefined ? m : { ...m, ...sentTime(m.timestamp) });
+  } else {
+    messages = normalizeMessages(messages.map(m => modelMessage(m, undefined)));
+  }
+  return { messages, person };
+}
+
+/** The loop checkpoints its raw list. Render a copy only at the provider boundary.
+ * Tool calls and results must keep their LangChain classes and separate ids. */
+function forModel(config: NeuronStepConfig, state: any): (messages: any[]) => any[] {
+  const times = timesFor(config, state);
+  if (!times) return messages => messages;
+  const instruction = promptsFor(state, config).memory.messageTimeInstruction;
+  return messages => {
+    const opening: any[] = [];
+    const output: any[] = [];
+    for (const message of messages) {
+      if (message.role === 'tool' || message.type === 'tool' || message.tool_calls?.length) {
+        output.push(...normalizeMessages(opening), message);
+        opening.length = 0;
+      } else {
+        opening.push(modelMessage(message, times));
+      }
+    }
+    output.push(...normalizeMessages(opening));
+    if (output[0]?.role !== 'system') output.unshift({ role: 'system', content: instruction });
+    else if (!output[0].content.endsWith(instruction)) output[0].content += '\n\n' + instruction;
+    return output;
+  };
 }
 
 /**
@@ -2078,10 +2026,10 @@ function addAudioToLastUserMessage(messages: any[], config: NeuronStepConfig, st
   const audio = buildMultimodalMessage(config, '', state, [])?.content;
   const last = messages.map((m) => m?.role === 'user' || m instanceof HumanMessage).lastIndexOf(true);
   if (!Array.isArray(audio) || last === -1) return;
-  const { content } = messages[last];
-  messages[last] = new HumanMessage({
+  const { content, sentAtMs, timestamp } = messages[last];
+  messages[last] = Object.assign(new HumanMessage({
     content: [...audio, ...(Array.isArray(content) ? content : content ? [{ type: 'text', text: content }] : [])] as any,
-  });
+  }), sentTime(sentAtMs ?? timestamp));
 }
 
 /**
@@ -2526,13 +2474,15 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
   const lostPictures = tracker.files(args.person);
   const messages: any[] = tracker.seed(baseMessages, {
     person: args.person,
+    timed: !!messageTimeSettings(config, state),
     pictures: lostPictures.length ? await args.picturesOf?.(lostPictures) : undefined,
   });
 
+  const renderMessages = forModel(config, state);
   // One affinity key for the whole loop — derived from the opening, which the
   // loop never changes.
   const cacheKeyOptions = args.promptCacheKeyScope
-    ? promptCacheKeyInvokeOptions(derivePromptCacheKey(args.promptCacheKeyScope, messages))
+    ? promptCacheKeyInvokeOptions(derivePromptCacheKey(args.promptCacheKeyScope, renderMessages(messages)))
     : undefined;
 
   let lastToolResult: unknown = undefined;
@@ -2562,7 +2512,8 @@ async function runNativeToolUseLoopCore(args: NativeToolUseLoopArgs, tracker: St
     let written = '';
     let used: any;
     try {
-      const sent = await earlierPictures.send(messages, (list): Promise<any> => {
+      const sent = await earlierPictures.send(messages, (raw): Promise<any> => {
+        const list = renderMessages(raw);
         // Mark the system block, and (from the second iteration on, once the
         // list holds an assistant turn + tool results) the history prefix, so
         // each iteration re-reads the previous one instead of re-paying for it.

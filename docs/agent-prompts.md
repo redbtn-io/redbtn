@@ -56,6 +56,8 @@ For Copilot SDK, set `config.prompts.copilot.replaceIdentity` to `true` on a gra
 
 ## Owner settings
 
+See [send times in model requests](message-times.md) for the optional graph and neuron setting and when to remove the system date.
+
 * Set graph config.nodeSystemPrefix with {{nodeName}}, {{ordinal}} and {{date}}. Set config.initialSystemMessage with {{device}}, {{application}} and {{date}} for steps that read data.systemMessage. Both are empty by default. Slots are substituted once without executing expressions.
 * RunOptions.graphId selects the requested graph. The account defaultGraphId supplies an omitted choice and the fallback for chat. RunOptions.fallbackGraphId selects a different backup, or null to disable. Only a missing or denied graph gets a second lookup. Automations and compilation errors fail directly.
 * Open engineConfig with _id equal to prompts. The full shipped record lives in src/lib/config/prompts.defaults.json. Copy just the sections or fields you want into graph config.prompts or a step's config.prompts. Step values win over graph values, then system values. Invalid fields inherit. Database changes refresh within a minute.

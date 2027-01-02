@@ -42,6 +42,7 @@ const graphConfigSchema = new Schema({
   nodeSystemPrefix: String,
   initialSystemMessage: String,
   prompts: Schema.Types.Mixed,
+  messageTimes: Schema.Types.Mixed,
   maxReplans: { type: Number, default: 3 },
   maxSearchIterations: { type: Number, default: 5 },
   timeout: { type: Number },

@@ -148,8 +148,8 @@ import * as os from 'os';
 import * as crypto from 'crypto';
 
 import type { NeuronStepConfig } from '../types';
-import { renderTemplate, getNestedProperty } from '../templateRenderer';
-import { attachmentsAsText } from './messageAttachments';
+import { renderTemplate } from '../templateRenderer';
+import { cliPrompt, cliSystem } from './cliPrompt';
 import { resolveTools, partitionToolRefs } from '../../../tools/tool-resolver';
 import {
   startRunToolBridge,
@@ -1535,7 +1535,7 @@ export async function runAgyCliStep(
         : mount.tree;
     const preamble = BRIDGE_PREAMBLE.replace('%TREE%', preambleTree);
     const systemPrompt = buildSystemPrompt(config, state, preamble);
-    const userPrompt = resumeTracker.userPrompt(buildUserPrompt(config, state));
+    const userPrompt = resumeTracker.userPrompt(cliPrompt(config, state));
     const prompt = `=== SYSTEM INSTRUCTIONS ===\n${systemPrompt}\n=== END SYSTEM INSTRUCTIONS ===\n\n${userPrompt}`;
 
     const promptBytes = Buffer.byteLength(prompt, 'utf8');
@@ -2125,41 +2125,7 @@ function buildSystemPrompt(config: NeuronStepConfig, state: AnyObject, preamble:
   }
   const instructions = state?.data?.workspaceInstructions;
   if (typeof instructions === 'string' && instructions.trim()) parts.push(instructions);
-  return parts.join('\n\n');
-}
-
-/**
- * User prompt. A `userPrompt` that is a bare reference to a messages array is
- * serialised as `role: content` turns — the CLI takes one prompt, not a list.
- */
-function buildUserPrompt(config: NeuronStepConfig, state: AnyObject): string {
-  const match = config.userPrompt?.match(/^\{\{state\.([\w.]+)\}\}$/);
-  if (match) {
-    const value = attachmentsAsText(getNestedProperty(state, match[1]), config, state);
-    if (Array.isArray(value)) {
-      return value
-        .map((msg: AnyObject) => {
-          const role = msg?.role || msg?._getType?.() || 'user';
-          return `${role}: ${flattenContent(msg?.content)}`;
-        })
-        .filter((line) => line.trim().length > 2)
-        .join('\n\n');
-    }
-  }
-  return renderTemplate(config.userPrompt, state);
-}
-
-function flattenContent(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((part: AnyObject) =>
-        typeof part === 'string' ? part : part?.type === 'text' ? (part.text ?? '') : '',
-      )
-      .filter(Boolean)
-      .join('\n');
-  }
-  return content == null ? '' : String(content);
+  return cliSystem(parts, config, state);
 }
 
 /**

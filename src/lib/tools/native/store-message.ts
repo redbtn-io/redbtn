@@ -162,7 +162,7 @@ const storeMessage: NativeToolDefinition = {
         id: finalMessageId,
         role,
         content,
-        timestamp: Date.now(),
+        timestamp: startTime, // Receipt, before access checks and storage I/O.
         toolExecutions: toolExecutions as any,
       };
 

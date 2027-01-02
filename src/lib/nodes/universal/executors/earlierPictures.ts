@@ -10,6 +10,7 @@
  * Remembered in this process only: another worker finds out with one refused
  * request of its own.
  */
+import { sentTime } from '../../../conversation/message-times';
 import { HumanMessage } from '@langchain/core/messages';
 import { LRUCache } from 'lru-cache';
 import { errorText, httpStatusOf } from './neuronFallback';
@@ -66,6 +67,6 @@ export class EarlierPictures {
     const parts = message.content.map((p: unknown) => (this.parts.has(p) ? { type: 'text', text: this.parts.get(p)?.line } : p));
     // Plain text where nothing else is left: a model that cannot see may take only that.
     const content = parts.every((p: any) => p?.type === 'text') ? parts.map((p: any) => p.text).join('\n') : parts;
-    return message instanceof HumanMessage ? new HumanMessage({ content }) : { ...message, content };
+    return message instanceof HumanMessage ? Object.assign(new HumanMessage({ content, ...(message.name ? { name: message.name } : {}) }), sentTime((message as { sentAtMs?: number }).sentAtMs)) : { ...message, content };
   }
 }

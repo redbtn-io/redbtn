@@ -25,7 +25,8 @@ import { countTokens, freeTiktoken } from '../utils/tokenizer';
 import { StoredToolExecution } from './database';
 import { storedMessageKind, type ResponseKind } from '../conversation/response-kind';
 import { storedAttachments, withAttachmentLines, type AttachmentRef } from '../conversation/attachments';
-import { inReadingOrder, messageOrigin, messageTime, withCurrentLast, type CurrentTurn } from '../conversation/message-order';
+import { storedTime } from '../conversation/message-times';
+import { inReadingOrder, messageOrigin, withCurrentLast, type CurrentTurn } from '../conversation/message-order';
 import {
   assertUsableConversationId,
   isUsableConversationId,
@@ -44,7 +45,7 @@ export interface ConversationMessage {
    * different people as "User".
    */
   senderId?: string;
-  timestamp: number;
+  timestamp?: number;
   thinking?: string; // Optional thinking/reasoning text
   toolExecutions?: StoredToolExecution[]; // Tool executions for this message
   /**
@@ -71,7 +72,7 @@ function toConversationMessage(m: Record<string, any>): ConversationMessage {
     role: m.role,
     content: m.content ?? '',
     senderId: typeof m.senderId === 'string' ? m.senderId : undefined,
-    timestamp: messageTime(m.timestamp) ?? Date.now(),
+    timestamp: storedTime(m.timestamp),
     thinking: typeof m.thinking === 'string' ? m.thinking : undefined,
     toolExecutions: Array.isArray(m.toolExecutions) ? m.toolExecutions : [],
     ...(kind ? { kind } : {}),
@@ -300,7 +301,7 @@ export class MemoryManager {
                   id: message.id,
                   role: message.role,
                   content: message.content,
-                  timestamp: new Date(message.timestamp),
+                  ...(message.timestamp !== undefined ? { timestamp: new Date(message.timestamp) } : {}),
                   thinking: message.thinking ?? '',
                   toolExecutions: message.toolExecutions ?? [],
                   metadata: {},

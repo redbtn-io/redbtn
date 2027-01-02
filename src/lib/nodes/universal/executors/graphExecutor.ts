@@ -224,6 +224,7 @@ export async function executeGraph(
         subInput.data[MODEL_DRIVEN_STATE_KEY] = true;
     }
     if (subInput.callerUserId) subInput.data.callerUserId = subInput.callerUserId;
+    if (state.data?.timeZone) subInput.data.timeZone = state.data.timeZone;
     subInput.data.accountTier = state.data?.accountTier;
     subInput.data.defaultNeuronId = state.data?.defaultNeuronId;
     subInput.data.defaultWorkerNeuronId = state.data?.defaultWorkerNeuronId;

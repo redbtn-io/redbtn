@@ -69,6 +69,8 @@ export interface ErrorHandlingConfig {
  * - Supports nested paths: {{state.user.name}}
  */
 export interface NeuronStepConfig {
+    /** Overrides the graph's model-only message times. */
+    messageTimes?: import('../../conversation/message-times').MessageTimes | `{{parameters.${string}}}`;
     prompts?: import('../../config/prompts').PromptOverrides;
     /**
      * Engine-internal, never read from graph config: this attempt is a lane
@@ -528,6 +530,7 @@ export interface TransformStepConfig {
      */
     messages?: Array<{
         role: string;
+        timestamp?: number | string;
         /**
          * Either a string (renderTemplate applies) OR a parts array
          * forwarded untouched — used for multimodal user messages whose

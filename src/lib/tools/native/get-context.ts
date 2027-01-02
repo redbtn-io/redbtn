@@ -394,7 +394,7 @@ const getContext: NativeToolDefinition = {
         for (const msg of recentMessages) {
           const who = labelFor(msg) || msg.role.toUpperCase();
           text += fillSlots(memory.formattedMessage, {
-            who, date: new Date(msg.timestamp).toISOString(), text: withAttachmentLines(msg.content, msg.attachments),
+            who, date: msg.timestamp === undefined ? '' : new Date(msg.timestamp).toISOString(), text: withAttachmentLines(msg.content, msg.attachments),
           });
         }
         return { content: [{ type: 'text', text }] };
@@ -420,6 +420,7 @@ const getContext: NativeToolDefinition = {
             role: msg.role,
             content,
             ...(who ? { name: who } : {}),
+            ...(msg.timestamp !== undefined ? { sentAtMs: msg.timestamp } : {}),
             // References only: the neuron step loads the pictures when it calls the model.
             ...(msg.attachments ? { attachments: msg.attachments } : {}),
           });

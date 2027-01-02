@@ -67,8 +67,8 @@ import * as readline from 'readline';
 
 import type { NeuronStepConfig } from '../types';
 import { CLAUDE_CODE_EFFORT_LEVELS, DEFAULT_CLAUDE_CODE_EFFORT } from '../../../types/neuron';
-import { renderTemplate, getNestedProperty } from '../templateRenderer';
-import { attachmentsAsText } from './messageAttachments';
+import { renderTemplate } from '../templateRenderer';
+import { cliPrompt, cliSystem } from './cliPrompt';
 import { resolveTools, partitionToolRefs } from '../../../tools/tool-resolver';
 import {
   startRunToolBridge,
@@ -1504,7 +1504,7 @@ export async function runClaudeCodeStep(
     const systemPrompt = buildSystemPrompt(config, state, preamble);
     // A continued step gets the new prompt behind the interrupt notice; its
     // earlier work is in the resumed session itself.
-    const userPrompt = resumeTracker.userPrompt(buildUserPrompt(config, state));
+    const userPrompt = resumeTracker.userPrompt(cliPrompt(config, state));
 
     const systemFitsInArgv =
       Buffer.byteLength(systemPrompt, 'utf8') <= MAX_SYSTEM_PROMPT_ARG_BYTES;
@@ -2096,42 +2096,7 @@ function buildSystemPrompt(config: NeuronStepConfig, state: AnyObject, preamble:
   }
   const instructions = state?.data?.workspaceInstructions;
   if (typeof instructions === 'string' && instructions.trim()) parts.push(instructions);
-  return parts.join('\n\n');
-}
-
-/**
- * User prompt. A `userPrompt` that is a bare reference to a messages array
- * (`{{state.data.messages}}`) is serialised as `role: content` turns — the CLI
- * takes one prompt on stdin, not a message list.
- */
-function buildUserPrompt(config: NeuronStepConfig, state: AnyObject): string {
-  const match = config.userPrompt?.match(/^\{\{state\.([\w.]+)\}\}$/);
-  if (match) {
-    const value = attachmentsAsText(getNestedProperty(state, match[1]), config, state);
-    if (Array.isArray(value)) {
-      return value
-        .map((msg: AnyObject) => {
-          const role = msg?.role || msg?._getType?.() || 'user';
-          return `${role}: ${flattenContent(msg?.content)}`;
-        })
-        .filter((line) => line.trim().length > 2)
-        .join('\n\n');
-    }
-  }
-  return renderTemplate(config.userPrompt, state);
-}
-
-function flattenContent(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((part: AnyObject) =>
-        typeof part === 'string' ? part : part?.type === 'text' ? (part.text ?? '') : '',
-      )
-      .filter(Boolean)
-      .join('\n');
-  }
-  return content == null ? '' : String(content);
+  return cliSystem(parts, config, state);
 }
 
 /** The session's transcript file(s) under a CLAUDE_CONFIG_DIR/projects tree. */
