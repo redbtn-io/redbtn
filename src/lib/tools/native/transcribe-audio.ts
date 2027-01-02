@@ -8,7 +8,7 @@
  *   - audioBase64 OR audioUrl   (one of the two is required)
  *   - mimeType                  (required — e.g. 'audio/wav', 'audio/webm')
  *   - language?                 (default 'auto')
- *   - provider?                 (default: STT_PROVIDER env, else 'whisper')
+ *   - provider?                 (default: STT_PROVIDER env, else media.sttProvider)
  *
  * Output:
  *   { text, language, provider, segments?: [{ start, end, text }] }
@@ -44,7 +44,6 @@ import type { NativeToolDefinition, NativeToolContext, NativeMcpResult } from '.
 import { safeFetch, SsrfBlockedError } from '../../net/ssrf-guard';
 import { callerIsTrusted, ssrfBlockedResult } from './_outbound-url';
 import {
-  defaultSttProvider,
   isSttProvider,
   SttError,
   STT_PROVIDERS,
@@ -188,7 +187,7 @@ function normaliseSegments(
 const transcribeAudioTool: NativeToolDefinition = {
   annotations: reads(),
   description:
-    'Transcribe audio to text. Accepts base64 audio or a URL; supports per-segment timestamps when the upstream returns them. Recognises with a local Whisper service by default, or with Gemini or OpenAI when asked. ' +
+    'Transcribe audio to text. Accepts base64 audio or a URL; supports per-segment timestamps when the upstream returns them. Uses the configured recogniser unless a provider is specified. ' +
     'When audioUrl is used it must be a public internet host: the request is refused when the host resolves to a private, loopback or link-local address at request time, and every redirect hop is re-checked.',
   server: 'voice',
   inputSchema: {
@@ -220,7 +219,7 @@ const transcribeAudioTool: NativeToolDefinition = {
         type: 'string',
         enum: [...STT_PROVIDERS],
         description:
-          "Which engine transcribes. 'whisper' (default) is a local service and keeps the audio on the LAN; 'gemini' and 'openai' are cloud APIs and are billed.",
+          "Which engine transcribes. 'whisper' is a local service and keeps the audio on the LAN; 'gemini' and 'openai' are cloud APIs and are billed.",
       },
     },
     required: ['mimeType'],
@@ -240,15 +239,12 @@ const transcribeAudioTool: NativeToolDefinition = {
 
     // An unrecognised provider is a validation error, not a silent substitution:
     // the caller is choosing whether its audio leaves the LAN.
-    let provider: SttProvider = defaultSttProvider();
-    if (args.provider !== undefined && args.provider !== null) {
-      if (!isSttProvider(args.provider)) {
-        return fail({
-          error: `provider must be one of ${STT_PROVIDERS.join(', ')}`,
-          code: 'VALIDATION',
-        });
-      }
-      provider = args.provider;
+    const provider = args.provider ?? undefined;
+    if (provider !== undefined && !isSttProvider(provider)) {
+      return fail({
+        error: `provider must be one of ${STT_PROVIDERS.join(', ')}`,
+        code: 'VALIDATION',
+      });
     }
 
     const language = typeof args.language === 'string' && args.language.trim()
@@ -282,7 +278,7 @@ const transcribeAudioTool: NativeToolDefinition = {
     }
 
     console.log(
-      `[transcribe_audio] provider=${provider} mimeType=${resolvedMime} ` +
+      `[transcribe_audio] provider=${provider ?? 'default'} mimeType=${resolvedMime} ` +
         `language=${language} bytes=${buffer.length}`,
     );
 

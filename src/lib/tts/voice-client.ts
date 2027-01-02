@@ -9,7 +9,7 @@
  * @module lib/tts/voice-client
  */
 
-import { synthesize, isTtsAvailable, type SynthesizeOptions } from './synthesizer';
+import { synthesize, isTtsAvailable } from './synthesizer';
 import { transcribe, isSttAvailable, type TranscribeOptions, type TranscribeResult } from './transcriber';
 import { AudioStreamPipeline, type AudioStreamPipelineOptions } from './audio-stream';
 import type { RunPublisher } from '../run/run-publisher';
@@ -22,7 +22,7 @@ export interface VoiceClientOptions {
   ttsUrl?: string;
   /** STT (Whisper) endpoint URL. Default: env STT_URL or http://192.168.1.3:8787 */
   sttUrl?: string;
-  /** Default voice for TTS synthesis (default: 'af_heart') */
+  /** Override the configured Kokoro voice for this client */
   voice?: string;
   /** Default speech speed multiplier (default: 1.0) */
   speed?: number;
@@ -58,13 +58,13 @@ const DEFAULT_STT_URL = 'http://192.168.1.3:8787';
 export class VoiceClient {
   private readonly ttsUrl: string;
   private readonly sttUrl: string;
-  private readonly defaultVoice: string;
+  private readonly defaultVoice?: string;
   private readonly defaultSpeed: number;
 
   constructor(options: VoiceClientOptions = {}) {
     this.ttsUrl = options.ttsUrl || process.env.TTS_URL || DEFAULT_TTS_URL;
     this.sttUrl = options.sttUrl || process.env.STT_URL || DEFAULT_STT_URL;
-    this.defaultVoice = options.voice || 'af_heart';
+    this.defaultVoice = options.voice || undefined;
     this.defaultSpeed = options.speed || 1.0;
   }
 

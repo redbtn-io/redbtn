@@ -37,7 +37,7 @@ describe('loading', () => {
 
   it('serves stored values once loaded', async () => {
     __setModelConfigForTests({ media: { tts: 'new-tts' } });
-    expect(currentModelConfig().media.tts).toBe('new-tts');
+    expect((await currentModelConfig()).media.tts).toBe('new-tts');
     expect((await loadModelConfig()).media.tts).toBe('new-tts');
   });
 });

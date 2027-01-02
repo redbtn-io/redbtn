@@ -1,20 +1,19 @@
 import { describe, expect, test } from 'vitest';
 import {
   geminiTtsPrompt,
-  GEMINI_TTS_FALLBACK_HEADER,
   isGeminiTextInsteadOfSpeechError,
 } from '../../src/lib/tools/native/synthesize-speech';
 
 describe('geminiTtsPrompt', () => {
-  test('sends the transcript bare by default, so no instruction can be spoken', () => {
-    expect(geminiTtsPrompt('Hey Red, count to eight.')).toBe('Hey Red, count to eight.');
-    expect(geminiTtsPrompt('')).toBe('');
-    expect(geminiTtsPrompt(undefined as unknown as string)).toBe('');
+  test('sends the transcript bare by default, so no instruction can be spoken', async () => {
+    expect(await geminiTtsPrompt('Hey Red, count to eight.')).toBe('Hey Red, count to eight.');
+    expect(await geminiTtsPrompt('')).toBe('');
+    expect(await geminiTtsPrompt(undefined as unknown as string)).toBe('');
   });
 
-  test('the fallback puts direction in labelled sections ahead of the transcript', () => {
-    const out = geminiTtsPrompt('ok', true);
-    expect(out).toBe(GEMINI_TTS_FALLBACK_HEADER + 'ok');
+  test('the fallback puts direction in labelled sections ahead of the transcript', async () => {
+    const out = await geminiTtsPrompt('ok', true);
+    expect(out).toBe("### DIRECTOR'S NOTES\nNeutral, natural narrator. Speak only the transcript below.\n\n### TRANSCRIPT\nok");
     expect(out).toContain('### TRANSCRIPT\nok');
     expect(out).not.toMatch(/exactly as written|adding nothing/i);
   });

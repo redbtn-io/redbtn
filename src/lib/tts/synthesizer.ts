@@ -8,14 +8,13 @@
  * @module lib/tts/synthesizer
  */
 
+import { loadModelConfig, SHIPPED_MODEL_CONFIG } from '../config/model-config';
+
 /** Default Kokoro TTS base URL */
 const DEFAULT_TTS_BASE = 'http://192.168.1.6:8880';
 
-/**
- * Canonical default voice for all Kokoro TTS calls.
- * Import this constant in every consumer to keep a single source of truth.
- */
-export const KOKORO_DEFAULT_VOICE = 'af_heart';
+/** @deprecated Shipped value only. Omit voice to use the configured default. */
+export const KOKORO_DEFAULT_VOICE = SHIPPED_MODEL_CONFIG.media.ttsKokoroVoice;
 
 /** TTS path on the Kokoro endpoint (OpenAI-compatible) */
 const TTS_SPEECH_PATH = '/v1/audio/speech';
@@ -48,7 +47,7 @@ const TTS_TIMEOUT_MS = 15000;
  * Options for TTS synthesis
  */
 export interface SynthesizeOptions {
-  /** Voice to use (default: 'af_heart') */
+  /** Override the configured Kokoro voice */
   voice?: string;
   /** Speech speed multiplier (default: 1.0) */
   speed?: number;
@@ -84,8 +83,9 @@ export async function synthesize(
   text: string,
   options: SynthesizeOptions = {},
 ): Promise<Buffer> {
+  const { media } = await loadModelConfig();
   const {
-    voice = KOKORO_DEFAULT_VOICE,
+    voice = media.ttsKokoroVoice,
     speed = 1.0,
     endpoint,
     signal: callerSignal,
@@ -111,7 +111,7 @@ export async function synthesize(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model: 'kokoro',
+        model: media.ttsKokoro,
         input: text,
         voice,
         speed,
@@ -156,6 +156,7 @@ export async function isTtsAvailable(
 ): Promise<boolean> {
   const resolvedEndpoint = resolveTtsEndpoint(endpoint);
   try {
+    const { media } = await loadModelConfig();
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 5000);
     try {
@@ -163,9 +164,9 @@ export async function isTtsAvailable(
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          model: 'kokoro',
+          model: media.ttsKokoro,
           input: 'test',
-          voice: KOKORO_DEFAULT_VOICE,
+          voice: media.ttsKokoroVoice,
           speed: 1.0,
           response_format: 'mp3',
         }),

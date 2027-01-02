@@ -54,6 +54,16 @@ const CHANGED: Record<string, { why: string; at?: RegExp; now?: (outcome: any, w
     },
   },
   'job: a list in data.options': { why: 'a subgraph gets the list, not an object made of it', at: /\/(options|resultLength): / },
+  // The first tool of the run that needs the model config reads it, and the others use what it read.
+  'synthesize_speech in a run': {
+    why: 'speech synthesis reads the configured provider, model and voice before its first request',
+    added: { 0: ['db', 'engineConfig', 'findOne', { _id: 'models' }, { maxTimeMS: 2000 }] },
+  },
+  'tts_synthesize in a run': {
+    why: 'synthesize_speech has read the model config before; the request to Gemini is the same',
+    at: /^\/sent\//,
+    now: ({ sent }) => !differences(recorded['tts_synthesize in a run'].sent.slice(1), sent).length,
+  },
 };
 
 /** Long texts by their beginning and a fingerprint, so the record stays readable. */

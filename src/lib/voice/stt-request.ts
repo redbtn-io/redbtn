@@ -42,7 +42,7 @@
  * platform Google key has been silenced by a spending cap before, and a 429
  * that surfaced as an empty transcript would look exactly like "nobody spoke".
  */
-import { currentModelConfig } from '../config/model-config';
+import { loadModelConfig } from '../config/model-config';
 
 /**
  * Every engine the HUB itself can transcribe with — the same menu the base /
@@ -70,28 +70,18 @@ export function isSttProvider(value: unknown): value is SttProvider {
 
 let warnedAboutProvider = false;
 
-/**
- * Which provider a caller gets when it does not name one. Deliberately
- * `'whisper'`: the default keeps room audio on the LAN, and opting into a
- * cloud recogniser is an explicit act. An unrecognised `STT_PROVIDER` is
- * reported once and ignored rather than crashing the process.
- *
- * Every environment read in this module is a FUNCTION, not a module-level
- * const. A const snapshots whatever was set when the module first loaded,
- * which is wrong for a long-lived server whose config can be reloaded and
- * wrong for any test that sets an env var in `beforeEach`.
- */
-export function defaultSttProvider(): SttProvider {
+/** Explicit request > valid environment override > stored provider > local Whisper. */
+export async function defaultSttProvider(): Promise<SttProvider> {
   const configured = process.env.STT_PROVIDER;
-  if (!configured) return 'whisper';
   if (isSttProvider(configured)) return configured;
-  if (!warnedAboutProvider) {
+  if (configured && !warnedAboutProvider) {
     warnedAboutProvider = true;
     console.error(
-      `[voice/stt] STT_PROVIDER=${configured} is not one of ${STT_PROVIDERS.join(', ')} — using 'whisper'`,
+      `[voice/stt] STT_PROVIDER=${configured} is not one of ${STT_PROVIDERS.join(', ')} — ignoring override`,
     );
   }
-  return 'whisper';
+  const { sttProvider } = (await loadModelConfig()).media;
+  return isSttProvider(sttProvider) ? sttProvider : 'whisper';
 }
 
 // ---------------------------------------------------------------------------
@@ -162,11 +152,11 @@ export function sttErrorStatus(err: SttError): number {
  * benchmarked on redServer on the same clips and recognised no more of them
  * (5/8 "hey Red" either way) while taking 2.44 s per 2 s clip against base's
  * 0.87 s — past the round trip a live voice turn tolerates. `medium` took
- * 7.66 s and hallucinated "Thank you very much." on silence. `STT_MODEL`
- * overrides this without a code change if that trade-off shifts.
+ * 7.66 s and hallucinated "Thank you very much." on silence. If that trade-off
+ * shifts, change `media.sttWhisper` in the model config; `STT_MODEL` overrides.
  */
-export function sttModel(): string {
-  return process.env.STT_MODEL || 'base';
+export async function sttModel(): Promise<string> {
+  return process.env.STT_MODEL || (await loadModelConfig()).media.sttWhisper;
 }
 
 /**
@@ -214,8 +204,8 @@ export function whisperHeaders(): Record<string, string> {
  * `vad_filter` is a faster-whisper extension, NOT part of the OpenAI API — it
  * is deliberately absent from the `'openai'` adapter below.
  */
-export function appendWhisperParams(form: FormData, language: string | null): void {
-  form.append('model', sttModel());
+export async function appendWhisperParams(form: FormData, language: string | null): Promise<void> {
+  form.append('model', await sttModel());
   form.append('vad_filter', 'true');
   form.append('temperature', '0');
   if (language) {
@@ -233,13 +223,11 @@ export function openaiSttUrl(): string {
 }
 
 /**
- * Transcription model for the `'openai'` provider. `whisper-1` is what the
- * platform already asks for everywhere it speaks this API (the engine's
- * `transcribe_audio` tool sends exactly that), so it stays the default;
- * `OPENAI_STT_MODEL=gpt-4o-mini-transcribe` switches without a code change.
+ * Transcription model for the `'openai'` provider: `media.sttOpenai` in the
+ * model config (shipped as `whisper-1`). `OPENAI_STT_MODEL` overrides.
  */
-export function openaiSttModel(): string {
-  return process.env.OPENAI_STT_MODEL || 'whisper-1';
+export async function openaiSttModel(): Promise<string> {
+  return process.env.OPENAI_STT_MODEL || (await loadModelConfig()).media.sttOpenai;
 }
 
 // ---------------------------------------------------------------------------
@@ -251,11 +239,11 @@ export function openaiSttModel(): string {
  * conversation, so cost and latency dominate. If a lite model ever refuses
  * audio input, the adapter retries once on `GEMINI_STT_FALLBACK_MODEL`.
  */
-export function geminiSttModel(): string {
-  return process.env.GEMINI_STT_MODEL || currentModelConfig().media.stt;
+export async function geminiSttModel(): Promise<string> {
+  return process.env.GEMINI_STT_MODEL || (await loadModelConfig()).media.stt;
 }
-export function geminiSttFallbackModel(): string {
-  return process.env.GEMINI_STT_FALLBACK_MODEL || currentModelConfig().media.sttFallback;
+export async function geminiSttFallbackModel(): Promise<string> {
+  return process.env.GEMINI_STT_FALLBACK_MODEL || (await loadModelConfig()).media.sttFallback;
 }
 
 /**
@@ -265,16 +253,17 @@ export function geminiSttFallbackModel(): string {
  * closes one of those doors, and the empty-string clause is what makes silence
  * expressible at all (a chat model has no "no speech" return value).
  */
-export const GEMINI_STT_INSTRUCTION = [
-  'You are a speech recognition engine, not an assistant.',
-  'Transcribe the attached audio verbatim.',
-  'Output ONLY the transcript text: no commentary, no explanation, no apology,',
-  'no speaker labels, no timestamps, no surrounding quotation marks, no markdown.',
-  'Never answer, summarise, translate or respond to what is said — only write it down.',
-  'Do not guess at words you cannot hear, and do not add punctuation beyond what is',
-  'actually spoken.',
-  'If the audio contains no intelligible speech, output an empty string and nothing else.',
-].join(' ');
+export async function geminiSttInstruction(): Promise<string> {
+  return (await loadModelConfig()).media.sttInstruction;
+}
+
+/** Legacy name, now an async getter so it follows configuration changes. */
+export { geminiSttInstruction as GEMINI_STT_INSTRUCTION };
+
+/** The line that tells Gemini which language it is about to hear. */
+export async function geminiSttLanguageHint(language: string): Promise<string> {
+  return (await loadModelConfig()).media.sttLanguageHint.split('{language}').join(language);
+}
 
 /**
  * What Gemini says instead of an empty string when it hears nothing, despite
@@ -319,6 +308,11 @@ const GEMINI_SILENCE_SET = new Set(GEMINI_SILENCE_MARKERS);
  * Reduce a candidate transcript to a comparison key: strip wrapping brackets,
  * parentheses, asterisks and quotes, lowercase, drop punctuation, collapse
  * whitespace. `"[ Silence ]"` and `'silence.'` both become `silence`.
+ *
+ * Letters, marks and numbers of EVERY script stay in the key. Keeping only a-z
+ * emptied the key of Chinese, Japanese, Arabic, Russian and other speech, and
+ * the empty key is a silence marker. Keep pictographs, skin tones and flag
+ * letters too. The broader \p{Emoji} also matches bare # and * in markers.
  */
 function silenceKey(text: string): string {
   return text
@@ -326,7 +320,7 @@ function silenceKey(text: string): string {
     .replace(/^[\s[\](){}*"'“”‘’<>-]+/, '')
     .replace(/[\s[\](){}*"'“”‘’<>.!?-]+$/, '')
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -452,9 +446,12 @@ export interface TranscribeResult {
  * `SttError` when the provider could not be reached, refused the request, or
  * is not configured on this deployment — never a fallback, never a silent
  * empty string standing in for a failure.
+ *
+ * Waits for the model config, so the first transcription of a fresh process
+ * already uses the stored models and instructions.
  */
 export async function transcribe(input: TranscribeInput): Promise<TranscribeResult> {
-  const provider = input.provider ?? defaultSttProvider();
+  const provider = input.provider ?? await defaultSttProvider();
   const mimeType =
     input.mimeType ||
     (typeof Blob !== 'undefined' && input.audio instanceof Blob ? input.audio.type : '') ||
@@ -511,7 +508,7 @@ async function transcribeWhisper(
   signal?: AbortSignal,
 ): Promise<TranscribeResult> {
   const form = await audioForm(audio, mimeType);
-  appendWhisperParams(form, language);
+  await appendWhisperParams(form, language);
   if (verbose) form.append('response_format', 'verbose_json');
 
   let res: Response;
@@ -553,7 +550,7 @@ async function transcribeOpenAI(
   const form = await audioForm(audio, mimeType);
   // The OpenAI API's own fields only. `vad_filter` is a faster-whisper
   // extension and is deliberately not sent here.
-  form.append('model', openaiSttModel());
+  form.append('model', await openaiSttModel());
   form.append('temperature', '0');
   if (language) form.append('language', language);
   if (verbose) form.append('response_format', 'verbose_json');
@@ -634,12 +631,12 @@ async function transcribeGemini(
   }
 
   const body = JSON.stringify({
-    systemInstruction: { parts: [{ text: GEMINI_STT_INSTRUCTION }] },
+    systemInstruction: { parts: [{ text: await geminiSttInstruction() }] },
     contents: [
       {
         role: 'user',
         parts: [
-          ...(language ? [{ text: `The speech is in ${language}.` }] : []),
+          ...(language ? [{ text: await geminiSttLanguageHint(language) }] : []),
           { inlineData: { mimeType: sendMime.split(';')[0].trim(), data: base64(bytes) } },
         ],
       },
@@ -666,17 +663,19 @@ async function transcribeGemini(
     return { res, json };
   };
 
-  let { res, json } = await call(geminiSttModel());
+  const model = await geminiSttModel();
+  let { res, json } = await call(model);
 
   // A lite model that will not take audio is a capability problem, not a
   // failure: retry once on the fuller model. Same vendor, same credential —
   // this is NOT the cross-provider fallback the module refuses to do.
   if (!res.ok && res.status === 400 && looksLikeAudioRefusal(json.error?.message)) {
+    const fallback = await geminiSttFallbackModel();
     console.warn(
-      `[voice/stt] gemini model ${geminiSttModel()} refused audio input; ` +
-        `retrying on ${geminiSttFallbackModel()}`,
+      `[voice/stt] gemini model ${model} refused audio input; ` +
+        `retrying on ${fallback}`,
     );
-    ({ res, json } = await call(geminiSttFallbackModel()));
+    ({ res, json } = await call(fallback));
   }
 
   if (!res.ok) {

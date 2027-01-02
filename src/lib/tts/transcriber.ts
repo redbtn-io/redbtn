@@ -7,6 +7,7 @@
  *
  * @module lib/tts/transcriber
  */
+import { loadModelConfig } from '../config/model-config';
 
 /** Default Whisper STT endpoint */
 const DEFAULT_STT_ENDPOINT = 'http://192.168.1.3:8787';
@@ -71,7 +72,7 @@ export async function transcribe(
   const arrayBuffer = audio.buffer.slice(audio.byteOffset, audio.byteOffset + audio.byteLength) as ArrayBuffer;
   const blob = new Blob([arrayBuffer], { type: `audio/${ext}` });
   formData.append('file', blob, filename);
-  formData.append('model', 'whisper-1');
+  formData.append('model', (await loadModelConfig()).media.sttTranscriber);
 
   if (language) {
     formData.append('language', language);
@@ -151,7 +152,7 @@ export async function isSttAvailable(
       const wavBuffer = silentWav.buffer.slice(silentWav.byteOffset, silentWav.byteOffset + silentWav.byteLength) as ArrayBuffer;
       const blob = new Blob([wavBuffer], { type: 'audio/wav' });
       formData.append('file', blob, 'test.wav');
-      formData.append('model', 'whisper-1');
+      formData.append('model', (await loadModelConfig()).media.sttTranscriber);
 
       const url = `${endpoint.replace(/\/$/, '')}/v1/audio/transcriptions`;
       const response = await fetch(url, {

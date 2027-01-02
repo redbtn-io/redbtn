@@ -9,6 +9,8 @@
 
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { NativeToolContext } from '../../src/lib/tools/native-registry';
+import { __setModelConfigForTests } from '../../src/lib/config/model-config';
+import ttsSynthesizeTool from '../../src/lib/tools/native/tts-synthesize';
 import synthesizeSpeechTool from '../../src/lib/tools/native/synthesize-speech';
 
 function makeMockContext(overrides?: Partial<NativeToolContext>): NativeToolContext {
@@ -192,6 +194,8 @@ describe('synthesize_speech — gemini happy path', () => {
   let originalApiKey: string | undefined;
   // Track calls we expect to see on the mocked SDK
   let lastConfig: any = null;
+  const prompts: string[] = [];
+  let rejectBare = false;
   // The tool uses `require('@google/genai')` (CJS), so vi.doMock (ESM-only)
   // doesn't intercept it. We replace the entry directly in `require.cache`.
   let originalRequireCache: any = undefined;
@@ -213,6 +217,8 @@ describe('synthesize_speech — gemini happy path', () => {
           models = {
             generateContent: vi.fn(async (config: any) => {
               lastConfig = config;
+              prompts.push(config.contents[0].parts[0].text);
+              if (rejectBare && prompts.length === 1) throw new Error('Model tried to generate text');
               return {
                 candidates: [
                   {
@@ -264,6 +270,35 @@ describe('synthesize_speech — gemini happy path', () => {
     }
     vi.restoreAllMocks();
     lastConfig = null;
+    prompts.length = 0;
+    rejectBare = false;
+    vi.unstubAllEnvs();
+    __setModelConfigForTests(undefined);
+  });
+
+  test('uses the configured provider, model, voice and retry instruction', async () => {
+    vi.stubEnv('GEMINI_TTS_MODEL', '');
+    __setModelConfigForTests({ media: {
+      ttsProvider: 'gemini', tts: 'custom-tts', ttsGeminiVoice: 'Puck',
+      ttsFallbackInstruction: '  Read softly.\n\n### TRANSCRIPT\n ',
+    } });
+    rejectBare = true;
+    const result = await synthesizeSpeechTool.handler({ text: 'Hello' }, makeMockContext());
+    expect(prompts).toEqual(['Hello', 'Read softly.\n\n### TRANSCRIPT\nHello']);
+    expect(lastConfig.model).toBe('custom-tts');
+    expect(lastConfig.config.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName).toBe('Puck');
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ provider: 'gemini', voice: 'Puck', model: 'custom-tts' });
+  });
+
+  test('tts_synthesize stays on Gemini and respects the configured voice and environment model', async () => {
+    vi.stubEnv('GEMINI_TTS_MODEL', 'env-tts');
+    __setModelConfigForTests({ media: { ttsProvider: 'kokoro', tts: 'stored-tts', ttsGeminiVoice: 'Puck' } });
+    const result = await ttsSynthesizeTool.handler({ text: 'Hello' }, makeMockContext());
+    expect(lastConfig.model).toBe('env-tts');
+    expect(lastConfig.config.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName).toBe('Puck');
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ voice: 'Puck', mimeType: 'audio/pcm' });
+    await ttsSynthesizeTool.handler({ text: 'Bye', voice: 'Charon' }, makeMockContext());
+    expect(lastConfig.config.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName).toBe('Charon');
   });
 
   test('provider=gemini, default voice=Kore, format=wav wraps PCM in WAV', async () => {
