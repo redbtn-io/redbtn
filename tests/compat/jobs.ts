@@ -36,6 +36,15 @@ export function jobs(world: ReturnType<typeof openWorld>) {
   const answers = /^(toolOut|sub|whole|seen|mcp|value|after|b|c|x|y|z|systemMessage)$/;
   engine.probe('look', (c) => ({ user: [c.state.userId, c.state.callerUserId], data: Object.fromEntries(Object.entries(c.state.data).filter(([k]) => !answers.test(k))), run: [c.runId, c.state.runId], profile: engine.load('lib/run/contextLookup.js').getCapabilityProfile(c.state)?.name }));
 
+  // A fail-closed resource needs a grant of the account as well as of the graph:
+  // these jobs act for an account that holds what their graphs declare.
+  const accounts = engine.load('lib/accounts/account-doc.js');
+  const load = accounts.loadAccountDoc;
+  const granted = (account: string, job: () => Promise<unknown>) => async () => {
+    accounts.loadAccountDoc = async (id: string) => (id === account ? { capabilityProfile: WIDE } : load(id));
+    try { return await job(); } finally { accounts.loadAccountDoc = load; }
+  };
+
   const all: Record<string, () => Promise<unknown>> = {
     'a chat with a model that uses tools': () => run([graph('chat', [[set('data.greeting', 'Hello {{state.data.query.message}}')], [neuron(['get_global_state', 'mcp:search', 'graph:helper'])]]),
       graph('helper', [[tool('look')], [tool('get_global_state', other)]], { publishAsTool: true })],
@@ -47,10 +56,10 @@ export function jobs(world: ReturnType<typeof openWorld>) {
       [sub('part', { secretNames: ['API'], inputMapping: { q: 'state.data.input.topic' } }), sub('part', {}, 'data.whole')]]), graph('part', [[tool('look')]])],
     { automationRunId: 'ar-1', concurrencySlot: undefined }, { topic: 't', _secrets: { API: 'sk-1', OTHER: 'sk-2' }, _trigger: { type: 'webhook', source: { platform: 'x' } } }),
 
-    'an automation run for its caller': () => run([graph('auto', [
+    'an automation run for its caller': granted('u-2', () => run([graph('auto', [
       [tool('run_command', { command: 'id', environmentId: 'env-ssh' }), tool('some_mcp_tool', { a: 1 }, 'data.mcp')], [sub('part', { inputMapping: { q: 'state.data.q', options: 'state.data.settings' } })], [sub('part')], [tool('workspace_get', { workspaceId: 'ws_1' })],
     ], { capabilities: WIDE }), graph('part', [[tool('look')], [tool('run_command', { command: 'id', environmentId: 'env-ssh' })]])],
-    { connectionIdentityUserId: 'u-2', conversationId: 'conv-1', connectionFetcher: { fetchConnection: async (id: string) => { note('connection', id); return null; }, fetchDefaultConnection: async (id: string) => { note('connection', id); return null; } } }, {}),
+    { connectionIdentityUserId: 'u-2', conversationId: 'conv-1', connectionFetcher: { fetchConnection: async (id: string) => { note('connection', id); return null; }, fetchDefaultConnection: async (id: string) => { note('connection', id); return null; } } }, {})),
 
     'the same with the secrets of its owner': () => run([graph('auto', [[tool('look')], [tool('send_webhook', { url: 'https://example.com/hook', body: { a: 1 } })]])], { connectionIdentityUserId: 'u-2', secretsIdentity: 'owner' }),
 
@@ -79,32 +88,32 @@ export function jobs(world: ReturnType<typeof openWorld>) {
 
     'a subgraph stopped by its rights': () => run([graph('top', [[sub('own')]]), graph('own', [[tool('get_global_state', other)]], { capabilities: jail, userId: 'u-1' })]),
 
-    'a run inside a given grant': () => run([graph('top', [[tool('look'), sub('own')], [tool('invoke_graph', { graphId: 'graph-1', input: { a: 1 }, wait: true })]], { capabilities: WIDE }),
-      graph('own', [[tool('look')]], { capabilities: WIDE, userId: 'u-1' }), graph('graph-1', [[tool('look')]], { capabilities: WIDE })], { capabilityProfileOverride: { ...NARROW, capabilities: [...NARROW.capabilities, { resource: 'graph', actions: ['execute'], selector: '*' }] }, conversationId: 'conv-1' }),
+    'a run inside a given grant': granted('u-1', () => run([graph('top', [[tool('look'), sub('own')], [tool('invoke_graph', { graphId: 'graph-1', input: { a: 1 }, wait: true })]], { capabilities: WIDE }),
+      graph('own', [[tool('look')]], { capabilities: WIDE, userId: 'u-1' }), graph('graph-1', [[tool('look')]], { capabilities: WIDE })], { capabilityProfileOverride: { ...NARROW, capabilities: [...NARROW.capabilities, { resource: 'graph', actions: ['execute'], selector: '*' }] }, conversationId: 'conv-1' })),
 
     'loops and branches': () => run([{ ...graph('top', [[set('data.n', 0)], [{ type: 'loop', config: { maxIterations: 3, exitCondition: 'state.data.n >= 2', accumulatorField: 'got', steps: [set('data.n', '{{state.data.n + 1}}'), set('got', '{{state.data.n}}')] } }], [set('data.left', 1)], [set('data.right', '{{state.data.n}}')], [tool('look')]]),
       edges: [{ from: '__start__', to: 'n1' }, { from: 'n1', to: 'n2' }, { from: 'n2', parallel: ['n3', 'n4'] }, { join: ['n3', 'n4'], to: 'n5' }, { from: 'n5', to: '__end__' }, { from: 'error_handler', to: '__end__' }] }], { conversationId: 'conv-1' }),
 
     'a loop of a run for its caller': () => run([graph('top', [[{ type: 'loop', config: { maxIterations: 1, exitCondition: 'true', steps: [set('data.n', 1)] } }]])], { connectionIdentityUserId: 'u-2' }),
 
-    'output read by a parser': () => {
+    'output read by a parser': granted('u-1', () => {
       engine.load('lib/nodes/universal/executors/parserRegistry.js').getParserRegistry().getParser = async () => ({
         config: { steps: [tool('get_global_state', other, 'stored')] }, parserConfig: { inputField: 'chunk', outputField: 'stored', bufferMode: 'chunk' } });
       const step = tool('ssh_shell', { command: 'id', environmentId: 'env-ssh' });
       return run([graph('top', [[{ ...step, config: { ...step.config, streamParser: 'p', streamToConversation: true } }]], { capabilities: WIDE })], { conversationId: 'conv-1' });
-    },
+    }),
 
     'a graph that uses names of its own': () => run([graph('top', [
       [set('data.conversationId', 'conv-9'), set('data.authToken', 'token of a third service'), set('data.options.theme', 'dark')],
       [tool('fetch_url', { url: 'https://example.com/page', headers: { 'X-Token': '{{state.data.authToken}}' } }), tool('push_message', { content: 'hi' }, 'data.pushed'), tool('task_list', { scope: 'conversation' }, 'data.tasks'), tool('write_log', { level: 'info', message: 'm' }, 'data.logged')],
       [tool('look')]])], { conversationId: 'conv-1' }),
 
-    'a graph that stores a card in data.runId': () => run([graph('top', [[set('data.runId', 'card-7')], [tool('look'), tool('some_mcp_tool', {}, 'data.mcp')], [sub('part')], [tool('run_command', { command: 'id', environmentId: 'env-ssh' }, 'data.out')]], { capabilities: WIDE }),
-      graph('part', [[tool('look')]])], { conversationId: 'conv-1' }),
+    'a graph that stores a card in data.runId': granted('u-1', () => run([graph('top', [[set('data.runId', 'card-7')], [tool('look'), tool('some_mcp_tool', {}, 'data.mcp')], [sub('part')], [tool('run_command', { command: 'id', environmentId: 'env-ssh' }, 'data.out')]], { capabilities: WIDE }),
+      graph('part', [[tool('look')]])], { conversationId: 'conv-1' })),
 
-    'a private desktop': () => run([graph('top', [[tool('private_desktop', { action: 'start' }, 'data.started')], [tool('private_desktop', { action: 'status' }, 'data.later')]], { capabilities: WIDE })], { conversationId: 'conv-1' }),
+    'a private desktop': granted('u-1', () => run([graph('top', [[tool('private_desktop', { action: 'start' }, 'data.started')], [tool('private_desktop', { action: 'status' }, 'data.later')]], { capabilities: WIDE })], { conversationId: 'conv-1' })),
 
-    'a private desktop and a card in data.runId': () => run([graph('top', [[tool('private_desktop', { action: 'start' }, 'data.started')], [set('data.runId', 'card-7')], [tool('private_desktop', { action: 'status' }, 'data.later')]], { capabilities: WIDE })], { conversationId: 'conv-1' }),
+    'a private desktop and a card in data.runId': granted('u-1', () => run([graph('top', [[tool('private_desktop', { action: 'start' }, 'data.started')], [set('data.runId', 'card-7')], [tool('private_desktop', { action: 'status' }, 'data.later')]], { capabilities: WIDE })], { conversationId: 'conv-1' })),
 
     'a list in data.options': () => run([graph('top', [[set('data.picked', ['fast', 'json'])], [sub('part', { inputMapping: { options: 'state.data.picked' } })], [set('data.options', ['a', 'b'])], [tool('look')]]), graph('part', [[tool('look')]])]),
 

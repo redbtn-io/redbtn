@@ -1,17 +1,15 @@
 /**
- * A run handed its grant (`RunOptions.capabilityProfileOverride`) keeps it in
- * every graph it reaches.
+ * A run keeps its grant in every graph it reaches.
  *
- *  - `getOverrideCeiling` returns the grant only for an override run, and the
- *    subgraph-scoped profile when one is in force.
- *  - A trusted subgraph step that declares its own profile is narrowed to the
- *    run's grant under an override, and keeps its own profile without one.
+ *  - `getCapabilityCeiling` returns the profile in force, the subgraph-scoped
+ *    one when there is one.
+ *  - A trusted subgraph step that declares its own profile is narrowed to it.
  *  - `invoke_graph` child runs: see tests/tools/invoke-graph.test.ts.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { runControlRegistry } from '../../src/lib/run/RunControlRegistry';
 import {
-  getOverrideCeiling,
+  getCapabilityCeiling,
   getCapabilityProfile,
   setSubgraphProfile,
   clearSubgraphProfile,
@@ -32,11 +30,10 @@ const wideSubgraph = {
 };
 
 const runIds: string[] = [];
-function registerRun(runId: string, profile: any, isOverride: boolean) {
+function registerRun(runId: string, profile: any) {
   runIds.push(runId);
   runControlRegistry.register(runId, 'test-worker', {
     capabilityProfile: profile,
-    capabilityProfileIsOverride: isOverride ? true : undefined,
   });
 }
 
@@ -44,32 +41,32 @@ afterEach(() => {
   for (const id of runIds.splice(0)) runControlRegistry.unregister(id);
 });
 
-describe('getOverrideCeiling', () => {
-  it('is null for a run whose profile is its graph declaration', () => {
-    registerRun('r-declared', grant, false);
-    expect(getOverrideCeiling({ runId: 'r-declared', data: { runId: 'r-declared' } })).toBeNull();
+describe('getCapabilityCeiling', () => {
+  it('is null for a run without a profile', () => {
+    registerRun('r-unprofiled', undefined);
+    expect(getCapabilityCeiling({ data: { runId: 'r-unprofiled' } })).toBeNull();
   });
 
-  it('is null for an unknown run (direct callers, tests)', () => {
-    expect(getOverrideCeiling({ data: {} })).toBeNull();
+  it('is undefined outside a run without a profile (direct callers, tests)', () => {
+    expect(getCapabilityCeiling({ data: {} })).toBeUndefined();
   });
 
-  it('is the run grant for an override run', () => {
-    registerRun('r-override', grant, true);
-    expect(getOverrideCeiling({ data: { runId: 'r-override' } })?.name).toBe('identity-grant');
+  it('is the run profile for a profiled run', () => {
+    registerRun('r-declared', grant);
+    expect(getCapabilityCeiling({ data: { runId: 'r-declared' } })?.name).toBe('identity-grant');
   });
 
-  it('is the scoped profile inside a subgraph step of an override run', () => {
-    registerRun('r-scoped', grant, true);
+  it('is the scoped profile inside a subgraph step', () => {
+    registerRun('r-scoped', grant);
     setSubgraphProfile('scope-n1', { name: 'narrowed', capabilities: [] });
     expect(
-      getOverrideCeiling({ data: { runId: 'r-scoped', _capabilityScope: 'scope-n1' } })?.name,
+      getCapabilityCeiling({ data: { runId: 'r-scoped', _capabilityScope: 'scope-n1' } })?.name,
     ).toBe('narrowed');
     clearSubgraphProfile('scope-n1');
   });
 });
 
-describe('subgraph step under an override', () => {
+describe('subgraph step', () => {
   function makeParent(runId: string, subConfig: Record<string, unknown>, seen: { profile?: any }) {
     const fakeRegistry = {
       getGraph: vi.fn(async () => ({
@@ -93,7 +90,7 @@ describe('subgraph step under an override', () => {
   }
 
   it('narrows a trusted subgraph profile to the run grant', async () => {
-    registerRun('r-sub-override', grant, true);
+    registerRun('r-sub-override', grant);
     const seen: { profile?: any } = {};
     const parent = makeParent(
       'r-sub-override',
@@ -107,8 +104,8 @@ describe('subgraph step under an override', () => {
     expect(caps).toEqual([{ resource: 'state', actions: ['read'], selector: 'idc-1*' }]);
   });
 
-  it('keeps a trusted subgraph profile as is when the run has no override', async () => {
-    registerRun('r-sub-declared', grant, false);
+  it('narrows it the same way when the run profile is its graph declaration', async () => {
+    registerRun('r-sub-declared', grant);
     const seen: { profile?: any } = {};
     const parent = makeParent(
       'r-sub-declared',
@@ -117,7 +114,7 @@ describe('subgraph step under an override', () => {
     );
     await executeGraph({ graphId: 'sys-sub', outputField: 'data.out' }, parent);
     const caps = seen.profile?.capabilities ?? [];
-    expect(caps.some((c: any) => c.resource === 'exec')).toBe(true);
+    expect(caps).toEqual([{ resource: 'state', actions: ['read'], selector: 'idc-1*' }]);
   });
 });
 
@@ -149,13 +146,11 @@ describe('intersectProfiles', () => {
   });
 });
 
-// Known issue C. Remove .fails once timed-out invocations are cancelled and
-// their outstanding work can no longer inherit the parent profile.
-it.fails('does not give a timed-out child its parent’s workspace write permission', async () => {
+it('does not give a timed-out child its parent’s workspace write permission', async () => {
   const runId = 'r-timeout';
   registerRun(runId, { name: 'parent', capabilities: [
     { resource: 'workspace', actions: ['write'], selector: 'ws_test' },
-  ] }, false);
+  ] });
   const { decideWorkspace } = await import('../../src/lib/permissions/workspace-grants');
   const resume = Promise.withResolvers<void>();
   const finished = Promise.withResolvers<boolean>();
